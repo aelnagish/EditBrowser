@@ -966,10 +966,18 @@ def test_ruler_double_click_zooms_to_bases_and_right_or_shift_click_zooms_out(qa
     x_before = c.x_of(a)
     c.zoom(1.5)
     assert abs(c.x_of(a) - x_before) < 3
-    # hovering the ruler shows a tag there instead of a popup
-    c.set_ruler_hover(300.0)
-    assert c._ruler_hover == 300.0
+    # hovering the ruler shows a tag there instead of a popup, with a line down the view
+    c.region_sel = None
+    x = c.label_w + 150
+    y = c.viewport().height() - 5
+    plain = c.viewport().grab().toImage().pixelColor(x, y).name()
+    c.set_ruler_hover(float(x))
+    assert c._ruler_hover == float(x)
+    qapp.processEvents()
+    assert c.viewport().grab().toImage().pixelColor(x, y).name() != plain
     c.set_ruler_hover(None)
+    qapp.processEvents()
+    assert c.viewport().grab().toImage().pixelColor(x, y).name() == plain
 
 
 def test_browser_window_menu_bar_has_file_and_tracks(qapp, genome):

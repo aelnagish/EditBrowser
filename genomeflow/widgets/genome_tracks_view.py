@@ -2169,17 +2169,22 @@ class GenomeTracksMixin:
 
     def set_ruler_hover(self, x: float | None) -> None:
         """Genome browser: the position under the mouse on the ruler, shown as a tag
-        there (None hides it)."""
+        there with a line down through the tracks (None hides them)."""
         if getattr(self, "_ruler_hover", None) != x:
             self._ruler_hover = x
             self.viewport().update()
 
-    def _paint_ruler_hover(self, p: QPainter) -> None:
+    def _paint_ruler_hover(self, p: QPainter, h: float) -> None:
         x = getattr(self, "_ruler_hover", None)
         m = self.model
         if x is None or m is None or self._ruler_drag is not None:
             return
         bp = max(0, min(m.length - 1, self.bp_at(x)))
+        p.save()
+        p.setClipping(False)
+        p.setPen(QPen(_SEL_EDGE, 1))
+        p.drawLine(QPointF(x, 0), QPointF(x, h))      # through every track
+        p.restore()
         self._paint_ruler_tags(p, [(x, f"{bp + 1:,}", 0)])
 
     def _drop_index(self, y: float) -> int:
@@ -2200,7 +2205,7 @@ class GenomeTracksMixin:
                 and self.model.browser:
             self._paint_ruler_edges(p, self.x_of(sel[0]), self.x_of(sel[1]), sel[0] + 1,
                                     sel[1] if sel[1] - sel[0] > 1 else sel[0] + 1)
-        self._paint_ruler_hover(p)
+        self._paint_ruler_hover(p, h)
         if self._ruler_drag is not None:
             x0, x1 = sorted(self._ruler_drag)
             p.setClipping(False)
