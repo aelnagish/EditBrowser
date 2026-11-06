@@ -3122,7 +3122,6 @@ def _sidebar_icon(widget: QWidget):
     return icon
 
 
-DENSITY_RUN_BP = 5000       # Genome list: shortest odd-depth stretch that shows
 
 class ContigViewPanel(QWidget):
     """A Map to Reference result (``.rvmap``), laid out like Geneious: document tabs along
@@ -5356,10 +5355,6 @@ class ContigViewPanel(QWidget):
             elif isinstance(t, gt.IndexedBamTrack):
                 t.reload_coverage()
             self.canvas.viewport().update()
-            # the Genome list shades by this BAM's coverage: now it can
-            self._rail_density_note("" if not err else f"Read coverage failed: {err}")
-            self._nav_density_key = None
-            self._nav_density()
 
         job.done.connect(finished)
         job.finished.connect(job.deleteLater)
@@ -5750,16 +5745,15 @@ class ContigViewPanel(QWidget):
         self._nav_go(m.ref_id, max(0, a - pad), min(m.length, b + pad), name)
 
     def _density_tracks(self) -> list:
-        """Tracks the Genome list can shade by: features (count), mappings (read
-        coverage) and signal files (bigWig / bedGraph values)."""
-        kinds = (gt.KIND_ANNOTATION, gt.KIND_ALIGNMENT, gt.KIND_SIGNAL)
+        """Tracks the Genome list can shade by: features (count) and signal files
+        (bigWig / bedGraph values). Not mappings."""
+        kinds = (gt.KIND_ANNOTATION, gt.KIND_SIGNAL)
         return [t for t in self.canvas.tracks if t.kind in kinds]
 
     def _density_row(self, t, chrom: str, n: int, bins: int) -> list[float] | None:
         """One sequence's shading values (``bins`` of them), or None when the track
-        has nothing there. Features: how many start in each bin; reads: the mean
-        depth (from the BAM's whole-genome coverage, worked out once in the
-        background); signal: the highest value."""
+        has nothing there. Features: how many start in each bin; signal: the highest
+        value."""
         if t.resolve(chrom) is None:
             return None
         if t.kind == gt.KIND_ANNOTATION:
@@ -5767,105 +5761,10 @@ class ContigViewPanel(QWidget):
             for it, _r in t.fetch(chrom, 0, n):
                 row[min(bins - 1, int(it.start * bins / n))] += 1
             return row
-        if t.kind == gt.KIND_SIGNAL:
-            vals = t.signal(chrom, 0, n, bins)
-            if vals is None:
-                return None
-            return [max(0.0, float(v)) for v in np.nan_to_num(vals, nan=0.0)]
-        # reads: see _coverage_rows
-        prof, _bin = self._coverage_profile(t, chrom)
-        if prof is None or not len(prof):
+        vals = t.signal(chrom, 0, n, bins)
+        if vals is None:
             return None
-        edges = np.linspace(0, len(prof), bins + 1).astype(int)
-        return [float(prof[a:max(a + 1, b)].mean()) if a < len(prof) else 0.0
-                for a, b in zip(edges[:-1], edges[1:])]
-
-    def _coverage_profile(self, t, chrom: str):
-        """(mean depth per bin, bp per bin) of one sequence for a mapping track, or
-        (None, 0): a BAM's comes from its whole-genome coverage (worked out once in
-        the background), a PAF / SAM's from its reads in memory."""
-        if t.resolve(chrom) is None:
-            return None, 0
-        if isinstance(t, gt.IndexedBamTrack):
-            cache = t._cov_cache
-            if cache is None:
-                self._coverage_for_density(t)
-                return None, 0
-            prof = cache.get(t.resolve(chrom))
-            return (None, 0) if prof is None else (np.asarray(prof, dtype=float),
-                                                   int(cache.get("__bin__", 1000)))
-        ix = t.index(chrom)
-        if ix is None:
-            return None, 0
-        return np.asarray(ix.coverage_profile(), dtype=float), gt.COV_BIN
-
-    def _coverage_rows(self, t, chroms, bins: int):
-        """Read depth along every sequence, relative to the genome's usual depth.
-
-        Returns (rows, depths, median): ``rows[chrom]`` holds ``bins`` ratios of
-        depth to the genome-wide median depth (median of the covered bins, so
-        unplaced or empty stretches do not drag it down); ``depths`` the depth
-        behind each ratio. Each ratio is the bin's mean depth, unless the bin holds
-        a stretch of DENSITY_RUN_BP or more at 2x the median or more (shown: its
-        highest) or, failing that, one at a quarter of it or less (shown: its
-        lowest). So a collapsed repeat or a gap a few kb long still shows on a
-        bar that stands for megabases, where a plain mean would hide it."""
-        from numpy.lib.stride_tricks import sliding_window_view
-
-        profs = {}
-        for chrom, n in chroms:
-            if n <= 0:
-                continue
-            try:
-                prof, step = self._coverage_profile(t, chrom)
-            except (gt.TrackError, OSError, ValueError, KeyError):
-                prof = None
-            if prof is not None and len(prof) and prof.any():
-                profs[chrom] = (prof, step)
-        if not profs:
-            return {}, {}, 0.0
-        covered = np.concatenate([p[p > 0] for p, _s in profs.values()])
-        median = float(np.median(covered)) if len(covered) else 0.0
-        if median <= 0:
-            return {}, {}, 0.0
-        rows: dict[str, list[float]] = {}
-        depths: dict[str, list[float]] = {}
-        for chrom, (prof, step) in profs.items():
-            w = max(1, min(len(prof), round(DENSITY_RUN_BP / max(1, step))))
-            # a run's depth: the median over DENSITY_RUN_BP, so one odd bin is not one
-            run = (np.median(sliding_window_view(prof, w), axis=1) if w > 1 else prof)
-            edges = np.linspace(0, len(prof), bins + 1).astype(int)
-            row, dep = [], []
-            for a, b in zip(edges[:-1], edges[1:]):
-                b = max(a + 1, b)
-                if a >= len(prof):
-                    row.append(0.0)
-                    dep.append(0.0)
-                    continue
-                d = float(prof[a:b].mean())
-                seg = run[a:max(a, b - w + 1)]          # the runs wholly in the bin
-                if len(seg):
-                    hi, lo = float(seg.max()), float(seg.min())
-                    if hi >= 2 * median:
-                        d = hi
-                    elif lo <= median / 4:
-                        d = lo
-                dep.append(d)
-                row.append(d / median)
-            rows[chrom] = row
-            depths[chrom] = dep
-        return rows, depths, median
-
-    def _coverage_for_density(self, t) -> None:
-        """A BAM with no whole-genome coverage yet: work it out once (saved next to
-        the BAM as .rvcov.npz), then shade the Genome list."""
-        if getattr(t, "_density_cov_started", False):
-            return
-        t._density_cov_started = True
-        i = next((k for k, x in enumerate(self.canvas.tracks) if x is t), None)
-        if i is not None:
-            self._build_coverage(i)
-            self._rail_density_note("Working out read coverage of every sequence…")
+        return [max(0.0, float(v)) for v in np.nan_to_num(vals, nan=0.0)]
 
     def _nav_tracks(self) -> None:
         """The side panel's Tracks list: every track in drawing order, ticked when
@@ -5897,12 +5796,6 @@ class ContigViewPanel(QWidget):
         self.canvas.move_track(src, dst)
         self._nav_tracks()
 
-    def _rail_density_note(self, text: str) -> None:
-        note = getattr(self._rail, "density_note", None)
-        if note is not None:
-            note.setText(text)
-            note.setVisible(bool(text))
-
     def _set_density_track(self, path: str) -> None:
         self._density_track = path            # "" : no shading
         self._nav_density_key = None
@@ -5919,8 +5812,7 @@ class ContigViewPanel(QWidget):
         tracks = self._density_tracks()
         choice = self._density_track
         if choice is None:
-            # by default the first feature track (a BAM's coverage takes a pass over
-            # the whole file, so only when picked)
+            # by default the first feature track
             src = ([t for t in tracks if t.kind == gt.KIND_ANNOTATION]
                    or [t for t in tracks if t.kind == gt.KIND_SIGNAL])[:1]
         else:
@@ -5929,7 +5821,7 @@ class ContigViewPanel(QWidget):
         if key == self._nav_density_key:
             return
         self._nav_density_key = key
-        what = {gt.KIND_ALIGNMENT: " · coverage", gt.KIND_SIGNAL: " · signal"}
+        what = {gt.KIND_SIGNAL: " · signal"}
         self._rail.set_density_tracks([(str(t.path), t.name + what.get(t.kind, ""))
                                        for t in tracks], str(src[0].path) if src else "")
         self._rail.set_find_tracks([(str(t.path), t.name) for t in tracks
@@ -5940,14 +5832,6 @@ class ContigViewPanel(QWidget):
             return
         t = src[0]
         bins = 60
-        if t.kind != gt.KIND_ALIGNMENT or getattr(t, "_cov_cache", True) is not None:
-            self._rail_density_note("")
-        if t.kind == gt.KIND_ALIGNMENT:
-            rows, depths, median = self._coverage_rows(t, chroms, bins)
-            self._rail.set_density(rows, mode="depth", detail=depths, median=median)
-            if rows:
-                self._rail_density_note(self._rail.depth_legend(median))
-            return
         counts: dict[str, list[float]] = {}
         for chrom, n in chroms:
             if n <= 0:

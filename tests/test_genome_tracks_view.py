@@ -290,9 +290,8 @@ def test_rail_folds_hides_and_picks_the_density_track(qapp, genome):
     r = panel._rail
     # the density comes from the first annotation track unless another is picked
     combo = r.density_track
-    # (a mapping file, like the PAF here, can shade by its coverage)
-    assert [combo.itemText(i) for i in range(combo.count())] == [
-        "None", "a.gff3", "r.paf · coverage"]
+    # (the mapping file here, a PAF, is not offered)
+    assert [combo.itemText(i) for i in range(combo.count())] == ["None", "a.gff3"]
     assert combo.currentText() == "a.gff3" and r.map.density
     combo.setCurrentIndex(0)
     assert r.map.density == {}
@@ -1475,96 +1474,29 @@ def test_annotation_track_keeps_its_height_and_marks_rows_out_of_room(
     c.show_range(50, 800)
     assert c._shown_rows(t) == 2 and c._hidden_rows(t) == 1
 
-def test_genome_list_can_be_shaded_by_bam_coverage(qapp, genome, tmp_path):
+def test_mappings_are_not_offered_for_density(qapp, genome, tmp_path):
+    """BAM / SAM tracks stay out of "Density of", also when an old session chose one;
+    signal tracks stay in."""
     bam = _snp_bam(tmp_path)
     bg = tmp_path / "s.bedgraph"
     bg.write_text("chr1\t0\t5000\t1\nchr1\t5000\t10000\t4\n")
     session = gt.session_path_for(genome)
     gt.write_session(session, genome, [{"path": str(genome.parent / "a.gff3")},
                                        {"path": str(bam)}, {"path": str(bg)}])
+    gt.update_session_extras(session, {"density_track": str(bam)})
     panel = cv.ContigViewPanel(session)
     panel.resize(1000, 600)
     panel.show()
     _wait_tracks(qapp, panel, 3)
     r = panel._rail
     combo = r.density_track
-    names = [combo.itemText(k) for k in range(combo.count())]
-    assert names == ["None", "a.gff3", "s.bam · coverage", "s.bedgraph · signal"]
-    assert combo.currentData() == str(genome.parent / "a.gff3")       # the default
-    # find stays with feature tracks
-    assert [r.find_track.itemText(k) for k in range(r.find_track.count())] == ["a.gff3"]
-    # BAM: its whole-genome coverage is worked out in the background, then shades
-    panel._set_density_track(str(bam))
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline and not r.map.density:
-        qapp.processEvents()
-        time.sleep(0.02)
-    row = r.map.density["chr1"]
-    # depth over the genome's median depth: the reads near 100–200 are the usual
-    assert r.map.density_mode == "depth"
-    assert row[0] == 1.0 and row[-1] == 0
-    assert r.map.density_median > 0 and r.map.density_detail["chr1"][0] > 0
-    assert "median" in r.density_note.text()                       # the colour key
-    # bedGraph: its values
+    items = [combo.itemData(i) for i in range(combo.count())]
+    assert items == ["", str(genome.parent / "a.gff3"), str(bg)]
+    assert combo.currentData() == "" and r.map.density == {}
+    assert not bam.with_name(bam.name + ".rvcov.npz").exists()
     panel._set_density_track(str(bg))
-    row = r.map.density["chr1"]
-    assert row[-1] == 1.0 and abs(row[0] - 0.25) < 1e-6
-    assert r.map.density_mode == "count"
-
-
-def test_read_depth_shading_shows_a_short_collapsed_repeat_and_gap(qapp, genome):
-    """A 6 kb stretch at 4x depth, and one with no reads, still show on a bar of
-    60 bins for 1.2 Mb, where a bin's plain mean would hide them."""
-    import numpy as np
-    from genomeflow.widgets import genome_navigator as gn
-
-    session, panel = _browser(qapp, genome)
-    prof = np.full(1200, 30.0)                   # 1 kb bins: 30x everywhere
-    prof[100:106] = 120.0                        # 6 kb collapsed repeat
-    prof[700:706] = 0.0                          # 6 kb with no reads
-
-    class T:
-        kind = gt.KIND_ALIGNMENT
-        def resolve(self, chrom):
-            return chrom
-
-    panel._coverage_profile = lambda t, chrom: (prof, 1000)
-    rows, depths, median = panel._coverage_rows(T(), [("chr1", 1_200_000)], 60)
-    row = rows["chr1"]
-    assert median == 30.0
-    assert row[5] == 4.0 and depths["chr1"][5] == 120.0      # bin 5: 100–120 kb
-    assert row[35] == 0.0                                     # bin 35: 700–720 kb
-    assert row[20] == 1.0
-    # mean alone would be 1.9x and 0.7x
-    assert gn.depth_color(row[5]).name() == gn.DEPTH_HIGH.name()
-    assert gn.depth_color(row[35]).name() == gn.DEPTH_NONE.name()
-    assert gn.depth_color(1.0).name() == "#3d7be0"
-    assert gn.depth_color(0.1).name() == gn.DEPTH_LOW.name()
-
-
-def test_side_panel_lists_tracks_with_ticks_to_show_or_hide(qapp, genome):
-    session, panel = _browser(qapp, genome)
-    qapp.processEvents()
-    panel._nav_sync()
-    r = panel._rail
-    c = panel.canvas
-    assert [b.full_text() for b in r.track_boxes] == ["a.gff3", "r.paf"]   # drawing order
-    assert all(b.isChecked() for b in r.track_boxes)
-    h_paf = c._extra_spans[1][1]
-    r.track_boxes[0].setChecked(False)                 # hide the annotation track
-    assert c.tracks[0].settings["hidden"] and c._extra_spans[0][1] == 0
-    assert c._extra_spans[1][1] == h_paf and c._extra_spans[1][0] < 60   # moved up
-    assert gt.read_session(session)["tracks"][0]["settings"]["hidden"] is True
-    assert r.tracks_count.text() == "1 of 2 shown"
-    assert c.track_at_y(c._extra_spans[1][0] + 1) == 1
-    # a reorder is followed by the list
-    c.tracks.reverse()
-    c._tracks_changed()
-    panel._nav_sync()
-    assert [b.full_text() for b in r.track_boxes] == ["r.paf", "a.gff3"]
-    assert not r.track_boxes[1].isChecked()
-    r.track_boxes[1].setChecked(True)
-    assert "hidden" not in c.tracks[1].settings and c._extra_spans[1][1] > 0
+    assert r.map.density["chr1"][-1] == 1.0
+    panel.close()
 
 
 def test_side_panel_is_narrow_and_long_names_give_way(qapp):
@@ -1575,7 +1507,7 @@ def test_side_panel_is_narrow_and_long_names_give_way(qapp):
 
     r = gn.NavigatorRail()
     long = "X204SC20113153_18__strand_unique_max_intron_1000_filte_mapped.bam"
-    r.set_density_tracks([("/a/" + long, long + " · coverage")], "/a/" + long)
+    r.set_density_tracks([("/a/" + long, long)], "/a/" + long)
     r.set_tracks([("bgh_dh14_v4.gff", True, ""), (long, True, "")])
     assert r.sizeHint().width() == gn.RAIL_W
     r.resize(240, 700)

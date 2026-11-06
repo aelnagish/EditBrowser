@@ -6,7 +6,6 @@ The rail and the bar only show and ask; ContigViewPanel moves the view."""
 
 from __future__ import annotations
 
-import math
 import time
 from dataclasses import asdict, dataclass, field
 
@@ -292,32 +291,6 @@ def _palette_colors(w: QWidget) -> tuple[QColor, QColor, QColor, QColor]:
 # ---------------------------------------------------------------- the rail
 
 
-DEPTH_HIGH = QColor("#e8590c")      # well above the usual read depth
-DEPTH_LOW = QColor("#8c8c8c")       # well below it
-DEPTH_NONE = QColor("#3a3a3a")      # no reads
-
-
-def depth_color(ratio: float) -> QColor:
-    """Colour for read depth ``ratio`` times the genome's median: blue near the
-    median (½–1.5×), orange getting stronger from 1.5× to 4× and up, grey getting
-    stronger from ½× down to none, and near-black where there are no reads."""
-    if ratio <= 0:
-        c = QColor(DEPTH_NONE)
-        c.setAlpha(210)
-        return c
-    l2 = math.log2(ratio)
-    if l2 > math.log2(1.5):
-        c = QColor(DEPTH_HIGH)
-        c.setAlpha(int(90 + 160 * min(1.0, (l2 - math.log2(1.5)) / (2 - math.log2(1.5)))))
-    elif l2 < -1:
-        c = QColor(DEPTH_LOW)
-        c.setAlpha(int(90 + 140 * min(1.0, (-l2 - 1) / 2)))
-    else:
-        c = QColor("#3d7be0")
-        c.setAlpha(120)
-    return c
-
-
 class ChromosomeMap(QWidget):
     """Every chromosome as a bar (length to scale, feature density as ticks); the one
     in view in bold with a red box where the view is, bookmarks as dots. Click a bar
@@ -331,10 +304,6 @@ class ChromosomeMap(QWidget):
         super().__init__(parent)
         self.chroms: list[tuple[str, int]] = []
         self.density: dict[str, list[float]] = {}
-        # "count": 0–1 shades; "depth": read depth / the genome's median depth
-        self.density_mode = "count"
-        self.density_detail: dict[str, list[float]] = {}     # depth behind each ratio
-        self.density_median = 0.0
         self.current = ""
         self.view: tuple[int, int] | None = None
         self.view_w = 0                            # current width in bp (for clicks)
@@ -395,13 +364,10 @@ class ChromosomeMap(QWidget):
             dens = self.density.get(chrom)
             if dens:
                 step = bar.width() / len(dens)
-                depth = self.density_mode == "depth"
                 for k, v in enumerate(dens):
-                    c = depth_color(v) if depth else None
-                    if not depth and v > 0:
+                    if v > 0:
                         c = QColor(tick)
                         c.setAlpha(int(60 + 170 * min(1.0, v)))
-                    if c is not None:
                         p.fillRect(QRectF(bar.left() + k * step, bar.top() + 1,
                                           max(1.0, step - 0.3), bar.height() - 2), c)
             for c_, pos, color in self.marks:
@@ -439,12 +405,6 @@ class ChromosomeMap(QWidget):
             return
         chrom, n = self.chroms[i]
         tip = f"{chrom} · {n:,} bp"
-        dens = self.density_detail.get(chrom) if self.density_mode == "depth" else None
-        if bp is not None and dens and n and self.density_median > 0:
-            d = dens[min(len(dens) - 1, int(bp * len(dens) / n))]
-            tip += (f"\nRead depth here ≈ {d:,.1f}× "
-                    f"({d / self.density_median:.2f}× the genome's median "
-                    f"{self.density_median:,.1f}×)")
         if bp is not None:
             tip += f"\nClick to go to {bp + 1:,}"
         else:
@@ -815,21 +775,12 @@ class NavigatorRail(QWidget):
         self.density_track.setToolTip(
             "Which track shades the sequence bars. Features (GFF / BED): darker where "
             "more start; signal (bigWig): darker where higher. Both are scaled to the "
-            "top 1% so one outlier does not pale the rest. Mappings (BAM): read depth "
-            "against the genome's median depth: blue usual, orange 2x or more (a "
-            "collapsed repeat?), grey low, dark none; a stretch of 5 kb or more that "
-            "is off shows even on a long sequence")
+            "top 1% so one outlier does not pale the rest")
         self.density_track.currentIndexChanged.connect(
             lambda _i: self.densityTrackChanged.emit(str(self.density_track.currentData() or "")))
         dens.addWidget(self.density_track, 1)
         self.genome.content.addLayout(dens)
         # e.g. while a BAM's coverage of every sequence is worked out
-        self.density_note = QLabel("", body)
-        self.density_note.setStyleSheet(f"color: {muted};")
-        self.density_note.setWordWrap(True)
-        self.density_note.setTextFormat(Qt.TextFormat.RichText)
-        self.density_note.setVisible(False)
-        self.genome.content.addWidget(self.density_note)
         self.map = ChromosomeMap(body)
         self.map.goRequested.connect(
             lambda c, a, b: self.goRequested.emit(c, a, b, ""))
@@ -1042,16 +993,9 @@ class NavigatorRail(QWidget):
             self.map_scroll.ensureVisible(10, i * ChromosomeMap.ROW_H + ChromosomeMap.ROW_H // 2,
                                           0, ChromosomeMap.ROW_H)
 
-    def set_density(self, density: dict[str, list[float]], mode: str = "count",
-                    detail: dict[str, list[float]] | None = None,
-                    median: float = 0.0) -> None:
-        """``mode`` "count": values 0–1, darker is more; "depth": read depth over
-        the genome's median depth (``median``), coloured by depth_color, with the
-        depths themselves in ``detail`` for the tooltip."""
+    def set_density(self, density: dict[str, list[float]]) -> None:
+        """Values 0–1 along each sequence: darker is more."""
         self.map.density = density
-        self.map.density_mode = mode
-        self.map.density_detail = detail or {}
-        self.map.density_median = median
         if self.sort.currentData() == SORT_DENSITY:
             self._apply_filter()
         self.map.update()
@@ -1115,14 +1059,6 @@ class NavigatorRail(QWidget):
             self.find_count.setText(f"{total:,} found" if total else "")
         self.find_note.setText("Nothing matches." if text and not hits else "")
         self.find_note.setVisible(bool(text) and not hits)
-
-    @staticmethod
-    def depth_legend(median: float) -> str:
-        """Key to the read-depth colours, for density_note."""
-        def sw(ratio: float) -> str:
-            return (f'<span style="color:{depth_color(ratio).name()}">&#9632;</span>')
-        return (f"Read depth vs the median {median:,.1f}×: {sw(1.0)} usual "
-                f"{sw(2.5)} 2×+ (collapsed repeat?) {sw(0.2)} low {sw(0.0)} none")
 
     def set_density_tracks(self, tracks: list[tuple[str, str]], current: str) -> None:
         """The tracks that can shade the bars: (path, name)."""
