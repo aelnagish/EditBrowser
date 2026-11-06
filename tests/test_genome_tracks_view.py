@@ -694,6 +694,37 @@ def test_trackpad_scrolls_the_browser_faster(qapp, genome, tmp_path):
     assert v.maximum() > 30 and v.value() == round(10 * cv.TRACKPAD_V_GAIN)
 
 
+def test_shift_scroll_zooms_around_the_mouse(qapp, genome, tmp_path):
+    """Up (or sideways: macOS turns Shift + wheel into that) zooms in and down zooms out,
+    with a mouse wheel and a trackpad; the base under the mouse stays there."""
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtGui import QWheelEvent
+
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    c = panel.canvas
+    c.resize(800, 300)
+    qapp.processEvents()
+    c.show_range(2000, 6000)
+    qapp.processEvents()
+    x = c.label_w + 200.0
+
+    def scroll(angle, phase):
+        before = c.bp_at(x)
+        scale = c.ppb
+        c.wheelEvent(QWheelEvent(QPointF(x, 100), QPointF(x, 100), QPoint(0, 0), angle,
+                                 Qt.MouseButton.NoButton, Qt.KeyboardModifier.ShiftModifier,
+                                 phase, False))
+        qapp.processEvents()
+        assert abs(c.bp_at(x) - before) <= 2 / c.ppb          # within 2 pixels
+        return c.ppb / scale
+
+    for phase in (Qt.ScrollPhase.NoScrollPhase, Qt.ScrollPhase.ScrollUpdate):
+        assert scroll(QPoint(0, 120), phase) > 1.2
+        assert scroll(QPoint(0, -120), phase) < 0.85
+        assert scroll(QPoint(120, 0), phase) > 1.2
+        assert scroll(QPoint(-120, 0), phase) < 0.85
+
+
 def test_added_gene_track_goes_above_the_reads(qapp, genome, tmp_path):
     session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
     panel._load_tracks([genome.parent / "a.gff3"])
