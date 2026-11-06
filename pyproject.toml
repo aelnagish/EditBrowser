@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "locusviewer"
+version = "0.1.0"
+description = "LocusViewer: a desktop genome browser for annotations, alignments and coverage"
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [
+  { name = "Jiangzhao Qian" },
+]
+dependencies = [
+  "PySide6>=6.6",
+  "numpy>=1.24",
+  # large indexed BAM / CRAM; there are no Windows wheels, where small BAM files are read whole
+  "pysam>=0.22; sys_platform != 'win32'",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0"]
+
+[project.scripts]
+locusviewer = "locusviewer.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["locusviewer*"]
+
+[tool.setuptools.package-data]
+locusviewer = ["assets/icons/*"]

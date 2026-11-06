@@ -1,0 +1,155 @@
+"""Application startup, and the windows of the genomes and mapping results."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+from PySide6.QtCore import QObject, QUrl
+from PySide6.QtGui import QDesktopServices, QGuiApplication
+from PySide6.QtWidgets import QApplication, QFileDialog, QMainWindow, QMessageBox, QWidget
+
+from locusviewer.backends import genome_tracks as gt
+from locusviewer.ui.theme import application_stylesheet
+from locusviewer.ui.theme_mode import apply_theme, load_accent_color
+
+APP_NAME = "LocusViewer"
+_FASTA_FILTER = "FASTA (*.fa *.fasta *.fna *.fas *.fsa);;All files (*)"
+_FONT_PT = 12
+
+
+class WindowManager(QObject):
+    """Opens genomes in windows of their own: one window per session."""
+
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self.windows: list[QMainWindow] = []
+
+    def _style(self) -> str:
+        return application_stylesheet(toolbar_font_pt=_FONT_PT, browser_panel_font_pt=_FONT_PT,
+                                      accent=load_accent_color())
+
+    def open_last(self) -> bool:
+        """The genome used last; the first time, or when it is gone, ask for a FASTA."""
+        from locusviewer.widgets.genome_browser_window import recent_sessions, session_reference
+
+        for session in recent_sessions():
+            reference = session_reference(session)
+            if reference is not None:
+                self.show_genome(session, reference)
+                return True
+        return self.pick_genome()
+
+    def pick_genome(self, replace_window: QWidget | None = None) -> bool:
+        name, _f = QFileDialog.getOpenFileName(replace_window, "Open a genome", "", _FASTA_FILTER)
+        return bool(name) and self.open_reference(Path(name), replace_window)
+
+    def open_path(self, path: Path) -> bool:
+        """A reference FASTA, a browser session or a mapping result."""
+        from locusviewer.widgets.genome_browser_window import session_reference
+
+        path = Path(path).expanduser()
+        suffix = path.suffix.lower()
+        if suffix == ".rvmap":
+            return self.show_mapping(path)
+        if suffix == gt.SESSION_SUFFIX:
+            reference = session_reference(path)
+            if reference is None:
+                QMessageBox.warning(None, APP_NAME,
+                                    f"The reference of {path.name} cannot be found.")
+                return False
+            self.show_genome(path, reference)
+            return True
+        return self.open_reference(path)
+
+    def open_reference(self, reference: Path, replace_window: QWidget | None = None) -> bool:
+        try:
+            gt.fasta_index(reference)
+            # reopen the existing session of this reference (its tracks), else start one
+            session = reference.with_name(reference.name + "_browser" + gt.SESSION_SUFFIX)
+            if not session.is_file():
+                gt.write_session(session, reference, [])
+        except (gt.TrackError, OSError) as exc:
+            QMessageBox.warning(replace_window, APP_NAME, f"Cannot open {reference.name}:\n{exc}")
+            return False
+        self.show_genome(session, reference, replace_window)
+        return True
+
+    def _visible(self) -> list[QMainWindow]:
+        self.windows = [w for w in self.windows if w.isVisible()]
+        return self.windows
+
+    def show_genome(self, session: Path, reference: Path,
+                    replace_window: QWidget | None = None) -> None:
+        """Opening the same reference again brings its window forward.
+        ``replace_window``: the window the new genome takes the place of."""
+        from locusviewer.widgets.genome_browser_window import GenomeBrowserWindow
+
+        for w in self._visible():
+            if getattr(w, "session", None) == session:
+                w.raise_()
+                w.activateWindow()
+                return
+        app = QApplication.instance()
+        quits = app.quitOnLastWindowClosed()
+        app.setQuitOnLastWindowClosed(False)     # the swap closes the only window
+        if replace_window is not None:
+            replace_window.close()               # saves its size, which the new one reuses
+            self.windows = [w for w in self.windows if w is not replace_window]
+        win = GenomeBrowserWindow(session, reference, None)
+        win.setStyleSheet(self._style())
+        win.openRequested.connect(self._open_file)
+        win.genomeRequested.connect(lambda s_, w_=win: self._on_genome_requested(w_, s_))
+        self.windows.append(win)
+        win.open_session()
+        app.setQuitOnLastWindowClosed(quits)
+
+    def _on_genome_requested(self, win, session) -> None:
+        """The genome drop-down of a window: another genome replaces that window's."""
+        from locusviewer.widgets.genome_browser_window import session_reference
+
+        if session is None:
+            self.pick_genome(win)
+            return
+        reference = session_reference(session)
+        if reference is not None and Path(session) != win.session:
+            self.show_genome(Path(session), reference, win)
+
+    def show_mapping(self, path: Path) -> bool:
+        """A Map to Reference result from RepeatViewer."""
+        from locusviewer.widgets.contig_view import ContigViewPanel
+
+        win = QMainWindow()
+        win.setWindowTitle(f"{APP_NAME} — {path.name}")
+        win.setStyleSheet(self._style())
+        panel = ContigViewPanel(None, win)
+        panel.openRequested.connect(self._open_file)
+        win.setCentralWidget(panel)
+        screen = QGuiApplication.primaryScreen()
+        if screen is not None:
+            area = screen.availableGeometry()
+            win.resize(int(area.width() * 0.85), int(area.height() * 0.85))
+        self.windows.append(win)
+        win.show()
+        panel.load(path)
+        return True
+
+    def _open_file(self, path) -> None:
+        path = Path(path)
+        if path.suffix.lower() in (".rvmap", gt.SESSION_SUFFIX):
+            self.open_path(path)
+        else:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+
+
+def run_app(file: Path | None = None) -> int:
+    argv = [APP_NAME, *sys.argv[1:]]
+    app = QApplication(argv)
+    app.setApplicationName(APP_NAME)
+    app.setApplicationDisplayName(APP_NAME)
+    app.setOrganizationName("TEtrimmer")
+    app.setOrganizationDomain("github.com/qjiangzhao/TEtrimmer")
+    apply_theme()
+    manager = WindowManager(app)
+    opened = manager.open_path(file) if file is not None else manager.open_last()
+    return app.exec() if opened else 0
