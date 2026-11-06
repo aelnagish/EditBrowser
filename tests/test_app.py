@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 
+from PySide6.QtCore import QLoggingCategory
 from PySide6.QtWidgets import QMessageBox
 
 from genomeflow.app import WindowManager
@@ -47,3 +48,8 @@ def test_session_without_its_reference_says_so(qapp, tmp_path, monkeypatch):
     monkeypatch.setattr(QMessageBox, "warning", lambda *a: said.append(a[2]))
     assert not WindowManager().open_path(session)
     assert "s.rvgb" in said[0]
+
+
+def test_pointer_messages_stay_out_of_the_terminal(qapp):
+    category = QLoggingCategory("qt.pointer.dispatch")
+    assert not category.isDebugEnabled() and not category.isWarningEnabled()

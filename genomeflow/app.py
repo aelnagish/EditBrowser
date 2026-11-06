@@ -5,6 +5,14 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+from genomeflow.qt_runtime import (
+    APP_DISPLAY_NAME as APP_NAME,
+    configure_qt_runtime,
+    install_macos_stderr_fd_filter,
+)
+
+configure_qt_runtime()
+
 from PySide6.QtCore import QObject, QUrl
 from PySide6.QtGui import QDesktopServices, QGuiApplication
 from PySide6.QtWidgets import QApplication, QFileDialog, QMainWindow, QMessageBox, QWidget
@@ -13,7 +21,6 @@ from genomeflow.backends import genome_tracks as gt
 from genomeflow.ui.theme import application_stylesheet
 from genomeflow.ui.theme_mode import apply_theme, load_accent_color
 
-APP_NAME = "GenomeFlow"
 _FASTA_FILTER = "FASTA (*.fa *.fasta *.fna *.fas *.fsa);;All files (*)"
 _FONT_PT = 12
 
@@ -145,6 +152,7 @@ class WindowManager(QObject):
 def run_app(file: Path | None = None) -> int:
     argv = [APP_NAME, *sys.argv[1:]]
     app = QApplication(argv)
+    install_macos_stderr_fd_filter()
     app.setApplicationName(APP_NAME)
     app.setApplicationDisplayName(APP_NAME)
     app.setOrganizationName("TEtrimmer")
