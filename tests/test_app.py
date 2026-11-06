@@ -1,0 +1,49 @@
+"""Opening files from the command line: the windows the app makes."""
+
+from __future__ import annotations
+
+import json
+
+from PySide6.QtWidgets import QMessageBox
+
+from locusviewer.app import WindowManager
+from locusviewer.backends import genome_tracks as gt
+from locusviewer.backends import rvmap as mr
+
+
+def _fasta(tmp_path):
+    path = tmp_path / "g.fa"
+    path.write_text(">chr1\n" + "ACGT" * 100 + "\n")
+    return path
+
+
+def test_fasta_opens_a_window_and_writes_a_session(qapp, tmp_path):
+    manager = WindowManager()
+    assert manager.open_path(_fasta(tmp_path))
+    win = manager.windows[0]
+    assert win.windowTitle() == "LocusViewer — g.fa"
+    assert (tmp_path / "g.fa_browser.rvgb").is_file()
+    assert manager.open_path(win.session) and len(manager.windows) == 1    # same window
+    win.close()
+
+
+def test_rvmap_opens_in_a_window(qapp, tmp_path):
+    path = tmp_path / "x.rvmap"
+    path.write_text(json.dumps({"format": mr.RVMAP_FORMAT, "version": 1, "title": "x to ref",
+                                "summary": {}, "contigs": [], "unused": []}))
+    manager = WindowManager()
+    assert manager.show_mapping(path)
+    win = manager.windows[0]
+    assert win.windowTitle() == "LocusViewer — x.rvmap"
+    win.close()
+
+
+def test_session_without_its_reference_says_so(qapp, tmp_path, monkeypatch):
+    fasta = _fasta(tmp_path)
+    session = tmp_path / "s.rvgb"
+    gt.write_session(session, fasta, [])
+    fasta.unlink()
+    said = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a: said.append(a[2]))
+    assert not WindowManager().open_path(session)
+    assert "s.rvgb" in said[0]
