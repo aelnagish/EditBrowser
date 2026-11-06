@@ -16,8 +16,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from locusviewer.backends import alignment_style as style
-from locusviewer.backends import genome_tracks as gt
+from genomeflow.backends import alignment_style as style
+from genomeflow.backends import genome_tracks as gt
 
 ROW_CHOICES = (4, 8, 20, 50, 100)
 

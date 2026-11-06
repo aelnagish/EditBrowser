@@ -110,7 +110,7 @@ def _info_tags(it) -> dict:
         return info["_tags"] or {}
     raw = info.get("_rawtags")
     if raw:
-        from locusviewer.backends.genome_tracks import bam_tags
+        from genomeflow.backends.genome_tracks import bam_tags
 
         return bam_tags(raw)
     return {}
@@ -139,7 +139,7 @@ def insertions(it) -> list[tuple[int, int]]:
     """(reference position, inserted length) of each insertion in the read."""
     s = _seg(it)
     if s is not None:
-        from locusviewer.backends.genome_tracks import _CIGAR_OPS, cigar_extras
+        from genomeflow.backends.genome_tracks import _CIGAR_OPS, cigar_extras
 
         return cigar_extras(it.start, [(_CIGAR_OPS[op], n)
                                        for op, n in (s.cigartuples or [])])[0]

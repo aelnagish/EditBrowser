@@ -7,8 +7,8 @@ import random
 
 import pytest
 
-from locusviewer.backends import alignment_style as style
-from locusviewer.backends import genome_tracks as gt
+from genomeflow.backends import alignment_style as style
+from genomeflow.backends import genome_tracks as gt
 
 
 def _paired_sam(n_pairs: int = 60) -> str:

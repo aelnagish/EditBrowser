@@ -1,6 +1,6 @@
 """Reading Map to Reference results (``*.rvmap``) written by RepeatViewer.
 
-LocusViewer only reads these files: the mapping itself runs in RepeatViewer. The file
+GenomeFlow only reads these files: the mapping itself runs in RepeatViewer. The file
 format keeps its ``repeatviewer-map`` tag, so existing results open unchanged."""
 
 from __future__ import annotations

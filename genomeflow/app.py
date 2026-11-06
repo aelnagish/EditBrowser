@@ -9,11 +9,11 @@ from PySide6.QtCore import QObject, QUrl
 from PySide6.QtGui import QDesktopServices, QGuiApplication
 from PySide6.QtWidgets import QApplication, QFileDialog, QMainWindow, QMessageBox, QWidget
 
-from locusviewer.backends import genome_tracks as gt
-from locusviewer.ui.theme import application_stylesheet
-from locusviewer.ui.theme_mode import apply_theme, load_accent_color
+from genomeflow.backends import genome_tracks as gt
+from genomeflow.ui.theme import application_stylesheet
+from genomeflow.ui.theme_mode import apply_theme, load_accent_color
 
-APP_NAME = "LocusViewer"
+APP_NAME = "GenomeFlow"
 _FASTA_FILTER = "FASTA (*.fa *.fasta *.fna *.fas *.fsa);;All files (*)"
 _FONT_PT = 12
 
@@ -31,7 +31,7 @@ class WindowManager(QObject):
 
     def open_last(self) -> bool:
         """The genome used last; the first time, or when it is gone, ask for a FASTA."""
-        from locusviewer.widgets.genome_browser_window import recent_sessions, session_reference
+        from genomeflow.widgets.genome_browser_window import recent_sessions, session_reference
 
         for session in recent_sessions():
             reference = session_reference(session)
@@ -46,7 +46,7 @@ class WindowManager(QObject):
 
     def open_path(self, path: Path) -> bool:
         """A reference FASTA, a browser session or a mapping result."""
-        from locusviewer.widgets.genome_browser_window import session_reference
+        from genomeflow.widgets.genome_browser_window import session_reference
 
         path = Path(path).expanduser()
         suffix = path.suffix.lower()
@@ -83,7 +83,7 @@ class WindowManager(QObject):
                     replace_window: QWidget | None = None) -> None:
         """Opening the same reference again brings its window forward.
         ``replace_window``: the window the new genome takes the place of."""
-        from locusviewer.widgets.genome_browser_window import GenomeBrowserWindow
+        from genomeflow.widgets.genome_browser_window import GenomeBrowserWindow
 
         for w in self._visible():
             if getattr(w, "session", None) == session:
@@ -106,7 +106,7 @@ class WindowManager(QObject):
 
     def _on_genome_requested(self, win, session) -> None:
         """The genome drop-down of a window: another genome replaces that window's."""
-        from locusviewer.widgets.genome_browser_window import session_reference
+        from genomeflow.widgets.genome_browser_window import session_reference
 
         if session is None:
             self.pick_genome(win)
@@ -117,7 +117,7 @@ class WindowManager(QObject):
 
     def show_mapping(self, path: Path) -> bool:
         """A Map to Reference result from RepeatViewer."""
-        from locusviewer.widgets.contig_view import ContigViewPanel
+        from genomeflow.widgets.contig_view import ContigViewPanel
 
         win = QMainWindow()
         win.setWindowTitle(f"{APP_NAME} — {path.name}")

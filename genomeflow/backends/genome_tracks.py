@@ -231,7 +231,7 @@ def pack_rows(starts: np.ndarray, ends: np.ndarray, gap: int = 2) -> tuple[list[
 def _pair_span(it, chrom: str | None):
     """(pair key, mate start, approximate mate end) when ``it`` should share a row
     with its mate in "view as pairs", else None."""
-    from locusviewer.backends import alignment_style as style
+    from genomeflow.backends import alignment_style as style
 
     f = style.flag(it)
     if f is None or not f & style.FLAG_PAIRED or f & (style.FLAG_MATE_UNMAPPED | 0x900):
@@ -509,7 +509,7 @@ class Track:
         """Expected insert size (0.5–99.5 percentile of proper pairs) on this sequence,
         used to colour pairs that are too far apart or too close."""
         if ref_id not in self._insert_ranges:
-            from locusviewer.backends.alignment_style import insert_bounds
+            from genomeflow.backends.alignment_style import insert_bounds
 
             self._insert_ranges[ref_id] = insert_bounds(self._insert_sample(ref_id))
         return self._insert_ranges[ref_id]
@@ -627,7 +627,7 @@ class AnnotationTrack(Track):
 
     def __init__(self, path: Path, name: str | None = None) -> None:
         super().__init__(path, name)
-        from locusviewer.backends.gff_features import parse_annotation
+        from genomeflow.backends.gff_features import parse_annotation
 
         p = self.path
         if p.name.lower().endswith(".gz") and not p.name.lower().endswith(".vcf.gz"):
@@ -653,7 +653,7 @@ def _parse_gz_annotation(path: Path):
     """GFF / GTF / BED compressed with gzip (the plain parsers read text files)."""
     import tempfile
 
-    from locusviewer.backends.gff_features import parse_annotation
+    from genomeflow.backends.gff_features import parse_annotation
 
     inner = path.name[:-3]
     with tempfile.TemporaryDirectory() as tmp:
@@ -2370,7 +2370,7 @@ def genotype_code(gt: str) -> int:
 
 def _variant_item(chrom: str, pos: int, vid: str, ref: str, alt: str, qual: str,
                   filt: str, info_raw: str) -> TrackItem:
-    from locusviewer.backends.gff_features import _parse_vcf_info, _vcf_variant_type
+    from genomeflow.backends.gff_features import _parse_vcf_info, _vcf_variant_type
 
     start = pos - 1
     end = start + max(1, len(ref) if ref not in (".", "") else 1)

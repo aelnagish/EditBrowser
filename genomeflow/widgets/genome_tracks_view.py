@@ -23,8 +23,8 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QWidget
 
-from locusviewer.backends import alignment_style as style
-from locusviewer.backends import genome_tracks as gt
+from genomeflow.backends import alignment_style as style
+from genomeflow.backends import genome_tracks as gt
 
 ANN_ROW_H = 14
 ANN_SQUISH_H = 6
@@ -145,7 +145,7 @@ def _fmt_value(v: float) -> str:
 def _type_color(kind: str, custom: dict[str, str]) -> QColor:
     if kind in custom:
         return QColor(custom[kind])
-    from locusviewer.backends.gff_features import _feature_color
+    from genomeflow.backends.gff_features import _feature_color
 
     return QColor(_feature_color(kind or "feature"))
 
@@ -886,7 +886,7 @@ class GenomeTracksMixin:
             self._exporting = False
 
     def save_image(self, path) -> Path:
-        from locusviewer.widgets.image_export import write_image
+        from genomeflow.widgets.image_export import write_image
 
         pal = self.palette()
         return write_image(path, self.viewport().width(), self.page_height(),

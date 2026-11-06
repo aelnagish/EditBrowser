@@ -3,7 +3,7 @@
 Default look (what forks should see):
   1. Qt "Fusion" style  -> consistent chrome on macOS / Windows / Linux
   2. Fusion QPalette    -> light/dark colours
-  3. MainWindow QSS     -> accents in ``locusviewer.ui.theme`` on top of that
+  3. MainWindow QSS     -> accents in ``genomeflow.ui.theme`` on top of that
 
 Optional flat theme: set env ``REPEATVIEWER_USE_QDARKTHEME=1`` and install
 ``pyqtdarktheme-fork`` — not used by default so installs match across machines.
@@ -311,7 +311,7 @@ def _patch_qdarktheme_icon_engine() -> None:
         from qdarktheme._icon.icon_engine import SvgIconEngine
     except Exception:
         return
-    if getattr(SvgIconEngine, "_locusviewer_patched", False):
+    if getattr(SvgIconEngine, "_genomeflow_patched", False):
         return
 
     from PySide6.QtCore import QPoint, QRect, Qt
@@ -334,7 +334,7 @@ def _patch_qdarktheme_icon_engine() -> None:
         return result
 
     SvgIconEngine.pixmap = pixmap
-    SvgIconEngine._locusviewer_patched = True
+    SvgIconEngine._genomeflow_patched = True
 
 
 def _resolve_os_theme() -> str:

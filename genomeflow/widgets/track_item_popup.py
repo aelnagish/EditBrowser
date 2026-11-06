@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from locusviewer.backends import alignment_style as style
+from genomeflow.backends import alignment_style as style
 
 MAX_ROWS_H = 360
 MAX_W = 460

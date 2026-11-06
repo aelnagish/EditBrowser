@@ -9,8 +9,8 @@ import time
 import pytest
 from PySide6.QtCore import QPointF
 
-from locusviewer.backends import genome_tracks as gt
-from locusviewer.widgets import contig_view as cv
+from genomeflow.backends import genome_tracks as gt
+from genomeflow.widgets import contig_view as cv
 from tests.test_contig_view import _payload
 
 
@@ -213,7 +213,7 @@ def _mouse(c, kind, x, y):
 
 
 def test_click_read_opens_details_and_drag_pans(qapp, genome):
-    from locusviewer.widgets.track_item_popup import TrackItemPopup
+    from genomeflow.widgets.track_item_popup import TrackItemPopup
 
     _session, panel = _browser(qapp, genome)
     c = panel.canvas
@@ -242,7 +242,7 @@ def test_click_read_opens_details_and_drag_pans(qapp, genome):
 
 
 def test_colour_by_settings_are_saved_and_drawn(qapp, genome):
-    from locusviewer.backends import alignment_style as style
+    from genomeflow.backends import alignment_style as style
 
     session, panel = _browser(qapp, genome)
     c = panel.canvas
@@ -308,7 +308,7 @@ def test_rail_folds_hides_and_picks_the_density_track(qapp, genome):
 
 
 def test_sequence_picker_is_a_short_filtered_list(qapp):
-    from locusviewer.widgets.genome_navigator import ChromPicker
+    from genomeflow.widgets.genome_navigator import ChromPicker
 
     chroms = [(f"scaffold_{i}", 1000 + i) for i in range(300)]
     picked = []
@@ -346,7 +346,7 @@ def test_back_forward_recent_and_gene_chip(qapp, genome):
 
 
 def test_bookmarks_are_flagged_and_saved(qapp, genome, monkeypatch):
-    from locusviewer.widgets import genome_navigator as nav
+    from genomeflow.widgets import genome_navigator as nav
 
     session, panel = _browser(qapp, genome)
     c = panel.canvas
@@ -404,7 +404,7 @@ def test_mismatch_details_draw(qapp, genome, tmp_path):
     top, _h = c._extra_spans[0]
     v = c.verticalScrollBar().value()
     y = int(top + 20 - v)
-    from locusviewer.widgets.genome_tracks_view import _COV_FILL
+    from genomeflow.widgets.genome_tracks_view import _COV_FILL
 
     def px(bp):
         return img.pixelColor(int(c.x_of(bp) + c.ppb / 2), y).name()
@@ -491,7 +491,7 @@ def test_group_by_sample_draws_bands(qapp, genome, tmp_path):
 
 
 def test_collapsed_pairs_and_filters_in_the_view(qapp, genome, tmp_path):
-    from locusviewer.widgets.genome_tracks_view import MODE_COLLAPSED
+    from genomeflow.widgets.genome_tracks_view import MODE_COLLAPSED
 
     session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
     c = panel.canvas
@@ -521,14 +521,14 @@ def _own_browser_settings(tmp_path, monkeypatch):
     """The recent-genomes list goes to a test file, never the user's settings."""
     from PySide6.QtCore import QSettings
 
-    import locusviewer.widgets.genome_browser_window as gbw
+    import genomeflow.widgets.genome_browser_window as gbw
 
     ini = str(tmp_path / "browser_settings.ini")
     monkeypatch.setattr(gbw, "_settings", lambda: QSettings(ini, QSettings.Format.IniFormat))
 
 
 def test_genome_browser_reopens_the_last_genome(qapp, genome, tmp_path, monkeypatch):
-    import locusviewer.widgets.genome_browser_window as gbw
+    import genomeflow.widgets.genome_browser_window as gbw
 
     other = tmp_path / "other.fa"
     other.write_text(">c\n" + "ACGT" * 100 + "\n")
@@ -550,7 +550,7 @@ def test_genome_browser_reopens_the_last_genome(qapp, genome, tmp_path, monkeypa
         show_genome = staticmethod(lambda s, r, w=None: opened.append((s, r)))
         pick_genome = staticmethod(lambda w=None: opened.append("ask"))
 
-    from locusviewer.app import WindowManager
+    from genomeflow.app import WindowManager
 
     WindowManager.open_last(_Main())
     assert opened == [(s1, genome)]
@@ -560,7 +560,7 @@ def test_genome_browser_reopens_the_last_genome(qapp, genome, tmp_path, monkeypa
 
 
 def test_genome_menu_lists_recent_genomes(qapp, genome):
-    from locusviewer.widgets.genome_browser_window import GenomeBrowserWindow
+    from genomeflow.widgets.genome_browser_window import GenomeBrowserWindow
 
     session = gt.session_path_for(genome)
     gt.write_session(session, genome, [])
@@ -592,7 +592,7 @@ def test_genome_menu_lists_recent_genomes(qapp, genome):
 
 
 def test_genome_browser_window_has_no_title_or_tabs_and_fills_the_width(qapp, genome):
-    from locusviewer.widgets.genome_browser_window import GenomeBrowserWindow
+    from genomeflow.widgets.genome_browser_window import GenomeBrowserWindow
 
     session = gt.session_path_for(genome)
     gt.write_session(session, genome, [{"path": str(genome.parent / "a.gff3")}])
@@ -600,7 +600,7 @@ def test_genome_browser_window_has_no_title_or_tabs_and_fills_the_width(qapp, ge
     win.resize(500, 400)
     win.open_session()
     _wait_tracks(qapp, win.panel, 1)
-    assert win.windowTitle() == "LocusViewer — g.fa"
+    assert win.windowTitle() == "GenomeFlow — g.fa"
     assert not win.panel._title.isVisible()
     assert not win.panel._tabs.tabBar().isVisible()
     c = win.panel.canvas
@@ -648,7 +648,7 @@ def test_feature_popup_copies_its_sequence_and_files_drop_in_as_tracks(qapp, gen
     from PySide6.QtCore import QMimeData, QUrl
     from PySide6.QtGui import QDropEvent, QGuiApplication
 
-    from locusviewer.widgets.track_item_popup import TrackItemPopup
+    from genomeflow.widgets.track_item_popup import TrackItemPopup
 
     session = gt.session_path_for(genome)
     gt.write_session(session, genome, [])
@@ -747,7 +747,7 @@ def test_track_is_highlighted_while_its_menu_is_open(qapp, genome, monkeypatch):
 
 
 def test_frame_codons_on_both_strands():
-    from locusviewer.widgets.contig_view import frame_codons
+    from genomeflow.widgets.contig_view import frame_codons
 
     ref = "CCATGAAATAGCC"
     assert frame_codons(ref, "+", 2, 0, 13) == [(2, "M"), (5, "K"), (8, "*")]
@@ -774,7 +774,7 @@ def test_reference_menu_adds_reverse_complement_and_translation(qapp, genome):
 
 
 def test_hover_text_stays_narrow():
-    from locusviewer.widgets import genome_tracks_view as gtv
+    from genomeflow.widgets import genome_tracks_view as gtv
 
     long = ",".join(f"InterPro:IPR{i:06d}" for i in range(40))
     info = f"geneID BLGH_02691, Dbxref {gtv._short(long, gtv.TIP_VALUE_CHARS)}, Ontology {long}"
@@ -786,7 +786,7 @@ def test_hover_text_stays_narrow():
 
 
 def test_bookmarks_from_bed_and_back():
-    from locusviewer.widgets.genome_navigator import (
+    from genomeflow.widgets.genome_navigator import (
         Bookmark,
         bookmarks_from_bed,
         bookmarks_to_bed,
@@ -838,7 +838,7 @@ def test_import_bookmarks_from_bed_file(qapp, genome, tmp_path, monkeypatch):
 def test_no_read_hover_when_the_view_is_too_wide_for_reads(qapp, genome, tmp_path):
     from PySide6.QtCore import QPointF
 
-    from locusviewer.widgets import genome_tracks_view as gtv
+    from genomeflow.widgets import genome_tracks_view as gtv
 
     _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
     c = panel.canvas
@@ -943,7 +943,7 @@ def test_ruler_double_click_zooms_to_bases_and_right_or_shift_click_zooms_out(qa
 
 
 def test_browser_window_menu_bar_has_file_and_tracks(qapp, genome):
-    from locusviewer.widgets.genome_browser_window import GenomeBrowserWindow
+    from genomeflow.widgets.genome_browser_window import GenomeBrowserWindow
 
     session = gt.session_path_for(genome)
     gt.write_session(session, genome, [{"path": str(genome.parent / "a.gff3")}])
@@ -989,7 +989,7 @@ def test_track_height_is_dragged_from_its_bottom_line_and_saved(qapp, genome):
     from PySide6.QtCore import QPoint, Qt
     from PySide6.QtTest import QTest
 
-    from locusviewer.widgets import genome_tracks_view as gtv
+    from genomeflow.widgets import genome_tracks_view as gtv
 
     session, panel = _browser(qapp, genome)
     c = panel.canvas
@@ -1068,7 +1068,7 @@ def test_view_box_is_centred_on_the_overview_bar(qapp, genome):
 def test_mark_button_bookmarks_the_view(qapp, genome, monkeypatch):
     from PySide6.QtWidgets import QDialog
 
-    from locusviewer.widgets import genome_navigator as gn
+    from genomeflow.widgets import genome_navigator as gn
 
     monkeypatch.setattr(gn.BookmarkDialog, "exec", lambda self: QDialog.DialogCode.Accepted)
     _session, panel = _browser(qapp, genome)
@@ -1091,7 +1091,7 @@ def test_mark_button_bookmarks_the_view(qapp, genome, monkeypatch):
 
 def test_mapping_track_has_a_fixed_height_and_marks_hidden_rows(
         qapp, genome, tmp_path, monkeypatch):
-    from locusviewer.widgets import genome_tracks_view as gtv
+    from genomeflow.widgets import genome_tracks_view as gtv
 
     _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
     c = panel.canvas
@@ -1122,9 +1122,9 @@ def test_browser_saves_and_opens_sessions_and_has_a_bookmarks_menu(
         qapp, genome, tmp_path, monkeypatch):
     from PySide6.QtWidgets import QDialog
 
-    from locusviewer.widgets import genome_navigator as gn
-    from locusviewer.widgets import genome_browser_window as gbw
-    from locusviewer.widgets.genome_browser_window import GenomeBrowserWindow
+    from genomeflow.widgets import genome_navigator as gn
+    from genomeflow.widgets import genome_browser_window as gbw
+    from genomeflow.widgets.genome_browser_window import GenomeBrowserWindow
 
     monkeypatch.setattr(gn.BookmarkDialog, "exec", lambda self: QDialog.DialogCode.Accepted)
     warned = []
@@ -1168,7 +1168,7 @@ def test_browser_saves_and_opens_sessions_and_has_a_bookmarks_menu(
 def test_track_height_show_all_fits_every_row(qapp, genome, tmp_path, monkeypatch):
     from PySide6.QtWidgets import QMenu
 
-    from locusviewer.widgets import genome_tracks_view as gtv
+    from genomeflow.widgets import genome_tracks_view as gtv
 
     _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
     c = panel.canvas
@@ -1232,7 +1232,7 @@ def test_bam_loads_in_the_background_and_neighbour_tiles_are_drawn_ahead(
 
 
 def test_rail_sorts_sequences_and_finds_features(qapp, genome):
-    from locusviewer.widgets import genome_navigator as gn
+    from genomeflow.widgets import genome_navigator as gn
 
     assert [c for c in sorted(["s10", "s2", "s1"], key=gn.natural_key)] == ["s1", "s2", "s10"]
     _session, panel = _browser(qapp, genome)
@@ -1334,7 +1334,7 @@ def test_vcf_track_draws_sites_and_sample_genotypes(qapp, genome, tmp_path):
     from PySide6.QtCore import QPointF
     from PySide6.QtWidgets import QMenu
 
-    from locusviewer.widgets import genome_tracks_view as gtv
+    from genomeflow.widgets import genome_tracks_view as gtv
 
     vcf = tmp_path / "v.vcf"
     vcf.write_text("##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\t"
@@ -1409,7 +1409,7 @@ def test_junction_track_sashimi_and_saving_images(qapp, genome, tmp_path):
     text = svg.read_text()
     assert text.startswith("<?xml") and "<path" in text
     assert "<image" not in text                    # drawn as shapes, not pictures
-    from locusviewer.widgets.image_export import write_image
+    from genomeflow.widgets.image_export import write_image
 
     out = write_image(tmp_path / "s.svg", 400, 300, dlg.view.render_to)
     assert "<svg" in out.read_text()
@@ -1516,7 +1516,7 @@ def test_read_depth_shading_shows_a_short_collapsed_repeat_and_gap(qapp, genome)
     """A 6 kb stretch at 4x depth, and one with no reads, still show on a bar of
     60 bins for 1.2 Mb, where a bin's plain mean would hide them."""
     import numpy as np
-    from locusviewer.widgets import genome_navigator as gn
+    from genomeflow.widgets import genome_navigator as gn
 
     session, panel = _browser(qapp, genome)
     prof = np.full(1200, 30.0)                   # 1 kb bins: 30x everywhere
@@ -1571,7 +1571,7 @@ def test_side_panel_is_narrow_and_long_names_give_way(qapp):
     """The rail opens about 290 px wide whatever the track names; when narrow, the
     Density picker keeps its chevron, track names lose their middle to "…", and
     the Bookmarks buttons stay in sight."""
-    from locusviewer.widgets import genome_navigator as gn
+    from genomeflow.widgets import genome_navigator as gn
 
     r = gn.NavigatorRail()
     long = "X204SC20113153_18__strand_unique_max_intron_1000_filte_mapped.bam"

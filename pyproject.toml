@@ -3,9 +3,9 @@ requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "locusviewer"
+name = "genomeflow"
 version = "0.1.0"
-description = "LocusViewer: a desktop genome browser for annotations, alignments and coverage"
+description = "GenomeFlow: a desktop genome browser for annotations, alignments and coverage"
 readme = "README.md"
 requires-python = ">=3.10"
 authors = [
@@ -22,11 +22,11 @@ dependencies = [
 dev = ["pytest>=7.0"]
 
 [project.scripts]
-locusviewer = "locusviewer.cli:main"
+genomeflow = "genomeflow.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["locusviewer*"]
+include = ["genomeflow*"]
 
 [tool.setuptools.package-data]
-locusviewer = ["assets/icons/*"]
+genomeflow = ["assets/icons/*"]

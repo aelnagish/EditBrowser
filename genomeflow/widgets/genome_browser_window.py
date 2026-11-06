@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from locusviewer.widgets.contig_view import ContigViewPanel
+from genomeflow.widgets.contig_view import ContigViewPanel
 
 _GEOMETRY_KEY = "genome_browser/geometry"
 RECENT_KEY = "genome_browser/recent"      # session files, last used first
@@ -42,7 +42,7 @@ def remember_session(session: Path) -> None:
 
 def session_reference(session: Path) -> Path | None:
     """The reference FASTA a session opens, when it still exists."""
-    from locusviewer.backends import genome_tracks as gt
+    from genomeflow.backends import genome_tracks as gt
 
     try:
         ref = gt.read_session(Path(session)).get("reference")
@@ -58,7 +58,7 @@ class GenomeBrowserWindow(QMainWindow):
     def __init__(self, session: Path, reference: Path, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.session = Path(session)
-        self.setWindowTitle(f"LocusViewer — {Path(reference).name}")
+        self.setWindowTitle(f"GenomeFlow — {Path(reference).name}")
         self.setObjectName("GenomeBrowserWindow")
         self.panel = ContigViewPanel(None, self)
         self.setCentralWidget(self.panel)
@@ -144,7 +144,7 @@ class GenomeBrowserWindow(QMainWindow):
         """File > Save Session…: the genome, tracks (with their heights and colours),
         the place in view and the bookmarks, to a .rvgb file; this window then keeps
         saving there."""
-        from locusviewer.backends import genome_tracks as gt
+        from genomeflow.backends import genome_tracks as gt
 
         if path is None:
             start = self.session.parent / f"{self.reference.name}_session.rvgb"

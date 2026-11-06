@@ -43,9 +43,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from locusviewer.backends import genome_tracks as gt
-from locusviewer.backends import rvmap as mr
-from locusviewer.widgets.genome_tracks_view import GenomeTracksMixin
+from genomeflow.backends import genome_tracks as gt
+from genomeflow.backends import rvmap as mr
+from genomeflow.widgets.genome_tracks_view import GenomeTracksMixin
 
 LABEL_W = 150             # default width of the name column (draggable)
 LABEL_W_MIN = 80
@@ -490,7 +490,7 @@ class ContigModel:
 
     @classmethod
     def from_json(cls, entry: dict) -> "ContigModel":
-        from locusviewer.backends.features import SequenceFeature
+        from genomeflow.backends.features import SequenceFeature
 
         reference = entry.get("reference") or ""
         reads = []
@@ -587,7 +587,7 @@ def _mono(size: int) -> QFont:
 def _base_colors() -> dict[str, tuple[QColor, QColor]]:
     """Base → (background, text) from the app's nucleotide colour scheme."""
     try:
-        from locusviewer.widgets.common import nucleotide_base_color_map
+        from genomeflow.widgets.common import nucleotide_base_color_map
 
         return {k: (QColor(v[0]), QColor(v[1])) for k, v in nucleotide_base_color_map().items()}
     except Exception:  # noqa: BLE001 - drawing falls back to fixed colours
@@ -748,7 +748,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
 
     def _repack_features(self) -> None:
         """Rows for the shown feature types only, so hidden types leave no gaps."""
-        from locusviewer.widgets.common import _pack_feature_rows
+        from genomeflow.widgets.common import _pack_feature_rows
 
         m = self.model
         if m is None:
@@ -2422,7 +2422,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
 
     def _paint_reads(self, p: QPainter, top: int, bp0: int, bp1: int, letters: bool,
                      fg: QColor, h: int, scroll: int | None = None) -> None:
-        from locusviewer.widgets.common import _draw_directed_feature
+        from genomeflow.widgets.common import _draw_directed_feature
 
         m = self.model
         rh = self.read_h()
@@ -2521,7 +2521,7 @@ def _feature_bar(p: QPainter, rect: QRectF, color: QColor, *, forward: bool, lab
                  point_size: int, left_edge: float, right_edge: float) -> None:
     """Directed bar with its label kept inside the visible part, so a long feature
     that starts off-screen still says what it is."""
-    from locusviewer.widgets.common import _draw_directed_feature
+    from genomeflow.widgets.common import _draw_directed_feature
 
     _draw_directed_feature(p, rect, color, forward=forward, label="")
     vis_l, vis_r = max(rect.left(), left_edge), min(rect.right(), right_edge)
@@ -3141,8 +3141,8 @@ class ContigViewPanel(QWidget):
         self.setAutoFillBackground(True)
         self.setBackgroundRole(self.palette().ColorRole.Window)
 
-        from locusviewer.widgets.combo_boxes import NoWheelComboBox
-        from locusviewer.widgets.spin_boxes import NoWheelDoubleSpinBox, NoWheelSpinBox
+        from genomeflow.widgets.combo_boxes import NoWheelComboBox
+        from genomeflow.widgets.spin_boxes import NoWheelDoubleSpinBox, NoWheelSpinBox
 
         self._path: Path | None = None
         self._data: dict = {}
@@ -3242,7 +3242,7 @@ class ContigViewPanel(QWidget):
         bl = QHBoxLayout(bar)
         bl.setContentsMargins(6, 3, 6, 3)
         bl.setSpacing(4)
-        from locusviewer.widgets.genome_navigator import BreadcrumbBar
+        from genomeflow.widgets.genome_navigator import BreadcrumbBar
 
         # genome browser: ‹ › chromosome › range › gene (instead of the picker)
         self._crumbs = BreadcrumbBar(bar)
@@ -3282,7 +3282,7 @@ class ContigViewPanel(QWidget):
         nr.addWidget(self._files_btn)
         nr.addWidget(self._side_btn)
         # legend: the app's shared round "?"; click shows the key as a popup
-        from locusviewer.widgets.help_button import make_help_popup_button
+        from genomeflow.widgets.help_button import make_help_popup_button
 
         self._legend_btn = make_help_popup_button(
             self, "Legend", "What the colours and marks mean", self._show_legend)
@@ -3452,7 +3452,7 @@ class ContigViewPanel(QWidget):
         self._view_split = QSplitter(Qt.Orientation.Horizontal, self)
         self._view_split.addWidget(view_area)
         self._view_split.addWidget(self._side)
-        from locusviewer.widgets.genome_navigator import NavigatorRail
+        from genomeflow.widgets.genome_navigator import NavigatorRail
 
         # genome browser: chromosomes, bookmarks and recent places instead of options
         self._rail = NavigatorRail(self)
@@ -3483,7 +3483,7 @@ class ContigViewPanel(QWidget):
         vp.addWidget(self._view_split, 1)
 
         # ------------------------------------------------ document tabs
-        from locusviewer.widgets.common import ReportView
+        from genomeflow.widgets.common import ReportView
 
         self._tabs = QTabWidget(self)
         self._tabs.setDocumentMode(True)
@@ -3533,7 +3533,7 @@ class ContigViewPanel(QWidget):
     def _build_side(self, low_row: QWidget, high_row: QWidget) -> QWidget:
         from PySide6.QtWidgets import QFormLayout, QFrame, QScrollArea
 
-        from locusviewer.widgets.common import _CollapsibleSection
+        from genomeflow.widgets.common import _CollapsibleSection
 
         body = QWidget(self)
         col = QVBoxLayout(body)
@@ -3562,7 +3562,7 @@ class ContigViewPanel(QWidget):
 
         labels: list[QLabel] = []
 
-        from locusviewer.widgets.track_inspector import TrackInspector
+        from genomeflow.widgets.track_inspector import TrackInspector
 
         self._track_inspector = TrackInspector(body)
         self._track_inspector.settingChanged.connect(self._set_track_setting)
@@ -3582,7 +3582,7 @@ class ContigViewPanel(QWidget):
         self._filters_form = form(("Min identity", self._min_identity),
                                   ("Mapping quality", self._min_mapq))
         s.add_layout(self._filters_form)
-        from locusviewer.widgets.help_button import field_with_help
+        from genomeflow.widgets.help_button import field_with_help
 
         self._hide_secondary_row = field_with_help(
             self._hide_secondary, "Secondary placements",
@@ -3657,7 +3657,7 @@ class ContigViewPanel(QWidget):
         Select. The slider runs from the whole sequence (left) to single bases."""
         from PySide6.QtWidgets import QPushButton, QSizePolicy
 
-        from locusviewer.widgets.common import (
+        from genomeflow.widgets.common import (
             ANNOTATION_FIT_BUTTON_RENDERED_WIDTH,
             ANNOTATION_SELECT_BUTTON_RENDERED_WIDTH,
             ANNOTATION_ZOOM_SLIDER_WIDTH,
@@ -3667,7 +3667,7 @@ class ContigViewPanel(QWidget):
             make_overview_zoom_button,
             style_compact_button,
         )
-        from locusviewer.widgets.spin_boxes import NoWheelSlider
+        from genomeflow.widgets.spin_boxes import NoWheelSlider
 
         host = QWidget(parent)
         lay = QHBoxLayout(host)
@@ -3792,7 +3792,7 @@ class ContigViewPanel(QWidget):
                             "(chr4:2,100,000-2,180,000) and press Enter.")
             sizes = self._view_split.sizes()
             if len(sizes) == 3 and sizes[2] < 200:
-                from locusviewer.widgets.genome_navigator import RAIL_W
+                from genomeflow.widgets.genome_navigator import RAIL_W
 
                 total = sum(sizes) or self.width()
                 self._view_split.setSizes([max(0, total - RAIL_W), 0, RAIL_W])
@@ -4242,7 +4242,7 @@ class ContigViewPanel(QWidget):
     # ---------------------------------------------------------------- go to / reads
 
     def _go_to(self) -> None:
-        from locusviewer.backends.features import parse_position
+        from genomeflow.backends.features import parse_position
 
         text = self._goto.text().strip()
         parsed = parse_position(text)
@@ -4501,7 +4501,7 @@ class ContigViewPanel(QWidget):
         right, full path in the tooltip; the same width whatever the run is called. Tables and the report are not listed: the tabs show them live."""
         import platform
 
-        from locusviewer.ui.platform import reveal_in_file_manager
+        from genomeflow.ui.platform import reveal_in_file_manager
 
         menu = self._files_menu
         menu.clear()
@@ -4640,7 +4640,7 @@ class ContigViewPanel(QWidget):
     def _extract_reads(self, indices: list[int]) -> None:
         """Selected sequences into <result>_selected.fa next to the result, opened in
         Preview (file-exists question per the app's rule)."""
-        from locusviewer.widgets.file_conflict import confirm_existing_file_path
+        from genomeflow.widgets.file_conflict import confirm_existing_file_path
 
         if self._path is None or not indices:
             return
@@ -4796,7 +4796,7 @@ class ContigViewPanel(QWidget):
             menu.addAction("Save as genome browser session…", self._save_session_as)
 
     def _fill_track_menu(self, menu: QMenu, i: int) -> None:
-        from locusviewer.widgets.genome_tracks_view import (
+        from genomeflow.widgets.genome_tracks_view import (
             MODE_COLLAPSED,
             MODE_EXPANDED,
             MODE_SQUISHED,
@@ -4891,7 +4891,7 @@ class ContigViewPanel(QWidget):
     def _fill_color_menu(self, menu: QMenu, i: int) -> None:
         from PySide6.QtGui import QActionGroup
 
-        from locusviewer.backends import alignment_style as style
+        from genomeflow.backends import alignment_style as style
 
         t = self.canvas.tracks[i]
         current = t.settings.get("color_by", style.COLOR_STRAND)
@@ -4916,7 +4916,7 @@ class ContigViewPanel(QWidget):
         menu.setToolTipsVisible(True)
 
     def _fill_filter_menu(self, menu: QMenu, i: int) -> None:
-        from locusviewer.backends import alignment_style as style
+        from genomeflow.backends import alignment_style as style
 
         t = self.canvas.tracks[i]
         for label, key in (("Duplicates", "hide_duplicates"), ("QC-failed", "hide_qcfail"),
@@ -4946,7 +4946,7 @@ class ContigViewPanel(QWidget):
     def _fill_group_menu(self, menu: QMenu, i: int) -> None:
         from PySide6.QtGui import QActionGroup
 
-        from locusviewer.backends import alignment_style as style
+        from genomeflow.backends import alignment_style as style
 
         t = self.canvas.tracks[i]
         current = t.settings.get("group_by", style.GROUP_NONE)
@@ -4966,7 +4966,7 @@ class ContigViewPanel(QWidget):
             group.addAction(act)
 
     def _fill_sort_menu(self, menu: QMenu, i: int, bp: int) -> None:
-        from locusviewer.backends import alignment_style as style
+        from genomeflow.backends import alignment_style as style
 
         t = self.canvas.tracks[i]
         for value, label in style.SORT_MODES:
@@ -5044,7 +5044,7 @@ class ContigViewPanel(QWidget):
         self._sections["tracks"].setVisible(browser or bool(self.canvas.tracks))
 
     def _show_track_item(self, i: int, item, global_pos) -> None:
-        from locusviewer.widgets.track_item_popup import TrackItemPopup
+        from genomeflow.widgets.track_item_popup import TrackItemPopup
 
         t = self.canvas.tracks[i]
         m = self.canvas.model
@@ -5182,7 +5182,7 @@ class ContigViewPanel(QWidget):
 
     def save_image(self, path: str | Path | None = None) -> Path | None:
         """File > Save Image…: the browser view as PNG or SVG."""
-        from locusviewer.widgets.image_export import ask_image_path
+        from genomeflow.widgets.image_export import ask_image_path
 
         c = self.canvas
         if c.model is None:
@@ -5230,7 +5230,7 @@ class ContigViewPanel(QWidget):
     def open_sashimi(self, indices: list[int]) -> None:
         """Sashimi plot of the view: read depth and junction arcs with their read
         counts, one panel per alignment track, over the genes in view."""
-        from locusviewer.widgets.sashimi import SashimiDialog
+        from genomeflow.widgets.sashimi import SashimiDialog
 
         m = self.canvas.model
         span = self.canvas.visible_span()
@@ -5298,7 +5298,7 @@ class ContigViewPanel(QWidget):
         from PySide6.QtGui import QColor
         from PySide6.QtWidgets import QColorDialog
 
-        from locusviewer.widgets.genome_tracks_view import SIGNAL_COLOR
+        from genomeflow.widgets.genome_tracks_view import SIGNAL_COLOR
 
         t = self.canvas.tracks[i]
         c = QColorDialog.getColor(QColor(t.settings.get("color", SIGNAL_COLOR)), self,
@@ -5454,7 +5454,7 @@ class ContigViewPanel(QWidget):
         from PySide6.QtCore import QTimer
         from PySide6.QtGui import QKeySequence, QShortcut
 
-        from locusviewer.widgets.genome_navigator import History
+        from genomeflow.widgets.genome_navigator import History
 
         self._nav_history = History()
         self._nav_applying = False
@@ -5540,7 +5540,7 @@ class ContigViewPanel(QWidget):
             menu.addAction(f"Copy sequence of the {what} ({b - a:,} bp)",
                            lambda: QApplication.clipboard().setText(
                                f">{where}\n{ref[a:b]}\n"))
-            from locusviewer.backends.alignment_style import reverse_complement
+            from genomeflow.backends.alignment_style import reverse_complement
 
             menu.addAction(f"Copy reverse complement of the {what}",
                            lambda: QApplication.clipboard().setText(
@@ -5570,7 +5570,7 @@ class ContigViewPanel(QWidget):
         return out
 
     def _nav_load_session(self, session: dict) -> None:
-        from locusviewer.widgets.genome_navigator import Bookmark, History, Place
+        from genomeflow.widgets.genome_navigator import Bookmark, History, Place
 
         self._bookmarks = [b for b in (Bookmark.from_json(d) for d in
                                        session.get("bookmarks", []) or []) if b is not None]
@@ -5613,7 +5613,7 @@ class ContigViewPanel(QWidget):
     def _nav_arrived(self, label: str = "") -> None:
         """After a deliberate jump: the box empties, the place goes to Recent and is a
         stop for Back straight away."""
-        from locusviewer.widgets.genome_navigator import MAX_RECENT, Place
+        from genomeflow.widgets.genome_navigator import MAX_RECENT, Place
 
         self.canvas.setFocus()
         self._goto.clear()
@@ -5972,7 +5972,7 @@ class ContigViewPanel(QWidget):
     def _nav_find(self, path: str, text: str) -> None:
         """Find in the rail: features of one annotation track (or all) whose name,
         type or attributes hold ``text``; listed with the reference's sequence names."""
-        from locusviewer.widgets.genome_navigator import FIND_LIMIT
+        from genomeflow.widgets.genome_navigator import FIND_LIMIT
 
         tracks = [t for t in self.canvas.tracks if t.kind == gt.KIND_ANNOTATION
                   and (not path or str(t.path) == path)]
@@ -6009,7 +6009,7 @@ class ContigViewPanel(QWidget):
     def _add_bookmark(self, whole_view: bool = False) -> None:
         """B: bookmark the region marked on the ruler, else the centre of the view.
         Mark (``whole_view``): the marked region, else the whole view."""
-        from locusviewer.widgets.genome_navigator import (
+        from genomeflow.widgets.genome_navigator import (
             BOOKMARK_COLORS,
             Bookmark,
             BookmarkDialog,
@@ -6041,7 +6041,7 @@ class ContigViewPanel(QWidget):
         self._nav_bookmarks_changed()
 
     def _edit_bookmark(self, i: int) -> None:
-        from locusviewer.widgets.genome_navigator import BookmarkDialog
+        from genomeflow.widgets.genome_navigator import BookmarkDialog
 
         if not 0 <= i < len(self._bookmarks):
             return
@@ -6063,7 +6063,7 @@ class ContigViewPanel(QWidget):
 
         from PySide6.QtWidgets import QFileDialog, QMessageBox
 
-        from locusviewer.widgets.genome_navigator import bookmarks_from_bed
+        from genomeflow.widgets.genome_navigator import bookmarks_from_bed
 
         if not path:
             path, _f = QFileDialog.getOpenFileName(
@@ -6102,7 +6102,7 @@ class ContigViewPanel(QWidget):
     def _export_bookmarks(self, path: str | None = None) -> None:
         from PySide6.QtWidgets import QFileDialog, QMessageBox
 
-        from locusviewer.widgets.genome_navigator import bookmarks_to_bed
+        from genomeflow.widgets.genome_navigator import bookmarks_to_bed
 
         if not self._bookmarks:
             return

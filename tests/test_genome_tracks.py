@@ -7,7 +7,7 @@ import itertools
 import numpy as np
 import pytest
 
-from locusviewer.backends import genome_tracks as gt
+from genomeflow.backends import genome_tracks as gt
 
 
 def _item(s, e, **kw):

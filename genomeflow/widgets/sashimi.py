@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from locusviewer.backends import genome_tracks as gt
+from genomeflow.backends import genome_tracks as gt
 
 PANEL_H = 150
 GENE_ROW_H = 18
@@ -270,7 +270,7 @@ class SashimiDialog(QDialog):
         self.view.update()
 
     def _save(self) -> None:
-        from locusviewer.widgets.image_export import save_widget_image
+        from genomeflow.widgets.image_export import save_widget_image
 
         save_widget_image(self, self.view, "sashimi",
                           lambda p, w, h: self.view.render_to(p, w, h))

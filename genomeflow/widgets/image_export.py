@@ -24,7 +24,7 @@ def write_image(path: Path, w: int, h: int, render: Callable[[QPainter, int, int
         gen.setSize(QSize(w, h))
         gen.setViewBox(QRect(0, 0, w, h))
         gen.setTitle(title or path.stem)
-        gen.setDescription("LocusViewer")
+        gen.setDescription("GenomeFlow")
         p = QPainter(gen)
         try:
             if background is not None:

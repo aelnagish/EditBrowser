@@ -1,4 +1,4 @@
-"""Shared pytest fixtures for LocusViewer tests."""
+"""Shared pytest fixtures for GenomeFlow tests."""
 
 from __future__ import annotations
 

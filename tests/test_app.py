@@ -6,9 +6,9 @@ import json
 
 from PySide6.QtWidgets import QMessageBox
 
-from locusviewer.app import WindowManager
-from locusviewer.backends import genome_tracks as gt
-from locusviewer.backends import rvmap as mr
+from genomeflow.app import WindowManager
+from genomeflow.backends import genome_tracks as gt
+from genomeflow.backends import rvmap as mr
 
 
 def _fasta(tmp_path):
@@ -21,7 +21,7 @@ def test_fasta_opens_a_window_and_writes_a_session(qapp, tmp_path):
     manager = WindowManager()
     assert manager.open_path(_fasta(tmp_path))
     win = manager.windows[0]
-    assert win.windowTitle() == "LocusViewer — g.fa"
+    assert win.windowTitle() == "GenomeFlow — g.fa"
     assert (tmp_path / "g.fa_browser.rvgb").is_file()
     assert manager.open_path(win.session) and len(manager.windows) == 1    # same window
     win.close()
@@ -34,7 +34,7 @@ def test_rvmap_opens_in_a_window(qapp, tmp_path):
     manager = WindowManager()
     assert manager.show_mapping(path)
     win = manager.windows[0]
-    assert win.windowTitle() == "LocusViewer — x.rvmap"
+    assert win.windowTitle() == "GenomeFlow — x.rvmap"
     win.close()
 
 

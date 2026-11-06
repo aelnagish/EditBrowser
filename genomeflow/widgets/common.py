@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from locusviewer.backends.features import SequenceFeature, pack_feature_display_rows
+from genomeflow.backends.features import SequenceFeature, pack_feature_display_rows
 
 ANNOTATION_SELECT_BUTTON_RENDERED_WIDTH = 64
 ANNOTATION_FIT_BUTTON_RENDERED_WIDTH = 37
@@ -109,7 +109,7 @@ def _make_overview_zoom_button(text: str, parent: QWidget) -> QToolButton:
 
 def apply_annotation_zoom_slider_style(slider: QSlider) -> None:
     """Accent groove + small circular thumb for the annotation map zoom slider."""
-    from locusviewer.ui.theme_mode import load_accent_color
+    from genomeflow.ui.theme_mode import load_accent_color
 
     accent = load_accent_color()
     slider.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)

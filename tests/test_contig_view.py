@@ -7,9 +7,9 @@ import json
 
 import numpy as np
 
-from locusviewer.backends import rvmap as mr
-from locusviewer.backends.features import SequenceFeature
-from locusviewer.widgets import contig_view as cv
+from genomeflow.backends import rvmap as mr
+from genomeflow.backends.features import SequenceFeature
+from genomeflow.widgets import contig_view as cv
 
 
 def test_pack_lanes():
@@ -229,7 +229,7 @@ def test_contig_statistics_rows():
 
 
 def test_go_to_and_double_click_open_in_rows(qapp, tmp_path):
-    from locusviewer.widgets.contig_view import ContigViewPanel
+    from genomeflow.widgets.contig_view import ContigViewPanel
 
     ref = "ACGT" * 50
     rows = [{"name": f"r{i}", "start": 10 * i, "end": 10 * i + 40, "strand": "+-"[i % 2],
