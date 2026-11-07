@@ -1,0 +1,1840 @@
+"""Gene models that can be edited: read a GFF3 / GTF, change exons, CDS and transcripts,
+undo, and write a GFF3 again.
+
+The file being curated is a working copy (``<name>.curated.gff3``); the annotation it
+came from is never touched. A gene nobody edited is written back line for line, and
+everything that is not a gene model (repeats, regions, comments) stays where it was.
+
+Every edit is also added to ``<working copy>.journal``, one JSON line each, with the
+genes before and after it. That file is the record of what was changed; when the app
+stops before a save, the edits in it are put back on the next open.
+
+Coordinates are 0-based, end exclusive, as in ``TrackItem``. Nothing here uses Qt.
+"""
+
+from __future__ import annotations
+
+import copy
+import gzip
+import hashlib
+import json
+import os
+import re
+import shutil
+import tempfile
+import time
+from bisect import bisect_right
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+from genomeflow.backends import genome_tracks as gt
+
+SOURCE = "GenomeFlow"
+TAG_KEY = "status"               # the transcript attribute holding its curation status
+TAGS = ("Needs review", "Approved", "Finished", "TBD")
+# the Information editor's fields: (attribute, label); lists are comma-separated in GFF3
+INFO_FIELDS = (("Name", "Name"), ("symbol", "Symbol"), ("description", "Description"))
+LIST_FIELDS = (("Note", "Comments"), ("Dbxref", "DB cross-references"),
+               ("Ontology_term", "GO terms"))
+CANNED_COMMENTS = (
+    "Non-canonical splice site checked: kept",
+    "Start codon not found: 5' end incomplete",
+    "Stop codon not found: 3' end incomplete",
+    "RESULT OF: merging two or more gene models. Gene models involved in merge:",
+    "RESULT OF: splitting a gene model. Original model:",
+    "Supported by RNA-seq",
+    "Supported by protein homology",
+)
+# Type ▸ choices: (label, gene type, transcript type, coding)
+ANNOTATION_TYPES = (
+    ("Protein-coding gene", "gene", "mRNA", True),
+    ("Pseudogene", "pseudogene", "pseudogenic_transcript", False),
+    ("ncRNA", "ncRNA_gene", "ncRNA", False),
+    ("lncRNA", "ncRNA_gene", "lnc_RNA", False),
+    ("tRNA", "gene", "tRNA", False),
+    ("rRNA", "gene", "rRNA", False),
+    ("snRNA", "gene", "snRNA", False),
+    ("snoRNA", "gene", "snoRNA", False),
+    ("miRNA", "gene", "miRNA", False),
+)
+MIN_INTRON = 10            # Make intron: the shortest intron it makes
+CURATED_SUFFIX = ".curated.gff3"
+TRACK_SUFFIX = "(editing)"
+JOURNAL_SUFFIX = ".journal"
+GENE_TYPES = {"gene", "pseudogene", "ncrna_gene", "transposable_element_gene"}
+TRANSCRIPT_TYPES = {"mrna", "transcript", "ncrna", "lnc_rna", "lncrna", "mirna", "snrna",
+                    "snorna", "trna", "rrna", "primary_transcript", "pseudogenic_transcript"}
+EXON_TYPES = {"exon", "pseudogenic_exon"}
+UTR_TYPES = {"five_prime_utr", "three_prime_utr", "utr", "5utr", "3utr",
+             "five_prime_utr_region", "three_prime_utr_region"}
+# worked out from the exons and CDS, so left out when a gene is written anew
+DERIVED_TYPES = {"start_codon", "stop_codon", "intron"}
+STRUCTURE_TYPES = EXON_TYPES | UTR_TYPES | DERIVED_TYPES | {"cds"}
+
+STOPS = {"TAA", "TAG", "TGA"}
+CANONICAL_SITES = {("GT", "AG"), ("GC", "AG"), ("AT", "AC")}
+_CODONS = {a + b + c: "FFLLSSSSYY**CC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG"[
+    16 * i + 4 * j + k]
+    for i, a in enumerate("TCAG") for j, b in enumerate("TCAG")
+    for k, c in enumerate("TCAG")}
+_COMPLEMENT = str.maketrans("ACGTNacgtn", "TGCANtgcan")
+
+
+class EditError(ValueError):
+    """An edit that cannot be done; the message is shown to the user."""
+
+
+def reverse_complement(seq: str) -> str:
+    return seq.translate(_COMPLEMENT)[::-1]
+
+
+def translate(seq: str) -> str:
+    """Protein of a coding sequence (standard code; X for a codon with an N)."""
+    seq = seq.upper()
+    return "".join(_CODONS.get(seq[i:i + 3], "X") for i in range(0, len(seq) - 2, 3))
+
+
+def merge_intervals(parts) -> list[tuple[int, int]]:
+    """Sorted intervals with the overlapping and touching ones joined."""
+    out: list[list[int]] = []
+    for s, e in sorted((int(a), int(b)) for a, b in parts):
+        if out and s <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], e)
+        else:
+            out.append([s, e])
+    return [(s, e) for s, e in out]
+
+
+def clip_to(parts, lo: int, hi: int) -> list[tuple[int, int]]:
+    """``parts`` cut down to [lo, hi)."""
+    return [(max(s, lo), min(e, hi)) for s, e in parts if s < hi and e > lo]
+
+
+# --------------------------------------------------------------------------
+# Models
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class Transcript:
+    id: str
+    strand: str = "+"
+    kind: str = "mRNA"
+    exons: list[tuple[int, int]] = field(default_factory=list)
+    cds: list[tuple[int, int]] = field(default_factory=list)
+    cds_phase: int = 0                 # bases to skip in the first CDS part (partial genes)
+    attrs: dict[str, str] = field(default_factory=dict)   # as in the file (still escaped)
+    source: str = SOURCE
+    score: str = "."
+    extras: list[str] = field(default_factory=list)       # other children, as written
+
+    @property
+    def start(self) -> int:
+        return self.exons[0][0]
+
+    @property
+    def end(self) -> int:
+        return self.exons[-1][1]
+
+    @property
+    def name(self) -> str:
+        return unescape(self.attrs.get("Name", "")) or self.id
+
+    @property
+    def tag(self) -> str:
+        return unescape(self.attrs.get(TAG_KEY, ""))
+
+    def introns(self) -> list[tuple[int, int]]:
+        return [(a[1], b[0]) for a, b in zip(self.exons, self.exons[1:])]
+
+    def parts(self, kind: str = "exon") -> list[tuple[int, int]]:
+        """Exons or CDS parts in transcript order (5'→3')."""
+        got = self.cds if kind == "cds" else self.exons
+        return list(reversed(got)) if self.strand == "-" else list(got)
+
+    def sequence(self, fetch, kind: str = "exon") -> str:
+        """Spliced bases 5'→3' on the strand."""
+        seq = "".join(fetch(s, e) for s, e in sorted(self.cds if kind == "cds" else self.exons))
+        return reverse_complement(seq) if self.strand == "-" else seq
+
+    def protein(self, fetch) -> str:
+        return translate(self.sequence(fetch, "cds")[self.cds_phase:])
+
+
+@dataclass
+class Gene:
+    id: str
+    seqid: str
+    kind: str = "gene"
+    attrs: dict[str, str] = field(default_factory=dict)
+    source: str = SOURCE
+    score: str = "."
+    transcripts: list[Transcript] = field(default_factory=list)
+    extras: list[str] = field(default_factory=list)
+    raw: list[str] | None = None       # the lines of the file while the gene is unchanged
+
+    @property
+    def start(self) -> int:
+        return min(t.start for t in self.transcripts)
+
+    @property
+    def end(self) -> int:
+        return max(t.end for t in self.transcripts)
+
+    @property
+    def strand(self) -> str:
+        return self.transcripts[0].strand if self.transcripts else "."
+
+    @property
+    def name(self) -> str:
+        return unescape(self.attrs.get("Name", "")) or self.id
+
+
+def _gene_to_json(g: Gene | None) -> dict | None:
+    if g is None:
+        return None
+    d = asdict(g)
+    d.pop("raw")
+    return d
+
+
+def _gene_from_json(d: dict | None) -> Gene | None:
+    if d is None:
+        return None
+    d = dict(d)
+    d["transcripts"] = [
+        Transcript(**{**t, "exons": [tuple(x) for x in t["exons"]],
+                      "cds": [tuple(x) for x in t["cds"]]})
+        for t in d.get("transcripts", [])]
+    return Gene(**d)
+
+
+# --------------------------------------------------------------------------
+# GFF3 text
+# --------------------------------------------------------------------------
+
+
+def unescape(value: str) -> str:
+    return re.sub(r"%([0-9A-Fa-f]{2})", lambda m: chr(int(m.group(1), 16)), value)
+
+
+def escape(value: str) -> str:
+    """A value typed by the user, as it goes into column 9."""
+    return "".join(f"%{ord(c):02X}" if c in "%;=&,\t\n\r" else c for c in str(value))
+
+
+def _gff_attrs(raw: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for part in raw.strip().split(";"):
+        key, sep, value = part.strip().partition("=")
+        if sep and key:
+            out[key.strip()] = value.strip()
+    return out
+
+
+def _gtf_attrs(raw: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for m in re.finditer(r'(\S+)\s+(?:"([^"]*)"|([^;\s]+))\s*(?:;|$)', raw):
+        out.setdefault(m.group(1), m.group(2) if m.group(2) is not None else m.group(3))
+    return out
+
+
+def _attr_text(first: list[tuple[str, str]], attrs: dict[str, str]) -> str:
+    skip = {k for k, _v in first} | {"ID", "Parent"}
+    pairs = first + [(k, v) for k, v in attrs.items() if k not in skip]
+    return ";".join(f"{k}={v}" for k, v in pairs) or "."
+
+
+def _line(seqid: str, source: str, kind: str, start: int, end: int, score: str, strand: str,
+          phase: str, attrs: str) -> str:
+    return "\t".join((seqid, source or ".", kind, str(start + 1), str(end), score or ".",
+                      strand or ".", phase, attrs))
+
+
+def utrs(t: Transcript) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    """(5' UTR parts, 3' UTR parts): the exons outside the CDS."""
+    if not t.cds:
+        return [], []
+    lo, hi = t.cds[0][0], t.cds[-1][1]
+    left, right = clip_to(t.exons, t.exons[0][0], lo), clip_to(t.exons, hi, t.exons[-1][1])
+    return (right, left) if t.strand == "-" else (left, right)
+
+
+def gene_lines(g: Gene) -> list[str]:
+    """The GFF3 lines of a gene, worked out from its model."""
+    lines = [_line(g.seqid, g.source, g.kind, g.start, g.end, g.score, g.strand, ".",
+                   _attr_text([("ID", g.id)], g.attrs))]
+    lines += g.extras
+    for t in g.transcripts:
+        lines.append(_line(g.seqid, t.source, t.kind, t.start, t.end, t.score, t.strand, ".",
+                           _attr_text([("ID", t.id), ("Parent", g.id)], t.attrs)))
+
+        def child(kind: str, s: int, e: int, ident: str, phase: str = ".") -> str:
+            return _line(g.seqid, t.source, kind, s, e, ".", t.strand, phase,
+                         f"ID={ident};Parent={t.id}")
+
+        for n, (s, e) in enumerate(t.parts(), 1):
+            lines.append(child("exon", s, e, f"{t.id}.exon{n}"))
+        five, three = utrs(t)
+        ordered = (lambda xs: list(reversed(xs))) if t.strand == "-" else list
+        for n, (s, e) in enumerate(ordered(five), 1):
+            lines.append(child("five_prime_UTR", s, e, f"{t.id}.utr5p{n}"))
+        done = -t.cds_phase
+        for s, e in t.parts("cds"):
+            lines.append(child("CDS", s, e, f"{t.id}.cds", str((-done) % 3)))
+            done += e - s
+        for n, (s, e) in enumerate(ordered(three), 1):
+            lines.append(child("three_prime_UTR", s, e, f"{t.id}.utr3p{n}"))
+        lines += t.extras
+    return lines
+
+
+# --------------------------------------------------------------------------
+# Reading
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class _Rec:
+    line: int
+    cols: list[str]
+    attrs: dict[str, str]
+
+    @property
+    def kind(self) -> str:
+        return self.cols[2].lower()
+
+    @property
+    def span(self) -> tuple[int, int]:
+        return int(self.cols[3]) - 1, int(self.cols[4])
+
+    @property
+    def parents(self) -> list[str]:
+        p = self.attrs.get("Parent", "")
+        return [x for x in p.split(",") if x]
+
+
+def _records(text: str):
+    """(lines of the annotation, records, lines of a ##FASTA section)."""
+    lines = text.splitlines()
+    tail: list[str] = []
+    for i, ln in enumerate(lines):
+        if ln.startswith("##FASTA"):
+            lines, tail = lines[:i], lines[i:]
+            break
+    return lines, tail
+
+
+def _is_gtf(path: Path, lines: list[str]) -> bool:
+    name = path.name.lower().removesuffix(".gz")
+    if name.endswith(".gtf"):
+        return True
+    if name.endswith((".gff", ".gff3")):
+        return False
+    for ln in lines:
+        if ln and not ln.startswith("#"):
+            cols = ln.split("\t")
+            return len(cols) >= 9 and "=" not in cols[8]
+    return False
+
+
+def _parse_columns(ln: str, attrs_of) -> _Rec | None:
+    cols = ln.rstrip("\r\n").split("\t")
+    if len(cols) < 9:
+        return None
+    try:
+        int(cols[3]), int(cols[4])
+    except ValueError:
+        return None
+    return _Rec(-1, cols, attrs_of(cols[8]))
+
+
+def _fill_transcript(t: Transcript, children: list[_Rec]) -> None:
+    """Exons and CDS of a transcript from its child records."""
+    exons = [c.span for c in children if c.kind in EXON_TYPES]
+    cds = [c for c in children if c.kind == "cds"]
+    utr = [c.span for c in children if c.kind in UTR_TYPES]
+    t.cds = merge_intervals(c.span for c in cds)
+    if not exons:
+        exons = [s for s in utr] + t.cds
+    t.exons = merge_intervals(exons)
+    if cds:
+        first = max(cds, key=lambda c: c.span[1]) if t.strand == "-" \
+            else min(cds, key=lambda c: c.span[0])
+        t.cds_phase = int(first.cols[7]) if first.cols[7] in ("1", "2") else 0
+
+
+def _strand(value: str) -> str:
+    return value if value in ("+", "-") else "."
+
+
+def _read_gff3(lines: list[str], doc: "GeneDocument") -> None:
+    recs: list[_Rec] = []
+    for i, ln in enumerate(lines):
+        if not ln.strip() or ln.startswith("#"):
+            continue
+        r = _parse_columns(ln, _gff_attrs)
+        if r is not None:
+            r.line = i
+            recs.append(r)
+    by_id: dict[tuple[str, str], _Rec] = {}
+    children: dict[tuple[str, str], list[_Rec]] = {}
+    for r in recs:
+        ident = r.attrs.get("ID")
+        if ident and r.kind not in STRUCTURE_TYPES:
+            by_id.setdefault((r.cols[0], ident), r)
+        for p in r.parents:
+            children.setdefault((r.cols[0], p), []).append(r)
+
+    owner: dict[int, str] = {}     # line -> the gene it belongs to
+    shared: set[str] = set()       # genes with a line in common: never kept line for line
+
+    def take(line: int, gid: str) -> None:
+        had = owner.setdefault(line, gid)
+        if had != gid:
+            shared.update((had, gid))
+
+    def structure_of(key) -> list[_Rec]:
+        return [c for c in children.get(key, []) if c.kind in STRUCTURE_TYPES]
+
+    def is_transcript(r: _Rec, key) -> bool:
+        return bool(structure_of(key)) or (r.kind in TRANSCRIPT_TYPES and bool(r.parents))
+
+    def add_transcript(g: Gene, r: _Rec, key, tid: str) -> None:
+        if tid in doc.tx_gene:
+            doc.warnings.append(f"Transcript ID {tid} is used twice; the second one "
+                                "cannot be edited.")
+            return
+        t = Transcript(tid, _strand(r.cols[6]), r.cols[2], source=r.cols[1], score=r.cols[5],
+                       attrs={k: v for k, v in r.attrs.items() if k not in ("ID", "Parent")})
+        kids = children.get(key, [])
+        _fill_transcript(t, [c for c in kids if c.kind in STRUCTURE_TYPES])
+        if not t.exons:
+            t.exons = [r.span]
+        for c in kids:
+            take(c.line, g.id)
+            if c.kind not in STRUCTURE_TYPES:
+                t.extras.append(lines[c.line])
+        g.transcripts.append(t)
+        doc.tx_gene[tid] = g.id
+
+    made: dict[str, int] = {}      # gene -> its first line
+    for key, r in by_id.items():
+        seqid, ident = key
+        parent = next((by_id[(seqid, p)] for p in r.parents if (seqid, p) in by_id), None)
+        if parent is not None:
+            continue                       # reached through its gene below
+        kids = children.get(key, [])
+        real = [c for c in kids if c.kind not in STRUCTURE_TYPES and c.attrs.get("ID")
+                and is_transcript(c, (seqid, c.attrs["ID"]))]
+        direct = bool(structure_of(key))
+        if not real and not direct:
+            continue                       # a repeat, a region, a gene without parts
+        if ident in doc.genes:
+            doc.warnings.append(f"Gene ID {ident} is used twice; the second one cannot "
+                                "be edited.")
+            continue
+        if r.kind in GENE_TYPES or real:
+            g = Gene(ident, seqid, r.cols[2], source=r.cols[1], score=r.cols[5],
+                     attrs={k: v for k, v in r.attrs.items() if k not in ("ID", "Parent")})
+            take(r.line, ident)
+            for c in real:
+                add_transcript(g, c, (seqid, c.attrs["ID"]), c.attrs["ID"])
+                take(c.line, ident)
+            for c in kids:
+                if c not in real and c.kind not in STRUCTURE_TYPES:
+                    g.extras.append(lines[c.line])
+                    take(c.line, ident)
+            if direct:
+                # exons / CDS right under the gene: its transcript is implied
+                implied = _Rec(r.line, r.cols, {})
+                add_transcript(g, implied, key, f"{ident}.t1")
+                g.transcripts[-1].kind = "mRNA"
+        else:
+            # a transcript without a gene line: it gets one when it is next written
+            gid = f"{ident}.gene"
+            g = Gene(gid, seqid, source=r.cols[1])
+            take(r.line, gid)
+            add_transcript(g, r, key, ident)
+        if not g.transcripts:
+            continue
+        doc.genes[g.id] = g
+        made[g.id] = r.line
+
+    keep: dict[str, list[str]] = {}
+    for i in sorted(owner):
+        keep.setdefault(owner[i], []).append(lines[i])
+    first = {line: gid for gid, line in made.items()}
+    for gid in doc.genes:
+        doc.genes[gid].raw = None if gid in shared else keep.get(gid)
+    for i, ln in enumerate(lines):
+        if i in first:
+            doc.slots.append(_Slot(first[i]))
+        elif i not in owner or owner[i] not in doc.genes:
+            doc.slots.append(ln)
+
+
+def _read_gtf(lines: list[str], doc: "GeneDocument") -> None:
+    """GTF: genes are built from gene_id / transcript_id; every line is written as GFF3."""
+    tx: dict[str, tuple[str, _Rec | None, list[_Rec]]] = {}
+    gene_recs: dict[str, _Rec] = {}
+    order: list[str] = []
+    for ln in lines:
+        if not ln.strip() or ln.startswith("#"):
+            doc.slots.append(ln)
+            continue
+        r = _parse_columns(ln, _gtf_attrs)
+        gid, tid = (r.attrs.get("gene_id"), r.attrs.get("transcript_id")) if r else (None, None)
+        if r is None or not gid:
+            if r is not None:
+                attrs = ";".join(f"{k}={escape(v)}" for k, v in r.attrs.items()) or "."
+                doc.slots.append("\t".join(r.cols[:8] + [attrs]))
+            continue
+        if gid not in gene_recs and gid not in order:
+            order.append(gid)
+            doc.slots.append(_Slot(gid))
+        if r.kind == "gene" or not tid:
+            gene_recs[gid] = r
+            continue
+        _g, rec, kids = tx.setdefault(tid, (gid, None, []))
+        if r.kind in TRANSCRIPT_TYPES:
+            tx[tid] = (gid, r, kids)
+        else:
+            kids.append(r)
+
+    def meta(attrs: dict[str, str], name_key: str) -> dict[str, str]:
+        drop = ("gene_id", "transcript_id", "exon_number", "exon_id")
+        out = {k: escape(v) for k, v in attrs.items() if k not in drop}
+        if attrs.get(name_key):
+            out = {"Name": escape(attrs[name_key]), **out}
+        return out
+
+    genes: dict[str, Gene] = {}
+    for tid, (gid, rec, kids) in tx.items():
+        if not kids and rec is None:
+            continue
+        like = rec or kids[0]
+        g = genes.get(gid)
+        if g is None:
+            gr = gene_recs.get(gid)
+            g = genes[gid] = Gene(gid, like.cols[0], source=(gr or like).cols[1],
+                                  attrs=meta((gr or like).attrs, "gene_name"))
+        t = Transcript(tid, _strand(like.cols[6]), "mRNA" if any(
+            c.kind == "cds" for c in kids) else "transcript", source=like.cols[1],
+            attrs=meta(rec.attrs, "transcript_name") if rec else {})
+        _fill_transcript(t, kids)
+        # a GTF leaves the stop codon out of the CDS; a GFF3 CDS holds it
+        stops = [c.span for c in kids if c.kind == "stop_codon"]
+        if stops and t.cds:
+            t.cds = merge_intervals(t.cds + stops)
+        if not t.exons and rec is not None:
+            t.exons = [rec.span]
+        if t.exons:
+            g.transcripts.append(t)
+            doc.tx_gene[tid] = gid
+    doc.genes.update({k: v for k, v in genes.items() if v.transcripts})
+    doc.slots[:] = [s for s in doc.slots if not isinstance(s, _Slot) or s.gene in doc.genes]
+
+
+@dataclass
+class _Slot:
+    gene: str
+
+
+@dataclass
+class Edit:
+    label: str
+    before: dict[str, Gene | None]
+    after: dict[str, Gene | None]
+    time: str = ""
+
+
+# --------------------------------------------------------------------------
+# The document
+# --------------------------------------------------------------------------
+
+
+class GeneDocument:
+    """The genes of one annotation file, their edits, and the way back."""
+
+    def __init__(self, path: Path, *, journal: bool = True) -> None:
+        self.path = Path(path)
+        self.genes: dict[str, Gene] = {}
+        self.tx_gene: dict[str, str] = {}
+        self.slots: list = []
+        self.tail: list[str] = []
+        self.warnings: list[str] = []
+        self.done: list[Edit] = []
+        self.undone: list[Edit] = []
+        self.unsaved = 0
+        self.changed: set[str] = set()       # sequences touched by the last edit
+        self.on_seq: dict[str, dict[str, None]] = {}       # sequence -> its genes
+        self._new_serial = 0
+        self.journal = self.path.with_name(self.path.name + JOURNAL_SUFFIX) if journal else None
+        data = self._read_bytes()
+        self.digest = hashlib.sha1(data).hexdigest()
+        lines, self.tail = _records(data.decode("utf-8", errors="replace"))
+        if _is_gtf(self.path, lines):
+            _read_gtf(lines, self)
+        else:
+            _read_gff3(lines, self)
+        if not self.genes:
+            raise gt.TrackError(f"No gene models found in {self.path.name}.")
+        for gid, g in self.genes.items():
+            self.on_seq.setdefault(g.seqid, {})[gid] = None
+        if self.journal is not None:
+            self._restore()
+
+    def _read_bytes(self) -> bytes:
+        if self.path.name.lower().endswith(".gz"):
+            with gzip.open(self.path, "rb") as fh:
+                return fh.read()
+        return self.path.read_bytes()
+
+    # reading ---------------------------------------------------------------
+
+    def find(self, tid: str) -> tuple[Gene, Transcript]:
+        g = self.genes.get(self.tx_gene.get(tid, ""))
+        t = next((x for x in g.transcripts if x.id == tid), None) if g else None
+        if t is None:
+            raise EditError(f"There is no transcript {tid}.")
+        return g, t
+
+    def genes_on(self, seqid: str) -> list[Gene]:
+        return sorted((self.genes[gid] for gid in self.on_seq.get(seqid, ())),
+                      key=lambda g: (g.start, g.end))
+
+    def seqids(self) -> list[str]:
+        return [s for s, genes in self.on_seq.items() if genes]
+
+    # edits -----------------------------------------------------------------
+
+    def _swap(self, genes: dict[str, Gene | None]) -> None:
+        """Put these genes (None: remove) in place of the ones with their IDs."""
+        for gid, g in genes.items():
+            old = self.genes.pop(gid, None)
+            if old is not None:
+                self.changed.add(old.seqid)
+                self.on_seq[old.seqid].pop(gid, None)
+                for t in old.transcripts:
+                    self.tx_gene.pop(t.id, None)
+        for gid, g in genes.items():
+            if g is not None:
+                self.genes[gid] = g
+                self.changed.add(g.seqid)
+                self.on_seq.setdefault(g.seqid, {})[gid] = None
+                for t in g.transcripts:
+                    self.tx_gene[t.id] = gid
+
+    def _edit(self, label: str, gene_ids, change) -> None:
+        """Run ``change(work)`` on copies of the genes (``work``: id -> Gene; it may add or
+        drop genes), and make the result the current state. Genes in ``done`` / ``undone``
+        are never changed afterwards, so going back is a swap."""
+        before: dict[str, Gene | None] = {gid: self.genes[gid] for gid in gene_ids}
+        work = {gid: copy.deepcopy(g) for gid, g in before.items()}
+        change(work)
+        after: dict[str, Gene | None] = {}
+        for gid, g in work.items():
+            if not g.transcripts:
+                continue                   # its last transcript went: so does the gene
+            g.raw = None
+            g.transcripts.sort(key=lambda t: (t.start, t.end))
+            after[gid] = g
+        for gid in before:
+            after.setdefault(gid, None)
+        for gid in after:
+            before.setdefault(gid, None)
+        edit = Edit(label, before, after, time.strftime("%Y-%m-%dT%H:%M:%S"))
+        self.changed = set()
+        self._swap(after)
+        self.done.append(edit)
+        self.undone.clear()
+        self.unsaved += 1
+        self._log({"kind": "edit", "label": label, "time": edit.time,
+                   "before": {k: _gene_to_json(v) for k, v in before.items()},
+                   "after": {k: _gene_to_json(v) for k, v in after.items()}})
+
+    def can_undo(self) -> bool:
+        return bool(self.done)
+
+    def can_redo(self) -> bool:
+        return bool(self.undone)
+
+    def undo(self) -> str:
+        if not self.done:
+            return ""
+        e = self.done.pop()
+        self.undone.append(e)
+        self.changed = set()
+        self._swap(e.before)
+        self.unsaved += 1
+        self._log({"kind": "undo", "label": e.label, "time": _now()})
+        return e.label
+
+    def redo(self) -> str:
+        if not self.undone:
+            return ""
+        e = self.undone.pop()
+        self.done.append(e)
+        self.changed = set()
+        self._swap(e.after)
+        self.unsaved += 1
+        self._log({"kind": "redo", "label": e.label, "time": _now()})
+        return e.label
+
+    def _in_transcript(self, label: str, tid: str, change) -> None:
+        gene, _t = self.find(tid)
+
+        def run(work: dict[str, Gene]) -> None:
+            t = next(x for x in work[gene.id].transcripts if x.id == tid)
+            change(t)
+
+        self._edit(label, [gene.id], run)
+
+    def _new_id(self, base: str) -> str:
+        used = lambda x: x in self.genes or x in self.tx_gene   # noqa: E731
+        if not used(base):
+            return base
+        k = 2
+        while used(f"{base}.{k}"):
+            k += 1
+        return f"{base}.{k}"
+
+    # exons
+
+    def exon_limits(self, tid: str, index: int, side: str) -> tuple[int, int]:
+        """The range the start or end of an exon can move in: it stays at least 1 bp
+        long and an intron of at least 1 bp stays beside it."""
+        _g, t = self.find(tid)
+        s, e = t.exons[index]
+        if side == "start":
+            return (t.exons[index - 1][1] + 1 if index > 0 else 0), e - 1
+        return s + 1, (t.exons[index + 1][0] - 1 if index + 1 < len(t.exons) else 1 << 62)
+
+    def set_exon_edge(self, tid: str, index: int, side: str, pos: int) -> None:
+        lo, hi = self.exon_limits(tid, index, side)
+        if not lo <= pos <= hi:
+            raise EditError("The exon would run into its neighbour. Merge the two exons "
+                            "instead, or move the other one first.")
+
+        def change(t: Transcript) -> None:
+            s, e = t.exons[index]
+            t.exons[index] = (pos, e) if side == "start" else (s, pos)
+            _recut(t)
+
+        self._in_transcript("Move exon edge", tid, change)
+
+    def add_exon(self, tid: str, start: int, end: int) -> None:
+        if end <= start:
+            raise EditError("An exon needs a start before its end.")
+
+        def change(t: Transcript) -> None:
+            t.exons = merge_intervals([*t.exons, (start, end)])
+            _recut(t)
+
+        self._in_transcript("Add exon", tid, change)
+
+    def delete_exon(self, tid: str, index: int) -> None:
+        _g, t0 = self.find(tid)
+        if len(t0.exons) < 2:
+            raise EditError("This is the only exon: delete the transcript instead.")
+
+        def change(t: Transcript) -> None:
+            del t.exons[index]
+            _recut(t)
+
+        self._in_transcript("Delete exon", tid, change)
+
+    def split_exon(self, tid: str, start: int, end: int) -> None:
+        """Cut [start, end) out of an exon: one exon becomes two, with that intron."""
+        _g, t0 = self.find(tid)
+        if not any(s < start and end < e for s, e in t0.exons):
+            raise EditError("The cut has to leave a piece of the exon on both sides.")
+
+        def change(t: Transcript) -> None:
+            out: list[tuple[int, int]] = []
+            for s, e in t.exons:
+                if s < start and end < e:
+                    out += [(s, start), (end, e)]
+                else:
+                    out.append((s, e))
+            t.exons = out
+            _recut(t)
+
+        self._in_transcript("Split exon", tid, change)
+
+    def merge_exons(self, tid: str, index: int) -> None:
+        """Join exon ``index`` to the next one (the intron between them becomes exon)."""
+        _g, t0 = self.find(tid)
+        if not 0 <= index < len(t0.exons) - 1:
+            raise EditError("There is no next exon to merge with.")
+
+        def change(t: Transcript) -> None:
+            t.exons[index:index + 2] = [(t.exons[index][0], t.exons[index + 1][1])]
+            _recut(t)
+
+        self._in_transcript("Merge exons", tid, change)
+
+    # CDS
+
+    def set_cds(self, tid: str, start: int, end: int) -> None:
+        """The coding part runs over [start, end) of the genome, through the exons."""
+        _g, t0 = self.find(tid)
+        if not clip_to(t0.exons, start, end):
+            raise EditError("The CDS has to lie on the exons.")
+
+        def change(t: Transcript) -> None:
+            t.cds = clip_to(t.exons, start, end)
+            t.cds_phase = 0
+
+        self._in_transcript("Set CDS", tid, change)
+
+    def set_cds_bound(self, tid: str, bp: int, which: str) -> None:
+        """Make ``bp`` the first base of the CDS (``which`` = "start") or its last base
+        ("stop"), in the direction of the transcript."""
+        _g, t = self.find(tid)
+        if not any(s <= bp < e for s, e in t.exons):
+            raise EditError("That position is not in an exon.")
+        lo = t.cds[0][0] if t.cds else t.start
+        hi = t.cds[-1][1] if t.cds else t.end
+        if (which == "start") == (t.strand != "-"):
+            lo = bp
+        else:
+            hi = bp + 1
+        if hi <= lo:
+            raise EditError("The start of the CDS would come after its end.")
+        self.set_cds(tid, lo, hi)
+
+    def clear_cds(self, tid: str) -> None:
+        def change(t: Transcript) -> None:
+            t.cds, t.cds_phase = [], 0
+
+        self._in_transcript("Remove CDS", tid, change)
+
+    def predict_cds(self, tid: str, fetch) -> None:
+        """The longest ORF of the transcript becomes its CDS. A transcript without a
+        strand takes the strand of its longest ORF."""
+        _g, t0 = self.find(tid)
+        best = best_orf(t0.exons, t0.strand, fetch)
+        if best is None:
+            raise EditError("No ORF: the transcript has no ATG followed by a full codon.")
+        strand, cds = best
+
+        def change(t: Transcript) -> None:
+            t.strand = strand
+            t.cds = cds
+            t.cds_phase = 0
+            t.kind = "mRNA"
+
+        self._in_transcript("Predict CDS", tid, change)
+
+    # transcripts and genes
+
+    def new_gene(self, seqid: str, strand: str, exons, *, name: str = "",
+                 label: str = "New gene", fetch=None) -> str:
+        """A gene with one transcript; returns the transcript's ID. With ``fetch`` (the
+        reference) it gets its longest ORF as CDS at once, and the strand of that ORF when
+        none is given, so it looks like any other gene model."""
+        exons = merge_intervals(exons)
+        if not exons:
+            raise EditError("A transcript needs at least one exon.")
+        base = clean_id(name) or f"{SOURCE.lower()}_gene{len(self.genes) + 1}"
+        gid = self._new_id(base)
+        tid = self._new_id(f"{gid}.1")
+        cds: list[tuple[int, int]] = []
+        if fetch is not None:
+            best = best_orf(exons, strand, fetch)
+            if best is not None:
+                strand, cds = best
+
+        def change(work: dict[str, Gene]) -> None:
+            work[gid] = Gene(gid, seqid, attrs={"Name": escape(name)} if name else {},
+                             transcripts=[Transcript(tid, strand, exons=exons, cds=cds)])
+
+        self._edit(label, [], change)
+        return tid
+
+    def add_transcript(self, gene_id: str, strand: str, exons, *,
+                       label: str = "New transcript") -> str:
+        exons = merge_intervals(exons)
+        if not exons:
+            raise EditError("A transcript needs at least one exon.")
+        k = len(self.genes[gene_id].transcripts) + 1
+        while f"{gene_id}.{k}" in self.tx_gene:
+            k += 1
+        tid = f"{gene_id}.{k}"
+
+        def change(work: dict[str, Gene]) -> None:
+            work[gene_id].transcripts.append(Transcript(tid, strand, exons=exons))
+
+        self._edit(label, [gene_id], change)
+        return tid
+
+    def copy_transcript(self, tid: str) -> str:
+        """Another isoform of the gene, the same as this one."""
+        g, t0 = self.find(tid)
+        k = len(g.transcripts) + 1
+        while f"{g.id}.{k}" in self.tx_gene:
+            k += 1
+        new = f"{g.id}.{k}"
+
+        def change(work: dict[str, Gene]) -> None:
+            t = copy.deepcopy(t0)
+            t.id = new
+            t.attrs.pop("Name", None)
+            t.extras = []
+            work[g.id].transcripts.append(t)
+
+        self._edit("Copy transcript", [g.id], change)
+        return new
+
+    def delete_transcript(self, tid: str) -> None:
+        g, _t = self.find(tid)
+
+        def change(work: dict[str, Gene]) -> None:
+            work[g.id].transcripts = [x for x in work[g.id].transcripts if x.id != tid]
+
+        self._edit("Delete transcript", [g.id], change)
+
+    def delete_gene(self, gene_id: str) -> None:
+        def change(work: dict[str, Gene]) -> None:
+            work[gene_id].transcripts = []
+
+        self._edit("Delete gene", [gene_id], change)
+
+    def flip_strand(self, tid: str) -> None:
+        """The other strand. The old CDS means nothing there, so it goes."""
+        def change(t: Transcript) -> None:
+            t.strand = "-" if t.strand == "+" else "+"
+            t.cds, t.cds_phase = [], 0
+
+        self._in_transcript("Switch strand", tid, change)
+
+    def rename_transcript(self, tid: str, new_id: str) -> None:
+        new_id = clean_id(new_id)
+        g, _t = self.find(tid)
+        if not new_id:
+            raise EditError("Give a name.")
+        if new_id != tid and (new_id in self.tx_gene or new_id in self.genes):
+            raise EditError(f"{new_id} is already in use.")
+
+        def change(t: Transcript) -> None:
+            t.id = new_id
+            if "Name" in t.attrs:
+                t.attrs["Name"] = escape(new_id)
+            t.extras = [_reparent(x, tid, new_id) for x in t.extras]
+
+        self._in_transcript("Rename transcript", tid, change)
+
+    def rename_gene(self, gene_id: str, new_id: str) -> None:
+        new_id = clean_id(new_id)
+        if not new_id:
+            raise EditError("Give a name.")
+        if new_id != gene_id and (new_id in self.genes or new_id in self.tx_gene):
+            raise EditError(f"{new_id} is already in use.")
+
+        def change(work: dict[str, Gene]) -> None:
+            g = work.pop(gene_id)
+            g.id = new_id
+            if "Name" in g.attrs:
+                g.attrs["Name"] = escape(new_id)
+            g.extras = [_reparent(x, gene_id, new_id) for x in g.extras]
+            work[new_id] = g
+
+        self._edit("Rename gene", [gene_id], change)
+
+    def set_attributes(self, tid: str, attrs: dict[str, str]) -> None:
+        """Replace the attributes of a transcript (plain text; ID and Parent stay)."""
+        def change(t: Transcript) -> None:
+            t.attrs = {str(k): escape(v) for k, v in attrs.items()
+                       if k not in ("ID", "Parent") and str(k).strip()}
+
+        self._in_transcript("Edit attributes", tid, change)
+
+    def set_tag(self, tid: str, tag: str) -> None:
+        def change(t: Transcript) -> None:
+            if tag:
+                t.attrs[TAG_KEY] = escape(tag)
+            else:
+                t.attrs.pop(TAG_KEY, None)
+
+        self._in_transcript(f"Tag: {tag}" if tag else "Remove tag", tid, change)
+
+    def set_exon(self, tid: str, index: int, start: int, end: int,
+                 label: str = "Set exon edges") -> None:
+        """Both edges of an exon at once (say, from an evidence exon)."""
+        _g, t0 = self.find(tid)
+        lo = t0.exons[index - 1][1] + 1 if index > 0 else 0
+        hi = t0.exons[index + 1][0] - 1 if index + 1 < len(t0.exons) else 1 << 62
+        if not (lo <= start < end <= hi):
+            raise EditError("The exon would run into its neighbour, or have no length.")
+
+        def change(t: Transcript) -> None:
+            t.exons[index] = (start, end)
+            _recut(t)
+
+        self._in_transcript(label, tid, change)
+
+    def make_intron(self, tid: str, bp: int, fetch, min_intron: int = MIN_INTRON) -> tuple:
+        """An intron in the exon at ``bp`` between the nearest canonical splice sites:
+        a GT…AG (on the minus strand CT…AC on the genome) around ``bp``, leaving exon on
+        both sides. Returns the intron [start, end)."""
+        _g, t0 = self.find(tid)
+        hit = next(((s, e) for s, e in t0.exons if s <= bp < e), None)
+        if hit is None:
+            raise EditError("Right-click inside an exon.")
+        s, e = hit
+        seq = fetch(s, e).upper()
+        donor, acceptor = ("CT", "AC") if t0.strand == "-" else ("GT", "AG")
+        k = bp - s
+        left = [i for i in range(1, min(k, len(seq) - 2) + 1) if seq[i:i + 2] == donor]
+        right = [j for j in range(max(k + 1, 2), len(seq)) if seq[j - 2:j] == acceptor]
+        best = None
+        for i in sorted(left, key=lambda i: k - i):
+            j = next((j for j in right if j - i >= min_intron), None)
+            if j is not None:
+                best = (s + i, s + j)
+                break
+        if best is None:
+            raise EditError(f"No {donor}…{acceptor} pair around this position leaves exon "
+                            "on both sides. Use Split exon for a plain cut.")
+        self.split_exon(tid, *best)
+        self.done[-1].label = "Make intron"
+        return best
+
+    def set_type(self, gene_id: str, label: str) -> None:
+        """Gene, pseudogene, ncRNA, tRNA…: the types of the gene and its transcripts. A
+        non-coding type loses its CDS."""
+        got = next((x for x in ANNOTATION_TYPES if x[0] == label), None)
+        if got is None:
+            raise EditError(f"Unknown type {label}.")
+        _label, gene_kind, tx_kind, coding = got
+
+        def change(work: dict[str, Gene]) -> None:
+            g = work[gene_id]
+            g.kind = gene_kind
+            for t in g.transcripts:
+                t.kind = tx_kind
+                if not coding:
+                    t.cds, t.cds_phase = [], 0
+
+        self._edit(f"Type: {label}", [gene_id], change)
+
+    def set_info(self, tid: str, gene_attrs: dict | None, tx_attrs: dict | None) -> None:
+        """The Information editor: the attributes of the gene and of the transcript, as
+        plain text; a list (comments, cross-references, GO terms) is a list of strings."""
+        g0, _t = self.find(tid)
+
+        def encode(attrs: dict) -> dict[str, str]:
+            out = {}
+            for k, v in attrs.items():
+                k = str(k).strip()
+                if not k or k in ("ID", "Parent"):
+                    continue
+                if isinstance(v, (list, tuple)):
+                    v = ",".join(escape(x) for x in v if str(x).strip())
+                else:
+                    v = escape(v)
+                if v:
+                    out[k] = v
+            return out
+
+        def change(work: dict[str, Gene]) -> None:
+            g = work[g0.id]
+            if gene_attrs is not None:
+                g.attrs = encode(gene_attrs)
+            if tx_attrs is not None:
+                t = next(x for x in g.transcripts if x.id == tid)
+                t.attrs = encode(tx_attrs)
+
+        self._edit("Edit information", [g0.id], change)
+
+    def set_intron(self, tid: str, k: int, start: int, end: int,
+                   label: str = "Move intron") -> None:
+        """Intron ``k`` (after exon ``k``) becomes [start, end): the exons on both sides
+        follow, in one edit."""
+        _g, t0 = self.find(tid)
+        if not 0 <= k < len(t0.exons) - 1:
+            raise EditError("There is no such intron.")
+        left, right = t0.exons[k], t0.exons[k + 1]
+        if not (left[0] < start < end < right[1]):
+            raise EditError("The new intron has to leave some of both exons.")
+
+        def change(t: Transcript) -> None:
+            t.exons[k] = (left[0], start)
+            t.exons[k + 1] = (end, right[1])
+            _recut(t)
+
+        self._in_transcript(label, tid, change)
+
+    def add_isoform_with_intron(self, tid: str, start: int, end: int) -> str:
+        """A copy of the transcript with [start, end) spliced out: an alternative isoform
+        that reads show. Both ends have to fall in exons. Returns the new ID."""
+        g, t0 = self.find(tid)
+        if not any(s < start <= e for s, e in t0.exons) or \
+                not any(s <= end < e for s, e in t0.exons):
+            raise EditError("Both ends of the intron have to lie in exons.")
+        k = len(g.transcripts) + 1
+        while f"{g.id}.{k}" in self.tx_gene:
+            k += 1
+        new = f"{g.id}.{k}"
+
+        def change(work: dict[str, Gene]) -> None:
+            t = copy.deepcopy(t0)
+            t.id, t.extras = new, []
+            t.attrs.pop("Name", None)
+            t.exons = clip_to(t0.exons, t0.start, start) + clip_to(t0.exons, end, t0.end)
+            _recut(t)
+            work[g.id].transcripts.append(t)
+
+        self._edit("Isoform from reads", [g.id], change)
+        return new
+
+    def gene_history(self, gene_id: str) -> list[tuple[int, Edit]]:
+        """The edits in force that changed this gene: (index in ``done``, edit)."""
+        return [(k, e) for k, e in enumerate(self.done) if gene_id in e.before]
+
+    def revert_gene(self, gene_id: str, index: int) -> None:
+        """The gene as it was before edit ``index`` (the later edits stay in the history,
+        and this is one more, so it can be undone too)."""
+        old = self.done[index].before.get(gene_id)
+
+        def change(work: dict[str, Gene]) -> None:
+            if old is None:
+                work[gene_id] = Gene(gene_id, self.genes[gene_id].seqid)
+            else:
+                work[gene_id] = copy.deepcopy(old)
+
+        self._edit("Revert gene", [gene_id] if gene_id in self.genes else [], change)
+
+    def split_transcript(self, tid: str, bp: int) -> str:
+        """Two genes from one transcript (a wrongly fused locus): what lies left of
+        ``bp`` keeps the transcript; the rest becomes a new gene, whose transcript's ID
+        is returned. A CDS across the cut is removed, and is to be predicted again."""
+        g, t0 = self.find(tid)
+        left = clip_to(t0.exons, t0.start, bp)
+        right = clip_to(t0.exons, bp, t0.end)
+        if not left or not right:
+            raise EditError("Choose a position inside the transcript.")
+        gid = self._new_id(f"{g.id}_b")
+        new = self._new_id(f"{gid}.1")
+
+        def change(work: dict[str, Gene]) -> None:
+            gene = work[g.id]
+            t = next(x for x in gene.transcripts if x.id == tid)
+            other = Transcript(new, t.strand, t.kind, exons=right, source=t.source,
+                               cds=clip_to(t.cds, bp, t.end))
+            t.exons = left
+            t.cds = clip_to(t.cds, t.start, bp)
+            if t.cds and other.cds:
+                t.cds, other.cds, t.cds_phase = [], [], 0
+            work[gid] = Gene(gid, gene.seqid, gene.kind, source=gene.source,
+                             transcripts=[other])
+            # a gene left with nothing in common with the cut stays as it is
+
+        self._edit("Split transcript", [g.id], change)
+        return new
+
+    def merge_transcripts(self, tids: list[str]) -> None:
+        """One transcript from several (a fragmented locus): the first keeps its ID and
+        gets the exons of all. The CDS spans them, and is checked or predicted next."""
+        if len(tids) < 2:
+            raise EditError("Select two or more transcripts (Shift+click).")
+        pairs = [self.find(t) for t in tids]
+        if len({g.seqid for g, _t in pairs}) > 1:
+            raise EditError("The transcripts are on different sequences.")
+        if len({t.strand for _g, t in pairs}) > 1:
+            raise EditError("The transcripts are on different strands. Switch one first.")
+        keep = pairs[0][1].id
+        gene_ids = list(dict.fromkeys(g.id for g, _t in pairs))
+
+        def change(work: dict[str, Gene]) -> None:
+            exons = [x for _g, t in pairs for x in t.exons]
+            cds = [x for _g, t in pairs for x in t.cds]
+            for g in work.values():
+                g.transcripts = [t for t in g.transcripts if t.id == keep or t.id not in tids]
+            t = next(x for x in work[pairs[0][0].id].transcripts if x.id == keep)
+            t.exons = merge_intervals(exons)
+            t.cds = clip_to(t.exons, min(s for s, _e in cds), max(e for _s, e in cds)) \
+                if cds else []
+            t.cds_phase = 0
+
+        self._edit("Merge transcripts", gene_ids, change)
+
+    def merge_genes(self, gene_ids: list[str]) -> None:
+        """All transcripts of these genes become isoforms of the first."""
+        gene_ids = list(dict.fromkeys(gene_ids))
+        if len(gene_ids) < 2:
+            raise EditError("Select transcripts of two or more genes (Shift+click).")
+        if len({self.genes[g].seqid for g in gene_ids}) > 1:
+            raise EditError("The genes are on different sequences.")
+
+        def change(work: dict[str, Gene]) -> None:
+            first = work[gene_ids[0]]
+            for gid in gene_ids[1:]:
+                first.transcripts += work[gid].transcripts
+                work[gid].transcripts = []
+
+        self._edit("Merge genes", gene_ids, change)
+
+    def import_genes(self, text: str, *, prefix: str = "", label: str = "Paste genes") -> list[str]:
+        """Add the genes of GFF3 / GTF text; IDs already in use get a number. Returns the
+        new transcripts' IDs."""
+        with tempfile.TemporaryDirectory() as tmp:
+            name = "x.gtf" if _is_gtf(Path("x"), text.splitlines()) else "x.gff3"
+            p = Path(tmp) / name
+            p.write_text(text, encoding="utf-8")
+            try:
+                got = GeneDocument(p, journal=False)
+            except gt.TrackError as exc:
+                raise EditError("No gene models found in that text.") from exc
+        new: dict[str, Gene] = {}
+        tids: list[str] = []
+        taken: set[str] = set()
+
+        def fresh(base: str) -> str:
+            ident, k = base, 2
+            while ident in self.genes or ident in self.tx_gene or ident in taken:
+                ident, k = f"{base}.{k}", k + 1
+            taken.add(ident)
+            return ident
+
+        for g in got.genes.values():
+            g.id = fresh(prefix + g.id)
+            g.raw = None
+            for t in g.transcripts:
+                t.id = fresh(prefix + t.id)
+                tids.append(t.id)
+            new[g.id] = g
+        self._edit(label, [], lambda work: work.update(new))
+        return tids
+
+    def region_text(self, seqid: str, start: int, end: int) -> str:
+        """The genes overlapping [start, end) as GFF3, to share with someone."""
+        out = ["##gff-version 3"]
+        for g in self.genes_on(seqid):
+            if g.start < end and g.end > start:
+                out += g.raw if g.raw is not None else gene_lines(g)
+        return "\n".join(out) + "\n"
+
+    # saving ----------------------------------------------------------------
+
+    def text(self) -> str:
+        """The annotation as GFF3."""
+        entries: list = []
+        placed: set[str] = set()
+        for s in self.slots:
+            if isinstance(s, _Slot):
+                if s.gene in self.genes:
+                    entries.append(self.genes[s.gene])
+                    placed.add(s.gene)
+            else:
+                entries.append(s)
+        where: dict[str, list[tuple[int, int]]] = {}
+        for i, e in enumerate(entries):
+            if isinstance(e, Gene):
+                where.setdefault(e.seqid, []).append((e.start, i))
+        later: dict[int, list[Gene]] = {}
+        for gid, g in self.genes.items():
+            if gid in placed:
+                continue
+            spots = sorted(where.get(g.seqid, []))
+            k = bisect_right(spots, (g.start, 1 << 62))
+            at = spots[k][1] if k < len(spots) else (
+                max(i for _s, i in spots) + 1 if spots else len(entries))
+            later.setdefault(at, []).append(g)
+        out: list[str] = []
+        if not any(isinstance(s, str) and s.startswith("##gff-version") for s in self.slots):
+            out.append("##gff-version 3")
+        for i in range(len(entries) + 1):
+            for g in sorted(later.get(i, []), key=lambda g: (g.start, g.end)):
+                out += gene_lines(g)
+            if i < len(entries):
+                e = entries[i]
+                if isinstance(e, Gene):
+                    out += e.raw if e.raw is not None else gene_lines(e)
+                else:
+                    out.append(e)
+        out += self.tail
+        return "\n".join(out) + "\n"
+
+    def save(self, path: Path | None = None) -> Path:
+        """Write the GFF3 in one step: a stop half way leaves the old file whole."""
+        target = Path(path) if path else self.path
+        data = self.text().encode("utf-8")
+        tmp = target.with_name(target.name + ".tmp")
+        tmp.write_bytes(data)
+        os.replace(tmp, target)
+        if path is None or target == self.path:
+            self.digest = hashlib.sha1(data).hexdigest()
+            self.unsaved = 0
+            self._log({"kind": "saved", "sha1": self.digest, "time": _now()})
+        return target
+
+    # the journal -----------------------------------------------------------
+
+    def _log(self, entry: dict) -> None:
+        if self.journal is None:
+            return
+        fresh = not self.journal.exists()
+        try:
+            with self.journal.open("a", encoding="utf-8") as fh:
+                if fresh:
+                    fh.write(json.dumps({"kind": "saved", "sha1": self.digest,
+                                         "time": _now()}) + "\n")
+                fh.write(json.dumps(entry) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+        except OSError as exc:
+            self.warnings.append(f"Could not write {self.journal.name}: {exc}")
+
+    def _restore(self) -> None:
+        """Back to where the journal stops: the undo history, and edits never saved."""
+        if not self.journal.is_file():
+            return
+        entries: list[dict] = []
+        try:
+            for ln in self.journal.read_text(encoding="utf-8").splitlines():
+                try:
+                    entries.append(json.loads(ln))
+                except ValueError:
+                    pass                   # the last line of a run that stopped mid-write
+        except OSError:
+            return
+        marks = [i for i, e in enumerate(entries) if e.get("kind") == "saved"]
+        if not marks or entries[marks[-1]].get("sha1") != self.digest:
+            aside = self.journal.with_name(self.journal.name + ".old")
+            os.replace(self.journal, aside)
+            self.warnings.append(f"{self.path.name} was changed outside GenomeFlow, so its "
+                                 f"edit history was set aside as {aside.name}.")
+            return
+        last = marks[-1]
+        for i, e in enumerate(entries):
+            kind = e.get("kind")
+            if kind == "edit":
+                edit = Edit(e.get("label", ""),
+                            {k: _gene_from_json(v) for k, v in e["before"].items()},
+                            {k: _gene_from_json(v) for k, v in e["after"].items()},
+                            e.get("time", ""))
+                self.done.append(edit)
+                self.undone.clear()
+                state = edit.after
+            elif kind == "undo" and self.done:
+                edit = self.done.pop()
+                self.undone.append(edit)
+                state = edit.before
+            elif kind == "redo" and self.undone:
+                edit = self.undone.pop()
+                self.done.append(edit)
+                state = edit.after
+            else:
+                continue
+            if i > last:
+                self._swap(state)
+                self.unsaved += 1
+        self.changed = set()
+
+    def history(self) -> list[Edit]:
+        """The edits in force, oldest first."""
+        return list(self.done)
+
+
+def _now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def clean_id(text: str) -> str:
+    return re.sub(r"[\s;=,&%]+", "_", str(text).strip())
+
+
+def _reparent(line: str, old: str, new: str) -> str:
+    cols = line.split("\t")
+    if len(cols) >= 9:
+        cols[8] = re.sub(rf"(Parent=(?:[^;]*,)?){re.escape(old)}(?=[,;]|$)",
+                         lambda m: m.group(1) + new, cols[8])
+    return "\t".join(cols)
+
+
+def _recut(t: Transcript) -> None:
+    """After the exons changed: the CDS keeps its two ends and follows the exons."""
+    if t.cds:
+        t.cds = clip_to(t.exons, t.cds[0][0], t.cds[-1][1])
+        if not t.cds:
+            t.cds_phase = 0
+
+
+def longest_orf(seq: str) -> tuple[int, int] | None:
+    """[a, b) of the longest ATG…stop in ``seq``, the stop included. An ORF running off
+    the end (no stop) counts, cut to whole codons; a stopped one wins a tie."""
+    seq = seq.upper()
+    best: tuple[int, bool, int, int] | None = None
+    for frame in range(3):
+        start = None
+        for i in range(frame, len(seq) - 2, 3):
+            codon = seq[i:i + 3]
+            if start is None and codon == "ATG":
+                start = i
+            elif start is not None and codon in STOPS:
+                cand = (i + 3 - start, True, -start, i + 3)
+                if best is None or cand > best:
+                    best = cand
+                start = None
+        if start is not None:
+            end = start + (len(seq) - start) // 3 * 3
+            cand = (end - start, False, -start, end)
+            if best is None or cand > best:
+                best = cand
+    return None if best is None else (-best[2], best[3])
+
+
+def best_orf(exons, strand: str, fetch, min_len: int = 0):
+    """(strand, CDS parts) of the longest ORF of these exons, trying both strands when
+    ``strand`` is not + or -; None when there is none (or none of ``min_len`` bp)."""
+    best = None
+    for s in ([strand] if strand in ("+", "-") else ["+", "-"]):
+        probe = Transcript("", s, exons=list(exons))
+        orf = longest_orf(probe.sequence(fetch))
+        if orf is not None and orf[1] - orf[0] >= min_len and (
+                best is None or orf[1] - orf[0] > best[1][1] - best[1][0]):
+            best = (s, orf, probe)
+    if best is None:
+        return None
+    s, (a, b), probe = best
+    return s, spliced_to_genome(probe, a, b)
+
+
+def spliced_to_genome(t: Transcript, a: int, b: int) -> list[tuple[int, int]]:
+    """[a, b) of the spliced transcript (5'→3') as sorted parts on the genome."""
+    out: list[tuple[int, int]] = []
+    done = 0
+    for s, e in t.parts():
+        n = e - s
+        lo, hi = max(a, done), min(b, done + n)
+        if lo < hi:
+            if t.strand == "-":
+                out.append((e - (hi - done), e - (lo - done)))
+            else:
+                out.append((s + lo - done, s + hi - done))
+        done += n
+    return sorted(out)
+
+
+# --------------------------------------------------------------------------
+# Checks
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class SpliceSite:
+    start: int                # the intron [start, end)
+    end: int
+    donor: str
+    acceptor: str
+    canonical: bool
+
+
+@dataclass
+class Issue:
+    text: str
+    pos: int | None = None    # where to look, when it is one place
+
+
+def splice_sites(t: Transcript, fetch) -> list[SpliceSite]:
+    """The two bases at each end of the introns, read along the transcript. Without a
+    strand either direction is fine."""
+    out = []
+    for s, e in t.introns():
+        left, right = fetch(s, s + 2).upper(), fetch(e - 2, e).upper()
+        rc = (reverse_complement(right), reverse_complement(left))
+        if t.strand == "-":
+            donor, acceptor = rc
+            ok = (donor, acceptor) in CANONICAL_SITES
+        else:
+            donor, acceptor = left, right
+            ok = (donor, acceptor) in CANONICAL_SITES
+            if t.strand == ".":
+                ok = ok or rc in CANONICAL_SITES
+        out.append(SpliceSite(s, e, donor, acceptor, ok))
+    return out
+
+
+def check_transcript(t: Transcript, fetch) -> list[Issue]:
+    """What looks wrong with a gene model. ``fetch`` may be None: no sequence checks."""
+    out: list[Issue] = []
+    if t.cds and (t.cds[0][0] < t.start or t.cds[-1][1] > t.end
+                  or sum(e - s for s, e in t.cds)
+                  != sum(e - s for s, e in clip_to(t.exons, t.cds[0][0], t.cds[-1][1]))):
+        out.append(Issue("CDS does not follow the exons", t.cds[0][0]))
+    if fetch is None:
+        return out
+    for site in splice_sites(t, fetch):
+        if not site.canonical:
+            out.append(Issue(f"Intron {site.start + 1:,}–{site.end:,} is "
+                             f"{site.donor}…{site.acceptor}, not GT…AG", site.start))
+    if not t.cds:
+        if t.kind.lower() == "mrna":
+            out.append(Issue("mRNA without a CDS"))
+        return out
+    seq = t.sequence(fetch, "cds")
+    n = len(seq) - t.cds_phase
+    if n % 3:
+        out.append(Issue(f"CDS is {n:,} bp, not a whole number of codons"))
+    coding = seq[t.cds_phase:]
+    five = t.parts("cds")[0]
+    three = t.parts("cds")[-1]
+    if t.cds_phase == 0 and coding[:3].upper() != "ATG":
+        out.append(Issue(f"Starts with {coding[:3].upper()}, not ATG",
+                         five[1] - 1 if t.strand == "-" else five[0]))
+    whole = len(coding) // 3 * 3
+    last = coding[whole - 3:whole].upper() if whole >= 3 else ""
+    if last not in STOPS:
+        out.append(Issue(f"Ends with {last or 'nothing'}, not a stop codon",
+                         three[0] if t.strand == "-" else three[1] - 1))
+    for i in range(0, whole - 3, 3):
+        if coding[i:i + 3].upper() in STOPS:
+            genome = spliced_to_genome(_cds_only(t), i + t.cds_phase, i + t.cds_phase + 3)
+            out.append(Issue(f"Stop codon inside the CDS (codon {i // 3 + 1:,})",
+                             genome[0][0] if genome else None))
+            break
+    return out
+
+
+@dataclass
+class Suggestion:
+    """A fix the reads point to: ``kind`` "move" (intron ``k`` to [start, end)) or
+    "isoform" (a new transcript splicing out [start, end))."""
+    kind: str
+    text: str
+    start: int
+    end: int
+    k: int = -1
+    reads: int = 0
+
+
+@dataclass
+class Evidence:
+    """How well a transcript agrees with what is loaded."""
+    introns: int
+    supported: int            # introns that reads span exactly (None counts: no reads)
+    edges: int
+    matched: int              # exon edges shared with evidence features or read introns
+    reads: bool               # whether read introns were available at all
+    suggestions: list[Suggestion]
+
+    def text(self) -> str:
+        parts = []
+        if self.introns and self.reads:
+            parts.append(f"{self.supported}/{self.introns} introns seen in reads")
+        if self.edges:
+            parts.append(f"{self.matched}/{self.edges} edges match evidence")
+        return " · ".join(parts) or "No evidence loaded here"
+
+
+MIN_SUGGEST_READS = 3          # a read intron needs this many reads to be suggested
+
+
+def review(t: Transcript, others: list[Transcript], junctions: dict | None,
+           edges: set) -> Evidence:
+    """Compare a transcript with the evidence: read introns (``junctions``: (start, end)
+    -> reads) and the exon edges of other tracks. Introns no read shows get the best
+    supported read intron overlapping them as a suggested move; well supported read
+    introns inside the transcript that no isoform of the gene uses suggest an isoform."""
+    introns = t.introns()
+    reads = junctions is not None
+    junctions = junctions or {}
+    sugg: list[Suggestion] = []
+    supported = 0
+    for k, (s, e) in enumerate(introns):
+        if junctions.get((s, e), 0):
+            supported += 1
+            continue
+        left, right = t.exons[k], t.exons[k + 1]
+        near = [(n, a, b) for (a, b), n in junctions.items()
+                if a < e and b > s and left[0] < a and b < right[1] and n >= MIN_SUGGEST_READS]
+        if near:
+            n, a, b = max(near)
+            sugg.append(Suggestion("move", f"Intron {k + 1}: reads say {a + 1:,}–{b:,} "
+                                   f"({n:,} reads)", a, b, k, n))
+    used = {i for x in [t, *others] for i in x.introns()}
+    used |= {(x.start, x.end) for x in sugg}          # already offered as a move
+    for (a, b), n in sorted(junctions.items(), key=lambda kv: -kv[1]):
+        if (a, b) in used or n < MIN_SUGGEST_READS or not (t.start < a and b < t.end):
+            continue
+        if any(s < a <= e for s, e in t.exons) and any(s <= b < e for s, e in t.exons):
+            sugg.append(Suggestion("isoform", f"Isoform: reads splice {a + 1:,}–{b:,} "
+                                   f"({n:,} reads)", a, b, -1, n))
+    all_edges = [x for s, e in t.exons for x in (s, e)]
+    return Evidence(len(introns), supported, len(all_edges),
+                    sum(1 for x in all_edges if x in edges), reads, sugg)
+
+
+def _cds_only(t: Transcript) -> Transcript:
+    return Transcript(t.id, t.strand, exons=t.cds)
+
+
+def blocks_of(item, min_intron: int = gt.MIN_INTRON) -> list[tuple[int, int]]:
+    """Exons from an alignment or feature: its aligned blocks, with the short gaps (small
+    deletions, not introns) closed."""
+    blocks = sorted((b[0], b[1]) for b in item.ref_blocks)
+    out: list[list[int]] = []
+    for s, e in blocks:
+        if out and s - out[-1][1] < min_intron:
+            out[-1][1] = max(out[-1][1], e)
+        else:
+            out.append([s, e])
+    return [(s, e) for s, e in out]
+
+
+# --------------------------------------------------------------------------
+# Team curation: split an annotation into parts, merge the curated parts
+# --------------------------------------------------------------------------
+
+SPLIT_SUFFIX = ".split.json"
+
+
+def _loci(genes: list[Gene]) -> list[list[Gene]]:
+    """Genes in groups that overlap one another (a group is never cut in two)."""
+    out: list[list[Gene]] = []
+    for g in sorted(genes, key=lambda g: (g.seqid, g.start, g.end)):
+        last = out[-1] if out else None
+        if last and last[0].seqid == g.seqid and g.start < max(x.end for x in last):
+            last.append(g)
+        else:
+            out.append([g])
+    return out
+
+
+def split_annotation(path: Path, parts: int, folder: Path | None = None) -> Path:
+    """``<name>.part1.gff3`` … with about as many genes each, in genome order; overlapping
+    genes stay in one part. Returns the plan (``<name>.split.json``) that the merge reads."""
+    doc = GeneDocument(path, journal=False)
+    parts = max(1, min(int(parts), len(doc.genes)))
+    folder = Path(folder) if folder else doc.path.parent
+    stem = curated_path(doc.path).name.removesuffix(CURATED_SUFFIX)
+    loci = _loci(list(doc.genes.values()))
+    per = len(doc.genes) / parts
+    groups: list[list[Gene]] = [[] for _ in range(parts)]
+    done = 0
+    for locus in loci:
+        k = min(parts - 1, int(done / per))
+        groups[k].extend(locus)
+        done += len(locus)
+    groups = [g for g in groups if g]          # fewer separate loci than parts asked for
+    plan = {"source": str(doc.path), "parts": []}
+    for k, genes in enumerate(groups, 1):
+        target = folder / f"{stem}.part{k}.gff3"
+        lines = ["##gff-version 3"]
+        for g in genes:
+            lines += g.raw if g.raw is not None else gene_lines(g)
+        target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        first, last = genes[0], genes[-1]
+        plan["parts"].append({"file": target.name, "genes": [g.id for g in genes],
+                              "from": f"{first.seqid}:{first.start + 1}",
+                              "to": f"{last.seqid}:{last.end}"})
+    out = folder / f"{stem}{SPLIT_SUFFIX}"
+    out.write_text(json.dumps(plan, indent=1), encoding="utf-8")
+    return out
+
+
+def _same(a: Gene | None, b: Gene | None) -> bool:
+    return _gene_to_json(a) == _gene_to_json(b)
+
+
+def merge_annotations(plan_path: Path, curated: list[Path], target: Path) -> tuple[Path, int]:
+    """Put the curated parts back into the whole annotation (repeats and other lines come
+    from the original). A file counts as the part it shares most genes with. When two
+    parts changed the same place, the first part's version is kept and both are written to
+    ``<target>.conflict``. Returns (target, number of conflicts)."""
+    plan = json.loads(Path(plan_path).read_text(encoding="utf-8"))
+    base = GeneDocument(Path(plan["source"]), journal=False)
+    owners = [set(p["genes"]) for p in plan["parts"]]
+    changed: list[tuple[str, dict[str, Gene | None]]] = []
+    for path in curated:
+        part = GeneDocument(Path(path), journal=False)
+        ids = set(part.genes)
+        k = max(range(len(owners)), key=lambda i: len(owners[i] & ids))
+        mine = owners[k] if owners[k] & ids else set()
+        edits: dict[str, Gene | None] = {}
+        for gid, g in part.genes.items():
+            if not _same(g, base.genes.get(gid)):
+                edits[gid] = g
+        for gid in mine - ids:
+            edits[gid] = None                       # deleted in this part
+        changed.append((Path(path).name, edits))
+    final: dict[str, Gene | None] = {}
+    spans: list[tuple[str, str, int, int, str]] = []     # (file, seqid, start, end, gene)
+    conflicts: list[str] = []
+
+    def span_of(gid: str, g: Gene | None):
+        g = g or base.genes.get(gid)
+        return (g.seqid, g.start, g.end) if g else None
+
+    for name, edits in changed:
+        for gid, g in edits.items():
+            where = span_of(gid, g)
+            clash = [s for s in spans if s[0] != name and (s[4] == gid or (
+                where and s[1] == where[0] and s[2] < where[2] and where[1] < s[3]))]
+            if clash:
+                other = clash[0]
+                conflicts.append(f"## {gid} in {name} overlaps {other[4]} from {other[0]}; "
+                                 f"kept the one from {other[0]}. {name} had:")
+                conflicts += gene_lines(g) if g else [f"# (deleted {gid})"]
+                continue
+            final[gid] = g
+            if where:
+                spans.append((name, *where, gid))
+    base._swap(final)
+    base.save(target)
+    note = Path(str(target) + ".conflict")
+    if conflicts:
+        note.write_text("\n".join(conflicts) + "\n", encoding="utf-8")
+    elif note.exists():
+        note.unlink()
+    return Path(target), sum(1 for c in conflicts if c.startswith("## "))
+
+
+# --------------------------------------------------------------------------
+# The working copy
+# --------------------------------------------------------------------------
+
+
+def curated_path(source: Path) -> Path:
+    source = Path(source)
+    if source.name.endswith(CURATED_SUFFIX):
+        return source
+    name = source.name
+    if name.lower().endswith(".gz"):
+        name = name[:-3]
+    return source.with_name(Path(name).stem + CURATED_SUFFIX)
+
+
+def can_edit(path: Path) -> bool:
+    name = Path(path).name.lower().removesuffix(".gz")
+    return name.endswith((".gff", ".gff3", ".gtf"))
+
+
+def has_gene_models(path: Path, lines: int = 20_000) -> bool:
+    """A quick look: does this GFF3 / GTF hold exons or CDS?"""
+    if not can_edit(path):
+        return False
+    opener = gzip.open if Path(path).name.lower().endswith(".gz") else open
+    try:
+        with opener(path, "rt", encoding="utf-8", errors="replace") as fh:
+            for k, ln in enumerate(fh):
+                if k >= lines:
+                    break
+                cols = ln.split("\t", 3)
+                if len(cols) > 3 and cols[2].lower() in ("exon", "cds"):
+                    return True
+    except OSError:
+        pass
+    return False
+
+
+def start_curation(source: Path, target: Path | None = None) -> Path:
+    """The working copy of an annotation, made when there is none. One that exists is
+    used as it is, so curation goes on where it stopped."""
+    source = Path(source)
+    target = Path(target) if target else curated_path(source)
+    if target.exists():
+        return target
+    plain = source.suffix.lower() in (".gff", ".gff3")
+    if plain:
+        GeneDocument(source, journal=False)     # refuses a file without gene models
+        shutil.copyfile(source, target)
+    else:
+        GeneDocument(source, journal=False).save(target)
+    return target
+
+
+# --------------------------------------------------------------------------
+# The track
+# --------------------------------------------------------------------------
+
+
+class GeneEditTrack(gt.Track):
+    """The transcripts of a working copy, drawn like an annotation track. ``selected``
+    holds transcript IDs (the first is the one the commands act on) and ``exon`` the
+    exon clicked, as an index of the first one."""
+
+    kind = gt.KIND_ANNOTATION
+    format = "annotation"
+    editable = True
+
+    def __init__(self, path: Path, name: str | None = None) -> None:
+        stem = Path(path).name.removesuffix(CURATED_SUFFIX)
+        super().__init__(path, name or f"{stem} {TRACK_SUFFIX}")
+        self.doc = GeneDocument(self.path)
+        self.warnings = list(self.doc.warnings)
+        self.settings["editable"] = True
+        self.selected: list[str] = []
+        self.exon: int | None = None
+        self.revision = 0
+        for seqid in self.doc.seqids():
+            self._rebuild(seqid)
+
+    def feature_types(self) -> list[str]:
+        return list(dict.fromkeys(t.kind for g in self.doc.genes.values()
+                                  for t in g.transcripts))
+
+    def _item(self, g: Gene, t: Transcript) -> gt.TrackItem:
+        name = f"{t.name} · {t.tag}" if t.tag else t.name
+        info = {k: unescape(v) for k, v in t.attrs.items()}
+        info.update(ID=t.id, Parent=g.id, _tid=t.id)
+        return gt.TrackItem(t.start, t.end, t.strand, name, t.kind, info=info,
+                            blocks=[(s, e, 0) for s, e in t.exons], thick=list(t.cds))
+
+    def _rebuild(self, seqid: str) -> None:
+        items = [self._item(g, t) for g in self.doc.genes_on(seqid) for t in g.transcripts]
+        if items:
+            self._chroms[seqid] = gt.ChromIndex(items)
+        else:
+            self._chroms.pop(seqid, None)
+        self._alias = {}
+        self._filtered = {}
+
+    def layout_version(self, ref_id: str, start: int, end: int):
+        """Changes with every edit, so the drawn tiles of this track are redrawn."""
+        return self.revision
+
+    def sync(self) -> None:
+        """Bring the drawn items up to the document after an edit."""
+        self.revision += 1
+        for seqid in self.doc.changed:
+            self._rebuild(seqid)
+        self.doc.changed = set()
+        self.selected = [t for t in self.selected if t in self.doc.tx_gene]
+        if not self.selected:
+            self.exon = None
+        else:
+            _g, t = self.doc.find(self.selected[0])
+            if self.exon is not None and self.exon >= len(t.exons):
+                self.exon = None
+
+    def seqid_for(self, ref_id: str) -> str:
+        return self.resolve(ref_id) or ref_id
+
+    def primary(self) -> tuple[Gene, Transcript] | None:
+        return self.doc.find(self.selected[0]) if self.selected else None
+
+    def select(self, tid: str | None, *, add: bool = False, exon: int | None = None) -> None:
+        if tid is None:
+            self.selected, self.exon = [], None
+        elif add:
+            if tid in self.selected:
+                self.selected.remove(tid)
+            else:
+                self.selected.append(tid)
+            self.exon = None
+        else:
+            self.selected, self.exon = [tid], exon
+
+    def neighbour_gene(self, ref_id: str, bp: int, step: int) -> Gene | None:
+        """The next gene after ``bp`` (or the one before, ``step`` < 0) on the sequence."""
+        genes = self.doc.genes_on(self.seqid_for(ref_id))
+        if step > 0:
+            return next((g for g in genes if g.start > bp), None)
+        return next((g for g in reversed(genes) if g.start < bp), None)
+
+    def to_json(self) -> dict:
+        return {"path": str(self.path), "name": self.name, "settings": dict(self.settings)}

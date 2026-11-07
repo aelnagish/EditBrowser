@@ -2620,7 +2620,11 @@ def open_track(path: Path, *, reference_names: Iterable[str] = (),
         track: Track = JunctionTrack(path, reference_fasta=reference_fasta)
         track.settings.update(settings or {})
         return track
-    if kind == "annotation":
+    if kind == "annotation" and (settings or {}).get("editable"):
+        from genomeflow.backends.gene_models import GeneEditTrack
+
+        track = GeneEditTrack(path)
+    elif kind == "annotation":
         track = AnnotationTrack(path)
     elif kind == "paf":
         track = PafTrack(path)

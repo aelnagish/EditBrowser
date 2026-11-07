@@ -1,0 +1,530 @@
+"""Editing gene models: reading, every kind of edit, undo, the journal and saving."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from genomeflow.backends import gene_models as gm
+
+#         0         1         2         3         4         5
+#         012345678901234567890123456789012345678901234567890123456789
+GENOME = ("CCCCATGAAACCCGTCCCCCCCCCAGTTTGGGTAACCCCCCCCCCCCCCCCCCCCCCCCC")
+GFF = """##gff-version 3
+# a comment that stays
+chr1\t.\tgene\t5\t36\t.\t+\t.\tID=g1;Name=GeneA
+chr1\t.\tmRNA\t5\t36\t.\t+\t.\tID=t1;Parent=g1;Name=A.1;Note=kept%3Bhere
+chr1\t.\texon\t5\t13\t.\t+\t.\tID=e1;Parent=t1
+chr1\t.\texon\t26\t36\t.\t+\t.\tID=e2;Parent=t1
+chr1\t.\tCDS\t5\t13\t.\t+\t0\tID=c1;Parent=t1
+chr1\t.\tCDS\t26\t34\t.\t+\t0\tID=c1;Parent=t1
+chr1\t.\tpolyA_site\t36\t36\t.\t+\t.\tParent=t1
+chr1\t.\trepeat_region\t40\t50\t.\t+\t.\tID=r1
+chr1\t.\tgene\t52\t58\t.\t-\t.\tID=g2
+chr1\t.\tmRNA\t52\t58\t.\t-\t.\tID=t2;Parent=g2
+chr1\t.\texon\t52\t58\t.\t-\t.\tID=e3;Parent=t2
+"""
+
+
+def fetch(s, e):
+    return GENOME[max(0, s):max(0, e)]
+
+
+@pytest.fixture
+def doc(tmp_path):
+    p = tmp_path / "a.gff3"
+    p.write_text(GFF)
+    return gm.GeneDocument(p)
+
+
+def test_reads_genes_and_transcripts(doc):
+    assert sorted(doc.genes) == ["g1", "g2"]
+    g, t = doc.find("t1")
+    assert g.name == "GeneA" and t.name == "A.1"
+    assert t.exons == [(4, 13), (25, 36)]
+    assert t.cds == [(4, 13), (25, 34)]
+    assert t.introns() == [(13, 25)]
+
+
+def test_an_untouched_file_comes_back_line_for_line(doc):
+    assert doc.text() == GFF
+
+
+def test_only_the_edited_gene_is_written_anew(doc):
+    doc.set_exon_edge("t1", 1, "end", 38)
+    text = doc.text()
+    assert "# a comment that stays" in text
+    assert "ID=r1" in text and "ID=e3;Parent=t2" in text      # the rest as it was
+    assert "ID=e1;Parent=t1" not in text
+    assert "chr1\t.\texon\t26\t38\t.\t+\t.\tID=t1.exon2;Parent=t1" in text
+    assert "Note=kept%3Bhere" in text and "polyA_site" in text
+    assert "chr1\t.\tgene\t5\t38\t" in text                    # the gene grew with it
+
+
+def test_exon_edge_cannot_cross_a_neighbour(doc):
+    with pytest.raises(gm.EditError):
+        doc.set_exon_edge("t1", 0, "end", 25)
+    with pytest.raises(gm.EditError):
+        doc.set_exon_edge("t1", 1, "start", 13)
+    assert doc.find("t1")[1].exons == [(4, 13), (25, 36)]
+
+
+def test_cds_follows_the_exons(doc):
+    doc.set_exon_edge("t1", 1, "start", 27)
+    assert doc.find("t1")[1].cds == [(4, 13), (27, 34)]
+    doc.set_exon_edge("t1", 0, "start", 1)      # a longer UTR leaves the CDS alone
+    assert doc.find("t1")[1].cds == [(4, 13), (27, 34)]
+
+
+def test_undo_and_redo_restore_the_lines(doc):
+    doc.delete_exon("t1", 0)
+    doc.delete_transcript("t2")
+    assert "g2" not in doc.genes
+    assert doc.undo() == "Delete transcript"
+    assert doc.undo() == "Delete exon"
+    assert doc.text() == GFF
+    assert doc.redo() == "Delete exon"
+    assert len(doc.find("t1")[1].exons) == 1
+    assert doc.can_redo()
+    doc.flip_strand("t2")
+    assert not doc.can_redo()
+
+
+def test_exon_commands(doc):
+    doc.add_exon("t1", 16, 20)
+    assert doc.find("t1")[1].exons == [(4, 13), (16, 20), (25, 36)]
+    doc.merge_exons("t1", 1)
+    assert doc.find("t1")[1].exons == [(4, 13), (16, 36)]
+    doc.split_exon("t1", 22, 24)
+    assert doc.find("t1")[1].exons == [(4, 13), (16, 22), (24, 36)]
+    with pytest.raises(gm.EditError):
+        doc.split_exon("t1", 4, 6)
+    with pytest.raises(gm.EditError):
+        doc.delete_exon("t2", 0)
+
+
+def test_cds_commands(doc):
+    doc.clear_cds("t1")
+    assert not doc.find("t1")[1].cds
+    doc.set_cds_bound("t1", 7, "start")
+    doc.set_cds_bound("t1", 30, "stop")
+    assert doc.find("t1")[1].cds == [(7, 13), (25, 31)]
+    with pytest.raises(gm.EditError):
+        doc.set_cds_bound("t1", 18, "start")      # in the intron
+    doc.set_cds_bound("t2", 56, "start")          # minus strand: first base is the right end
+    assert doc.find("t2")[1].cds == [(51, 57)]
+
+
+def test_longest_orf():
+    assert gm.longest_orf("CCATGAAATAACC") == (2, 11)
+    assert gm.longest_orf("CCATGAAA") == (2, 8)         # runs off the end
+    assert gm.longest_orf("CCCCCC") is None
+
+
+def test_predict_cds_across_an_intron(tmp_path):
+    #  ATG AAC | CCG TAA spliced over an intron of GT..AG
+    genome = "TTATGAAC" + "GTTTTTAG" + "CCGTAATT"
+    p = tmp_path / "a.gff3"
+    p.write_text("c\t.\tgene\t1\t24\t.\t+\t.\tID=g\n"
+                 "c\t.\tmRNA\t1\t24\t.\t+\t.\tID=t;Parent=g\n"
+                 "c\t.\texon\t1\t8\t.\t+\t.\tParent=t\n"
+                 "c\t.\texon\t17\t24\t.\t+\t.\tParent=t\n")
+    d = gm.GeneDocument(p)
+    f = lambda s, e: genome[s:e]                        # noqa: E731
+    d.predict_cds("t", f)
+    t = d.find("t")[1]
+    assert t.cds == [(2, 8), (16, 22)]
+    assert t.protein(f) == "MNP*"
+    assert gm.check_transcript(t, f) == []
+    assert "CDS\t17\t22\t.\t+\t0" in d.text()
+
+
+def test_predict_cds_on_the_minus_strand(tmp_path):
+    genome = gm.reverse_complement("TTATGAACCCGTAATT")
+    p = tmp_path / "a.gff3"
+    p.write_text("c\t.\tgene\t1\t16\t.\t-\t.\tID=g\n"
+                 "c\t.\tmRNA\t1\t16\t.\t-\t.\tID=t;Parent=g\n"
+                 "c\t.\texon\t1\t16\t.\t-\t.\tParent=t\n")
+    d = gm.GeneDocument(p)
+    f = lambda s, e: genome[s:e]                        # noqa: E731
+    d.predict_cds("t", f)
+    t = d.find("t")[1]
+    assert t.protein(f) == "MNP*"
+    assert "five_prime_UTR\t15\t16" in d.text() and "three_prime_UTR\t1\t2" in d.text()
+
+
+def test_phases_on_written_cds(tmp_path):
+    p = tmp_path / "a.gff3"
+    p.write_text("c\t.\tmRNA\t1\t30\t.\t+\t.\tID=t\n"
+                 "c\t.\tCDS\t1\t10\t.\t+\t0\tParent=t\n"
+                 "c\t.\tCDS\t21\t30\t.\t+\t2\tParent=t\n")
+    d = gm.GeneDocument(p)
+    d.set_tag("t", "TBD")
+    lines = [ln.split("\t") for ln in d.text().splitlines() if "\tCDS\t" in ln]
+    assert [ln[7] for ln in lines] == ["0", "2"]
+
+
+def test_splice_sites_and_checks(doc):
+    t = doc.find("t1")[1]
+    site = gm.splice_sites(t, fetch)[0]
+    assert (site.donor, site.acceptor) == ("GT", "CA") and not site.canonical
+    texts = [i.text for i in gm.check_transcript(t, fetch)]
+    assert any("not GT…AG" in x for x in texts)
+
+
+def test_splice_sites_on_the_minus_strand():
+    t = gm.Transcript("x", "-", exons=[(0, 4), (12, 16)])
+    seq = "AAAACTGGGGACAAAA"       # the intron reads CT…AC here: GT…AG on the minus strand
+    site = gm.splice_sites(t, lambda s, e: seq[s:e])[0]
+    assert (site.donor, site.acceptor, site.canonical) == ("GT", "AG", True)
+
+
+def test_internal_stop_and_frame_are_flagged():
+    seq = "ATGTAAAAAC"
+    t = gm.Transcript("x", "+", exons=[(0, 10)], cds=[(0, 10)])
+    texts = " ".join(i.text for i in gm.check_transcript(t, lambda s, e: seq[s:e]))
+    assert "Stop codon inside" in texts and "whole number" in texts
+
+
+def test_new_copy_rename_and_delete(doc):
+    tid = doc.new_gene("chr1", "+", [(40, 50)], name="My gene")
+    g, t = doc.find(tid)
+    assert g.id == "My_gene" and g.name == "My gene"
+    copy_id = doc.copy_transcript("t1")
+    assert doc.find(copy_id)[0].id == "g1"
+    doc.rename_transcript("t1", "A.renamed")
+    assert "ID=A.renamed.exon1;Parent=A.renamed" in doc.text()
+    assert "polyA_site\t36\t36\t.\t+\t.\tParent=A.renamed" in doc.text()
+    with pytest.raises(gm.EditError):
+        doc.rename_transcript(copy_id, "A.renamed")
+    doc.rename_gene("g1", "G1")
+    assert doc.find(copy_id)[0].id == "G1"
+
+
+def test_a_new_gene_lands_in_order(doc):
+    doc.new_gene("chr1", "+", [(37, 39)], name="mid")
+    ids = [ln.split("ID=")[1].split(";")[0] for ln in doc.text().splitlines()
+           if "\tgene\t" in ln]
+    assert ids == ["g1", "mid", "g2"]
+    doc.new_gene("chr2", "-", [(1, 5)], name="elsewhere")
+    assert "chr2\tGenomeFlow\tgene\t2\t5" in doc.text()
+
+
+def test_split_and_merge(doc):
+    new = doc.split_transcript("t1", 20)
+    g1, t1 = doc.find("t1")
+    g2, t2 = doc.find(new)
+    assert t1.exons == [(4, 13)] and t2.exons == [(25, 36)]
+    assert g1.id != g2.id and not t1.cds and not t2.cds     # the CDS was across the cut
+    doc.merge_transcripts(["t1", new])
+    assert doc.find("t1")[1].exons == [(4, 13), (25, 36)]
+    assert g2.id not in doc.genes
+    with pytest.raises(gm.EditError):
+        doc.merge_transcripts(["t1", "t2"])                 # other strand
+
+
+def test_merge_genes(doc):
+    doc.merge_genes(["g1", "g2"])
+    assert doc.find("t2")[0].id == "g1" and "g2" not in doc.genes
+
+
+def test_attributes_and_tags(doc):
+    doc.set_attributes("t1", {"Note": "a;b", "Name": "New"})
+    assert "Note=a%3Bb" in doc.text()
+    doc.set_tag("t1", "TBD")
+    assert doc.find("t1")[1].tag == "TBD"
+    assert "status=TBD" in doc.text()
+
+
+def test_save_and_read_again(doc):
+    doc.set_exon_edge("t1", 1, "end", 38)
+    assert doc.unsaved == 1
+    doc.save()
+    assert doc.unsaved == 0
+    again = gm.GeneDocument(doc.path)
+    assert again.find("t1")[1].exons == [(4, 13), (25, 38)]
+    assert again.text() == doc.text()
+    assert not again.unsaved
+
+
+def test_the_journal_brings_back_unsaved_edits(doc):
+    doc.delete_exon("t1", 0)
+    doc.set_tag("t2", "TBD")
+    doc.undo()
+    again = gm.GeneDocument(doc.path)          # as if the app had stopped here
+    assert len(again.find("t1")[1].exons) == 1
+    assert not again.find("t2")[1].tag
+    assert again.unsaved == 3
+    assert again.can_undo() and again.can_redo()
+    assert again.redo()
+    assert again.find("t2")[1].tag == "TBD"
+
+
+def test_undo_goes_back_past_a_save_and_a_restart(doc):
+    doc.delete_exon("t1", 0)
+    doc.save()
+    again = gm.GeneDocument(doc.path)
+    assert again.undo() == "Delete exon"
+    assert len(again.find("t1")[1].exons) == 2
+
+
+def test_a_half_written_journal_line_is_ignored(doc):
+    doc.delete_exon("t1", 0)
+    with doc.journal.open("a") as fh:
+        fh.write('{"kind": "edit", "lab')
+    assert len(gm.GeneDocument(doc.path).find("t1")[1].exons) == 1
+
+
+def test_journal_is_a_readable_record(doc):
+    doc.delete_exon("t1", 0)
+    rows = [json.loads(x) for x in doc.journal.read_text().splitlines()]
+    assert [r["kind"] for r in rows] == ["saved", "edit"]
+    assert rows[1]["label"] == "Delete exon" and rows[1]["time"]
+    assert rows[1]["after"]["g1"]["transcripts"][0]["exons"] == [[25, 36]]
+
+
+def test_a_file_changed_elsewhere_sets_the_history_aside(doc):
+    doc.delete_exon("t1", 0)
+    doc.path.write_text(GFF.replace("GeneA", "GeneB"))
+    again = gm.GeneDocument(doc.path)
+    assert again.genes["g1"].name == "GeneB" and not again.can_undo()
+    assert any("set aside" in w for w in again.warnings)
+
+
+def test_gtf_is_read_and_written_as_gff3(tmp_path):
+    p = tmp_path / "a.gtf"
+    p.write_text(
+        'c\t.\tgene\t1\t40\t.\t+\t.\tgene_id "G"; gene_name "Foo";\n'
+        'c\t.\ttranscript\t1\t40\t.\t+\t.\tgene_id "G"; transcript_id "T";\n'
+        'c\t.\texon\t1\t10\t.\t+\t.\tgene_id "G"; transcript_id "T"; exon_number "1";\n'
+        'c\t.\texon\t21\t40\t.\t+\t.\tgene_id "G"; transcript_id "T"; exon_number "2";\n'
+        'c\t.\tCDS\t4\t10\t.\t+\t0\tgene_id "G"; transcript_id "T";\n'
+        'c\t.\tCDS\t21\t30\t.\t+\t2\tgene_id "G"; transcript_id "T";\n'
+        'c\t.\tstop_codon\t31\t33\t.\t+\t0\tgene_id "G"; transcript_id "T";\n')
+    d = gm.GeneDocument(p, journal=False)
+    g, t = d.find("T")
+    assert g.name == "Foo" and t.exons == [(0, 10), (20, 40)]
+    assert t.cds == [(3, 10), (20, 33)]
+    target = gm.start_curation(p)
+    assert target.name == "a.curated.gff3"
+    assert gm.GeneDocument(target).find("T")[1].cds == [(3, 10), (20, 33)]
+
+
+def test_gtf_without_transcript_lines(tmp_path):
+    p = tmp_path / "a.gtf"
+    p.write_text('c\t.\texon\t1\t10\t.\t-\t.\tgene_id "G"; transcript_id "T";\n')
+    assert gm.GeneDocument(p, journal=False).find("T")[1].strand == "-"
+
+
+def test_other_shapes_of_gff3(tmp_path):
+    p = tmp_path / "a.gff3"
+    p.write_text(
+        "c\t.\tgene\t1\t30\t.\t+\t.\tID=direct\n"       # CDS right under the gene
+        "c\t.\tCDS\t1\t30\t.\t+\t0\tParent=direct\n"
+        "c\t.\tmRNA\t40\t60\t.\t+\t.\tID=lonely\n"      # no gene line
+        "c\t.\tCDS\t41\t50\t.\t+\t0\tParent=lonely\n"
+        "c\t.\tfive_prime_UTR\t40\t40\t.\t+\t.\tParent=lonely\n"
+        "c\t.\tthree_prime_UTR\t51\t60\t.\t+\t.\tParent=lonely\n"
+        "c\t.\tgene\t70\t90\t.\t+\t.\tID=shared\n"
+        "c\t.\tmRNA\t70\t90\t.\t+\t.\tID=s1;Parent=shared\n"
+        "c\t.\tmRNA\t70\t90\t.\t+\t.\tID=s2;Parent=shared\n"
+        "c\t.\texon\t70\t90\t.\t+\t.\tParent=s1,s2\n"
+        "##FASTA\n>c\nACGT\n")
+    d = gm.GeneDocument(p, journal=False)
+    assert d.find("direct.t1")[1].exons == [(0, 30)]
+    assert d.find("lonely")[1].exons == [(39, 60)]
+    assert d.find("s2")[1].exons == [(69, 90)]
+    assert d.text().endswith("##FASTA\n>c\nACGT\n")
+    assert d.text() == "##gff-version 3\n" + p.read_text()
+    d.delete_transcript("s1")
+    assert d.find("s2")[1].exons == [(69, 90)]
+    assert "s1" not in d.text()
+    assert d.text().endswith("##FASTA\n>c\nACGT\n")
+
+
+def test_a_file_without_genes_is_refused(tmp_path):
+    p = tmp_path / "a.gff3"
+    p.write_text("c\t.\trepeat_region\t1\t30\t.\t+\t.\tID=r\n")
+    with pytest.raises(gm.gt.TrackError):
+        gm.GeneDocument(p)
+
+
+def test_start_curation_keeps_the_source_and_resumes(tmp_path):
+    source = tmp_path / "ann.gff3"
+    source.write_text(GFF)
+    work = gm.start_curation(source)
+    assert work.name == "ann.curated.gff3" and work.read_text() == GFF
+    d = gm.GeneDocument(work)
+    d.delete_exon("t1", 0)
+    d.save()
+    assert source.read_text() == GFF
+    assert gm.start_curation(source) == work
+    assert len(gm.GeneDocument(work).find("t1")[1].exons) == 1
+
+
+def test_blocks_of_closes_small_deletions():
+    from genomeflow.backends.genome_tracks import TrackItem
+
+    it = TrackItem(0, 500, "+", blocks=[(0, 100, 0), (103, 200, 0), (400, 500, 0)])
+    assert gm.blocks_of(it) == [(0, 200), (400, 500)]
+
+
+def test_track_follows_the_edits(tmp_path):
+    p = tmp_path / "ann.curated.gff3"
+    p.write_text(GFF)
+    t = gm.GeneEditTrack(p)
+    assert t.name == "ann (editing)" and t.settings["editable"]
+    assert len(t.fetch("chr1", 0, 60)) == 2
+    t.select("t1", exon=1)
+    t.doc.delete_exon("t1", 0)
+    t.sync()
+    assert t.exon is None
+    assert [it.blocks for it, _r in t.fetch("chr1", 0, 20)] == []
+    t.doc.delete_transcript("t1")
+    t.sync()
+    assert not t.selected
+    tid = t.doc.new_gene("chr9", "+", [(0, 10)])
+    t.sync()
+    assert t.fetch("chr9", 0, 10)[0][0].info["_tid"] == tid
+    assert t.neighbour_gene("chr1", 0, 1).id == "g2"
+    assert t.search("g2")[1] == 1
+
+
+def test_has_gene_models(tmp_path):
+    a = tmp_path / "a.gff3"
+    a.write_text(GFF)
+    b = tmp_path / "b.gff3"
+    b.write_text("c\t.\trepeat_region\t1\t30\t.\t+\t.\tID=r\n")
+    assert gm.has_gene_models(a) and not gm.has_gene_models(b)
+    assert not gm.has_gene_models(tmp_path / "x.bed")
+
+
+def _genes_file(tmp_path):
+    rows = ["##gff-version 3", "c\t.\trepeat_region\t1\t5\t.\t+\t.\tID=r"]
+    for k, (a, b) in enumerate([(10, 20), (15, 30), (40, 50), (60, 70), (80, 90)], 1):
+        rows += [f"c\t.\tgene\t{a}\t{b}\t.\t+\t.\tID=g{k}",
+                 f"c\t.\tmRNA\t{a}\t{b}\t.\t+\t.\tID=t{k};Parent=g{k}",
+                 f"c\t.\texon\t{a}\t{b}\t.\t+\t.\tParent=t{k}"]
+    p = tmp_path / "ann.gff3"
+    p.write_text("\n".join(rows) + "\n")
+    return p
+
+
+def test_split_keeps_overlapping_genes_together(tmp_path):
+    plan = json.loads(gm.split_annotation(_genes_file(tmp_path), 3).read_text())
+    assert [p["genes"] for p in plan["parts"]] == [["g1", "g2"], ["g3", "g4"], ["g5"]]
+    part1 = gm.GeneDocument(tmp_path / "ann.part1.gff3", journal=False)
+    assert sorted(part1.genes) == ["g1", "g2"]
+
+
+def test_merge_puts_curated_parts_back(tmp_path):
+    src = _genes_file(tmp_path)
+    plan = gm.split_annotation(src, 2)
+    one = gm.GeneDocument(tmp_path / "ann.part1.gff3", journal=False)
+    one.set_exon_edge("t1", 0, "end", 25)
+    one.delete_gene("g3")
+    one.save()
+    two = gm.GeneDocument(tmp_path / "ann.part2.gff3", journal=False)
+    two.new_gene("c", "+", [(100, 120)], name="added")
+    two.save()
+    out, clashes = gm.merge_annotations(plan, [tmp_path / "ann.part1.gff3",
+                                               tmp_path / "ann.part2.gff3"],
+                                        tmp_path / "merged.gff3")
+    merged = gm.GeneDocument(out, journal=False)
+    assert clashes == 0 and not (tmp_path / "merged.gff3.conflict").exists()
+    assert merged.find("t1")[1].exons == [(9, 25)]
+    assert "g3" not in merged.genes and "added" in merged.genes
+    assert "ID=r" in out.read_text() and src.read_text().count("gene") == 5
+
+
+def test_merge_reports_two_people_on_one_place(tmp_path):
+    plan = gm.split_annotation(_genes_file(tmp_path), 2)
+    one = gm.GeneDocument(tmp_path / "ann.part1.gff3", journal=False)
+    one.set_tag("t1", "Reviewed")
+    one.save(tmp_path / "alice.gff3")
+    two = gm.GeneDocument(tmp_path / "ann.part2.gff3", journal=False)
+    two.new_gene("c", "+", [(12, 18)], name="overlapping")
+    two.save(tmp_path / "bob.gff3")
+    out, clashes = gm.merge_annotations(plan, [tmp_path / "alice.gff3", tmp_path / "bob.gff3"],
+                                        tmp_path / "merged.gff3")
+    assert clashes == 1
+    merged = gm.GeneDocument(out, journal=False)
+    assert merged.find("t1")[1].tag == "Reviewed" and "overlapping" not in merged.genes
+    assert "overlapping" in (tmp_path / "merged.gff3.conflict").read_text()
+
+
+def test_split_into_more_parts_than_loci(tmp_path):
+    plan = json.loads(gm.split_annotation(_genes_file(tmp_path), 5).read_text())
+    assert all(p["genes"] for p in plan["parts"]) and len(plan["parts"]) == 4
+
+
+def test_set_exon_and_make_intron(tmp_path):
+    #   exon 0-60 holds a GT at 20 and an AG ending at 40
+    genome = "C" * 20 + "GT" + "C" * 16 + "AG" + "C" * 20
+    p = tmp_path / "a.gff3"
+    p.write_text("c\t.\tgene\t1\t60\t.\t+\t.\tID=g\nc\t.\tmRNA\t1\t60\t.\t+\t.\tID=t;Parent=g\n"
+                 "c\t.\texon\t1\t60\t.\t+\t.\tParent=t\n")
+    d = gm.GeneDocument(p, journal=False)
+    f = lambda s, e: genome[s:e]                        # noqa: E731
+    assert d.make_intron("t", 30, f) == (20, 40)
+    assert d.find("t")[1].exons == [(0, 20), (40, 60)]
+    assert d.done[-1].label == "Make intron"
+    with pytest.raises(gm.EditError):
+        d.make_intron("t", 5, f)
+    d.set_exon("t", 0, 2, 18)
+    assert d.find("t")[1].exons[0] == (2, 18)
+    with pytest.raises(gm.EditError):
+        d.set_exon("t", 0, 2, 45)
+
+
+def test_type_info_and_history(doc):
+    doc.set_type("g1", "Pseudogene")
+    g, t = doc.find("t1")
+    assert g.kind == "pseudogene" and t.kind == "pseudogenic_transcript" and not t.cds
+    doc.set_info("t1", {"Name": "GeneA", "symbol": "gA"},
+                 {"Name": "A.1", "status": "Approved", "Note": ["one, two", "three"],
+                  "Dbxref": ["Pfam:PF1"]})
+    text = doc.text()
+    assert "Note=one%2C two,three" in text and "symbol=gA" in text and "status=Approved" in text
+    assert doc.find("t1")[1].tag == "Approved"
+    hist = doc.gene_history("g1")
+    assert [e.label for _k, e in hist] == ["Type: Pseudogene", "Edit information"]
+    doc.revert_gene("g1", hist[0][0])
+    assert doc.find("t1")[1].kind == "mRNA" and doc.done[-1].label == "Revert gene"
+    doc.delete_gene("g2")
+    k = doc.gene_history("g2")[-1][0]
+    doc.revert_gene("g2", k)
+    assert "g2" in doc.genes
+
+
+def test_review_against_reads(doc):
+    t = doc.find("t1")[1]                        # intron 13-25, exons 4-13 and 25-36
+    ev = gm.review(t, [], {(13, 25): 4}, {4, 13})
+    assert (ev.supported, ev.introns, ev.matched, ev.edges) == (1, 1, 2, 4)
+    ev = gm.review(t, [], {(11, 27): 9, (12, 26): 2}, set())
+    assert ev.supported == 0 and ev.suggestions[0].kind == "move"
+    doc.set_intron("t1", 0, 11, 27)
+    assert doc.find("t1")[1].exons == [(4, 11), (27, 36)]
+    t = doc.find("t1")[1]
+    ev = gm.review(t, [], {(11, 27): 9, (29, 33): 5}, set())
+    iso = [s for s in ev.suggestions if s.kind == "isoform"]
+    assert iso and (iso[0].start, iso[0].end) == (29, 33)
+    new = doc.add_isoform_with_intron("t1", 29, 33)
+    assert doc.find(new)[1].exons == [(4, 11), (27, 29), (33, 36)]
+    assert doc.done[-1].label == "Isoform from reads"
+    assert gm.review(doc.find("t1")[1], [doc.find(new)[1]], {(29, 33): 5}, set()).suggestions == []
+
+
+def test_a_new_gene_gets_its_orf_and_strand(tmp_path):
+    p = tmp_path / "a.gff3"
+    p.write_text(GFF)
+    d = gm.GeneDocument(p, journal=False)
+    genome = "CC" + gm.reverse_complement("ATGAAACCCGGGTAA") + "CC"
+    f = lambda s, e: genome[s:e]                        # noqa: E731
+    tid = d.new_gene("chr9", ".", [(0, len(genome))], fetch=f)
+    t = d.find(tid)[1]
+    assert t.strand == "-" and t.cds == [(2, 17)] and t.protein(f) == "MKPG*"
+    assert len(d.done) == 1                              # one step to undo
+    tid = d.new_gene("chr9", ".", [(0, 6)], fetch=lambda s, e: "CCCCCC"[s:e])
+    assert d.find(tid)[1].cds == [] and d.find(tid)[1].strand == "."

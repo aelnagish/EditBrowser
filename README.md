@@ -20,6 +20,62 @@ Or double-click `GenomeFlow.command` in Finder.
 A session (`<reference>_browser.rvgb`) sits next to the FASTA and keeps the tracks and the
 place. Session and `.rvmap` files made by RepeatViewer open unchanged.
 
+## Edit gene models
+
+Adding a GFF3 or GTF asks whether to also open it for editing (or right-click the track:
+**Edit gene models**). A working copy (`<name>.curated.gff3`) opens as a new track under
+the original, which stays as it is to compare with: forward genes are amber, reverse genes
+blue. A panel beside the view has two tabs: **Selected** (the transcript, its checks,
+evidence, exons and history) and **Annotations** (every transcript, filtered by name or
+status, with how many are approved).
+
+### How to curate a gene
+
+1. Load the evidence next to the annotation: RNA-seq BAM, long reads, protein or other
+   gene predictions (GFF3 / BED / PAF).
+2. Click the transcript. The panel lists what looks wrong (splice sites that are not
+   GT-AG / GC-AG / AT-AC, a CDS that is not a whole number of codons, no ATG, no stop, a
+   stop inside), and how well it agrees with the evidence: introns seen in reads, exon
+   edges shared with the other tracks (green bars on the selected transcript).
+3. Fix the structure. **Suggested fixes** come from the reads: an intron no read shows,
+   moved to where the reads splice, or an isoform for a well supported intron no
+   transcript uses. Double-click one to apply it. Otherwise:
+   - **Alt + drag** (Option on a Mac, or Cmd / Ctrl) an exon edge. It snaps to evidence
+     edges nearby (hold Shift as well for a free drag); the position and splice bases show.
+   - Right-click a read or feature on another track: new gene, add as isoform, or have the
+     selected exon take its 5′ end, 3′ end or both ends.
+   - Right-click the transcript: Exon (add, delete, **Make intron** at the nearest GT…AG,
+     split, merge), CDS (predict the longest ORF, start / end here, remove), Transcript,
+     Gene (type: coding, pseudogene, ncRNA, tRNA…), Get sequence.
+4. Check the protein (Get sequence > Protein) against a database when in doubt.
+5. Record it: **Information editor** (Alt+E) for name, symbol, description, status,
+   comments (with standard ones), cross-references and GO terms. Then **Approve and next**
+   (Alt+A) moves on to the next transcript.
+
+Undo goes back step by step; the gene's **History** reverts it to any earlier version.
+**Next gene to look at** (Alt+K) jumps to the next gene that a check flags.
+
+| Keys | |
+| --- | --- |
+| Cmd/Ctrl+Z, Alt+Z, Shift+Cmd/Ctrl+Z | Undo, redo |
+| Cmd/Ctrl+S | Save the curated GFF3 |
+| [ ] and { } | Previous / next exon edge, previous / next transcript |
+| Alt+J, Alt+Shift+J, Alt+K | Next gene, previous gene, next gene to look at |
+| Alt+A, Alt+E | Approve and next, Information editor |
+| Alt+G, Alt+N, Alt+C | New gene, new transcript, copy transcript |
+| Alt+R, Del | Rename, delete transcript |
+| Alt+X, Alt+D, Alt+I, Alt+P | Add exon, delete exon, make intron, predict CDS |
+
+More in the **Genes** menu: **Transcript via BLAT** places a pasted sequence in the
+marked region or the view, when `blat` is on the PATH; **Paste GFF3 / GTF**;
+**Export this region**; **Split for a team** and **Merge team parts** (overlapping genes
+stay in one part; a place changed in two parts goes to `<merged>.conflict`).
+
+The curated file is saved when the window closes or the track is removed. Genes you did
+not touch are written back line for line. Every edit is also added to
+`<name>.curated.gff3.journal` with the time and the genes before and after it: unsaved
+edits come back after a crash, and undo reaches past a save or a restart.
+
 ## Test
 
 ```bash

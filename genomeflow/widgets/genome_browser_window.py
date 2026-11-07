@@ -86,6 +86,11 @@ class GenomeBrowserWindow(QMainWindow):
         self.tracks_menu.aboutToShow.connect(
             lambda: self.panel.fill_tracks_menu(self.tracks_menu))
         self.panel.fill_tracks_menu(self.tracks_menu)
+        # Genes: editing the gene models of a curated track
+        self.genes_menu = self.menuBar().addMenu("&Genes")
+        self.genes_menu.aboutToShow.connect(
+            lambda: self.panel.genes.fill_menu(self.genes_menu))
+        self.panel.genes.fill_menu(self.genes_menu)
         # Bookmarks: add the view, import / export BED, then the bookmarks to go to
         self.bookmarks_menu = self.menuBar().addMenu("&Bookmarks")
         self.bookmarks_menu.aboutToShow.connect(self._fill_bookmarks_menu)
@@ -211,5 +216,6 @@ class GenomeBrowserWindow(QMainWindow):
         remember_session(self.session)
 
     def closeEvent(self, event) -> None:
+        self.panel.genes.save_all()
         QSettings().setValue(_GEOMETRY_KEY, self.saveGeometry())
         super().closeEvent(event)

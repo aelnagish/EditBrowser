@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QMenu,
     QProxyStyle,
+    QStyle,
     QStyledItemDelegate,
     QStyleFactory,
     QWidget,
@@ -166,6 +167,13 @@ class _MenuStyle(QProxyStyle):
     """Fusion, with every popup (menus, combo-box lists, tooltips, completer lists, the
     preview zoom slider) on a transparent window, so the stylesheet's rounded corners
     show. One look for all popups across the app."""
+
+    SUBMENU_DELAY_MS = 30      # a submenu opens this soon after its item is hovered
+
+    def styleHint(self, hint, option=None, widget=None, returnData=None):  # noqa: N802
+        if hint == QStyle.StyleHint.SH_Menu_SubMenuPopupDelay:
+            return self.SUBMENU_DELAY_MS
+        return super().styleHint(hint, option, widget, returnData)
 
     def polish(self, target):  # Qt override: QWidget, QPalette or QApplication
         if isinstance(target, QWidget):

@@ -1,0 +1,1433 @@
+"""Editing gene models from the genome browser: the commands (context menu, Genes menu,
+shortcuts) and the Gene editor section of the side panel.
+
+``GeneEditor`` belongs to the ``ContigViewPanel``. The edits themselves are in
+``backends/gene_models.py``; the drawing and the exon-edge drag are in
+``genome_tracks_view.py``.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from PySide6.QtCore import QObject, QSettings, Qt, QThread, Signal
+from PySide6.QtGui import QAction, QGuiApplication, QKeySequence
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QHBoxLayout,
+    QHeaderView,
+    QInputDialog,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QMenu,
+    QMessageBox,
+    QComboBox,
+    QFormLayout,
+    QGroupBox,
+    QLineEdit,
+    QPlainTextEdit,
+    QPushButton,
+    QTabWidget,
+    QTableWidget,
+    QTableWidgetItem,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from genomeflow.backends import gene_models as gm
+from genomeflow.backends import gene_tools as tools
+from genomeflow.backends import genome_tracks as gt
+
+GAP_PX = 6            # an exon split at a point: an intron this wide, to be dragged next
+VIEW_PAD = 0.15       # room around a gene jumped to, as a part of its length
+
+
+def _is_editable(t) -> bool:
+    return bool(getattr(t, "editable", False))
+
+
+class _ToolJob(QThread):
+    """An outside program, off the UI thread."""
+
+    done = Signal(object, str)     # result, error text
+
+    def __init__(self, work, parent=None) -> None:
+        super().__init__(parent)
+        self.work = work
+
+    def run(self) -> None:
+        try:
+            self.done.emit(self.work(), "")
+        except tools.ToolError as exc:
+            self.done.emit(None, str(exc))
+
+
+class TextDialog(QDialog):
+    """A box to paste text into."""
+
+    def __init__(self, title: str, label: str, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.resize(560, 340)
+        box = QVBoxLayout(self)
+        box.addWidget(QLabel(label, self))
+        self.text = QPlainTextEdit(self)
+        box.addWidget(self.text)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
+                                   | QDialogButtonBox.StandardButton.Cancel, self)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        box.addWidget(buttons)
+
+
+class InfoDialog(QDialog):
+    """The Information editor, as in Apollo: name, symbol and description of the gene;
+    name, status, comments, cross-references, GO terms and other attributes of the
+    transcript."""
+
+    def __init__(self, gene, transcript, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(f"Information: {transcript.id}")
+        self.resize(560, 620)
+        box = QVBoxLayout(self)
+        self.gene_fields = self._form(box, f"Gene {gene.id}", gene.attrs, with_lists=False)
+        self.tx_fields = self._form(box, f"Transcript {transcript.id}", transcript.attrs,
+                                    with_lists=True)
+        used = {k for k, _l in gm.INFO_FIELDS} | {k for k, _l in gm.LIST_FIELDS} \
+            | {gm.TAG_KEY}
+        rest = {k: v for k, v in transcript.attrs.items() if k not in used}
+        box.addWidget(QLabel("Other attributes of the transcript", self))
+        self.table = QTableWidget(len(rest) + 1, 2, self)
+        self.table.setHorizontalHeaderLabels(["Attribute", "Value"])
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.verticalHeader().setVisible(False)
+        for r, (k, v) in enumerate(rest.items()):
+            self.table.setItem(r, 0, QTableWidgetItem(k))
+            self.table.setItem(r, 1, QTableWidgetItem(gm.unescape(v)))
+        self.table.cellChanged.connect(self._keep_free_row)
+        box.addWidget(self.table, 1)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
+                                   | QDialogButtonBox.StandardButton.Cancel, self)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        box.addWidget(buttons)
+
+    def _form(self, box, title: str, attrs: dict, *, with_lists: bool) -> dict:
+        group = QGroupBox(title, self)
+        form = QFormLayout(group)
+        fields: dict = {}
+        for key, label in gm.INFO_FIELDS:
+            w = QLineEdit(gm.unescape(attrs.get(key, "")), group)
+            form.addRow(label, w)
+            fields[key] = w
+        if with_lists:
+            status = QComboBox(group)
+            status.addItems(["", *gm.TAGS])
+            status.setEditable(True)
+            status.setCurrentText(gm.unescape(attrs.get(gm.TAG_KEY, "")))
+            form.addRow("Status", status)
+            fields[gm.TAG_KEY] = status
+            for key, label in gm.LIST_FIELDS:
+                w = QPlainTextEdit(group)
+                w.setPlaceholderText("One per line")
+                w.setFixedHeight(64 if key == "Note" else 44)
+                w.setPlainText("\n".join(gm.unescape(x) for x in attrs.get(key, "").split(",")
+                                         if x))
+                form.addRow(label, w)
+                fields[key] = w
+            canned = QComboBox(group)
+            canned.addItem("Add a standard comment…")
+            canned.addItems(gm.CANNED_COMMENTS)
+            canned.activated.connect(lambda i: self._add_comment(canned, i))
+            form.addRow("", canned)
+        box.addWidget(group)
+        return fields
+
+    def _add_comment(self, combo: QComboBox, i: int) -> None:
+        if i > 0:
+            note = self.tx_fields["Note"]
+            text = note.toPlainText().rstrip()
+            note.setPlainText((text + "\n" if text else "") + combo.itemText(i))
+        combo.setCurrentIndex(0)
+
+    def _keep_free_row(self, row: int, _col: int) -> None:
+        if row == self.table.rowCount() - 1:
+            self.table.setRowCount(row + 2)
+
+    @staticmethod
+    def _value(w):
+        if isinstance(w, QComboBox):
+            return w.currentText().strip()
+        if isinstance(w, QPlainTextEdit):
+            return [x.strip() for x in w.toPlainText().splitlines() if x.strip()]
+        return w.text().strip()
+
+    def values(self) -> tuple[dict, dict]:
+        gene = {k: self._value(w) for k, w in self.gene_fields.items()}
+        tx = {k: self._value(w) for k, w in self.tx_fields.items()}
+        for r in range(self.table.rowCount()):
+            k, v = self.table.item(r, 0), self.table.item(r, 1)
+            if k is not None and k.text().strip():
+                tx[k.text().strip()] = v.text() if v is not None else ""
+        return gene, tx
+
+
+class AnnotationList(QWidget):
+    """Every gene of the editing track in a table, as Apollo's Annotations tab: filter by
+    name or status, click to go there."""
+
+    COLUMNS = ("Name", "Location", "Type", "Status")
+
+    def __init__(self, editor: "GeneEditor") -> None:
+        super().__init__()
+        self.editor = editor
+        self.stale = True
+        box = QVBoxLayout(self)
+        box.setContentsMargins(0, 4, 0, 0)
+        box.setSpacing(4)
+        self.search = QLineEdit(self)
+        self.search.setPlaceholderText("Filter by name, ID or note…")
+        self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(self.fill)
+        box.addWidget(self.search)
+        self.status = QComboBox(self)
+        self.status.addItems(["Any status", "No status", *gm.TAGS])
+        self.status.currentIndexChanged.connect(self.fill)
+        box.addWidget(self.status)
+        self.table = QTableWidget(0, len(self.COLUMNS), self)
+        self.table.setHorizontalHeaderLabels(self.COLUMNS)
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(20)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.horizontalHeader().setSectionResizeMode(
+            QHeaderView.ResizeMode.ResizeToContents)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.cellClicked.connect(self._picked)
+        box.addWidget(self.table, 1)
+        self.count = QLabel("", self)
+        box.addWidget(self.count)
+
+    LIMIT = 5000           # rows listed at once; filter for the rest
+
+    def fill(self, *_a) -> None:
+        self.stale = False
+        track = self.editor.track()
+        rows = []
+        if track is not None:
+            q = self.search.text().strip().lower()
+            want = self.status.currentText()
+            for g in track.doc.genes.values():
+                for t in g.transcripts:
+                    status = t.tag
+                    if want == "No status" and status or want in gm.TAGS and status != want:
+                        continue
+                    if q and q not in t.id.lower() and q not in g.id.lower() and \
+                            q not in t.name.lower() and q not in g.name.lower() and \
+                            not any(q in gm.unescape(v).lower() for v in t.attrs.values()):
+                        continue
+                    rows.append((g, t))
+        rows.sort(key=lambda gt_: (gt_[0].seqid, gt_[1].start))
+        if track is not None:
+            done = sum(1 for g in track.doc.genes.values() for t in g.transcripts
+                       if t.tag in ("Approved", "Finished"))
+            total = sum(len(g.transcripts) for g in track.doc.genes.values())
+            self.progress = f" · {done:,} of {total:,} approved or finished"
+        else:
+            self.progress = ""
+        shown = rows[:self.LIMIT]
+        self.table.setSortingEnabled(False)
+        self.table.setRowCount(len(shown))
+        for r, (g, t) in enumerate(shown):
+            values = (t.name if t.name != t.id else g.name, f"{g.seqid}:{t.start + 1:,}",
+                      t.kind, t.tag)
+            for c, v in enumerate(values):
+                item = QTableWidgetItem(v)
+                item.setData(Qt.ItemDataRole.UserRole, t.id)
+                self.table.setItem(r, c, item)
+        self.table.setSortingEnabled(True)
+        n = len(rows)
+        self.count.setText(f"{n:,} listed" + (f" (first {self.LIMIT:,} shown)"
+                                              if n > self.LIMIT else "") + self.progress)
+        self.count.setWordWrap(True)
+
+    def _picked(self, row: int, _col: int) -> None:
+        item = self.table.item(row, 0)
+        if item is not None:
+            self.editor.go_to_transcript(item.data(Qt.ItemDataRole.UserRole))
+
+
+class GenePanel(QWidget):
+    """The selected transcript: what it is, what looks wrong, and its exons."""
+
+    def __init__(self, editor: "GeneEditor") -> None:
+        super().__init__()
+        self.editor = editor
+        self._filling = False
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        self.tabs = QTabWidget(self)
+        self.tabs.setDocumentMode(True)
+        outer.addWidget(self.tabs)
+        page = QWidget(self)
+        self.tabs.addTab(page, "Selected")
+        self.annotations = AnnotationList(editor)
+        self.tabs.addTab(self.annotations, "Annotations")
+        self.tabs.currentChanged.connect(
+            lambda i: self.annotations.fill() if i == 1 and self.annotations.stale else None)
+        box = QVBoxLayout(page)
+        box.setContentsMargins(4, 6, 4, 4)
+        box.setSpacing(6)
+        self.title = QLabel("Click a transcript on the editing track", self)
+        self.title.setWordWrap(True)
+        self.title.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        box.addWidget(self.title)
+        self.sub = QLabel("", self)
+        self.sub.setWordWrap(True)
+        box.addWidget(self.sub)
+        self.issues = QListWidget(self)
+        self.issues.setMaximumHeight(84)
+        self.issues.setToolTip("Click one to go there")
+        self.issues.itemClicked.connect(self._go_to_issue)
+        box.addWidget(self.issues)
+        self.evidence = QLabel("", self)
+        self.evidence.setWordWrap(True)
+        self.evidence.setToolTip("Introns: read alignments that splice exactly there. "
+                                 "Edges: exon edges that other tracks or read introns share")
+        box.addWidget(self.evidence)
+        self.fixes = QListWidget(self)
+        self.fixes.setMaximumHeight(70)
+        self.fixes.setToolTip("Suggested by the reads. Click to look, double-click to apply")
+        self.fixes.itemClicked.connect(self._go_to_issue)
+        self.fixes.itemDoubleClicked.connect(self._apply_fix)
+        box.addWidget(self.fixes)
+        approve = QHBoxLayout()
+        self.approve = QPushButton("Approve and next", self)
+        self.approve.setToolTip("Status Approved, then the next transcript (Alt+A)")
+        self.approve.clicked.connect(lambda: editor.approve_and_next())
+        self.review = QPushButton("Review later", self)
+        self.review.setToolTip("Status Needs review")
+        self.review.clicked.connect(lambda: editor.set_tag("Needs review"))
+        approve.addWidget(self.approve)
+        approve.addWidget(self.review)
+        box.addLayout(approve)
+        self.exons = QTableWidget(0, 4, self)
+        self.exons.setHorizontalHeaderLabels(["Start", "End", "bp", "Intron"])
+        self.exons.verticalHeader().setDefaultSectionSize(20)
+        self.exons.verticalHeader().setMinimumWidth(18)
+        head = self.exons.horizontalHeader()
+        head.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        head.setStretchLastSection(True)
+        self.exons.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.exons.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.exons.setFixedHeight(150)
+        self.exons.setToolTip("Exons, 5' to 3', with the intron after each and the reads "
+                              "that span it. Double-click a start or end to type it")
+        self.exons.cellChanged.connect(self._exon_typed)
+        self.exons.itemSelectionChanged.connect(self._exon_picked)
+        box.addWidget(self.exons)
+        self.history_label = QLabel("History of this gene", self)
+        box.addWidget(self.history_label)
+        self.history = QListWidget(self)
+        self.history.setMaximumHeight(90)
+        self.history.setToolTip("Select an edit, then Revert to put the gene back to how it "
+                                "was before it")
+        box.addWidget(self.history)
+        self.revert = QPushButton("Revert to before it", self)
+        self.revert.clicked.connect(self._revert)
+        box.addWidget(self.revert)
+        row = QHBoxLayout()
+        row.setSpacing(4)
+        self.undo = QPushButton("Undo", self)
+        self.undo.clicked.connect(editor.undo)
+        self.redo = QPushButton("Redo", self)
+        self.redo.clicked.connect(editor.redo)
+        self.save = QPushButton("Save", self)
+        self.save.setToolTip("Write the curated GFF3")
+        self.save.clicked.connect(lambda: editor.save_all(tell=True))
+        self.copy = QToolButton(self)
+        self.copy.setText("Copy ▾")
+        self.copy.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        menu = QMenu(self.copy)
+        for label, kind in (("mRNA", "exon"), ("CDS", "cds"), ("Protein", "protein")):
+            menu.addAction(label, lambda k=kind: editor.copy_sequence(k))
+        self.copy.setMenu(menu)
+        for w in (self.undo, self.redo, self.save, self.copy):
+            row.addWidget(w)
+        box.addLayout(row)
+        self.status = QLabel("", self)
+        self.status.setWordWrap(True)
+        box.addWidget(self.status)
+        self.legend = QLabel(
+            "<span style='color:#d6452f'>▌</span> splice site not GT-AG / GC-AG / AT-AC"
+            "<br><span style='color:#c77700'>★</span> intron that no read spans"
+            " (shown when reads are loaded)"
+            "<br><span style='color:#1e9e5a'>▌</span> exon edge another track or the "
+            "reads share", self)
+        self.legend.setWordWrap(True)
+        self.legend.setStyleSheet("color: palette(mid); font-size: 11px;")
+        box.addWidget(self.legend)
+
+    def _apply_fix(self, item: QListWidgetItem) -> None:
+        fix = item.data(Qt.ItemDataRole.UserRole + 1)
+        track = self.editor.track()
+        if fix is None or track is None or track.primary() is None:
+            return
+        tid = track.primary()[1].id
+        if fix.kind == "move":
+            self.editor.run(lambda: track.doc.set_intron(tid, fix.k, fix.start, fix.end,
+                                                          "Intron from reads"), track)
+        else:
+            new = self.editor.run(lambda: track.doc.add_isoform_with_intron(
+                tid, fix.start, fix.end), track)
+            self.editor._select(track, new)
+
+    def show_state(self, track, fetch, support) -> None:
+        self._filling = True
+        try:
+            self._fill(track, fetch, support)
+        finally:
+            self._filling = False
+
+    def _fill(self, track, fetch, support) -> None:
+        got = track.primary() if track is not None else None
+        self.undo.setEnabled(bool(track and track.doc.can_undo()))
+        self.redo.setEnabled(bool(track and track.doc.can_redo()))
+        self.save.setEnabled(bool(track and track.doc.unsaved))
+        self.copy.setEnabled(got is not None)
+        if track is not None:
+            n = track.doc.unsaved
+            self.status.setText(f"{n} change{'' if n == 1 else 's'} not in the file yet"
+                                if n else f"Saved in {track.path.name}")
+        self.issues.clear()
+        self.exons.setRowCount(0)
+        self.history.clear()
+        self.fixes.clear()
+        self.evidence.clear()
+        if track is not None:
+            if self.tabs.currentIndex() == 1:
+                self.annotations.fill()
+            else:
+                self.annotations.stale = True
+        if got is not None:
+            for k, edit in reversed(track.doc.gene_history(got[0].id)):
+                item = QListWidgetItem(f"{edit.time[11:16] or '—'}  {edit.label}")
+                item.setToolTip(edit.time)
+                item.setData(Qt.ItemDataRole.UserRole, k)
+                self.history.addItem(item)
+        for w in (self.history_label, self.history, self.revert):
+            w.setVisible(bool(self.history.count()))
+        for w in (self.exons, self.approve, self.review, self.copy, self.evidence):
+            w.setVisible(got is not None)
+        if got is None:
+            self.title.setText("Click a transcript on the editing track")
+            self.sub.setText("Alt+drag an exon edge to move it. Right-click for the rest.")
+            self.issues.hide()
+            self.fixes.hide()
+            self.approve.setEnabled(False)
+            self.review.setEnabled(False)
+            return
+        self.approve.setEnabled(True)
+        self.review.setEnabled(True)
+        g, t = got
+        self.title.setText(f"<b>{t.name}</b>")
+        tag = f" · {t.tag}" if t.tag else ""
+        n = sum(e - s for s, e in t.cds)
+        self.sub.setText(f"{g.name} · {g.seqid}:{t.start + 1:,}–{t.end:,} ({t.strand}) · "
+                         f"{len(t.exons)} exon{'' if len(t.exons) == 1 else 's'} · "
+                         + (f"CDS {n:,} bp" if t.cds else "no CDS") + tag)
+        others = [x for x in g.transcripts if x.id != t.id]
+        span = (t.start, t.end)
+        edges = self.editor.canvas.evidence_edges(*span)
+        ev = gm.review(t, others, support, edges)
+        self.evidence.setText(ev.text())
+        for fix in ev.suggestions:
+            item = QListWidgetItem(fix.text)
+            item.setData(Qt.ItemDataRole.UserRole, fix.start)
+            item.setData(Qt.ItemDataRole.UserRole + 1, fix)
+            self.fixes.addItem(item)
+        self.fixes.setVisible(bool(ev.suggestions))
+        found = gm.check_transcript(t, fetch)
+        self.issues.setVisible(bool(found))
+        for issue in found:
+            item = QListWidgetItem(issue.text)
+            item.setData(Qt.ItemDataRole.UserRole, issue.pos)
+            self.issues.addItem(item)
+        sites = {(x.start, x.end): x for x in gm.splice_sites(t, fetch)} if fetch else {}
+        parts = t.parts()
+        self.exons.setRowCount(len(parts))
+        for r, (s, e) in enumerate(parts):
+            intron = None
+            if r + 1 < len(parts):
+                nxt = parts[r + 1]
+                intron = (nxt[1], s) if t.strand == "-" else (e, nxt[0])
+            text = ""
+            if intron is not None:
+                site = sites.get(intron)
+                text = f"{site.donor}–{site.acceptor}" if site else f"{intron[1] - intron[0]:,}"
+                if support is not None:
+                    text += f" · {support.get(intron, 0):,}"
+            for c, value in enumerate((f"{s + 1}", f"{e}", f"{e - s:,}", text)):
+                item = QTableWidgetItem(value)
+                if c >= 2:
+                    item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                self.exons.setItem(r, c, item)
+        if track.exon is not None:
+            self.exons.selectRow(self._row_of(t, track.exon))
+
+    @staticmethod
+    def _row_of(t, index: int) -> int:
+        """Rows run 5'→3'; exon indices along the genome."""
+        return len(t.exons) - 1 - index if t.strand == "-" else index
+
+    def _revert(self) -> None:
+        item = self.history.currentItem()
+        track = self.editor.track()
+        if item is None or track is None or track.primary() is None:
+            return
+        gene = track.primary()[0].id
+        k = item.data(Qt.ItemDataRole.UserRole)
+        self.editor.run(lambda: track.doc.revert_gene(gene, k), track)
+
+    def _go_to_issue(self, item: QListWidgetItem) -> None:
+        pos = item.data(Qt.ItemDataRole.UserRole)
+        if pos is not None:
+            self.editor.canvas.show_base(int(pos))
+
+    def _exon_typed(self, row: int, col: int) -> None:
+        if self._filling or col > 1:
+            return
+        track = self.editor.track()
+        if track is None or track.primary() is None:
+            return
+        _g, t = track.primary()
+        text = self.exons.item(row, col).text().replace(",", "").strip()
+        index = self._row_of(t, row)
+        try:
+            value = int(text)
+        except ValueError:
+            self.editor.refresh()
+            return
+        model = self.editor.canvas.model
+        if model is not None and value > model.length:
+            self.editor.refresh()
+            return
+        side = "start" if col == 0 else "end"
+        self.editor.run(lambda: track.doc.set_exon_edge(
+            t.id, index, side, value - 1 if side == "start" else value), track)
+
+    def _exon_picked(self) -> None:
+        if self._filling:
+            return
+        track = self.editor.track()
+        rows = self.exons.selectionModel().selectedRows()
+        if track is None or track.primary() is None or not rows:
+            return
+        track.exon = self._row_of(track.primary()[1], rows[0].row())
+        self.editor.canvas.viewport().update()
+
+
+class GeneEditor(QObject):
+    def __init__(self, owner) -> None:
+        super().__init__(owner)
+        self.owner = owner
+        self.canvas = owner.canvas
+        self.panel = GenePanel(self)
+        self.section = None
+        self.actions: dict[str, QAction] = {}
+        self._make_actions()
+        self.canvas.geneSelectionChanged.connect(self.refresh)
+        self.canvas.geneEdgeMoved.connect(self._edge_moved)
+
+    def attach(self, section) -> None:
+        """Show the editor in a section of the navigator rail. It takes the rail's width
+        and never asks for more (the tables scroll instead)."""
+        from PySide6.QtWidgets import QSizePolicy
+
+        self.section = section
+        ignored = QSizePolicy.Policy.Ignored
+        for w in (self.panel, self.panel.tabs, self.panel.exons, self.panel.issues,
+                  self.panel.fixes, self.panel.history, self.panel.annotations,
+                  self.panel.annotations.table, self.panel.title, self.panel.sub,
+                  self.panel.evidence, self.panel.status):
+            w.setSizePolicy(ignored, w.sizePolicy().verticalPolicy())
+            w.setMinimumWidth(0)
+        for b in (self.panel.approve, self.panel.review, self.panel.undo, self.panel.redo,
+                  self.panel.save, self.panel.revert):
+            b.setMinimumWidth(0)
+            b.setSizePolicy(ignored, b.sizePolicy().verticalPolicy())
+        section.content.addWidget(self.panel)
+
+    # state ------------------------------------------------------------------
+
+    def tracks(self) -> list:
+        return [t for t in self.canvas.tracks if _is_editable(t)]
+
+    def track(self):
+        """The curated track the commands go to: the one with a selection, else the first."""
+        tracks = self.tracks()
+        return next((t for t in tracks if t.selected), tracks[0] if tracks else None)
+
+    def _fetch(self):
+        return self.owner._reference_fetcher()
+
+    def _here(self) -> int | None:
+        """Where a command acts: the right-click, the marked region, or the view's middle."""
+        c = self.canvas
+        if getattr(c, "track_menu_bp", None) is not None:
+            return c.track_menu_bp
+        if c.region_sel is not None:
+            return c.region_sel[0]
+        span = c.visible_span() if c.model is not None else None
+        return (span[0] + span[1]) // 2 if span else None
+
+    def refresh(self) -> None:
+        track = self.track()
+        if self.section is not None:
+            self.section.holder.setVisible(track is not None)
+        support = None
+        got = track.primary() if track is not None else None
+        if got is not None and self.canvas.model is not None:
+            support = self.canvas.read_introns(got[1].start, got[1].end)
+        self.panel.show_state(track, self._fetch(), support)
+        self._update_actions()
+
+    def run(self, change, track=None):
+        """Do an edit; a refused one is explained and changes nothing."""
+        track = track or self.track()
+        try:
+            result = change()
+        except gm.EditError as exc:
+            QMessageBox.information(self.owner, "Gene editor", str(exc))
+            self.refresh()
+            return None
+        track.sync()
+        self.canvas.gene_track_changed(track)
+        self.refresh()
+        return result
+
+    def _edge_moved(self, i: int, tid: str, index: int, side: str, pos: int) -> None:
+        t = self.canvas.tracks[i]
+        self.run(lambda: t.doc.set_exon_edge(tid, index, side, pos), t)
+
+    # starting and saving ------------------------------------------------------
+
+    def start_editing(self, i: int) -> None:
+        """Edit gene models: a working copy of the annotation opens as a new track, and
+        the annotation stays as it is, to compare with."""
+        target = self._working_copy(self.canvas.tracks[i].path)
+        if target is not None:
+            self.owner._load_tracks([target], [{"editable": True}])
+
+    def add_files(self, paths: list[Path]) -> None:
+        """Files the user adds. A gene annotation can also open for editing: the normal
+        track and, under it, the one to edit."""
+        settings: list[dict] = []
+        out: list[Path] = []
+        for p in paths:
+            out.append(p)
+            settings.append({})
+            if gm.has_gene_models(p) and self.ask_mode(p):
+                target = self._working_copy(p)
+                if target is not None:
+                    out.append(target)
+                    settings.append({"editable": True})
+        self.owner._load_tracks(out, settings)
+
+    def ask_mode(self, path: Path) -> bool:
+        box = QMessageBox(self.owner)
+        box.setWindowTitle("Load annotation")
+        box.setText(f"Also open {path.name} for editing its gene models?")
+        box.setInformativeText("The file stays as it is: edits go to a copy, "
+                               f"{gm.curated_path(path).name}.")
+        yes = box.addButton("View and edit", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("View only", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        return box.clickedButton() is yes
+
+    def _working_copy(self, source: Path) -> Path | None:
+        target = gm.curated_path(source)
+        if any(t.path == target for t in self.tracks()):
+            return None
+        try:
+            try:
+                gm.start_curation(source, target)
+            except OSError:
+                name, _f = QFileDialog.getSaveFileName(
+                    self.owner, "Where to keep the curated annotation", target.name,
+                    "GFF3 (*.gff3)")
+                if not name:
+                    return None
+                target = Path(name)
+                gm.start_curation(source, target)
+        except (gt.TrackError, OSError) as exc:
+            QMessageBox.warning(self.owner, "Gene editor", str(exc))
+            return None
+        return target
+
+    def save_track(self, t) -> None:
+        if not _is_editable(t) or not t.doc.unsaved:
+            return
+        try:
+            t.doc.save()
+            self.owner.fileWritten.emit(t.path)
+        except OSError as exc:
+            QMessageBox.warning(self.owner, "Gene editor",
+                                f"Could not write {t.path.name}: {exc}\n\nThe edits are "
+                                f"kept in {t.path.name}{gm.JOURNAL_SUFFIX}.")
+
+    def save_all(self, tell: bool = False) -> None:
+        for t in self.tracks():
+            self.save_track(t)
+        if tell:
+            self.refresh()
+
+    def save_as(self) -> None:
+        t = self.track()
+        if t is None:
+            return
+        name, _f = QFileDialog.getSaveFileName(self.owner, "Export curated annotation",
+                                               str(t.path), "GFF3 (*.gff3)")
+        if name:
+            try:
+                t.doc.save(Path(name))
+            except OSError as exc:
+                QMessageBox.warning(self.owner, "Gene editor", str(exc))
+
+    def undo(self) -> None:
+        t = self._track_with(lambda d: d.can_undo())
+        if t is not None:
+            self.run(t.doc.undo, t)
+
+    def redo(self) -> None:
+        t = self._track_with(lambda d: d.can_redo())
+        if t is not None:
+            self.run(t.doc.redo, t)
+
+    def _track_with(self, test):
+        t = self.track()
+        if t is not None and test(t.doc):
+            return t
+        return next((x for x in self.tracks() if test(x.doc)), None)
+
+    # commands -----------------------------------------------------------------
+
+    def _selected(self):
+        """(track, gene, transcript), or None after saying what is needed."""
+        t = self.track()
+        got = t.primary() if t is not None else None
+        if got is None:
+            QMessageBox.information(self.owner, "Gene editor",
+                                    "Click a transcript on the editing track first.")
+            return None
+        return t, got[0], got[1]
+
+    def _ask_range(self, title: str, around: int | None) -> tuple[int, int] | None:
+        """The marked region, or a range typed in (1-based, as shown)."""
+        c = self.canvas
+        if c.region_sel is not None and c.region_sel[1] - c.region_sel[0] > 1:
+            return c.region_sel
+        bp = around if around is not None else 0
+        text, ok = QInputDialog.getText(
+            self.owner, title, "Start-end (or mark a region on the ruler first):",
+            text=f"{bp + 1}-{bp + 100}")
+        if not ok:
+            return None
+        try:
+            a, b = (int(x.replace(",", "")) for x in text.replace("–", "-").split("-"))
+        except ValueError:
+            QMessageBox.information(self.owner, title, "Write it as start-end.")
+            return None
+        length = c.model.length if c.model is not None else max(a, b)
+        return max(0, min(a, b) - 1), min(length, max(a, b))
+
+    def _exon_index(self, t, tr) -> int | None:
+        bp = getattr(self.canvas, "track_menu_bp", None)
+        if bp is not None:
+            hit = next((k for k, (s, e) in enumerate(tr.exons) if s <= bp < e), None)
+            if hit is not None:
+                return hit
+        return t.exon
+
+    def new_gene(self) -> None:
+        t, m = self.track(), self.canvas.model
+        if t is None or m is None:
+            return
+        span = self._ask_range("New gene", self._here())
+        if span is None:
+            return
+        name, ok = QInputDialog.getText(self.owner, "New gene", "Gene ID (empty: a number):")
+        if not ok:
+            return
+        fetch = self._fetch()
+        tid = self.run(lambda: t.doc.new_gene(t.seqid_for(m.ref_id), ".", [span],
+                                              fetch=fetch,
+                                              name=name.strip()), t)
+        self._select(t, tid)
+
+    def new_transcript(self) -> None:
+        got = self._selected()
+        if got is None:
+            return
+        t, g, tr = got
+        span = self._ask_range("New transcript", self._here())
+        if span is not None:
+            self._select(t, self.run(
+                lambda: t.doc.add_transcript(g.id, tr.strand, [span]), t))
+
+    def copy_transcript(self) -> None:
+        got = self._selected()
+        if got is not None:
+            t, _g, tr = got
+            self._select(t, self.run(lambda: t.doc.copy_transcript(tr.id), t))
+
+    def _select(self, t, tid) -> None:
+        if tid:
+            t.select(tid)
+            self.canvas.viewport().update()
+            self.refresh()
+
+    def rename_transcript(self) -> None:
+        got = self._selected()
+        if got is None:
+            return
+        t, _g, tr = got
+        name, ok = QInputDialog.getText(self.owner, "Rename transcript", "Transcript ID:",
+                                        text=tr.id)
+        if not ok or not name.strip() or name.strip() == tr.id:
+            return
+
+        def change() -> None:
+            t.doc.rename_transcript(tr.id, name)
+            t.selected[0] = gm.clean_id(name)
+
+        self.run(change, t)
+
+    def rename_gene(self) -> None:
+        got = self._selected()
+        if got is None:
+            return
+        t, g, _tr = got
+        name, ok = QInputDialog.getText(self.owner, "Rename gene", "Gene ID:", text=g.id)
+        if ok and name.strip() and name.strip() != g.id:
+            self.run(lambda: t.doc.rename_gene(g.id, name), t)
+
+    def edit_attributes(self) -> None:
+        """The Information editor."""
+        got = self._selected()
+        if got is None:
+            return
+        t, g, tr = got
+        dialog = InfoDialog(g, tr, self.owner)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            gene, tx = dialog.values()
+            self.run(lambda: t.doc.set_info(tr.id, gene, tx), t)
+
+    def set_type(self, label: str) -> None:
+        got = self._selected()
+        if got is not None:
+            t, g, _tr = got
+            self.run(lambda: t.doc.set_type(g.id, label), t)
+
+    def make_intron(self) -> None:
+        got = self._selected()
+        fetch = self._fetch()
+        bp = self._here()
+        if got is None or fetch is None or bp is None:
+            return
+        t, _g, tr = got
+        self.run(lambda: t.doc.make_intron(tr.id, bp, fetch), t)
+
+    def match_exon(self, item, which: str) -> None:
+        """Apollo's edge matching: the selected exon takes the 5' end, the 3' end or both
+        ends of the evidence exon under the right-click."""
+        got = self._selected()
+        bp = getattr(self.canvas, "track_menu_bp", None)
+        if got is None or bp is None:
+            return
+        t, _g, tr = got
+        block = next(((s, e) for s, e, *_q in item.ref_blocks if s <= bp < e), None)
+        if block is None or t.exon is None:
+            return
+        s, e = tr.exons[t.exon]
+        five_is_start = tr.strand != "-"
+        if which == "both":
+            s, e = block
+        elif (which == "5") == five_is_start:
+            s = block[0]
+        else:
+            e = block[1]
+        self.run(lambda: t.doc.set_exon(tr.id, t.exon, s, e, "Match exon to evidence"), t)
+
+    def approve_and_next(self) -> None:
+        """The quick review loop: mark Approved, move on to the next transcript."""
+        got = self._selected()
+        if got is None:
+            return
+        t, _g, tr = got
+        self.run(lambda: t.doc.set_tag(tr.id, "Approved"), t)
+        self.jump_transcript(1)
+
+    def go_to_transcript(self, tid: str) -> None:
+        t = self.track()
+        if t is None or tid not in t.doc.tx_gene:
+            return
+        g, tr = t.doc.find(tid)
+        c = self.canvas
+        if c.model is None or t.seqid_for(c.model.ref_id) != g.seqid:
+            self.owner._goto.setText(f"{g.seqid}:{tr.start + 1}-{tr.end}")
+            self.owner._go_to()
+        pad = max(200, int((tr.end - tr.start) * VIEW_PAD))
+        c.show_range(max(0, tr.start - pad), tr.end + pad)
+        t.select(tid)
+        c.viewport().update()
+        self.refresh()
+
+    def jump_edge(self, step: int) -> None:
+        """[ and ]: the view centres on the next exon edge of the selected transcript."""
+        t = self.track()
+        got = t.primary() if t is not None else None
+        span = self.canvas.visible_span()
+        if got is None or span is None:
+            return
+        mid = (span[0] + span[1]) // 2
+        edges = sorted({x for s, e in got[1].exons for x in (s, e)})
+        nxt = [x for x in edges if x > mid + 1] if step > 0 else \
+            [x for x in edges if x < mid - 1]
+        if nxt:
+            self.canvas.show_base(nxt[0] if step > 0 else nxt[-1])
+
+    def jump_transcript(self, step: int) -> None:
+        """{ and }: the next transcript along the sequence."""
+        t, m = self.track(), self.canvas.model
+        if t is None or m is None:
+            return
+        txs = sorted(((x.start, x.id) for g in t.doc.genes_on(t.seqid_for(m.ref_id))
+                      for x in g.transcripts))
+        got = t.primary()
+        here = (got[1].start, got[1].id) if got else (self._anchor(t), "")
+        later = [x for x in txs if x > here] if step > 0 else [x for x in txs if x < here]
+        if later:
+            self.go_to_transcript((later[0] if step > 0 else later[-1])[1])
+
+    def set_tag(self, tag: str | None = None) -> None:
+        got = self._selected()
+        if got is None:
+            return
+        t, _g, tr = got
+        if tag is None:
+            tag, ok = QInputDialog.getText(self.owner, "Tag", "Tag:", text=tr.tag)
+            if not ok:
+                return
+        self.run(lambda: t.doc.set_tag(tr.id, tag.strip()), t)
+
+    def delete_transcript(self) -> None:
+        got = self._selected()
+        if got is not None:
+            t, _g, tr = got
+            self.run(lambda: t.doc.delete_transcript(tr.id), t)
+
+    def delete_gene(self) -> None:
+        got = self._selected()
+        if got is not None:
+            t, g, _tr = got
+            self.run(lambda: t.doc.delete_gene(g.id), t)
+
+    def flip_strand(self) -> None:
+        got = self._selected()
+        if got is not None:
+            t, _g, tr = got
+            self.run(lambda: t.doc.flip_strand(tr.id), t)
+
+    def add_exon(self) -> None:
+        got = self._selected()
+        if got is None:
+            return
+        t, _g, tr = got
+        span = self._ask_range("Add exon", self._here())
+        if span is not None:
+            self.run(lambda: t.doc.add_exon(tr.id, *span), t)
+
+    def delete_exon(self) -> None:
+        got = self._selected()
+        if got is None:
+            return
+        t, _g, tr = got
+        k = self._exon_index(t, tr)
+        if k is None:
+            QMessageBox.information(self.owner, "Gene editor", "Click an exon first.")
+            return
+        self.run(lambda: t.doc.delete_exon(tr.id, k), t)
+
+    def split_exon(self) -> None:
+        got = self._selected()
+        if got is None:
+            return
+        t, _g, tr = got
+        c = self.canvas
+        if c.region_sel is not None and c.region_sel[1] - c.region_sel[0] > 1:
+            a, b = c.region_sel
+        else:
+            a = self._here()
+            if a is None:
+                return
+            b = a + max(1, int(GAP_PX / max(c.ppb, 1e-9)))
+        self.run(lambda: t.doc.split_exon(tr.id, a, b), t)
+
+    def merge_exons(self) -> None:
+        got = self._selected()
+        if got is None:
+            return
+        t, _g, tr = got
+        k = self._exon_index(t, tr)
+        if k is None:
+            QMessageBox.information(self.owner, "Gene editor", "Click an exon first.")
+            return
+        self.run(lambda: t.doc.merge_exons(tr.id, k), t)
+
+    def predict_cds(self) -> None:
+        got = self._selected()
+        fetch = self._fetch()
+        if got is None:
+            return
+        if fetch is None:
+            QMessageBox.information(self.owner, "Gene editor",
+                                    "The reference sequence is not available.")
+            return
+        t, _g, tr = got
+        self.run(lambda: t.doc.predict_cds(tr.id, fetch), t)
+
+    def set_cds_bound(self, which: str) -> None:
+        got = self._selected()
+        bp = self._here()
+        if got is not None and bp is not None:
+            t, _g, tr = got
+            self.run(lambda: t.doc.set_cds_bound(tr.id, bp, which), t)
+
+    def clear_cds(self) -> None:
+        got = self._selected()
+        if got is not None:
+            t, _g, tr = got
+            self.run(lambda: t.doc.clear_cds(tr.id), t)
+
+    def split_transcript(self) -> None:
+        got = self._selected()
+        bp = self._here()
+        if got is not None and bp is not None:
+            t, _g, tr = got
+            self.run(lambda: t.doc.split_transcript(tr.id, bp), t)
+
+    def merge_transcripts(self) -> None:
+        t = self.track()
+        if t is not None:
+            self.run(lambda: t.doc.merge_transcripts(list(t.selected)), t)
+
+    def merge_genes(self) -> None:
+        t = self.track()
+        if t is not None:
+            self.run(lambda: t.doc.merge_genes(
+                [t.doc.tx_gene[x] for x in t.selected]), t)
+
+    def copy_sequence(self, kind: str) -> None:
+        got = self._selected()
+        fetch = self._fetch()
+        if got is None or fetch is None:
+            return
+        _t, _g, tr = got
+        if kind == "genomic":
+            seq = fetch(tr.start, tr.end)
+            seq = gm.reverse_complement(seq) if tr.strand == "-" else seq
+        else:
+            seq = tr.protein(fetch) if kind == "protein" else tr.sequence(fetch, kind)
+        QGuiApplication.clipboard().setText(f">{tr.id}\n{seq}\n")
+
+    def _go_to_gene(self, t, g) -> None:
+        pad = max(200, int((g.end - g.start) * VIEW_PAD))
+        self.canvas.show_range(max(0, g.start - pad), g.end + pad)
+        t.select(g.transcripts[0].id)
+        self.canvas.viewport().update()
+        self.refresh()
+
+    def _anchor(self, t) -> int:
+        got = t.primary()
+        if got is not None:
+            return got[0].start
+        span = self.canvas.visible_span()
+        return span[0] if span else 0
+
+    def next_gene(self, step: int = 1) -> None:
+        t, m = self.track(), self.canvas.model
+        if t is None or m is None:
+            return
+        g = t.neighbour_gene(m.ref_id, self._anchor(t), step)
+        if g is not None:
+            self._go_to_gene(t, g)
+
+    def next_problem(self) -> None:
+        """The next gene along the sequence with something to look at."""
+        t, m = self.track(), self.canvas.model
+        fetch = self._fetch()
+        if t is None or m is None:
+            return
+        at = self._anchor(t)
+        for g in t.doc.genes_on(t.seqid_for(m.ref_id)):
+            if g.start > at and any(gm.check_transcript(x, fetch) for x in g.transcripts):
+                self._go_to_gene(t, g)
+                return
+        QMessageBox.information(self.owner, "Gene editor",
+                                f"Nothing to flag after here on {m.ref_id}.")
+
+    # outside programs and sharing
+
+    def _view_range(self) -> tuple[int, int] | None:
+        c = self.canvas
+        if c.region_sel is not None and c.region_sel[1] - c.region_sel[0] > 1:
+            return c.region_sel
+        return c.visible_span() if c.model is not None else None
+
+    def _start_job(self, work, finished) -> None:
+        job = _ToolJob(work, self)
+        self._job = job
+        QGuiApplication.setOverrideCursor(Qt.CursorShape.BusyCursor)
+
+        def over(result, error: str) -> None:
+            QGuiApplication.restoreOverrideCursor()
+            if error:
+                QMessageBox.warning(self.owner, "Gene editor", error)
+            else:
+                finished(result)
+
+        job.done.connect(over)
+        job.finished.connect(job.deleteLater)
+        job.start()
+
+    def _tool(self, name: str) -> str | None:
+        exe = tools.find_tool(name)
+        if exe is None:
+            QMessageBox.information(self.owner, "Gene editor",
+                                    f"{name} is not installed, or not on the PATH.")
+        return exe
+
+    def transcript_via_blat(self) -> None:
+        """A pasted sequence (say an assembled transcript), placed by BLAT in the view."""
+        t, m, fetch, span = self.track(), self.canvas.model, self._fetch(), self._view_range()
+        exe = self._tool("blat")
+        if t is None or m is None or fetch is None or span is None or exe is None:
+            return
+        dialog = TextDialog("Transcript via BLAT",
+                            "Sequence to place in this region (FASTA or plain):", self.owner)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        a, b = span
+        query, target = dialog.text.toPlainText(), fetch(a, b)
+
+        def finished(hit) -> None:
+            strand, exons = hit
+            self._select(t, self.run(lambda: t.doc.new_gene(
+                t.seqid_for(m.ref_id), strand, exons, label="Transcript via BLAT"), t))
+
+        self._start_job(lambda: tools.run_blat(query, target, a, exe), finished)
+
+    def paste_annotation(self) -> None:
+        t = self.track()
+        if t is None:
+            return
+        dialog = TextDialog("Paste GFF3 / GTF", "Gene models to add to the track:", self.owner)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            tids = self.run(lambda: t.doc.import_genes(dialog.text.toPlainText()), t)
+            if tids:
+                self._select(t, tids[0])
+
+    def export_region(self) -> None:
+        """The gene models of the view or the marked region, as a GFF3 to share."""
+        t, m, span = self.track(), self.canvas.model, self._view_range()
+        if t is None or m is None or span is None:
+            return
+        name, _f = QFileDialog.getSaveFileName(
+            self.owner, "Export this region", f"{m.ref_id}_{span[0] + 1}-{span[1]}.gff3",
+            "GFF3 (*.gff3)")
+        if name:
+            try:
+                Path(name).write_text(t.doc.region_text(t.seqid_for(m.ref_id), *span),
+                                      encoding="utf-8")
+            except OSError as exc:
+                QMessageBox.warning(self.owner, "Gene editor", str(exc))
+
+    def split_for_team(self) -> None:
+        """Parts with about as many genes, for several people to curate."""
+        t = self.track()
+        if t is None:
+            return
+        self.save_track(t)
+        n, ok = QInputDialog.getInt(self.owner, "Split for a team", "Number of parts:", 4, 2,
+                                    max(2, min(500, len(t.doc.genes))))
+        if not ok:
+            return
+        try:
+            plan = gm.split_annotation(t.path, n)
+        except (OSError, gt.TrackError) as exc:
+            QMessageBox.warning(self.owner, "Gene editor", str(exc))
+            return
+        QMessageBox.information(self.owner, "Split for a team",
+                                f"Wrote {n} parts next to {t.path.name}, and {plan.name}, "
+                                "which Merge team parts reads.")
+
+    def merge_team_parts(self) -> None:
+        plan, _f = QFileDialog.getOpenFileName(self.owner, "The split plan", "",
+                                               f"Split plan (*{gm.SPLIT_SUFFIX})")
+        if not plan:
+            return
+        files, _f = QFileDialog.getOpenFileNames(self.owner, "The curated parts",
+                                                 str(Path(plan).parent),
+                                                 "GFF3 / GTF (*.gff3 *.gff *.gtf)")
+        if not files:
+            return
+        stem = Path(plan).name.removesuffix(gm.SPLIT_SUFFIX)
+        target, _f = QFileDialog.getSaveFileName(
+            self.owner, "Merged annotation", str(Path(plan).with_name(f"{stem}.merged.gff3")),
+            "GFF3 (*.gff3)")
+        if not target:
+            return
+        try:
+            out, clashes = gm.merge_annotations(Path(plan), [Path(f) for f in files],
+                                                Path(target))
+        except (OSError, ValueError, KeyError, gt.TrackError) as exc:
+            QMessageBox.warning(self.owner, "Gene editor", str(exc))
+            return
+        more = (f"\n\n{clashes} place(s) were changed in two parts: see {out.name}.conflict."
+                if clashes else "")
+        QMessageBox.information(self.owner, "Merge team parts", f"Wrote {out.name}.{more}")
+
+    def add_evidence(self, item, as_isoform: bool) -> None:
+        """A read or feature of another track as a transcript of the curated track."""
+        t, m = self.track(), self.canvas.model
+        if t is None or m is None:
+            return
+        blocks = gm.blocks_of(item)
+        strand = item.strand if item.strand in ("+", "-") else "."
+        got = t.primary()
+        if as_isoform and got is not None:
+            tid = self.run(lambda: t.doc.add_transcript(got[0].id, strand, blocks,
+                                                        label="Transcript from evidence"), t)
+        else:
+            fetch = self._fetch()
+            tid = self.run(lambda: t.doc.new_gene(t.seqid_for(m.ref_id), strand, blocks,
+                                                  fetch=fetch,
+                                                  label="Gene from evidence"), t)
+        self._select(t, tid)
+
+    # menus --------------------------------------------------------------------
+
+    def _make_actions(self) -> None:
+        def act(key: str, text: str, slot, *keys) -> None:
+            a = QAction(text, self.owner)
+            a.triggered.connect(lambda _on=False: slot())
+            if keys:
+                a.setShortcuts([QKeySequence(k) for k in keys])
+                a.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+                self.owner.addAction(a)
+            self.actions[key] = a
+
+        std = QKeySequence.StandardKey
+        act("undo", "Undo", self.undo, std.Undo, "Alt+Z")
+        act("redo", "Redo", self.redo, std.Redo)
+        act("save", "Save curated annotation", lambda: self.save_all(tell=True), std.Save)
+        act("save_as", "Export curated annotation…", self.save_as)
+        act("next", "Next gene", self.next_gene, "Alt+J")
+        act("prev", "Previous gene", lambda: self.next_gene(-1), "Alt+Shift+J")
+        act("problem", "Next gene to look at", self.next_problem, "Alt+K")
+        act("new_gene", "New gene…", self.new_gene, "Alt+G")
+        act("new", "New transcript in this gene…", self.new_transcript, "Alt+N")
+        act("copy", "Copy as a new transcript", self.copy_transcript, "Alt+C")
+        act("rename", "Rename transcript…", self.rename_transcript, "Alt+R")
+        act("rename_gene", "Rename gene…", self.rename_gene)
+        act("attrs", "Information editor…", self.edit_attributes, "Alt+E")
+        act("intron", "Make intron here", self.make_intron, "Alt+I")
+        act("approve", "Approve and next", self.approve_and_next, "Alt+A")
+        act("edge_next", "Next exon edge", lambda: self.jump_edge(1), "]")
+        act("edge_prev", "Previous exon edge", lambda: self.jump_edge(-1), "[")
+        act("tx_next", "Next transcript", lambda: self.jump_transcript(1), "}")
+        act("tx_prev", "Previous transcript", lambda: self.jump_transcript(-1), "{")
+        act("flip", "Switch strand", self.flip_strand)
+        act("delete", "Delete transcript", self.delete_transcript, "Del")
+        act("delete_gene", "Delete gene", self.delete_gene)
+        act("split_t", "Split into two genes here", self.split_transcript)
+        act("merge_t", "Merge selected transcripts", self.merge_transcripts)
+        act("merge_g", "Put selected in one gene", self.merge_genes)
+        act("add_exon", "Add exon…", self.add_exon, "Alt+X")
+        act("del_exon", "Delete exon", self.delete_exon, "Alt+D")
+        act("split_e", "Split exon here", self.split_exon)
+        act("merge_e", "Merge exon with the next", self.merge_exons)
+        act("predict", "Predict CDS (longest ORF)", self.predict_cds, "Alt+P")
+        act("cds_start", "CDS starts here", lambda: self.set_cds_bound("start"))
+        act("cds_stop", "CDS ends here", lambda: self.set_cds_bound("stop"))
+        act("cds_clear", "Remove CDS", self.clear_cds)
+        act("blat", "Transcript via BLAT…", self.transcript_via_blat)
+        act("paste", "Paste GFF3 / GTF…", self.paste_annotation)
+        act("export", "Export this region…", self.export_region)
+        act("split", "Split for a team…", self.split_for_team)
+        act("merge", "Merge team parts…", self.merge_team_parts)
+        self._update_actions()
+
+    def _update_actions(self) -> None:
+        t = self.track()
+        doc = t.doc if t is not None else None
+        picked = bool(t and t.selected)
+        two = bool(t and len(t.selected) > 1)
+        a = self.actions
+        undo = doc.done[-1].label if doc and doc.done else ""
+        redo = doc.undone[-1].label if doc and doc.undone else ""
+        a["undo"].setText(f"Undo {undo}" if undo else "Undo")
+        a["redo"].setText(f"Redo {redo}" if redo else "Redo")
+        a["undo"].setEnabled(bool(undo))
+        a["redo"].setEnabled(bool(redo))
+        a["save"].setEnabled(bool(doc and doc.unsaved))
+        for key in ("save_as", "next", "prev", "problem", "new_gene", "blat",
+                    "paste", "export", "split"):
+            a[key].setEnabled(doc is not None)
+        for key in ("intron", "edge_next", "edge_prev", "approve"):
+            a[key].setEnabled(picked)
+        for key in ("tx_next", "tx_prev"):
+            a[key].setEnabled(doc is not None)
+        for key in ("new", "copy", "rename", "rename_gene", "attrs", "flip", "delete",
+                    "delete_gene", "split_t", "add_exon", "del_exon", "split_e", "merge_e",
+                    "predict", "cds_start", "cds_stop", "cds_clear"):
+            a[key].setEnabled(picked)
+        a["merge_t"].setEnabled(two)
+        a["merge_g"].setEnabled(two)
+
+    _proxy = False      # True while a right-click menu is filled
+
+    def _add(self, menu: QMenu, *keys: str) -> None:
+        """The commands into a menu. The window's Genes menu gets the actions themselves
+        (their shortcuts work there); a right-click menu gets plain copies that run them,
+        so its submenus hold actions of their own (on macOS an action that is also in
+        the native menu bar may not show in a pop-up submenu)."""
+        from PySide6.QtGui import QKeySequence as _K
+
+        for k in keys:
+            if not k:
+                menu.addSeparator()
+                continue
+            a = self.actions[k]
+            if not self._proxy:
+                menu.addAction(a)
+                continue
+            keys_text = a.shortcut().toString(_K.SequenceFormat.NativeText)
+            b = menu.addAction(f"{a.text()}\t{keys_text}" if keys_text else a.text())
+            b.setEnabled(a.isEnabled())
+            b.setToolTip(a.toolTip())
+            b.triggered.connect(lambda _on=False, a=a: a.trigger())
+
+    def _fill_commands(self, menu: QMenu) -> None:
+        self._add(menu, "attrs")
+        exon = menu.addMenu("Exon")
+        self._add(exon, "add_exon", "del_exon", "intron", "split_e", "merge_e")
+        cds = menu.addMenu("CDS")
+        self._add(cds, "predict", "", "cds_start", "cds_stop", "cds_clear")
+        tr = menu.addMenu("Transcript")
+        self._add(tr, "new", "copy", "rename", "flip", "", "split_t", "merge_t",
+                  "", "delete")
+        gene = menu.addMenu("Gene")
+        self._add(gene, "new_gene", "rename_gene", "merge_g", "", "delete_gene")
+        kinds = gene.addMenu("Type")
+        for label, *_rest in gm.ANNOTATION_TYPES:
+            kinds.addAction(label, lambda n=label: self.set_type(n))
+        tags = menu.addMenu("Status")
+        self._add(tags, "approve", "")
+        for name in gm.TAGS:
+            tags.addAction(name, lambda n=name: self.set_tag(n))
+        tags.addAction("Other…", lambda: self.set_tag(None))
+        tags.addSeparator()
+        tags.addAction("Clear status", lambda: self.set_tag(""))
+        copy = menu.addMenu("Get sequence")
+        for label, kind in (("Genomic", "genomic"), ("cDNA (spliced)", "exon"),
+                            ("CDS", "cds"), ("Protein", "protein")):
+            copy.addAction(label, lambda k=kind: self.copy_sequence(k))
+        go = menu.addMenu("Go to")
+        self._add(go, "edge_prev", "edge_next", "", "tx_prev", "tx_next", "", "prev", "next",
+                  "problem")
+        menu.addSeparator()
+        self._add(menu, "blat", "paste")
+
+    def fill_menu(self, menu: QMenu) -> None:
+        """The Genes menu of the window."""
+        self.canvas.track_menu_bp = None
+        self._update_actions()
+        menu.clear()
+        self._add(menu, "undo", "redo", "")
+        self._fill_commands(menu)
+        self._add(menu, "", "next", "prev", "problem", "", "save", "save_as", "export", "",
+                  "split", "merge")
+
+    def fill_track_entries(self, menu: QMenu, i: int) -> None:
+        """The entries of a track's own menu."""
+        t = self.canvas.tracks[i]
+        if _is_editable(t):
+            self._add(menu, "save", "")
+        elif t.kind == gt.KIND_ANNOTATION and gm.can_edit(t.path):
+            menu.addAction("Edit gene models", lambda: self.start_editing(i))
+            menu.addSeparator()
+
+    def fill_context_menu(self, menu: QMenu, i: int) -> bool:
+        """A right-click in a track body. On a curated track the gene commands, with the
+        track's own menu under them (True: the menu is complete); on another track, a
+        read or feature with a curated track open can become a transcript."""
+        self._proxy = True
+        try:
+            return self._fill_context_menu(menu, i)
+        finally:
+            self._proxy = False
+
+    def _fill_context_menu(self, menu: QMenu, i: int) -> bool:
+        c = self.canvas
+        t = c.tracks[i]
+        pos = getattr(c, "track_menu_pos", None)
+        if getattr(c, "track_menu_bp", None) is None or pos is None:
+            return False
+        found = c.track_items_at(pos)
+        hits = found[1] if found is not None else []
+        if _is_editable(t):
+            if hits:
+                it = hits[0]
+                if it.info["_tid"] not in t.selected:
+                    exon = next((k for k, (s, e, _q) in enumerate(it.blocks)
+                                 if s <= c.track_menu_bp < e), None)
+                    t.select(it.info["_tid"], exon=exon)
+                    c.viewport().update()
+                self.refresh()
+            self._update_actions()
+            if hits:
+                menu.addAction("Details…", lambda: self._details(i, hits[0]))
+                menu.addSeparator()
+            self._add(menu, "undo", "redo", "")
+            self._fill_commands(menu)
+            menu.addSeparator()
+            self.owner._fill_track_menu(menu.addMenu("Track"), i)
+            return True
+        if hits and self.tracks():
+            it = hits[0]
+            label = it.name or "this"
+            menu.addAction(f"New gene from {label}", lambda: self.add_evidence(it, False))
+            got = self.track().primary()
+            if got is not None:
+                menu.addAction(f"Add {label} to {got[0].name}",
+                               lambda: self.add_evidence(it, True))
+                on_block = any(s <= c.track_menu_bp < e for s, e, *_q in it.ref_blocks)
+                if self.track().exon is not None and on_block:
+                    match = menu.addMenu("Selected exon takes this exon's")
+                    match.addAction("5′ end", lambda: self.match_exon(it, "5"))
+                    match.addAction("3′ end", lambda: self.match_exon(it, "3"))
+                    match.addAction("Both ends", lambda: self.match_exon(it, "both"))
+            menu.addSeparator()
+        return False
+
+    def _details(self, i: int, item) -> None:
+        from PySide6.QtGui import QCursor
+
+        self.owner._show_track_item(i, item, QCursor.pos())

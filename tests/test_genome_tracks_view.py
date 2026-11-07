@@ -788,6 +788,7 @@ def test_frame_codons_on_both_strands():
 def test_reference_menu_adds_reverse_complement_and_translation(qapp, genome):
     _session, panel = _browser(qapp, genome)
     c = panel.canvas
+    c.show_range(100, 1600)
     before = c._track_y()["reads"]
     panel._set_sequence_rows(revcomp=True, frames="all")
     ys = c._track_y()
@@ -795,8 +796,10 @@ def test_reference_menu_adds_reverse_complement_and_translation(qapp, genome):
     assert ys["reads"] > before
     c.show_range(100, 160)                    # letters and amino acids draw
     c.viewport().grab()
-    c.show_range(0, 9000)                     # small boxes for starts / stops only
+    c.show_range(0, 9000)                     # zoomed out: no translation rows
+    assert c.translation_frames() == [] and "frames" not in c._track_y()
     c.viewport().grab()
+    c.show_range(100, 1600)
     assert c.complement_seq()[:4] == c.model.reference[:4].translate(
         str.maketrans("ACGT", "TGCA"))
     panel._set_sequence_rows(revcomp=False, frames="off")
@@ -989,7 +992,7 @@ def test_browser_window_menu_bar_has_file_and_tracks(qapp, genome):
     win.open_session()
     _wait_tracks(qapp, win.panel, 1)
     titles = [a.text() for a in win.menuBar().actions()]
-    assert titles[:3] == ["&File", "&Tracks", "&Bookmarks"]
+    assert titles[:4] == ["&File", "&Tracks", "&Genes", "&Bookmarks"]
     win._fill_file_menu()
     texts = [a.text() for a in win.file_menu.actions()]
     assert texts[0] == "Open genome…" and "Close window" in texts
@@ -1647,3 +1650,277 @@ def test_drag_a_name_in_the_tracks_list_to_reorder(qapp, genome):
     QTest.mouseClick(b0, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
                      QPoint(8, b0.height() // 2))
     assert not r.track_boxes[0].isChecked()
+
+
+def test_annotation_rows_below_the_track_height_are_hidden_not_overlaid(qapp, tmp_path):
+    """A short track shows its first rows; the rest are not drawn on top of the last one
+    (two overlapping genes used to end up in one row, one over the other)."""
+    fa = tmp_path / "g.fa"
+    fa.write_text(">chr1\n" + "ACGT" * 1000 + "\n")
+    gff = tmp_path / "a.gff3"
+    gff.write_text("".join(f"chr1\t.\tgene\t{100 + k}\t{900 + k}\t.\t+\t.\tID=g{k}\n"
+                           for k in range(4)))
+    session = tmp_path / "g.rvgb"
+    gt.write_session(session, fa, [{"path": str(gff), "settings": {"height": 30}}])
+    panel = cv.ContigViewPanel(session)
+    panel.resize(900, 500)
+    panel.show()
+    _wait_tracks(qapp, panel, 1)
+    c = panel.canvas
+    c.show_range(0, 1000)
+    qapp.processEvents()
+    t = c.tracks[0]
+    shown = c._shown_rows(t)
+    assert shown < 4 and c._hidden_rows(t) == 4 - shown
+    drawn = []
+    real = c._draw_feature
+    c._draw_feature = lambda p, it, x0, x1, y, *a, **k: (drawn.append((it.name, y)),
+                                                         real(p, it, x0, x1, y, *a, **k))
+    c._tracks_changed()
+    panel.grab()
+    names = {n for n, _y in drawn}
+    assert names == {f"g{k}" for k in range(shown)}
+    assert len({y for _n, y in drawn}) == shown           # one row each, none shared
+    panel.close()
+
+
+def test_alignment_more_rows_counts_only_the_view(qapp, tmp_path):
+    """The "N more rows" mark of a read track counts the rows the reads in view use."""
+    fa = tmp_path / "g.fa"
+    fa.write_text(">chr1\n" + "ACGT" * 2000 + "\n")
+    rows = ["@SQ\tSN:chr1\tLN:8000"]
+    rows += [f"d{k}\t0\tchr1\t101\t60\t50M\t*\t0\t0\t{'A' * 50}\t*" for k in range(40)]
+    rows += ["s1\t0\tchr1\t6001\t60\t50M\t*\t0\t0\t" + "A" * 50 + "\t*"]
+    sam = tmp_path / "r.sam"
+    sam.write_text("\n".join(rows) + "\n")
+    session = tmp_path / "g.rvgb"
+    gt.write_session(session, fa, [{"path": str(sam), "settings": {"height": 60}}])
+    panel = cv.ContigViewPanel(session)
+    panel.resize(900, 500)
+    panel.show()
+    _wait_tracks(qapp, panel, 1)
+    c = panel.canvas
+    t = c.tracks[0]
+    c.show_range(50, 250)
+    qapp.processEvents()
+    assert c._hidden_rows(t) > 0
+    c.show_range(5900, 6200)
+    qapp.processEvents()
+    assert c._hidden_rows(t) == 0
+    panel.close()
+
+
+def test_show_reverse_complement_from_the_menu(qapp, genome, monkeypatch):
+    """The menu item turns the row on and off (its handler used to get no on/off value
+    from PySide and failed, so nothing happened)."""
+    from PySide6.QtWidgets import QMenu
+
+    shown = []
+
+    class _Menu(QMenu):
+        def exec(self, *a):                    # noqa: A003 (Qt name)
+            shown.append(self)
+
+    monkeypatch.setattr(cv, "QMenu", _Menu)
+    _session, panel = _browser(qapp, genome)
+    c = panel.canvas
+    panel._set_sequence_rows(revcomp=False)
+    c.show_range(100, 160)
+    for want in (True, False):
+        panel._sequence_menu(120, c.mapToGlobal(c.rect().center()))
+        act = next(a for a in shown[-1].actions() if a.text() == "Show reverse complement")
+        act.trigger()
+        assert c.seq_revcomp is want and ("revcomp" in c._track_y()) is want
+    panel.close()
+
+def test_hover_line_on_the_sequence_rows(qapp, genome):
+    from PySide6.QtCore import QEvent, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+
+    _session, panel = _browser(qapp, genome)
+    c = panel.canvas
+    panel._set_sequence_rows(revcomp=True, frames="forward")
+    c.show_range(100, 160)
+    qapp.processEvents()
+    ys = c._track_y()
+    v = c.verticalScrollBar().value()
+    for row in ("reference", "revcomp", "frames"):
+        pos = QPointF(c.label_w + 50, ys[row] + 3 - v)
+        assert c._in_sequence_rows(pos)
+        c.mouseMoveEvent(QMouseEvent(QEvent.Type.MouseMove, pos, pos, Qt.MouseButton.NoButton,
+                                     Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier))
+        assert c._ruler_hover == pos.x()
+    away = QPointF(c.label_w + 50, ys["reads"] + 40 - v)
+    c.mouseMoveEvent(QMouseEvent(QEvent.Type.MouseMove, away, away, Qt.MouseButton.NoButton,
+                                 Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier))
+    assert c._ruler_hover is None
+    panel._set_sequence_rows(revcomp=False, frames="off")
+    panel.close()
+
+
+def _mouse_at(c, kind, pos, button=None):
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QMouseEvent
+
+    b = button or Qt.MouseButton.LeftButton
+    held = Qt.MouseButton.NoButton if kind in (QMouseEvent.Type.MouseButtonRelease,
+                                                QMouseEvent.Type.MouseMove) else b
+    return QMouseEvent(kind, pos, pos, b if kind != QMouseEvent.Type.MouseMove
+                       else Qt.MouseButton.NoButton, held, Qt.KeyboardModifier.NoModifier)
+
+
+def test_drag_on_the_sequence_row_selects(qapp, genome):
+    from PySide6.QtCore import QEvent, QPointF
+
+    _session, panel = _browser(qapp, genome)
+    c = panel.canvas
+    c.show_range(100, 200)
+    qapp.processEvents()
+    y = c._track_y()["reference"] + 3 - c.verticalScrollBar().value()
+    a, b = QPointF(c.x_of(120), y), QPointF(c.x_of(150), y)
+    c.mousePressEvent(_mouse_at(c, QEvent.Type.MouseButtonPress, a))
+    c.mouseMoveEvent(_mouse_at(c, QEvent.Type.MouseMove, b))
+    c.mouseReleaseEvent(_mouse_at(c, QEvent.Type.MouseButtonRelease, b))
+    assert c.region_sel is not None and abs(c.region_sel[0] - 120) <= 1 \
+        and abs(c.region_sel[1] - 150) <= 1
+    panel.close()
+
+
+def test_s_selects_anywhere_then_zooms(qapp, genome):
+    """S held: the line follows the mouse and a drag marks a region; S let go: the
+    line goes, the region stays; S again (tap or hold): zoom there."""
+    from PySide6.QtCore import QEvent, QPointF, Qt
+    from PySide6.QtGui import QKeyEvent
+
+    _session, panel = _browser(qapp, genome)
+    c = panel.canvas
+    c.show_range(0, 4000)
+    qapp.processEvents()
+
+    def key(kind, repeat=False):
+        ev = QKeyEvent(kind, Qt.Key.Key_S, Qt.KeyboardModifier.NoModifier, "s", repeat)
+        (c.keyPressEvent if kind == QEvent.Type.KeyPress else c.keyReleaseEvent)(ev)
+
+    key(QEvent.Type.KeyPress)
+    assert c.select_mode
+    top, h = c._extra_spans[-1]                 # the read track, far from the ruler
+    y = top + h / 2 - c.verticalScrollBar().value()
+    hover = QPointF(c.x_of(1000), y)
+    c.mouseMoveEvent(_mouse_at(c, QEvent.Type.MouseMove, hover))
+    assert c._ruler_hover == hover.x()
+    a, b = QPointF(c.x_of(1000), y), QPointF(c.x_of(2000), y)
+    c.mousePressEvent(_mouse_at(c, QEvent.Type.MouseButtonPress, a))
+    c.mouseMoveEvent(_mouse_at(c, QEvent.Type.MouseMove, b))
+    c.mouseReleaseEvent(_mouse_at(c, QEvent.Type.MouseButtonRelease, b))
+    key(QEvent.Type.KeyRelease)
+    assert not c.select_mode and c._ruler_hover is None
+    sel = c.region_sel
+    assert sel is not None and sel[1] - sel[0] > 500
+    key(QEvent.Type.KeyPress)                   # S again: zoom
+    span = c.visible_span()
+    assert c.region_sel is None and not c.select_mode
+    assert span[0] <= sel[0] + 5 and span[1] >= sel[1] - 5 and span[1] - span[0] < 2000
+    key(QEvent.Type.KeyRelease)
+    key(QEvent.Type.KeyPress)                   # nothing marked: line while held
+    assert c.select_mode
+    key(QEvent.Type.KeyRelease, repeat=True)    # auto-repeat: still held
+    assert c.select_mode
+    key(QEvent.Type.KeyRelease)
+    assert not c.select_mode
+    panel.close()
+
+def test_more_rows_mark_expands_here_until_the_view_moves(qapp, tmp_path):
+    from PySide6.QtCore import QEvent, QPointF
+
+    fa = tmp_path / "g.fa"
+    fa.write_text(">chr1\n" + "ACGT" * 2000 + "\n")
+    rows = ["@SQ\tSN:chr1\tLN:8000"]
+    rows += [f"d{k}\t0\tchr1\t101\t60\t50M\t*\t0\t0\t{'A' * 50}\t*" for k in range(40)]
+    sam = tmp_path / "r.sam"
+    sam.write_text("\n".join(rows) + "\n")
+    session = tmp_path / "g.rvgb"
+    gt.write_session(session, fa, [{"path": str(sam), "settings": {"height": 60}}])
+    panel = cv.ContigViewPanel(session)
+    panel.resize(900, 700)
+    panel.show()
+    _wait_tracks(qapp, panel, 1)
+    c = panel.canvas
+    t = c.tracks[0]
+    c.show_range(50, 250)
+    qapp.processEvents()
+    panel.grab()
+    assert c._hidden_rows(t) > 0
+    r = c._more_marks[id(t)]
+    v = c.verticalScrollBar().value()
+    pos = QPointF(r.center().x(), r.center().y() - v)
+    c.mousePressEvent(_mouse_at(c, QEvent.Type.MouseButtonPress, pos))
+    c.mouseReleaseEvent(_mouse_at(c, QEvent.Type.MouseButtonRelease, pos))
+    assert c._hidden_rows(t) == 0 and c.rows_height(t) > 60
+    assert t.settings["height"] == 60                       # the defined height is kept
+    c.show_range(4000, 4200)                                # somewhere else
+    qapp.processEvents()
+    assert c.rows_height(t) == 60
+    panel.close()
+
+
+def test_track_highlight_stays_below_the_pinned_rows_and_sequence_rows_select(qapp, genome):
+    from PySide6.QtCore import QEvent, QPointF
+    from PySide6.QtGui import QColor, QPainter
+
+    _session, panel = _browser(qapp, genome)
+    c = panel.canvas
+    panel.resize(1000, 300)
+    c.set_track_height(1, 600)
+    c.show_range(100, 1600)
+    qapp.processEvents()
+    c.set_selected_track(0)
+    fills = []
+    orig = QPainter.fillRect
+
+    def spy(self, *a):
+        if len(a) == 2 and isinstance(a[1], QColor) and a[1].alpha() == 30:
+            fills.append((a[0], self.transform().dy()))
+        return orig(self, *a)
+
+    QPainter.fillRect = spy
+    try:
+        c.verticalScrollBar().setValue(c.verticalScrollBar().maximum())
+        assert c.verticalScrollBar().value() > 0
+        c.viewport().repaint()
+    finally:
+        QPainter.fillRect = orig
+    pin = c.browser_pinned_h()
+    for rect, dy in fills:                       # on screen, never over the pinned rows
+        assert rect.top() + dy >= pin - 1
+    v = c.verticalScrollBar().value()
+    c.verticalScrollBar().setValue(0)
+    qapp.processEvents()
+    y = c._track_y()["reference"] + 3
+    pos = QPointF(10, y)
+    c.mousePressEvent(_mouse_at(c, QEvent.Type.MouseButtonPress, pos))
+    c.mouseReleaseEvent(_mouse_at(c, QEvent.Type.MouseButtonRelease, pos))
+    assert c.selected_track == c.SEQUENCE_ROWS
+    c.viewport().grab()
+    assert v > 0
+    panel.close()
+
+
+def test_holding_s_does_not_flicker_select_mode(qapp, genome):
+    from PySide6.QtCore import QEvent, QPointF, Qt
+    from PySide6.QtGui import QKeyEvent
+
+    _session, panel = _browser(qapp, genome)
+    c = panel.canvas
+    c.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_S,
+                              Qt.KeyboardModifier.NoModifier, "s"))
+    for _ in range(5):                         # the key held: auto-repeat events
+        c.keyReleaseEvent(QKeyEvent(QEvent.Type.KeyRelease, Qt.Key.Key_S,
+                                    Qt.KeyboardModifier.NoModifier, "s", True))
+        c.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_S,
+                                  Qt.KeyboardModifier.NoModifier, "s", True))
+        assert c.select_mode
+    top, h = c._extra_spans[-1]
+    pos = QPointF(c.x_of(500), top + h / 2 - c.verticalScrollBar().value())
+    assert c.tracks_hover_cursor(pos) == Qt.CursorShape.CrossCursor
+    c.set_select_mode(False)
+    panel.close()

@@ -916,6 +916,12 @@ class NavigatorRail(QWidget):
         self._find_last = ("", "")
         lay.addWidget(self.find_section)
         lay.addWidget(self._rule(body))
+        # sections other parts add below Find (the gene editor)
+        self._extra = QVBoxLayout()
+        self._extra.setContentsMargins(0, 0, 0, 0)
+        self._extra.setSpacing(lay.spacing())
+        lay.addLayout(self._extra)
+        self._extra_body = body
         lay.addStretch(1)
         # one flat panel background, like the main window's side panels: the
         # sequence list sits on it with no box of its own
@@ -929,6 +935,20 @@ class NavigatorRail(QWidget):
             " padding: 0px 8px; background: palette(base); }"
             "QLineEdit:focus { border-color: #3d7be0; }"
             + _COMBO_QSS)
+
+    def add_section(self, title: str) -> "_Section":
+        """A section of the rail's own style below Find, hidden until shown."""
+        holder = QWidget(self._extra_body)
+        box = QVBoxLayout(holder)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(self._extra.spacing())
+        sec = _Section(title, holder)
+        box.addWidget(sec)
+        box.addWidget(self._rule(holder))
+        self._extra.addWidget(holder)
+        sec.holder = holder
+        holder.hide()
+        return sec
 
     @staticmethod
     def _rule(parent: QWidget) -> QFrame:

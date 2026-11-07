@@ -53,3 +53,13 @@ def test_session_without_its_reference_says_so(qapp, tmp_path, monkeypatch):
 def test_pointer_messages_stay_out_of_the_terminal(qapp):
     category = QLoggingCategory("qt.pointer.dispatch")
     assert not category.isDebugEnabled() and not category.isWarningEnabled()
+
+
+def test_submenus_open_quickly(qapp):
+    from PySide6.QtWidgets import QStyle
+
+    from genomeflow.ui.theme_mode import apply_theme
+
+    apply_theme("light")
+    delay = qapp.style().styleHint(QStyle.StyleHint.SH_Menu_SubMenuPopupDelay)
+    assert delay <= 50

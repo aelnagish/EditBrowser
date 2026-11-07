@@ -613,6 +613,8 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
     trackItemClicked = Signal(int, object, object)  # track index, item, global QPoint
     regionSelectionChanged = Signal()       # a region was selected on the ruler, or cleared
     bookmarkRequested = Signal()            # B pressed in the genome browser
+    geneSelectionChanged = Signal()         # a transcript was picked on a curated track
+    geneEdgeMoved = Signal(int, str, int, str, int)  # track, transcript, exon, side, position
     tileReady = Signal()                    # a BAM tile was decoded in the background
 
     HIGHLIGHT_DIFF = "diff"
@@ -997,11 +999,16 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
 
     # ---------------------------------------------------------------- reference rows
 
+    TRANSLATION_MAX_BP = 3_000     # the translation rows show in views up to this wide
+
     def translation_frames(self) -> list[tuple[str, int]]:
         """[(strand, frame)] shown under the reference: + frames 0..2, − frames 0..2."""
         m = self.model
         if m is None or not m.browser or not m.reference:
             return []
+        span = self.visible_span()
+        if span is not None and span[1] - span[0] > self.TRANSLATION_MAX_BP:
+            return []           # zoomed out: the frames would be a blur of starts and stops
         fwd = [("+", k) for k in range(3)]
         rev = [("−", k) for k in range(3)]
         return {"forward": fwd, "reverse": rev, "all": fwd + rev}.get(self.seq_frames, [])
@@ -1435,6 +1442,12 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             return
         super().keyPressEvent(event)
 
+    def keyReleaseEvent(self, event) -> None:  # noqa: N802
+        if self.tracks_key_release(event):
+            event.accept()
+            return
+        super().keyReleaseEvent(event)
+
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         if self.tracks_mouse_release(event):
             event.accept()
@@ -1520,6 +1533,24 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
     def user_hidden_count(self) -> int:
         return sum(1 for r in self.model.reads if r.user_hidden) if self.model else 0
 
+    def _sequence_rows_span(self) -> tuple[float, float] | None:
+        """(top, height) of the reference row with its reverse complement and
+        translation rows, or None."""
+        ys = self._track_y()
+        if "reference" not in ys:
+            return None
+        end = ys.get("frames", ys.get("revcomp", ys["reference"]))
+        end += (FRAME_H * len(self.translation_frames()) + 2 if "frames" in ys else TRACK_H)
+        return ys["reference"], end - ys["reference"]
+
+    def _in_sequence_rows(self, pos: QPointF) -> bool:
+        """Over the reference row, its reverse complement or the translation frames."""
+        y = self._header_y(pos)
+        got = self._sequence_rows_span()
+        if y is None or got is None:
+            return False
+        return got[0] <= y < got[0] + got[1]
+
     def contextMenuEvent(self, event) -> None:  # noqa: N802
         m = self.model
         if m is not None and m.browser and self._in_ruler(QPointF(event.pos())):
@@ -1545,6 +1576,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
                 # the reference position clicked: "Sort reads here" sorts there
                 self.track_menu_bp = self.bp_at_pos(QPointF(event.pos())) \
                     if event.pos().x() >= self.label_w else None
+                self.track_menu_pos = QPointF(event.pos())
                 self.trackContextMenu.emit(k, event.globalPos())
                 event.accept()
                 return
@@ -1654,8 +1686,11 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             vp.unsetCursor()
         m = self.model
         if m is not None and m.browser:
-            # the ruler: the position under the mouse as a tag on it, no popup
-            on_ruler = x >= self.label_w and self._in_ruler(event.position())
+            # the ruler and the sequence rows (reference, reverse complement,
+            # translation): the position under the mouse as a line and a tag, no popup
+            on_ruler = x >= self.label_w and (self._in_ruler(event.position())
+                                              or self._in_sequence_rows(event.position())
+                                              or getattr(self, "select_mode", False))
             self.set_ruler_hover(x if on_ruler else None)
             if on_ruler:
                 QToolTip.hideText()
@@ -3443,6 +3478,10 @@ class ContigViewPanel(QWidget):
         va.setContentsMargins(0, 0, 0, 0)
         va.setSpacing(0)
         va.addWidget(self.overview)
+        from genomeflow.widgets.gene_editor import GeneEditor
+
+        # the gene editor: a section of the navigator rail, below Find
+        self.genes = GeneEditor(self)
         va.addWidget(self.canvas, 1)
         self._view_split = QSplitter(Qt.Orientation.Horizontal, self)
         self._view_split.addWidget(view_area)
@@ -3452,6 +3491,7 @@ class ContigViewPanel(QWidget):
         # genome browser: chromosomes, bookmarks and recent places instead of options
         self._rail = NavigatorRail(self)
         self._rail.hide()
+        self.genes.attach(self._rail.add_section("Gene editor"))
         self._view_split.addWidget(self._rail)
         self._view_split.setStretchFactor(0, 1)
         self._view_split.setStretchFactor(1, 0)
@@ -4798,6 +4838,7 @@ class ContigViewPanel(QWidget):
         )
 
         t = self.canvas.tracks[i]
+        self.genes.fill_track_entries(menu, i)
         signal = t.kind == gt.KIND_SIGNAL
         mode = t.settings.get("mode", MODE_EXPANDED)
         modes = [("Expanded", MODE_EXPANDED), ("Squished", MODE_SQUISHED)]
@@ -4849,17 +4890,17 @@ class ContigViewPanel(QWidget):
                 bp = self._view_centre()
             sort = menu.addMenu(f"Sort reads at {bp + 1:,} by")
             self._fill_sort_menu(sort, i, bp)
-            act = menu.addAction("View as pairs",
-                                 lambda on: self._set_track_setting(i, "pairs", on))
+            act = menu.addAction("View as pairs")
             act.setCheckable(True)
             act.setChecked(bool(t.settings.get("pairs", False)))
+            act.toggled.connect(lambda on: self._set_track_setting(i, "pairs", bool(on)))
             self._fill_filter_menu(menu.addMenu("Hide reads"), i)
             has_j = any(x.kind == gt.KIND_JUNCTION and x.path == t.path
                         for x in self.canvas.tracks)
-            act = menu.addAction("Show splice junctions",
-                                 lambda on: self._toggle_junction_track(i, on))
+            act = menu.addAction("Show splice junctions")
             act.setCheckable(True)
             act.setChecked(has_j)
+            act.toggled.connect(lambda on: self._toggle_junction_track(i, bool(on)))
             menu.addAction("Sashimi plot…", lambda: self.open_sashimi([i]))
             for label, key in (("Shade MAPQ 0 reads", "shade_mapq"),
                                ("Fade low-quality bases", "shade_quality"),
@@ -5089,13 +5130,14 @@ class ContigViewPanel(QWidget):
         paths = self._dropped_tracks(event.mimeData())
         if paths:
             event.acceptProposedAction()
-            self._load_tracks(paths)
+            self.genes.add_files(paths)
             return
         super().dropEvent(event)
 
     def _track_menu(self, i: int, global_pos) -> None:
         menu = QMenu(self)
-        self._fill_track_menu(menu, i)
+        if not self.genes.fill_context_menu(menu, i):
+            self._fill_track_menu(menu, i)
         # the track the menu is for stays highlighted while it is open
         self.canvas.set_menu_track(i)
         try:
@@ -5113,7 +5155,7 @@ class ContigViewPanel(QWidget):
             "*.bw *.bigwig *.bedgraph *.bdg "
             "*.outfmt6 *.m8 *.blast *.blastn *.tsv *.txt *.tab);;All files (*)")
         if files:
-            self._load_tracks([Path(f) for f in files])
+            self.genes.add_files([Path(f) for f in files])
 
     def _load_tracks(self, paths: list[Path], settings: list[dict] | None = None, *,
                      remember: bool = True) -> None:
@@ -5157,6 +5199,7 @@ class ContigViewPanel(QWidget):
                                       + ", ".join(t.chrom_names()[:5]) + ")")
             if remember:
                 self._remember_tracks()
+            self.genes.refresh()
             if errors:
                 from PySide6.QtWidgets import QMessageBox
 
@@ -5318,12 +5361,16 @@ class ContigViewPanel(QWidget):
         self._remember_tracks()
 
     def _remove_track(self, i: int) -> None:
+        self.genes.save_track(self.canvas.tracks[i])
         self.canvas.remove_track(i)
         self._remember_tracks()
+        self.genes.refresh()
 
     def _remove_all_tracks(self) -> None:
+        self.genes.save_all()
         self.canvas.set_tracks([])
         self._remember_tracks()
+        self.genes.refresh()
 
     def _build_coverage(self, i: int) -> None:
         from PySide6.QtCore import QThread
@@ -5504,10 +5551,12 @@ class ContigViewPanel(QWidget):
         if m is None:
             return
         menu = QMenu(self)
-        rc = menu.addAction("Show reverse complement",
-                            lambda on: self._set_sequence_rows(revcomp=on))
+        rc = menu.addAction("Show reverse complement")
         rc.setCheckable(True)
         rc.setChecked(c.seq_revcomp)
+        # toggled always carries the new state (a slot given to addAction may be
+        # called without it, and then nothing happened)
+        rc.toggled.connect(lambda on: self._set_sequence_rows(revcomp=bool(on)))
         tr = menu.addMenu("Show translation")
         for label, key in (("Off", "off"), ("Forward frames (+1, +2, +3)", "forward"),
                            ("Reverse frames (−1, −2, −3)", "reverse"),

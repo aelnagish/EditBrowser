@@ -13,6 +13,7 @@ import numpy as np
 from PySide6.QtCore import QLineF, QPointF, QRectF, Qt
 from PySide6.QtGui import (
     QColor,
+    QCursor,
     QFont,
     QFontMetrics,
     QImage,
@@ -66,6 +67,13 @@ _INTRON_LINE = QColor(110, 118, 130, 170)   # spliced gaps: one neutral colour (
 _SEL_FILL = QColor(31, 95, 191, 22)
 _SEL_EDGE = QColor("#1f5fbf")
 DEFAULT_CLIP_MIN = 20     # mark soft clips of at least this many bases
+GENE_FORWARD = QColor("#d9a21b")    # a curated track: strands in two colours
+GENE_REVERSE = QColor("#3f7fbf")
+GENE_SELECTED = QColor("#d6452f")
+GENE_EDGE_GRAB = 5        # px either side of an exon edge that drag it
+GENE_MARKS_SPAN = 2_000_000     # wider views: splice sites are not checked
+GENE_SNAP_PX = 5          # a dragged edge this near an evidence edge snaps to it
+GENE_MATCH = QColor("#1e9e5a")    # an exon edge that evidence shares (Apollo's edge match)
 
 
 class _no_ctx:
@@ -118,6 +126,17 @@ def _is_variant(t) -> bool:
 
 def _is_junction(t) -> bool:
     return getattr(t, "kind", None) == gt.KIND_JUNCTION
+
+
+def _is_gene_edit(t) -> bool:
+    return bool(getattr(t, "editable", False))
+
+
+def _edit_modifier(mods) -> bool:
+    """Alt / Option or Ctrl / Cmd: the keys held to drag an exon edge. (Control on a Mac
+    arrives as Meta, and makes a click a right-click, so it is not one of them.)"""
+    return bool(mods & (Qt.KeyboardModifier.AltModifier
+                        | Qt.KeyboardModifier.ControlModifier))
 
 
 def _is_custom(t) -> bool:
@@ -186,6 +205,8 @@ class GenomeTracksMixin:
         self._track_drag: int | None = None                   # track being moved
         self._track_resize: tuple[int, float, int] | None = None  # (track, y0, rows_h0)
         self._track_drop: int | None = None                   # where it would land
+        self._gene_drag: dict | None = None                   # exon edge being moved
+        self._gene_support: tuple | None = None               # (key, introns with reads)
 
     # ---------------------------------------------------------------- tracks
 
@@ -254,7 +275,44 @@ class GenomeTracksMixin:
     def rows_height(self, t) -> int:
         """The most room in pixels a track's rows may take (under an alignment
         track's coverage): the "height" the user set or dragged the track to, or the
-        default. A track is only as tall as what it shows needs, up to this."""
+        default. A track is only as tall as what it shows needs, up to this. After a
+        click on its "more rows" mark, every row of that place, until the view moves on."""
+        h = self._defined_rows_height(t)
+        if self._expansion_holds(t):
+            rows = t.__dict__.get("_expanded_rows", 0)
+            return max(h, min(SHOW_ALL_MAX_H, rows * self._row_h(t)))
+        return h
+
+    def _expansion_holds(self, t) -> bool:
+        """Whether the view is still (mostly) where the "more rows" mark was clicked."""
+        got = t.__dict__.get("_expanded")
+        if not got:
+            return False
+        m = self.model
+        span = self.visible_span() if m is not None else None
+        ref, a, b = got
+        if m is None or span is None or m.ref_id != ref:
+            t._expanded = None
+            return False
+        lo, hi = max(a, span[0]), min(b, span[1])
+        width = max(1, b - a)
+        if hi - lo < 0.5 * width or (span[1] - span[0]) > 1.5 * width:
+            t._expanded = None              # moved or zoomed out: the defined height again
+            return False
+        return True
+
+    def expand_here(self, i: int) -> None:
+        """Every row of the place in view, for now (the "more rows" mark's click)."""
+        t = self.tracks[i]
+        span = self.visible_span()
+        if span is None or self.model is None:
+            return
+        t._expanded = None
+        t._expanded_rows = self._rows_in_view(t)
+        t._expanded = (self.model.ref_id, int(span[0]), int(span[1]))
+        self._tracks_changed()
+
+    def _defined_rows_height(self, t) -> int:
         h = t.settings.get("height")
         if h is not None:
             h = max(MIN_ROWS_H, int(h))
@@ -912,7 +970,11 @@ class GenomeTracksMixin:
         known = getattr(t, "rows_known", None)
         if known is not None and not known(m.ref_id):
             return 0
-        return max(0, t.row_count(m.ref_id) - self._shown_rows(t))
+        span = self.visible_span()
+        if span is not None and not t.reads_visible(span[0], span[1]):
+            return 0
+        # the rows the reads in view use, not all the rows loaded for the sequence
+        return max(0, self._rows_in_view(t) - self._shown_rows(t))
 
     def _paint_more_mark(self, p, t, top, h, w) -> None:
         """A track too short for all its rows: "⋯ N more rows" at its bottom right
@@ -928,6 +990,9 @@ class GenomeTracksMixin:
         text = f"⋯ {n:,} more {what}{'s' if n != 1 else ''}"
         tw = QFontMetrics(font).horizontalAdvance(text) + 12
         r = QRectF(w - tw - 6, top + h - TRACK_GAP - self.MORE_H, tw, self.MORE_H - 1)
+        if not hasattr(self, "_more_marks"):
+            self._more_marks = {}
+        self._more_marks[id(t)] = QRectF(r)
         bg = QColor(pal.color(pal.ColorRole.Base))
         bg.setAlpha(235)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -1154,11 +1219,17 @@ class GenomeTracksMixin:
         fm = QFontMetrics(font)
         body_h = rh - 3 if not squished else rh - 1
         named: set = set()        # (row, name): one name per feature (and per gene's parts)
+        editable = _is_gene_edit(t)
         for it, row in t.fetch(m.ref_id, bp0, bp1 + 1):
-            row = min(row, max_rows - 1)
+            if row >= max_rows:
+                # a row below the track's height is hidden (the "more rows" mark says so),
+                # not drawn over the last one
+                continue
             y = top + row * rh
             x0, x1 = self.x_of(it.start), self.x_of(it.end)
             color = _type_color(it.kind, colors)
+            if editable:
+                color = GENE_REVERSE if it.strand == "-" else GENE_FORWARD
             if shapes:
                 self._draw_feature(p, it, x0, x1, y, body_h, color, squished)
             if not labels or squished or not it.name or (row, it.name) in named:
@@ -1200,6 +1271,255 @@ class GenomeTracksMixin:
             else:
                 continue
             named.add((row, it.name))
+        if editable and labels:
+            self._paint_gene_marks(p, t, top, bp0, bp1, rh, max_rows, body_h)
+
+    # ---------------------------------------------------------------- curated gene models
+
+    def _reference_bases(self):
+        """fetch(start, end) on the loaded sequence, or None without one."""
+        m = self.model
+        ref = (m.reference or "") if m is not None else ""
+        if m is None or len(ref) < m.length or m.length <= 0:
+            return None
+        return lambda s, e: ref[max(0, s):max(0, e)]
+
+    def read_introns(self, a: int, b: int) -> dict | None:
+        """{(intron start, end): reads} from the alignment tracks over [a, b), or None
+        while no alignment track shows reads there."""
+        m = self.model
+        tracks = [x for x in self.tracks if x.kind == gt.KIND_ALIGNMENT
+                  and x.reads_visible(a, b)]
+        if m is None or not tracks:
+            return None
+        key = (m.ref_id, a, b, tuple(x.layout_version(m.ref_id, a, b) for x in tracks),
+               tuple(id(x) for x in tracks))
+        got = self._gene_support
+        if got is not None and got[0] == key:
+            return got[1]
+        out: dict = {}
+        for x in tracks:
+            for row in x.junctions(m.ref_id, a, b):
+                k = (int(row[0]), int(row[1]))
+                out[k] = out.get(k, 0) + int(row[2] + row[3] + row[4])
+        self._gene_support = (key, out)
+        return out
+
+    def evidence_edges(self, a: int, b: int) -> set:
+        """Exon / block edges of the other annotation tracks and the ends of the introns
+        reads show, over [a, b): what an exon edge can match or snap to."""
+        m = self.model
+        if m is None:
+            return set()
+        key = (m.ref_id, a, b, getattr(self, "_tiles_epoch", 0),
+               tuple(id(x) for x in self.tracks))
+        got = getattr(self, "_edge_cache", None)
+        if got is not None and got[0] == key:
+            return got[1]
+        edges: set = set()
+        for x in self.tracks:
+            if x.kind == gt.KIND_ANNOTATION and not _is_gene_edit(x):
+                for it, _r in x.fetch(m.ref_id, a, b):
+                    for blk in it.ref_blocks:
+                        edges.update((blk[0], blk[1]))
+        for s, e in (self.read_introns(a, b) or {}):
+            edges.update((s, e))
+        self._edge_cache = (key, edges)
+        return edges
+
+    def _paint_gene_marks(self, p, t, top, bp0, bp1, rh, max_rows, body_h) -> None:
+        """Over a curated track: non-canonical splice sites (red), introns no read shows
+        (a star), the selected transcripts and the exon edge being dragged."""
+        from genomeflow.backends import gene_models as gm
+
+        fetch = self._reference_bases()
+        support = self.read_introns(bp0, bp1) if bp1 - bp0 <= GENE_MARKS_SPAN else None
+        shown = t.fetch(self.model.ref_id, bp0, bp1 + 1)
+        font = QFont(p.font())
+        font.setPointSize(8)
+        p.setFont(font)
+        if bp1 - bp0 <= GENE_MARKS_SPAN and (fetch is not None or support is not None):
+            bad = QColor("#d6452f")
+            star = QColor("#c77700")
+            for it, row in shown:
+                if row >= max_rows:
+                    continue
+                y = top + row * rh
+                _g, tr = t.doc.find(it.info["_tid"])
+                sites = gm.splice_sites(tr, fetch) if fetch is not None else []
+                for site in sites:
+                    if site.canonical:
+                        continue
+                    for bp in (site.start, site.end):
+                        x = self.x_of(bp)
+                        p.fillRect(QRectF(x - 1, y, 2, body_h + 2), bad)
+                if support is not None:
+                    for s, e in tr.introns():
+                        if (s, e) not in support and self.x_of(e) - self.x_of(s) > 10:
+                            cx = (self.x_of(s) + self.x_of(e)) / 2
+                            p.setPen(star)
+                            p.drawText(QRectF(cx - 6, y - 1, 12, body_h + 3),
+                                       Qt.AlignmentFlag.AlignCenter, "★")
+        if getattr(self, "_exporting", False):
+            return
+        pen = QPen(GENE_SELECTED, 1.5, Qt.PenStyle.DashLine)
+        chosen = set(t.selected)
+        for it, row in shown:
+            tid = it.info["_tid"]
+            if tid not in chosen or row >= max_rows:
+                continue
+            y = top + row * rh
+            p.setPen(pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRect(QRectF(self.x_of(it.start) - 2, y, self.x_of(it.end)
+                              - self.x_of(it.start) + 4, body_h + 2))
+            if t.selected[0] == tid and bp1 - bp0 <= GENE_MARKS_SPAN:
+                edges = self.evidence_edges(bp0, bp1)
+                for s, e, _q in it.blocks:
+                    for x in (s, e):
+                        if x in edges:
+                            xx = self.x_of(x)
+                            p.fillRect(QRectF(xx - 1.5, y - 2, 3, body_h + 6), GENE_MATCH)
+            if t.selected[0] == tid and t.exon is not None and t.exon < len(it.blocks) \
+                    and len(it.blocks) > 1:
+                s, e, _q = it.blocks[t.exon]
+                p.setPen(QPen(GENE_SELECTED, 2))
+                p.drawRect(QRectF(self.x_of(s), y + 1, self.x_of(e) - self.x_of(s), body_h))
+        drag = self._gene_drag
+        if drag is not None and drag["track"] is t:
+            self._paint_gene_drag(p, t, drag, top, rh, max_rows, body_h, shown)
+
+    def _paint_gene_drag(self, p, t, drag, top, rh, max_rows, body_h, shown) -> None:
+        row = next((r for it, r in shown if it.info["_tid"] == drag["tid"]), None)
+        if row is None or row >= max_rows:
+            return
+        y = top + row * rh
+        _g, tr = t.doc.find(drag["tid"])
+        s, e = tr.exons[drag["index"]]
+        s, e = (drag["pos"], e) if drag["side"] == "start" else (s, drag["pos"])
+        x0, x1 = self.x_of(s), self.x_of(e)
+        p.fillRect(QRectF(x0, y + 1, x1 - x0, body_h), QColor(214, 69, 47, 70))
+        x = self.x_of(drag["pos"])
+        p.setPen(QPen(GENE_SELECTED, 1))
+        text = f"{drag['pos'] + (1 if drag['side'] == 'start' else 0):,}"
+        site = self._gene_edge_bases(tr, drag)
+        if site:
+            text += f"  {site}"
+        if drag.get("snapped"):
+            text += "  ⇥ evidence"
+        fm = QFontMetrics(p.font())
+        box = QRectF(x + 4, y - 1, fm.horizontalAdvance(text) + 8, fm.height() + 2)
+        p.fillRect(box, self.palette().color(self.palette().ColorRole.Base))
+        p.drawText(box, Qt.AlignmentFlag.AlignCenter, text)
+
+    def _gene_edge_bases(self, tr, drag) -> str:
+        """The two intron bases beside the dragged edge, along the transcript, or ""
+        for the outer end of a transcript."""
+        from genomeflow.backends import gene_models as gm
+
+        fetch = self._reference_bases()
+        i, side = drag["index"], drag["side"]
+        if fetch is None or (side == "start" and i == 0) or (
+                side == "end" and i == len(tr.exons) - 1):
+            return ""
+        pos = drag["pos"]
+        bases = fetch(pos - 2, pos) if side == "start" else fetch(pos, pos + 2)
+        return gm.reverse_complement(bases) if tr.strand == "-" else bases
+
+    def gene_edge_at(self, pos: QPointF):
+        """(track index, transcript, exon index, "start" / "end") of the exon edge under
+        the pointer on a curated track, or None. A selected transcript goes first."""
+        m = self.model
+        y = self._header_y(pos)
+        if m is None or y is None or not self.in_header(pos) or pos.x() < self.label_w:
+            return None
+        i = self.track_at_y(y)
+        if i < 0 or not _is_gene_edit(self.tracks[i]):
+            return None
+        t = self.tracks[i]
+        top, _h = self._extra_spans[i]
+        row = int((y - top) // self._row_h(t))
+        bp = self.bp_at_pos(pos)
+        slack = max(1, int(GENE_EDGE_GRAB / max(self.ppb, 1e-9)))
+        best = None
+        for it, r in t.fetch(m.ref_id, bp - slack, bp + slack + 1):
+            if r != row or r >= self._shown_rows(t):
+                continue
+            tid = it.info["_tid"]
+            for k, (s, e, _q) in enumerate(it.blocks):
+                for side, edge in (("start", s), ("end", e)):
+                    d = abs(self.x_of(edge) - pos.x())
+                    if d <= GENE_EDGE_GRAB:
+                        rank = (tid not in t.selected, d)
+                        if best is None or rank < best[0]:
+                            best = (rank, (i, tid, k, side))
+        return best[1] if best else None
+
+    def gene_track_changed(self, t) -> None:
+        """After an edit: only the edited track is drawn again (its tiles carry its
+        revision), the others keep their pictures."""
+        self._update_scrollbars()
+        self.viewport().update()
+
+    def _update_gene_track(self, t) -> None:
+        """Repaint just the band of one track (a drag moves only there)."""
+        try:
+            i = self.tracks.index(t)
+            top, h = self._extra_spans[i]
+        except (ValueError, IndexError):
+            self.viewport().update()
+            return
+        v = self.verticalScrollBar().value() if self.model is not None and \
+            self.model.browser else 0
+        from PySide6.QtCore import QRect
+
+        vp = self.viewport()
+        vp.update(QRect(0, int(top - v) - 4, vp.width(), int(h) + 30))
+        # the guide line runs through every track: its old and new columns
+        for x in (getattr(self, "_guide_drawn", None), self._gene_guide_x()):
+            if x is not None:
+                vp.update(QRect(int(x) - 3, 0, 7, vp.height()))
+        self._guide_drawn = self._gene_guide_x()
+
+    def _gene_drag_to(self, pos: QPointF) -> None:
+        d = self._gene_drag
+        # the edge between two bases nearest the pointer, so it follows the mouse evenly
+        edge = int(round((pos.x() - self.x_of(0)) / max(self.ppb, 1e-9)))
+        lo, hi = d["track"].doc.exon_limits(d["tid"], d["index"], d["side"])
+        from PySide6.QtWidgets import QApplication
+
+        d["snapped"] = False
+        if not QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier:
+            # snap to an evidence edge nearby (hold Shift for a free drag)
+            reach = GENE_SNAP_PX / max(self.ppb, 1e-9)
+            span = self.visible_span() or (edge, edge)
+            # never back to where the edge started (the original annotation shares it)
+            near = [x for x in self.evidence_edges(*span) if abs(x - edge) <= reach
+                    and lo <= x <= hi and x != d["from"]]
+            if near:
+                edge = min(near, key=lambda x: abs(x - edge))
+                d["snapped"] = True
+        new = max(lo, min(edge, hi, self.model.length))
+        if new != d["pos"] or d.get("shown_snap") != d["snapped"]:
+            d["pos"], d["shown_snap"] = new, d["snapped"]
+            self._update_gene_track(d["track"])
+
+    def _gene_click(self, i: int, t, hits, event) -> None:
+        """A click on a curated track selects; Shift or Cmd / Ctrl+click adds to it."""
+        mods = event.modifiers()
+        add = bool(mods & (Qt.KeyboardModifier.ShiftModifier
+                           | Qt.KeyboardModifier.ControlModifier
+                           | Qt.KeyboardModifier.MetaModifier))
+        if not hits:
+            if not add:
+                t.select(None)
+        else:
+            it = hits[0]
+            bp = self.bp_at_pos(event.position())
+            exon = next((k for k, (s, e, _q) in enumerate(it.blocks) if s <= bp < e), None)
+            t.select(it.info["_tid"], add=add, exon=exon)
+        self.viewport().update()
+        self.geneSelectionChanged.emit()
 
     def _draw_feature(self, p, it, x0: float, x1: float, y: float, body_h: float,
                       color: QColor, squished: bool, ticks: bool = True) -> None:
@@ -1253,27 +1573,19 @@ class GenomeTracksMixin:
 
     def _gene_label(self, it, color: QColor, y: float, body_h: float, text_w: int,
                     vis0: float, vis1: float):
-        """Where to write a gene model's name: (rect, pen, over the line?) or None.
-        Inside its widest visible exon when it fits there, else over the intron line
-        without a background, so the exon / intron structure stays visible."""
+        """Where to write a gene model's name: (rect, pen, over the line?, fill) or None.
+        Inside its widest visible CDS part when it fits there (it is full height already).
+        Never as a filled box on a thin UTR or a non-coding exon, which would look like
+        an exon of its own: there the name sits over the line with no box."""
         best = None
-        for parts, fill in ((it.thick, color), ([(s_, e_) for s_, e_, _q in it.blocks],
-                                                color.lighter(115))):
-            for s_, e_ in parts:
-                a, b = max(self.x_of(s_), vis0), min(self.x_of(e_), vis1)
-                if b - a > text_w + 6 and (best is None or b - a > best[1] - best[0]):
-                    best = (a, b, fill)
-            if best is not None:
-                break               # CDS (full height) first, the thin UTR parts after
+        for s_, e_ in it.thick:
+            a, b = max(self.x_of(s_), vis0), min(self.x_of(e_), vis1)
+            if b - a > text_w + 6 and (best is None or b - a > best[1] - best[0]):
+                best = (a, b)
         if best is not None:
-            a, b, fill = best
-            pen = QColor("#ffffff") if fill.lightness() < 150 else QColor("#000000")
-            if fill != color:
-                # thin UTR: the name sits on a full-height patch of the feature colour,
-                # so it reads the same (white on colour) as everywhere else
-                fill = color
-                pen = QColor("#ffffff") if fill.lightness() < 150 else QColor("#000000")
-            return QRectF(a, y, b - a, body_h), pen, False, fill
+            a, b = best
+            pen = QColor("#ffffff") if color.lightness() < 150 else QColor("#000000")
+            return QRectF(a, y, b - a, body_h), pen, False, color
         if vis1 - vis0 > text_w + 10:
             base = self.palette().color(self.palette().ColorRole.Base)
             pen = QColor("#000000") if base.lightness() > 128 else QColor("#ffffff")
@@ -1709,9 +2021,8 @@ class GenomeTracksMixin:
             return i, [], f"Position {where}: {_fmt_value(float(got[0]))}"
         if t.kind == gt.KIND_ANNOTATION:
             row = int((y - top) // self._row_h(t))
-            last = self._shown_rows(t) - 1
             hits = [it for it, r in t.fetch(m.ref_id, bp - slack, bp + slack + 1)
-                    if min(r, last) == row]
+                    if r == row and r < self._shown_rows(t)]
         else:
             rows_top = top + ALN_COV_H + 2
             if y < rows_top:
@@ -1741,6 +2052,8 @@ class GenomeTracksMixin:
         t = self.tracks[i]
         if pos.x() < self.label_w:
             return f"{t.name}\n{t.path}\nRight-click for options"
+        if _is_gene_edit(t):
+            return None            # the editing track: no hover card (the rail shows it)
         found = self.track_items_at(pos)
         if found is None:
             return None
@@ -1789,7 +2102,19 @@ class GenomeTracksMixin:
             return True
         if event.button() != Qt.MouseButton.LeftButton:
             return False
-        if self._in_ruler(pos):
+        y = self._header_y(pos)
+        if y is not None and self.in_header(pos):
+            hit = QPointF(pos.x(), y)
+            for k, t in enumerate(self.tracks):
+                r = getattr(self, "_more_marks", {}).get(id(t))
+                if r is not None and r.contains(hit) and self._hidden_rows(t) > 0:
+                    self.expand_here(k)     # the "⋯ more rows" mark: all rows, here
+                    return True
+        browser = self.model.browser
+        if self._in_ruler(pos) or (browser and pos.x() >= self.label_w and (
+                getattr(self, "select_mode", False) or self._in_sequence_rows(pos))):
+            # drag on the ruler, the sequence rows, or anywhere in select mode (S):
+            # mark a region
             self._ruler_drag = (pos.x(), pos.x())
             self.setFocus(Qt.FocusReason.MouseFocusReason)   # Enter / Esc for the selection
             return True
@@ -1799,6 +2124,22 @@ class GenomeTracksMixin:
             self._track_resize = (k, pos.y(), self._rows_area_h(self.tracks[k]))
             self.viewport().setCursor(Qt.CursorShape.SizeVerCursor)
             return True
+        edge = self.gene_edge_at(pos) if event.button() == Qt.MouseButton.LeftButton else None
+        if edge is not None and not _edit_modifier(event.modifiers()) and \
+                edge[1] not in self.tracks[edge[0]].selected:
+            edge = None              # an unselected transcript: Alt / Cmd + drag, or select first
+        if edge is not None:
+            i, tid, index, side = edge
+            t = self.tracks[i]
+            t.select(tid, exon=index)
+            self.geneSelectionChanged.emit()
+            _g, tr = t.doc.find(tid)
+            self._gene_drag = {"i": i, "track": t, "tid": tid, "index": index,
+                               "side": side, "pos": tr.exons[index][side == "end"],
+                               "from": tr.exons[index][side == "end"]}
+            self.viewport().setCursor(Qt.CursorShape.SizeHorCursor)
+            self.viewport().update()
+            return True
         if self.tracks and pos.x() >= self.label_w and self.in_header(pos):
             y = self._header_y(pos)
             if y is not None and self.track_at_y(y) >= 0:
@@ -1806,6 +2147,10 @@ class GenomeTracksMixin:
                 # opens the item under the pointer
                 self._body_press = (pos.x(), self.horizontalScrollBar().value(), False)
                 return True
+        if browser and pos.x() < self.label_w and self._in_sequence_rows(pos):
+            # the names of the sequence rows: highlighted like a track's
+            self.set_selected_track(self.SEQUENCE_ROWS)
+            return True
         if self.tracks and pos.x() < self.label_w and self.in_header(pos):
             y = self._header_y(pos)
             k = self.track_at_y(y) if y is not None else -1
@@ -1818,6 +2163,9 @@ class GenomeTracksMixin:
 
     def tracks_mouse_move(self, event) -> bool:
         pos = event.position()
+        if self._gene_drag is not None:
+            self._gene_drag_to(pos)
+            return True
         if self._track_resize is not None:
             i, y0, h0 = self._track_resize
             new_h = max(MIN_ROWS_H, int(h0 + pos.y() - y0))
@@ -1911,11 +2259,28 @@ class GenomeTracksMixin:
     def tracks_hover_cursor(self, pos: QPointF):
         """Cursor hint: a resize arrow on a track's bottom line; None elsewhere, so the
         arrow stays (the ruler is still dragged to zoom and names to reorder)."""
+        if getattr(self, "select_mode", False) and pos.x() >= self.label_w:
+            return Qt.CursorShape.CrossCursor
         if self.resize_edge_at(pos) >= 0:
             return Qt.CursorShape.SizeVerCursor
+        from PySide6.QtWidgets import QApplication
+
+        edge = self.gene_edge_at(pos)
+        if edge is not None and (edge[1] in self.tracks[edge[0]].selected
+                                 or _edit_modifier(QApplication.keyboardModifiers())):
+            return Qt.CursorShape.SizeHorCursor
         return None
 
     def tracks_mouse_release(self, event) -> bool:
+        drag = self._gene_drag
+        if drag is not None:
+            self._gene_drag = None
+            self.viewport().unsetCursor()
+            self.viewport().update()
+            if drag["pos"] != drag["from"]:
+                self.geneEdgeMoved.emit(drag["i"], drag["tid"], drag["index"], drag["side"],
+                                        drag["pos"])
+            return True
         if self._track_resize is not None:
             self._track_resize = None
             self.viewport().unsetCursor()
@@ -1933,7 +2298,9 @@ class GenomeTracksMixin:
                 if getattr(self, "region_sel", None) is not None:
                     self.set_region_selection(None)
                 found = self.track_items_at(event.position())
-                if found is not None and found[1]:
+                if found is not None and _is_gene_edit(self.tracks[found[0]]):
+                    self._gene_click(found[0], self.tracks[found[0]], found[1], event)
+                elif found is not None and found[1]:
                     self.trackItemClicked.emit(found[0], found[1][0],
                                                event.globalPosition().toPoint())
             return True
@@ -1990,6 +2357,27 @@ class GenomeTracksMixin:
         if hasattr(self, "regionSelectionChanged"):
             self.regionSelectionChanged.emit()
 
+    def tracks_key_release(self, event) -> bool:
+        """S let go: the line goes; a region marked meanwhile stays, for the next S."""
+        if event.key() == Qt.Key.Key_S and not event.isAutoRepeat() and \
+                getattr(self, "select_mode", False):
+            self.set_select_mode(False)
+            return True
+        return False
+
+    def set_select_mode(self, on: bool) -> None:
+        self.select_mode = bool(on)
+        vp = self.viewport()
+        if on:
+            vp.setCursor(Qt.CursorShape.CrossCursor)
+            pos = vp.mapFromGlobal(QCursor.pos())
+            if vp.rect().contains(pos) and pos.x() >= self.label_w:
+                self.set_ruler_hover(float(pos.x()))
+        else:
+            vp.unsetCursor()
+            self.set_ruler_hover(None)
+        vp.update()
+
     def go_to_selection(self) -> None:
         sel = self.region_sel
         if sel is not None:
@@ -2036,9 +2424,21 @@ class GenomeTracksMixin:
         if event.key() == Qt.Key.Key_Escape and self.region_sel is not None:
             self.set_region_selection(None)
             return True
-        if event.key() == Qt.Key.Key_S and not event.modifiers() and self.region_sel \
-                and self.model is not None and self.model.browser:
-            self.go_to_selection()          # S: as the Select button
+        if event.key() == Qt.Key.Key_S and not event.modifiers() and \
+                self.model is not None and self.model.browser:
+            if event.isAutoRepeat():
+                return True                 # S held down: one press, not a stream of them
+            sel = self.region_sel
+            if sel and sel[1] - sel[0] > 1:
+                self.set_select_mode(False)
+                self.go_to_selection()      # a region is marked: S zooms there
+            else:
+                # nothing marked: while S is held the position line follows the mouse
+                # over every track and a drag marks a region (released: line gone)
+                self.set_select_mode(True)
+            return True
+        if event.key() == Qt.Key.Key_Escape and getattr(self, "select_mode", False):
+            self.set_select_mode(False)
             return True
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and self.region_sel:
             self.go_to_selection()
@@ -2073,21 +2473,42 @@ class GenomeTracksMixin:
             self.selected_track = index
             self.viewport().update()
 
+    SEQUENCE_ROWS = -1      # selected_track for the reference / reverse complement /
+                            # translation rows
+
     def _paint_menu_track(self, p: QPainter) -> None:
         """The selected track and the one whose menu is open: only the name column is
-        tinted, the reads and features stay as they are."""
+        tinted, the reads and features stay as they are. While the tracks scroll under
+        the pinned ruler and sequence rows, a track's tint stays below them (the pinned
+        pass draws only the sequence rows' own tint)."""
         spans = getattr(self, "_extra_spans", [])
         accent = QColor("#3d7be0")
+        pinned = getattr(self, "_pinned_pass", False)
+        m = self.model
+        floor = 0.0
+        if not pinned and m is not None and m.browser and not self.wrap_active():
+            v = self.verticalScrollBar().value()
+            if v > 0:
+                floor = v + self.browser_pinned_h()     # page y where the pinned rows end
         p.save()
         p.setClipping(False)
         for k, alpha in ((getattr(self, "selected_track", None), 30),
                          (getattr(self, "menu_track", None), 45)):
-            if k is None or not 0 <= k < len(spans):
+            if k == self.SEQUENCE_ROWS:
+                got = self._sequence_rows_span()
+                if got is None or (floor and not pinned):
+                    continue                # scrolled: the pinned pass draws it
+                top, hh = got
+            elif k is None or not 0 <= k < len(spans) or pinned:
                 continue
-            top, hh = spans[k]
+            else:
+                top, hh = spans[k]
+            y0, y1 = max(top, floor), top + hh - 1
+            if y1 <= y0:
+                continue
             fill = QColor(accent)
             fill.setAlpha(alpha)
-            p.fillRect(QRectF(0, top, self.label_w - 1, hh - 1), fill)
+            p.fillRect(QRectF(0, y0, self.label_w - 1, y1 - y0), fill)
         p.restore()
 
     def _paint_bookmarks(self, p: QPainter, h: float) -> None:
@@ -2187,6 +2608,22 @@ class GenomeTracksMixin:
         p.restore()
         self._paint_ruler_tags(p, [(x, f"{bp + 1:,}", 0)])
 
+    def _gene_guide_x(self) -> float | None:
+        d = self._gene_drag
+        return None if d is None or self.model is None else self.x_of(d["pos"])
+
+    def _paint_gene_guide(self, p: QPainter, h: float) -> None:
+        """While an exon edge is dragged: a line through every track (ruler, reads,
+        other annotations) at the new edge, to line it up with the evidence."""
+        x = self._gene_guide_x()
+        if x is None or x < self.label_w:
+            return
+        p.save()
+        p.setClipping(False)
+        p.setPen(QPen(GENE_SELECTED, 1))
+        p.drawLine(QPointF(x, 0), QPointF(x, h))
+        p.restore()
+
     def _drop_index(self, y: float) -> int:
         """Insertion slot (0..n) for header y: before the track whose middle is below y."""
         for i, (top, h) in enumerate(self._extra_spans):
@@ -2206,6 +2643,7 @@ class GenomeTracksMixin:
             self._paint_ruler_edges(p, self.x_of(sel[0]), self.x_of(sel[1]), sel[0] + 1,
                                     sel[1] if sel[1] - sel[0] > 1 else sel[0] + 1)
         self._paint_ruler_hover(p, h)
+        self._paint_gene_guide(p, h)
         if self._ruler_drag is not None:
             x0, x1 = sorted(self._ruler_drag)
             p.setClipping(False)
