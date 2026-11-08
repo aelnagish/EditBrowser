@@ -1775,6 +1775,7 @@ class IsoformCandidate:
     strand: str
     junction: tuple[int, int] | None = None
     cds: list[tuple[int, int]] = field(default_factory=list)   # its longest ORF, if known
+    share: float = 0.0        # its reads among all spliced at its donor / acceptor (PSI-like)
 
 
 ISOFORM_MIN_READS = 3        # a junction needs this many reads to make an isoform
@@ -1799,6 +1800,7 @@ def _place_junction(exons: list[tuple[int, int]], a: int, b: int):
 
 
 def predict_isoforms(gene: Gene, junctions: dict, depth=None, *,
+                     base: Transcript | None = None,
                      min_reads: int = ISOFORM_MIN_READS,
                      min_fraction: float = ISOFORM_MIN_FRACTION) -> list[IsoformCandidate]:
     """Alternative isoforms of a gene from the reads: for each transcript and each well
@@ -1817,18 +1819,18 @@ def predict_isoforms(gene: Gene, junctions: dict, depth=None, *,
     found: dict[tuple, IsoformCandidate] = {}
     events: set = set()     # each event once, on the first transcript it fits
 
-    def offer(c: IsoformCandidate) -> None:
+    def offer(c: IsoformCandidate, event=None) -> None:
         key = tuple(merge_intervals(c.exons))
-        event = (c.kind, c.junction or (c.exons, ))
-        if c.kind == "intron retention":
-            event = (c.kind, c.text.split("(")[1].split(")")[0])
+        # the same event (a junction, or the intron kept) is offered once
+        event = event or (c.kind, c.junction)
         if key in have or event in events:
             return
         events.add(event)
         if key not in found or found[key].reads < c.reads:
             found[key] = c
 
-    for t in gene.transcripts:
+    # ``base``: every isoform is that transcript with one change (else each transcript)
+    for t in ([base] if base is not None else gene.transcripts):
         introns = t.introns()
         starts = {s for s, _e in introns}
         ends = {e for _s, e in introns}
@@ -1851,12 +1853,22 @@ def predict_isoforms(gene: Gene, junctions: dict, depth=None, *,
             elif same_a or same_b:
                 donor_moved = (not same_a) != rev       # + strand: the left end is 5'
                 kind = "alternative 5' site" if donor_moved else "alternative 3' site"
-                what = f"a new {'donor' if donor_moved else 'acceptor'} site"
+                # which exon changes, and by how much (in the transcript's numbering)
+                if same_a:
+                    k = next(i for i, (s0, _e0) in enumerate(introns) if s0 == a) + 1
+                    d = b - introns[k - 1][1]              # its start moves: + is shorter
+                    change = "shorter" if d > 0 else "longer"
+                else:
+                    k = next(i for i, (_s0, e0) in enumerate(introns) if e0 == b)
+                    d = introns[k][0] - a                   # its end moves: + is shorter
+                    change = "shorter" if d > 0 else "longer"
+                num = len(t.exons) - k if rev else k + 1
+                what = f"exon {num} {abs(d):,} bp {change}"
             else:
                 kind, what = "alternative 5' and 3' sites", "both ends move"
-            offer(IsoformCandidate(kind, f"{kind}: {what}; junction {a + 1:,}–{b:,}, "
-                                   f"{n:,} reads (from {t.id})", exons, n, t.id, t.strand,
-                                   (a, b)))
+            rivals = sum(m for (x, y), m in (junctions or {}).items() if x == a or y == b)
+            offer(IsoformCandidate(kind, f"{kind}: {what}", exons, n, t.id, t.strand,
+                                   (a, b), share=n / max(1, rivals)))
         if depth is not None:
             for k, (s, e) in enumerate(introns):
                 if e - s > 5000:
@@ -1868,10 +1880,155 @@ def predict_isoforms(gene: Gene, junctions: dict, depth=None, *,
                         t.exons[k + 2:]
                     num = len(introns) - k if rev else k + 1
                     offer(IsoformCandidate(
-                        "intron retention", f"intron retention: keeps intron {num} "
-                        f"({s + 1:,}–{e:,}), depth {d:,.0f} vs {n:,} spliced reads "
-                        f"(from {t.id})", exons, int(round(d)), t.id, t.strand))
-    return sorted(found.values(), key=lambda c: (-c.reads, c.text))
+                        "intron retention", f"intron retention: keeps intron {num}",
+                        exons, int(round(d)), t.id, t.strand, share=d / max(1e-9, d + n)),
+                          ("retention", s, e))
+    # the relatively strongest first (a share of what is spliced there), then the reads
+    return sorted(found.values(), key=lambda c: (-round(c.share, 3), -c.reads, c.text))
+
+
+ASSEMBLY_MAX = 10            # read-based isoforms offered for a gene, the best first
+ASSEMBLY_COVERED = 0.1       # a stretch is expressed at this share of the best junction
+
+
+def _against_annotation(gene: Gene, exons, introns) -> tuple[str, str]:
+    """How a read-based isoform differs from the gene's closest transcript (the one
+    sharing most introns), exons and introns numbered 5' to 3' in that transcript."""
+    if not gene.transcripts:
+        return f"{len(exons)} exons", ""
+    mine = set(introns)
+    t = max(gene.transcripts, key=lambda x: (len(mine & set(x.introns())), -abs(
+        len(x.exons) - len(exons))))
+    rev = t.strand == "-"
+    n_ex, its = len(t.exons), t.introns()
+
+    def num(k: int, n: int) -> int:
+        return n - k if rev else k + 1
+
+    parts = []
+    kept = [num(k, len(its)) for k, (s, e) in enumerate(its)
+            if any(a <= s and e <= b for a, b in exons)]
+    skipped = [num(k, n_ex) for k, (s, e) in enumerate(t.exons)
+               if any(a <= s and e <= b for a, b in introns)]
+    known = {i for x in gene.transcripts for i in x.introns()}
+    moved = [k for k in introns if k not in known]
+    if skipped:
+        parts.append(f"skips exon{'s' if len(skipped) > 1 else ''} "
+                     + ", ".join(map(str, sorted(skipped))))
+    if kept:
+        parts.append(f"keeps intron{'s' if len(kept) > 1 else ''} "
+                     + ", ".join(map(str, sorted(kept))))
+    if moved:
+        parts.append(f"{len(moved)} new splice junction{'s' if len(moved) > 1 else ''}")
+    if not parts:
+        parts.append("the same introns, other ends")
+    return "; ".join(parts), t.id
+
+
+def assemble_isoforms(gene: Gene, junctions: dict, cov, cov_start: int, *,
+                      min_reads: int = ISOFORM_MIN_READS,
+                      min_fraction: float = ISOFORM_MIN_FRACTION,
+                      limit: int = ASSEMBLY_MAX) -> list[IsoformCandidate]:
+    """Whole isoforms of a gene from the reads alone, no transcript to start from: a
+    splice graph of the expressed stretches (``cov``: read depth per base from
+    ``cov_start``) joined by the well supported junctions, and its paths from a start
+    to an end. Each path is scored by its weakest junction; intron chains the gene
+    has already are left out; the ``limit`` best come back."""
+    import numpy as np
+
+    lo, hi = gene.start, gene.end
+    strand = gene.strand if gene.strand in "+-" else "+"
+    inside = {k: n for k, n in (junctions or {}).items()
+              if lo <= k[0] and k[1] <= hi and k[1] - k[0] >= MIN_INTRON}
+    top = max(inside.values(), default=0)
+    floor = max(min_reads, top * min_fraction)
+    kept = {k: n for k, n in inside.items() if n >= floor}
+    cov = np.asarray(cov, dtype=float)
+
+    def depth(a: int, b: int) -> float:
+        seg = cov[max(0, a - cov_start):max(0, b - cov_start)]
+        return float(seg.mean()) if len(seg) else 0.0
+
+    thr = max(min_reads, ASSEMBLY_COVERED * top)
+    cuts = sorted({lo, hi} | {x for k in kept for x in k})
+    segs = [(a, b) for a, b in zip(cuts, cuts[1:]) if b > a]
+    on = [depth(a, b) >= thr for a, b in segs]
+    at_start = {a: i for i, (a, _b) in enumerate(segs)}
+    at_end = {b: i for i, (_a, b) in enumerate(segs)}
+    out: dict[int, list] = {i: [] for i in range(len(segs))}
+    into: set[int] = set()
+    for i in range(len(segs) - 1):
+        if on[i] and on[i + 1]:
+            out[i].append((i + 1, None))             # the reads run on
+            into.add(i + 1)
+    for (a, b), n in sorted(kept.items(), key=lambda kv: -kv[1]):
+        i, j = at_end.get(a), at_start.get(b)
+        if i is not None and j is not None and on[i] and on[j]:
+            out[i].append((j, (a, b)))               # the reads splice
+            into.add(j)
+    rivals = {k: sum(m for (x, y), m in inside.items() if x == k[0] or y == k[1])
+              for k in kept}
+    paths: list[list] = []
+    budget = [20000]
+
+    def walk(i: int, path: list) -> None:
+        budget[0] -= 1
+        if budget[0] < 0 or len(paths) >= 2000:
+            return
+        if not out[i]:
+            paths.append(path)
+            return
+        for j, via in out[i]:
+            walk(j, path + [(j, via)])
+
+    for i in range(len(segs)):
+        if on[i] and i not in into:
+            walk(i, [(i, None)])
+    have = {tuple(t.introns()) for t in gene.transcripts}
+    found: dict[tuple, IsoformCandidate] = {}
+    for path in paths:
+        used = [via for _i, via in path if via is not None]
+        if not used:
+            continue                                  # no splicing at all
+        exons: list[list[int]] = []
+        for i, via in path:
+            a, b = segs[i]
+            if exons and via is None and exons[-1][1] == a:
+                exons[-1][1] = b
+            else:
+                exons.append([a, b])
+        # the ends where the depth starts and stops, not the gene's
+        first, last = exons[0], exons[-1]
+        part = cov[max(0, first[0] - cov_start):max(0, first[1] - cov_start)]
+        hits = np.nonzero(part >= thr)[0]
+        if len(hits):
+            first[0] = first[0] + int(hits[0])
+        part = cov[max(0, last[0] - cov_start):max(0, last[1] - cov_start)]
+        hits = np.nonzero(part >= thr)[0]
+        if len(hits):
+            last[1] = last[0] + int(hits[-1]) + 1
+        exons_t = [(a, b) for a, b in exons if b > a]
+        introns = tuple((x[1], y[0]) for x, y in zip(exons_t, exons_t[1:]))
+        if introns in have or introns in found:
+            continue
+        # its weakest part: a junction it uses, or a stretch it keeps that reads
+        # splice out elsewhere (a retained intron: its depth against those reads)
+        scores = [kept[k] for k in used]
+        shares = [kept[k] / max(1, rivals[k]) for k in used]
+        for i, _via in path:
+            a, b = segs[i]
+            over = [n for (x, y), n in kept.items() if x <= a and b <= y]
+            if over:
+                d = depth(a, b)
+                scores.append(int(round(d)))
+                shares.append(d / max(1e-9, d + max(over)))
+        detail, closest = _against_annotation(gene, exons_t, introns)
+        found[introns] = IsoformCandidate("read-based", f"read-based: {detail}", exons_t,
+                                          min(scores), closest, strand, None,
+                                          share=min(shares))
+    best = sorted(found.values(), key=lambda c: (-c.reads, -round(c.share, 3),
+                                                 -len(c.exons)))
+    return best[:limit]
 
 
 def _cds_only(t: Transcript) -> Transcript:
@@ -2058,6 +2215,13 @@ def start_curation(source: Path, target: Path | None = None) -> Path:
 # --------------------------------------------------------------------------
 
 
+def _name_order(t: Transcript):
+    """A transcript's place among its gene's: by name, numbers counted as numbers."""
+    import re
+
+    return [int(x) if x.isdigit() else x.lower() for x in re.split(r"(\d+)", t.name)]
+
+
 class GeneEditTrack(gt.Track):
     """The transcripts of a working copy, drawn like an annotation track. ``selected``
     holds transcript IDs (the first is the one the commands act on) and ``exon`` the
@@ -2105,7 +2269,8 @@ class GeneEditTrack(gt.Track):
         items = []
         for g in self.doc.genes_on(seqid):
             items.append(self._gene_item(g))
-            items += [self._item(g, t) for t in g.transcripts]
+            # the transcripts in rows by name (natural order: .2 before .10)
+            items += [self._item(g, t) for t in sorted(g.transcripts, key=_name_order)]
             for k, c in enumerate(self.previews.get(g.id, ())):
                 exons = merge_intervals(c.exons)
                 items.append(gt.TrackItem(
@@ -2186,7 +2351,13 @@ class GeneEditTrack(gt.Track):
     def set_previews(self, gene_id: str | None, cands) -> None:
         """Show predicted isoforms of a gene under its transcripts (None: none)."""
         seqids = {self.doc.genes[g].seqid for g in self.previews if g in self.doc.genes}
-        self.previews = {gene_id: list(cands)} if gene_id and cands else {}
+        showing = bool(gene_id and cands)
+        if showing and not self.previews:
+            # the genes' rows before: the previews push genes down, and they go back
+            self._rows_before = dict(self.__dict__.get("_gene_base", {}))
+        elif not showing and self.previews:
+            self._gene_base = dict(self.__dict__.pop("_rows_before", {}))
+        self.previews = {gene_id: list(cands)} if showing else {}
         self.preview_current = None
         self.preview_on = set()
         if gene_id in self.doc.genes:

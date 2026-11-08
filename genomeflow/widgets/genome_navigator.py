@@ -824,7 +824,7 @@ class NavigatorRail(QWidget):
         self.tracks_count.setStyleSheet(f"color: {muted};")
         self.tracks_section.right.addWidget(self.tracks_count)
         self.tracks_box = QVBoxLayout()
-        self.tracks_box.setSpacing(8)          # room between the track names
+        self.tracks_box.setSpacing(2)          # the track names close together
         self.tracks_section.content.addLayout(self.tracks_box)
         self.tracks_empty = QLabel("Add tracks from the Tracks menu or by dropping files "
                                    "on the view.", body)

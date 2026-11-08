@@ -680,7 +680,10 @@ def test_predict_isoforms_from_junctions():
     assert kinds["alternative 3' site"].exons == [(1000, 1200), (1450, 1600), (1800, 2000)]
     assert kinds["intron in an exon"].exons == [(1000, 1200), (1400, 1450), (1500, 1600),
                                                 (1800, 2000)]
-    assert [c.reads for c in found] == sorted((c.reads for c in found), reverse=True)
+    # its share: 40 of every read spliced at its donor (1200: 200+40+25) or acceptor
+    # (1800: 180 more)
+    assert abs(kinds["exon skipping"].share - 40 / 445) < 1e-9
+    assert [c.share for c in found] == sorted((c.share for c in found), reverse=True)
     # on the minus strand the same moved end is the donor
     t.strand = "-"
     assert any(c.kind == "alternative 5' site" for c in gm.predict_isoforms(g, junctions))
@@ -693,3 +696,43 @@ def test_predict_isoforms_from_junctions():
     # an isoform the gene has already is not offered again
     g.transcripts.append(gm.Transcript("t2", "+", exons=[(1000, 1200), (1800, 2000)]))
     assert all(c.kind != "exon skipping" for c in gm.predict_isoforms(g, junctions))
+
+
+def test_predict_isoforms_from_a_chosen_transcript():
+    t1 = gm.Transcript("t1", "+", exons=[(1000, 1200), (1400, 1600), (1800, 2000)])
+    t2 = gm.Transcript("t2", "+", exons=[(1000, 1200), (1800, 2000)])
+    g = gm.Gene("g1", "chr1", transcripts=[t1, t2])
+    junctions = {(1200, 1400): 200, (1600, 1800): 180, (1200, 1800): 40,
+                 (1200, 1450): 25}
+    got = gm.predict_isoforms(g, junctions, base=t1)
+    assert {c.based_on for c in got} == {"t1"}
+    # t2 is t1 skipping exon 2 already: not offered again
+    assert all(c.kind != "exon skipping" for c in got)
+    # only t1's own structure matters, not how the other transcripts were edited
+    t2.exons = [(1000, 1200), (1850, 2000)]
+    again = gm.predict_isoforms(g, junctions, base=t1)
+    assert {c.based_on for c in again} == {"t1"}
+    assert any(c.kind == "exon skipping" for c in again)
+
+
+def test_assemble_isoforms_from_reads_alone():
+    import numpy as np
+
+    cov = np.zeros(1200)                       # depth over 900..2100
+    for a, b in ((1050, 1200), (1400, 1600), (1800, 1950)):
+        cov[a - 900:b - 900] = 50
+    cov[1500 - 900:1520 - 900] = 50
+    g = gm.Gene("g1", "chr1", transcripts=[gm.Transcript(
+        "t1", "+", exons=[(1000, 1200), (1400, 1600), (1800, 2000)])])
+    junctions = {(1200, 1400): 40, (1600, 1800): 30, (1200, 1800): 20}
+    got = gm.assemble_isoforms(g, junctions, cov, 900)
+    # the annotated chain is there already; skipping exon 2 is new, with its ends
+    # where the depth starts and stops
+    assert [c.exons for c in got] == [[(1050, 1200), (1800, 1950)]]
+    assert got[0].kind == "read-based" and got[0].reads == 20
+    assert abs(got[0].share - 20 / 90) < 1e-9
+    # no transcript at all: the full chain comes too, best supported first
+    g.transcripts[0].exons = [(1000, 2000)]
+    got = gm.assemble_isoforms(g, junctions, cov, 900)
+    assert [c.exons for c in got] == [[(1050, 1200), (1400, 1600), (1800, 1950)],
+                                      [(1050, 1200), (1800, 1950)]]

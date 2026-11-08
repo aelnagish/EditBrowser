@@ -1480,12 +1480,13 @@ class GenomeTracksMixin:
         lo = max(0, (a // w) * w - w)
         return lo, lo + 4 * w
 
-    def read_introns(self, a: int, b: int) -> dict | None:
+    def read_introns(self, a: int, b: int, only=None) -> dict | None:
         """{(intron start, end): reads} from the alignment tracks over [a, b) (and
-        around it), or None while no alignment track shows reads there."""
+        around it), or None while no alignment track shows reads there. ``only``: just
+        these tracks."""
         m = self.model
         tracks = [x for x in self.tracks if x.kind == gt.KIND_ALIGNMENT
-                  and x.reads_visible(a, b)]
+                  and x.reads_visible(a, b) and (only is None or x in only)]
         if m is None or not tracks:
             return None
         wa, wb = self._wide(a, b)
@@ -1504,17 +1505,34 @@ class GenomeTracksMixin:
         self._gene_support = (key, out)
         return out
 
-    def mean_depth(self, a: int, b: int) -> float:
-        """Mean read depth over [a, b), summed over the alignment tracks showing reads."""
+    def mean_depth(self, a: int, b: int, only=None) -> float:
+        """Mean read depth over [a, b), summed over the alignment tracks showing reads
+        (``only``: just these)."""
         m = self.model
         total = 0.0
         if m is None or b <= a:
             return total
         for x in self.tracks:
-            if x.kind == gt.KIND_ALIGNMENT and x.reads_visible(a, b):
+            if x.kind == gt.KIND_ALIGNMENT and x.reads_visible(a, b) \
+                    and (only is None or x in only):
                 d = x.coverage(m.ref_id, a, b, max(1, min(b - a, 500)))
                 if d is not None and len(d):
                     total += float(np.mean(d))
+        return total
+
+    def depth_profile(self, a: int, b: int, only=None):
+        """Read depth per base over [a, b), summed over the alignment tracks showing
+        reads (``only``: just these); None when none does."""
+        m = self.model
+        if m is None or b <= a:
+            return None
+        total = None
+        for x in self.tracks:
+            if x.kind == gt.KIND_ALIGNMENT and x.reads_visible(a, b) \
+                    and (only is None or x in only):
+                d = x.coverage(m.ref_id, a, b, b - a)
+                if d is not None and len(d) == b - a:
+                    total = np.asarray(d, dtype=float) + (0 if total is None else total)
         return total
 
     def evidence_edges(self, a: int, b: int) -> set:
@@ -1647,7 +1665,8 @@ class GenomeTracksMixin:
             for t in self.tracks:
                 if getattr(t, "previews", None):
                     t.set_previews(None, None)
-                    t._expanded = None
+                    t._expanded = None          # back to the height the user set
+                    t.__dict__.pop("_expanded_rows", None)
             self._tracks_changed()
             return
         track.set_previews(gene_id, cands)

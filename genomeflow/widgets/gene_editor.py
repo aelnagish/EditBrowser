@@ -10,8 +10,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Qt, Signal
-from PySide6.QtGui import QAction, QGuiApplication, QKeySequence
+from PySide6.QtCore import QObject, QSettings, Qt, Signal
+from PySide6.QtGui import QAction, QBrush, QColor, QGuiApplication, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -543,23 +543,61 @@ class GenePanel(QWidget):
         self.editor.canvas.viewport().update()
 
 
+_ISO_SKIP_KEY = "genes/isoform_reads_left_out"   # mapping files unticked in "Reads from"
+
+
 class IsoformDialog(QDialog):
     """Isoforms the reads point to, each one splicing event on an existing transcript.
-    Hovering a row lights its isoform up on the track; a click ticks it (again: unticks);
-    the ticked ones are drawn in the normal colours there and are added."""
+    The mapping tracks to read them from are chosen at the top (the list is worked out
+    again on a change). Hovering a row lights its isoform up on the track; a click ticks
+    it (again: unticks); the ticked ones are drawn in the normal colours and added."""
 
     hovered = Signal(object)        # row index, or None
     ticked = Signal(object)         # set of ticked row indexes
+    refound = Signal(object)        # the new list, after the tracks changed
 
-    def __init__(self, gene, found, parent=None) -> None:
+    def __init__(self, gene, found, parent=None, sources=(), compute=None,
+                 chosen=None) -> None:
         super().__init__(parent)
-        self.found = found
-        self.setWindowTitle(f"Isoforms of {gene.id} from the reads")
+        self.gene = gene
+        self.compute = compute
+        name = getattr(gene, "name", None) or gene.id
+        self.setWindowTitle(f"Isoforms of {name} from the reads")
         box = QVBoxLayout(self)
-        self.table = QTableWidget(len(found), 4, self)
-        self.table.setHorizontalHeaderLabels(["Add", "Event", "Reads", "Exons"])
+        self.sources: list = []
+        src_box = QVBoxLayout()
+        src_box.setSpacing(0)
+        src_list = QVBoxLayout()
+        src_list.setSpacing(0)               # the track names close together
+        src_list.setContentsMargins(0, 0, 0, 0)
+        if len(sources) > 1:
+            # one line per mapping track; a long file name is cut in the middle, so the
+            # window keeps its width (at the bottom, over the buttons)
+            src_box.addWidget(QLabel("Reads from:", self))
+            for x in sources:
+                name = self.fontMetrics().elidedText(x.name, Qt.TextElideMode.ElideMiddle,
+                                                     640)
+                b = QCheckBox(name, self)
+                b.setChecked(chosen is None or x in chosen)
+                b.setToolTip(str(getattr(x, "path", x.name)))
+                b.toggled.connect(lambda _on: self._recompute())
+                src_list.addWidget(b)
+                self.sources.append((b, x))
+        self.empty = QLabel("", self)
+        box.addWidget(self.empty)
+        self.table = QTableWidget(0, 6, self)
+        self.table.setHorizontalHeaderLabels(["Add", "Type", "Event", "Reads", "%",
+                                              "Exons"])
+        self.table.horizontalHeaderItem(3).setToolTip(
+            "Reads behind the event: those splicing its junction; for intron retention, "
+            "the mean read depth through the intron")
+        self.table.horizontalHeaderItem(4).setToolTip(
+            "Its share: for a splice, its reads out of all reads spliced at the same "
+            "donor or acceptor; for intron retention, the depth through the intron out "
+            "of that depth plus the reads splicing it out")
+        self.table.horizontalHeaderItem(5).setToolTip(
+            "Exons of the whole predicted isoform")
         self.table.verticalHeader().setVisible(False)
-        self.ticks: list = []
         # no cell or row lights up blue: a row's state is its tick, and the track
         self.table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
@@ -569,13 +607,49 @@ class IsoformDialog(QDialog):
         self.table.viewport().installEventFilter(self)
         head = self.table.horizontalHeader()
         head.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        head.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        head.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         head.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
         self.table.setColumnWidth(0, 44)
-        top = max((c.reads for c in found if c.junction is not None), default=0)
-        rh = self.table.fontMetrics().height() + 6
+        self.rh = self.table.fontMetrics().height() + 6
+        self.table.verticalHeader().setDefaultSectionSize(self.rh)
+        # a click on a row ticks it, a second click unticks it
+        self.table.cellClicked.connect(self._toggle)
+        box.addWidget(self.table, 1)
+        if self.sources:
+            # many mapping tracks: their list scrolls, the window stays a sane height
+            from PySide6.QtWidgets import QFrame, QScrollArea
+
+            inner = QWidget(self)
+            inner.setLayout(src_list)
+            area = QScrollArea(self)
+            area.setWidget(inner)
+            area.setWidgetResizable(True)
+            area.setFrameShape(QFrame.Shape.NoFrame)
+            area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            row_h = self.sources[0][0].sizeHint().height()
+            area.setMaximumHeight(row_h * min(4, len(self.sources)) + 4)
+            area.setMinimumHeight(row_h * min(4, len(self.sources)) + 4)
+            src_box.addWidget(area)
+        box.addLayout(src_box)
+        buttons = QDialogButtonBox(self)
+        buttons.addButton("Add isoform", QDialogButtonBox.ButtonRole.AcceptRole)
+        buttons.addButton(QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        box.addWidget(buttons)
+        self._fill(found)
+        extra = (24 + 22 * min(4, len(self.sources))) if self.sources else 0
+        # at most this tall: the table scrolls (a vertical scroll bar) beyond it
+        self.resize(760, min(460, 130 + extra + self.rh * max(1, len(found))))
+        self.table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+
+    def _fill(self, found) -> None:
+        self.found = list(found)
+        self.ticks: list = []
         self._row = None
-        for r, cand in enumerate(found):
+        self.table.setRowCount(0)
+        self.table.setRowCount(len(self.found))
+        for r, cand in enumerate(self.found):
             # the tick box in the middle of its column (a cell widget, so it centres)
             holder = QWidget(self)
             lay = QHBoxLayout(holder)
@@ -587,26 +661,47 @@ class IsoformDialog(QDialog):
             self.ticks.append(tick)
             # ticked to start with: a junction many reads splice; intron retention never
             # (the depth counts reads of both strands, an antisense gene's too)
-            tick.setChecked(cand.junction is not None and cand.reads >= max(10, top * 0.2))
+            tick.setChecked((cand.junction is not None or cand.kind == "read-based")
+                            and cand.reads >= 5 and cand.share >= 0.2)
             tick.toggled.connect(lambda _on: self.ticked.emit(self.ticked_rows()))
             self.table.setCellWidget(r, 0, holder)
-            event = QTableWidgetItem(cand.text)
-            event.setToolTip(cand.text)
-            self.table.setItem(r, 1, event)
-            self.table.setItem(r, 2, QTableWidgetItem(f"{cand.reads:,}"))
-            self.table.setItem(r, 3, QTableWidgetItem(str(len(cand.exons))))
-            self.table.setRowHeight(r, rh)
-        self.table.verticalHeader().setDefaultSectionSize(rh)
-        # a click on a row ticks it, a second click unticks it
-        self.table.cellClicked.connect(self._toggle)
-        box.addWidget(self.table, 1)
-        self.resize(820, min(420, 110 + rh * len(found)))     # no empty space under few rows
-        buttons = QDialogButtonBox(self)
-        buttons.addButton("Add isoform", QDialogButtonBox.ButtonRole.AcceptRole)
-        buttons.addButton(QDialogButtonBox.StandardButton.Cancel)
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        box.addWidget(buttons)
+            detail = cand.text.split(": ", 1)[1] if ": " in cand.text else ""
+            self.table.setItem(r, 1, QTableWidgetItem(cand.kind))
+            event = QTableWidgetItem(detail)
+            # which exon: numbered 5' to 3' along the transcript the event changes
+            where = (f"junction {cand.junction[0] + 1:,}–{cand.junction[1]:,}"
+                     if cand.junction else "")
+            event.setToolTip(
+                (f"{detail} — exons numbered 5'→3' in {cand.based_on}" if cand.based_on
+                 else f"{detail} — built from the reads alone")
+                + (f"\n{where}" if where else ""))
+            self.table.setItem(r, 2, event)
+            self.table.setItem(r, 3, QTableWidgetItem(f"{cand.reads:,}"))
+            self.table.setItem(r, 4, QTableWidgetItem(f"{cand.share * 100:.0f}%"))
+            self.table.setItem(r, 5, QTableWidgetItem(str(len(gm.merge_intervals(cand.exons)))))
+            self.table.setRowHeight(r, self.rh)
+        if self.sources and not self.chosen_sources():
+            text = "Choose at least one mapping track."
+        elif not self.found:
+            text = "No other isoform in these reads."
+        else:
+            text = ""
+        self.empty.setText(text)
+        self.empty.setVisible(bool(text))
+
+    def chosen_sources(self) -> list:
+        return [x for b, x in self.sources if b.isChecked()]
+
+    def _recompute(self) -> None:
+        if self.compute is None:
+            return
+        QGuiApplication.setOverrideCursor(Qt.CursorShape.BusyCursor)
+        try:
+            found = self.compute(self.chosen_sources())
+        finally:
+            QGuiApplication.restoreOverrideCursor()
+        self._fill(found)
+        self.refound.emit(self.found)
 
     def eventFilter(self, obj, event) -> bool:
         from PySide6.QtCore import QEvent
@@ -615,14 +710,39 @@ class IsoformDialog(QDialog):
             self._hover(None)
         return False
 
+    HOVER = QColor("#cfe2fa")        # the row under the mouse: a blue background
+
     def _hover(self, row) -> None:
         if row != self._row:
+            for r, on in ((self._row, False), (row, True)):
+                if r is None or not 0 <= r < len(self.found):
+                    continue
+                for col in range(1, 6):
+                    item = self.table.item(r, col)
+                    if item is not None:
+                        item.setBackground(self.HOVER if on else QBrush())
+                holder = self.table.cellWidget(r, 0)
+                if holder is not None:
+                    holder.setStyleSheet("background: #cfe2fa;" if on else "")
             self._row = row
             self.hovered.emit(row)
 
-    def _toggle(self, row: int, col: int) -> None:
-        if col != 0:                        # the box itself toggles by itself
-            self.ticks[row].toggle()
+    def _toggle(self, row: int, col: int, shift: bool | None = None) -> None:
+        """A click ticks a row (again: unticks it); Shift-click sets every row from the
+        last one clicked to this one the same way."""
+        if col == 0:                        # the box itself toggles by itself
+            return
+        if shift is None:
+            shift = bool(QGuiApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier)
+        on = not self.ticks[row].isChecked()
+        last = getattr(self, "_last_click", None)
+        rows = [row]
+        if shift and last is not None and 0 <= last < len(self.ticks):
+            lo, hi = sorted((last, row))
+            rows = list(range(lo, hi + 1))
+        for r in rows:
+            self.ticks[r].setChecked(on)
+        self._last_click = row
 
     def ticked_rows(self) -> set:
         return {r for r, b in enumerate(self.ticks) if b.isChecked()}
@@ -938,40 +1058,94 @@ class GeneEditor(QObject):
             self._select(t, self.run(lambda: t.doc.duplicate_gene(g.id), t))
 
     def predict_isoforms(self) -> None:
-        """Alternative isoforms of the gene from the reads' splice junctions (and depth
-        through introns): the curator ticks the ones to add as transcripts."""
+        """Alternative isoforms of the selected transcript from the reads' splice
+        junctions (and depth through introns): each is that transcript with one change
+        the reads show; the curator ticks the ones to add to its gene."""
+        got = self._selected()
+        if got is None:
+            return
+        t, g, base = got
+        c = self.canvas
+
+        def make(chosen) -> list:
+            junctions = c.read_introns(g.start, g.end, only=chosen) or {}
+            return gm.predict_isoforms(
+                g, junctions, depth=lambda a, b: c.mean_depth(a, b, only=chosen), base=base)
+
+        self._isoform_window(t, g, base, make)
+
+    def assemble_isoforms(self) -> None:
+        """Whole isoforms of the gene from the reads alone (no transcript to start
+        from): the paths of a splice graph of the expressed stretches and the well
+        supported junctions; the curator ticks the ones to add."""
         got = self._gene_target()
         if got is None:
             return
         t, g = got
         c = self.canvas
-        junctions = c.read_introns(g.start, g.end)
-        if junctions is None:
+
+        def make(chosen) -> list:
+            junctions = c.read_introns(g.start, g.end, only=chosen) or {}
+            cov = c.depth_profile(g.start, g.end, only=chosen)
+            if cov is None:
+                return []
+            return gm.assemble_isoforms(g, junctions, cov, g.start)
+
+        self._isoform_window(t, g, g, make)
+
+    def _isoform_window(self, t, g, named, make) -> None:
+        """The review window for predicted isoforms of gene ``g`` (``make(tracks)``
+        lists them from those mapping tracks), with the previews on the track."""
+        c = self.canvas
+        sources = [x for x in c.tracks if x.kind == gt.KIND_ALIGNMENT
+                   and not x.settings.get("hidden") and x.reads_visible(g.start, g.end)]
+        if not sources:
             QMessageBox.information(
                 self.owner, "Predict isoforms",
                 "No reads are shown over this gene: load a BAM / CRAM track and zoom in "
                 "until its reads show, then try again.")
             return
-        found = gm.predict_isoforms(g, junctions, depth=c.mean_depth)
-        if not found:
-            QMessageBox.information(self.owner, "Predict isoforms",
-                                    f"The reads show no other isoform of {g.id}.")
-            return
         fetch = self._fetch()
-        if fetch is not None:                  # the CDS each would get, shown on the track
-            for cand in found:
-                best = gm.best_orf(gm.merge_intervals(cand.exons), cand.strand,
-                                   fetch)
-                cand.cds = best[1] if best is not None else []
-        dialog = IsoformDialog(g, found, self.owner)
-        c.set_isoform_preview(t, g.id, found)
-        c.set_isoform_ticked(t, dialog.ticked_rows())
+
+        def compute(chosen) -> list:
+            """The isoforms the reads of the ``chosen`` mapping tracks point to."""
+            if not chosen:
+                return []
+            found = make(chosen)
+            if fetch is not None:              # the CDS each would get, shown on the track
+                for cand in found:
+                    best = gm.best_orf(gm.merge_intervals(cand.exons), cand.strand, fetch)
+                    cand.cds = best[1] if best is not None else []
+            return found
+
+        # the mapping tracks ticked last time (by file); none of them here: all
+        left_out = set(QSettings().value(_ISO_SKIP_KEY, []) or [])
+        chosen = [x for x in sources if str(x.path) not in left_out] or sources
+        found = compute(chosen)
+        if not found and len(sources) == 1:
+            QMessageBox.information(self.owner, "Predict isoforms",
+                                    f"The reads show no other isoform of {named.name}.")
+            return
+        dialog = IsoformDialog(named, found, self.owner, sources=sources, compute=compute,
+                               chosen=chosen)
+
+        def show(found) -> None:
+            c.set_isoform_preview(t, g.id, found)
+            c.set_isoform_ticked(t, dialog.ticked_rows())
+
+        show(found)
+        dialog.refound.connect(show)
         dialog.hovered.connect(lambda row: c.set_isoform_current(t, row))
         dialog.ticked.connect(lambda rows: c.set_isoform_ticked(t, rows))
         try:
             ok = dialog.exec() == QDialog.DialogCode.Accepted
         finally:
             c.set_isoform_preview(None)
+            if dialog.sources:                 # remembered for the next prediction
+                kept = dialog.chosen_sources()
+                skip = (left_out - {str(x.path) for x in sources}) | {
+                    str(x.path) for x in sources if x not in kept}
+                QSettings().setValue(_ISO_SKIP_KEY, sorted(skip))
         if not ok:
             return
         fetch = self._fetch()
@@ -1477,6 +1651,7 @@ class GeneEditor(QObject):
         act("copy", "Duplicate transcript", self.copy_transcript, "Alt+C")
         act("dup_gene", "Duplicate gene", self.duplicate_gene, "Alt+Shift+C")
         act("isoforms", "Predict isoforms from reads…", self.predict_isoforms, "Alt+Shift+I")
+        act("assemble", "Assemble isoforms from reads…", self.assemble_isoforms)
         act("rename", "Rename transcript…", self.rename_transcript, "Alt+R")
         act("rename_gene", "Rename gene…", self.rename_gene)
         act("attrs", "Information editor…", self.edit_attributes, "Alt+E")
@@ -1528,10 +1703,11 @@ class GeneEditor(QObject):
             a[key].setEnabled(picked)
         for key in ("tx_next", "tx_prev"):
             a[key].setEnabled(doc is not None)
-        for key in ("copy", "rename", "flip", "delete", "split_t", "add_exon", "del_exon",
+        for key in ("copy", "isoforms", "rename", "flip", "delete", "split_t", "add_exon",
+                    "del_exon",
                     "split_e", "merge_e", "predict", "cds_start", "cds_stop", "cds_clear"):
             a[key].setEnabled(picked)
-        for key in ("new", "dup_gene", "rename_gene", "attrs", "delete_gene", "isoforms"):
+        for key in ("new", "dup_gene", "rename_gene", "attrs", "delete_gene", "assemble"):
             a[key].setEnabled(gene)
         a["merge_t"].setEnabled(two)
         n_tx = len(t.selected) if t else 0
@@ -1573,7 +1749,7 @@ class GeneEditor(QObject):
         self._add(tr, "new", "copy", "isoforms", "rename", "flip", "", "split_t", "merge_t",
                   "", "delete")
         gene = menu.addMenu("Gene")
-        self._add(gene, "new_gene", "dup_gene", "rename_gene", "merge_g", "", "delete_gene")
+        self._add(gene, "new_gene", "assemble", "dup_gene", "rename_gene", "merge_g", "", "delete_gene")
         self._types_menu(gene)
         tags = menu.addMenu("Status")
         self._add(tags, "approve", "")
@@ -1626,7 +1802,7 @@ class GeneEditor(QObject):
 
     def _fill_gene_menu(self, menu: QMenu) -> None:
         """Right-click on a gene's bar: what one does to a gene."""
-        self._add(menu, "new", "isoforms", "dup_gene", "rename_gene", "merge_g")
+        self._add(menu, "new", "assemble", "dup_gene", "rename_gene", "merge_g")
         self._types_menu(menu)
         menu.addSeparator()
         menu.addAction("Get genomic sequence", lambda: self.copy_gene_sequence())

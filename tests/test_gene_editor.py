@@ -784,7 +784,8 @@ def test_genes_are_drawn_with_their_transcripts_under_them(browser):
     t.doc.copy_transcript("t1")
     t.sync()
     got = {(it.info.get("_gid") or it.info["_tid"]): r for it, r in t.fetch("chr1", 0, 6000)}
-    assert got["g1"] + 1 == got["t1"] and got["g1"] + 2 == got["g1.2"]
+    # under the gene, in name order ("g1.2" before "t1")
+    assert got["g1"] + 1 == got["g1.2"] and got["g1"] + 2 == got["t1"]
     assert got["g2"] + 1 == got["t2"]
     c = browser.canvas
     gene = next(it for it, _r in t.fetch("chr1", 0, 6000) if it.info.get("_gid") == "g1")
@@ -1296,6 +1297,9 @@ def test_predict_isoforms_adds_the_ticked_ones(qapp, browser, tmp_path, monkeypa
     t.select("t1")
     qapp.processEvents()
     seen = []
+    h0 = c.rows_height(t)
+    rows0 = {it.info.get("_gid"): r for it, r in t.fetch("chr1", 0, 6000) if "_gid" in it.info}
+
     def run(self):
         seen.append(self.found)
         # drawn grey in the track, under the gene's transcripts
@@ -1309,6 +1313,7 @@ def test_predict_isoforms_adds_the_ticked_ones(qapp, browser, tmp_path, monkeypa
         assert not self.chosen() and t.preview_on == set()
         self._toggle(0, 1)                               # again: ticked
         assert self.chosen() == self.found and t.preview_on == {0}
+        assert "from" not in self.found[0].text                # no transcript name
         return 1
 
     monkeypatch.setattr(ge.IsoformDialog, "exec", run)
@@ -1323,6 +1328,9 @@ def test_predict_isoforms_adds_the_ticked_ones(qapp, browser, tmp_path, monkeypa
     assert t.selected == [new.id]
     assert not t.previews and not any("_preview" in it.info
                                        for it, _r in t.fetch("chr1", 0, 6000))
+    assert c.rows_height(t) == h0 and not t._expanded           # the set height again
+    assert {it.info.get("_gid"): r for it, r in t.fetch("chr1", 0, 6000)
+            if "_gid" in it.info} == rows0                         # genes where they were
     browser.genes.undo()
     assert len(t.doc.genes["g1"].transcripts) == 1
 
@@ -1343,3 +1351,102 @@ def test_delete_removes_every_selected_transcript_in_one_undo(browser):
     assert [x.id for x in t.doc.genes["g1"].transcripts] == [ids[2]]
     g.undo()
     assert [x.id for x in t.doc.genes["g1"].transcripts] == ids
+
+
+def test_predict_isoforms_reads_from_the_chosen_mapping_tracks(qapp, browser, tmp_path,
+                                                               monkeypatch):
+    from genomeflow.widgets import gene_editor as ge
+
+    c = browser.canvas
+    t = _track(browser)
+    for name, cigar in (("a.sam", "50M240N50M"), ("b.sam", "50M260N50M")):
+        sam = tmp_path / name
+        rows = ["@SQ\tSN:chr1\tLN:6000"]
+        rows += [f"r{k}\t0\tchr1\t1151\t60\t{cigar}\t*\t0\t0\t{'A' * 100}\t*"
+                 for k in range(10)]
+        sam.write_text("\n".join(rows) + "\n")
+        c.add_track(gt.open_track(sam))
+    c.show_range(900, 1700)
+    t.select("t1")
+    qapp.processEvents()
+    seen = []
+
+    def run(self):
+        assert len(self.sources) == 2 and len(self.found) == 2      # both tracks
+        self.sources[1][0].setChecked(False)                         # only a.sam
+        seen.append([cand.exons for cand in self.found])
+        assert len(t.previews["g1"]) == 1                            # the track follows
+        self.sources[0][0].setChecked(False)
+        assert not self.found and "Choose" in self.empty.text()
+        return 0
+
+    from PySide6.QtCore import QSettings
+
+    QSettings().remove(ge._ISO_SKIP_KEY)
+    monkeypatch.setattr(ge.IsoformDialog, "exec", run)
+    browser.genes.predict_isoforms()
+    assert seen == [[[(1000, 1200), (1440, 1600)]]]
+
+    def again(self):                  # both were unticked: none remembered, so all
+        seen.append([b.isChecked() for b, _x in self.sources])
+        self.sources[1][0].setChecked(False)            # a.sam only, this time
+        return 0
+
+    monkeypatch.setattr(ge.IsoformDialog, "exec", again)
+    browser.genes.predict_isoforms()
+    browser.genes.predict_isoforms()                    # remembers: a.sam only
+    assert seen[1] == [True, True] and seen[2] == [True, False]
+    QSettings().remove(ge._ISO_SKIP_KEY)
+
+
+def test_isoform_dialog_shift_click_ticks_a_range(qapp):
+    from genomeflow.widgets import gene_editor as ge
+
+    found = [gm.IsoformCandidate("exon skipping", f"e{k}", [(0, 10), (50, 60)], 5, "t",
+                                 "+", (10, 50)) for k in range(5)]
+    d = ge.IsoformDialog(gm.Gene("g", "c"), found)
+    for b in d.ticks:
+        b.setChecked(False)
+    d._toggle(1, 1, shift=False)
+    d._toggle(3, 1, shift=True)
+    assert d.ticked_rows() == {1, 2, 3}
+    d._toggle(0, 1, shift=True)                 # from 3 back to 0: all off like row 0's flip
+    assert d.ticked_rows() == {0, 1, 2, 3}
+
+
+def test_transcripts_are_drawn_in_name_order(browser):
+    t = _track(browser)
+    t.select("t1")
+    for _k in range(10):
+        browser.genes.copy_transcript()
+    t.doc.rename_transcript("t1", "g1.1")
+    t.sync()
+    rows = sorted((r, it.info["_tid"]) for it, r in t.fetch("chr1", 0, 6000)
+                  if "_tid" in it.info and t.doc.tx_gene[it.info["_tid"]] == "g1")
+    names = [t.doc.find(tid)[1].name for _r, tid in rows]
+    import re
+
+    key = [[int(x) if x.isdigit() else x for x in re.split(r"(\d+)", n)] for n in names]
+    assert key == sorted(key) and len(names) == 11
+
+
+def test_assemble_isoforms_from_the_gene_bar(qapp, browser, tmp_path, monkeypatch):
+    from genomeflow.widgets import gene_editor as ge
+
+    c = browser.canvas
+    t = _track(browser)
+    sam = tmp_path / "r.sam"
+    rows = ["@SQ\tSN:chr1\tLN:6000"]
+    for k in range(12):                          # exon 1000-1200 + 1440-1600, spliced
+        rows.append(f"r{k}\t0\tchr1\t{1001 + k * 10}\t60\t{200 - k * 10}M240N160M\t*\t0\t0"
+                    f"\t{'A' * (360 - k * 10)}\t*")
+    sam.write_text("\n".join(rows) + "\n")
+    c.add_track(gt.open_track(sam))
+    c.show_range(900, 1700)
+    t.select_gene("g1")
+    qapp.processEvents()
+    seen = []
+    monkeypatch.setattr(ge.IsoformDialog, "exec", lambda self: (seen.append(self.found), 0)[1])
+    browser.genes.assemble_isoforms()
+    [cand] = seen[0]
+    assert cand.kind == "read-based" and cand.exons[1] == (1440, 1600)
