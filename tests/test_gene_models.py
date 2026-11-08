@@ -661,3 +661,35 @@ def test_split_takes_the_nearest_well_supported_read_intron(tmp_path):
     f = lambda s, e: genome[s:e]                        # noqa: E731
     reads = {(300, 340): 8, (400, 460): 30, (355, 365): 1}
     assert d.make_intron("t", 350, f, window=300, reads=reads) == (300, 340)
+
+
+def test_predict_isoforms_from_junctions():
+    t = gm.Transcript("t1", "+", exons=[(1000, 1200), (1400, 1600), (1800, 2000)])
+    g = gm.Gene("g1", "chr1", transcripts=[t])
+    junctions = {(1200, 1400): 200, (1600, 1800): 180,    # the model's own introns
+                 (1200, 1800): 40,                        # skips exon 2
+                 (1200, 1450): 25,                        # a later acceptor
+                 (1450, 1500): 12,                        # inside exon 2
+                 (1600, 1810): 2,                         # too few reads
+                 (5000, 5200): 99}                        # outside the gene
+    found = gm.predict_isoforms(g, junctions)
+    kinds = {c.kind: c for c in found}
+    assert set(kinds) == {"exon skipping", "alternative 3' site", "intron in an exon"}
+    assert kinds["exon skipping"].exons == [(1000, 1200), (1800, 2000)]
+    assert "exon 2" in kinds["exon skipping"].text
+    assert kinds["alternative 3' site"].exons == [(1000, 1200), (1450, 1600), (1800, 2000)]
+    assert kinds["intron in an exon"].exons == [(1000, 1200), (1400, 1450), (1500, 1600),
+                                                (1800, 2000)]
+    assert [c.reads for c in found] == sorted((c.reads for c in found), reverse=True)
+    # on the minus strand the same moved end is the donor
+    t.strand = "-"
+    assert any(c.kind == "alternative 5' site" for c in gm.predict_isoforms(g, junctions))
+    # depth through an intron: intron retention
+    t.strand = "+"
+    ret = [c for c in gm.predict_isoforms(g, junctions, depth=lambda a, b: 150.0 if
+                                          (a, b) == (1600, 1800) else 0.0)
+           if c.kind == "intron retention"]
+    assert ret and ret[0].exons == [(1000, 1200), (1400, 2000)]
+    # an isoform the gene has already is not offered again
+    g.transcripts.append(gm.Transcript("t2", "+", exons=[(1000, 1200), (1800, 2000)]))
+    assert all(c.kind != "exon skipping" for c in gm.predict_isoforms(g, junctions))

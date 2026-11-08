@@ -11,6 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 _HANDED_OVER = "GENOMEFLOW_LAUNCHED"
+_BUNDLED = "GENOMEFLOW_BUNDLED"           # set inside the app bundle: do not start it again
 _PROBE = "import numpy, PySide6.QtWidgets"
 
 
@@ -32,6 +33,56 @@ def _venv_command() -> list[str]:
                      "and start again.")
 
 
+def _mac_bundle(python: str) -> Path:
+    """A small GenomeFlow.app (kept in .app/, made once) that runs this script with
+    ``python``. Started through it, macOS treats GenomeFlow as a real app: it comes to
+    the front at once, so pinch zoom and menus work without a first click."""
+    app = ROOT / ".app" / "GenomeFlow.app"
+    exe = app / "Contents" / "MacOS" / "GenomeFlow"
+    script = (f'#!/bin/sh\nexport {_BUNDLED}=1\n'
+              f'exec "{python}" "{Path(__file__).resolve()}" "$@"\n')
+    if not exe.exists() or exe.read_text() != script:
+        exe.parent.mkdir(parents=True, exist_ok=True)
+        (app / "Contents" / "Info.plist").write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+            '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+            '<plist version="1.0"><dict>'
+            "<key>CFBundleExecutable</key><string>GenomeFlow</string>"
+            "<key>CFBundleIdentifier</key><string>io.github.qjiangzhao.genomeflow</string>"
+            "<key>CFBundleName</key><string>GenomeFlow</string>"
+            "<key>CFBundlePackageType</key><string>APPL</string>"
+            "<key>NSHighResolutionCapable</key><true/>"
+            "</dict></plist>\n")
+        exe.write_text(script)
+        exe.chmod(0o755)
+    return app
+
+
+def _start_as_mac_app() -> None:
+    """macOS: started from Terminal, a plain Python program stays in the background until
+    clicked (recent macOS no longer lets it take the front by itself). So start again
+    through ``open`` and the app bundle, waiting for it and keeping its messages in this
+    terminal; quitting GenomeFlow returns here as before."""
+    if sys.platform != "darwin" or os.environ.get(_BUNDLED) or os.environ.get("GENOMEFLOW_PLAIN"):
+        return
+    try:
+        app = _mac_bundle(sys.executable)
+    except OSError:
+        return                                   # read-only folder: start as before
+    args = [str(Path(a).resolve()) if Path(a).exists() else a for a in sys.argv[1:]]
+    cmd = ["open", "-W", "-n", str(app)]
+    for stream, flag in ((sys.stdout, "--stdout"), (sys.stderr, "--stderr")):
+        try:
+            if stream.isatty():
+                cmd += [flag, os.ttyname(stream.fileno())]
+        except (OSError, ValueError):
+            pass
+    if args:
+        cmd += ["--args", *args]
+    raise SystemExit(subprocess.call(cmd))
+
+
 if __name__ == "__main__":
     try:
         import numpy  # noqa: F401
@@ -42,6 +93,8 @@ if __name__ == "__main__":
         os.environ[_HANDED_OVER] = "1"
         command = _venv_command()
         os.execv(command[0], [*command, str(Path(__file__).resolve()), *sys.argv[1:]])
+
+    _start_as_mac_app()
 
     from genomeflow.cli import main
 

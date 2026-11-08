@@ -285,6 +285,37 @@ def test_browser_has_the_navigator_rail_not_the_side_panel(qapp, genome):
     assert c.selected_track is None
 
 
+def test_multiple_tracks_select_and_delete(qapp, genome, tmp_path):
+    """Cmd/Ctrl toggle, Shift range, and Delete remove several tracks at once."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+
+    bed = tmp_path / "b.bed"
+    bed.write_text("chr1\t10\t50\tA\n")
+    _session, panel = _browser(qapp, genome)
+    c = panel.canvas
+    c.add_track(gt.open_track(bed), above_reads=True)
+    qapp.processEvents()
+    panel.grab()
+    assert len(c.tracks) == 3
+
+    c.set_selected_track(0)
+    assert c.selected_tracks == [0]
+    c.set_selected_track(2, add=True)
+    assert c.selected_tracks == [0, 2]
+    c.set_selected_track(0)
+    c.set_selected_track(2, extend=True)
+    assert c.selected_tracks == [0, 1, 2]
+
+    removed = []
+    c.tracksRemoveRequested.connect(lambda keys: removed.append(list(keys)))
+    QTest.keyClick(c, Qt.Key.Key_Delete)
+    assert removed == [[0, 1, 2]]
+    assert [t.name for t in c.tracks] == []
+    assert c.selected_tracks == []
+    panel.close()
+
+
 def test_rail_folds_hides_and_picks_the_density_track(qapp, genome):
     _session, panel = _browser(qapp, genome)
     r = panel._rail
@@ -788,13 +819,13 @@ def test_frame_codons_on_both_strands():
 def test_reference_menu_adds_reverse_complement_and_translation(qapp, genome):
     _session, panel = _browser(qapp, genome)
     c = panel.canvas
-    c.show_range(100, 1600)
+    c.show_range(110, 140)                    # letters: the reverse complement shows
     before = c._track_y()["reads"]
     panel._set_sequence_rows(revcomp=True, frames="all")
     ys = c._track_y()
     assert "revcomp" in ys and "frames" in ys and len(c.translation_frames()) == 6
     assert ys["reads"] > before
-    c.show_range(100, 160)                    # letters and amino acids draw
+    c.show_range(110, 140)                    # letters and amino acids draw
     c.viewport().grab()
     c.show_range(0, 9000)                     # zoomed out: no translation rows
     assert c.translation_frames() == [] and "frames" not in c._track_y()
@@ -803,6 +834,7 @@ def test_reference_menu_adds_reverse_complement_and_translation(qapp, genome):
     assert c.complement_seq()[:4] == c.model.reference[:4].translate(
         str.maketrans("ACGT", "TGCA"))
     panel._set_sequence_rows(revcomp=False, frames="off")
+    c.show_range(110, 140)                    # the same view as at the start
     assert c._track_y()["reads"] == before
 
 
@@ -992,7 +1024,7 @@ def test_browser_window_menu_bar_has_file_and_tracks(qapp, genome):
     win.open_session()
     _wait_tracks(qapp, win.panel, 1)
     titles = [a.text() for a in win.menuBar().actions()]
-    assert titles[:4] == ["&File", "&Tracks", "&Genes", "&Bookmarks"]
+    assert titles[:5] == ["&File", "&Tracks", "&Genes", "T&eam", "&Bookmarks"]
     win._fill_file_menu()
     texts = [a.text() for a in win.file_menu.actions()]
     assert texts[0] == "Open genome…" and "Close window" in texts
@@ -1725,7 +1757,7 @@ def test_show_reverse_complement_from_the_menu(qapp, genome, monkeypatch):
     _session, panel = _browser(qapp, genome)
     c = panel.canvas
     panel._set_sequence_rows(revcomp=False)
-    c.show_range(100, 160)
+    c.show_range(110, 140)
     for want in (True, False):
         panel._sequence_menu(120, c.mapToGlobal(c.rect().center()))
         act = next(a for a in shown[-1].actions() if a.text() == "Show reverse complement")
@@ -1740,7 +1772,7 @@ def test_hover_line_on_the_sequence_rows(qapp, genome):
     _session, panel = _browser(qapp, genome)
     c = panel.canvas
     panel._set_sequence_rows(revcomp=True, frames="forward")
-    c.show_range(100, 160)
+    c.show_range(110, 140)
     qapp.processEvents()
     ys = c._track_y()
     v = c.verticalScrollBar().value()
@@ -1863,6 +1895,61 @@ def test_more_rows_mark_expands_here_until_the_view_moves(qapp, tmp_path):
     panel.close()
 
 
+def test_grouped_more_rows_expands_each_strand_then_resets(qapp, tmp_path):
+    """First-of-pair reverse kept most of the hidden rows: expand must show that
+    group's rows in view (not an equal split), then the set height returns after a
+    move — same idea as a gene track's "N more rows" mark."""
+    from PySide6.QtCore import QEvent, QPointF
+
+    from genomeflow.backends import alignment_style as style
+
+    fa = tmp_path / "g.fa"
+    fa.write_text(">chr1\n" + "ACGT" * 5000 + "\n")
+    rows = ["@SQ\tSN:chr1\tLN:20000"]
+    rows += [f"f{k}\t99\tchr1\t1100\t60\t40M\t=\t1300\t240\t{'A' * 40}\t*"
+             for k in range(20)]
+    rows += [f"r{k}\t83\tchr1\t1100\t60\t40M\t=\t900\t-240\t{'A' * 40}\t*"
+             for k in range(60)]
+    rows += [f"x{k}\t83\tchr1\t15000\t60\t40M\t=\t14800\t-240\t{'A' * 40}\t*"
+             for k in range(200)]                          # loaded, but not in view
+    sam = tmp_path / "r.sam"
+    sam.write_text("\n".join(rows) + "\n")
+    session = tmp_path / "g.rvgb"
+    gt.write_session(session, fa, [{"path": str(sam), "settings": {
+        "height": 100, "group_by": style.COLOR_FIRST_STRAND}}])
+    panel = cv.ContigViewPanel(session)
+    panel.resize(1000, 800)
+    panel.show()
+    _wait_tracks(qapp, panel, 1)
+    c = panel.canvas
+    t = c.tracks[0]
+    c.show_range(1000, 1700)
+    qapp.processEvents()
+    panel.grab()
+    need = c._group_rows_in_view(t)
+    assert need.get("first-of-pair reverse", 0) > need.get("first-of-pair forward", 0)
+    before = c._hidden_rows(t)
+    assert before > 0
+    # the mark counts only this place, not the far reverse reads at 15 kb
+    assert before < 200
+    r = c._more_marks[id(t)]
+    v = c.verticalScrollBar().value()
+    pos = QPointF(r.center().x(), r.center().y() - v)
+    c.mousePressEvent(_mouse_at(c, QEvent.Type.MouseButtonPress, pos))
+    c.mouseReleaseEvent(_mouse_at(c, QEvent.Type.MouseButtonRelease, pos))
+    qapp.processEvents()
+    panel.grab()
+    shown = {g: n for g, _y, n in c._layout(t)[0]}
+    assert shown.get("first-of-pair reverse") >= need["first-of-pair reverse"]
+    assert c._hidden_rows(t) == 0
+    assert t.settings["height"] == 100
+    c.show_range(5000, 5700)
+    qapp.processEvents()
+    assert c._defined_rows_height(t) == 100
+    assert getattr(t, "_expanded", None) is None
+    panel.close()
+
+
 def test_track_highlight_stays_below_the_pinned_rows_and_sequence_rows_select(qapp, genome):
     from PySide6.QtCore import QEvent, QPointF
     from PySide6.QtGui import QColor, QPainter
@@ -1940,7 +2027,6 @@ def test_layout_section_changes_annotation_drawing(qapp, genome):
     assert c._row_h(t) == 22 + c.ann_style()["label_pt"] + 5
     lp.label_pt.setValue(9)
     lp.arrows.setChecked(False)
-    lp.strand_all.setChecked(True)
     c.show_range(0, 4000)
     panel.grab()                                  # draws with every setting
     lp.label.setCurrentIndex(lp.label.findData("off"))
@@ -1979,18 +2065,24 @@ def test_plain_gff_gene_models_use_the_editing_colours(qapp, genome, monkeypatch
     panel.close()
 
 
-def test_inactive_app_hint(qapp, genome):
-    from PySide6.QtCore import Qt
+def test_minus_strand_models_are_blue_and_the_rose_trial_is_undone(qapp, genome):
+    _session, panel = _browser(qapp, genome)
+    c = panel.canvas
+    assert c.ann_style()["forward"] == "#d9a21b" and c.ann_style()["reverse"] == "#3f7fbf"
+    c.set_ann_style({"reverse": "#d4708e", "label": "below"})   # saved while rose was default
+    assert c.ann_style()["reverse"] == "#3f7fbf" and c.ann_style()["label"] == "below"
+    c.set_ann_style({"reverse": "#112233"})                      # a colour someone chose
+    assert c.ann_style()["reverse"] == "#112233"
+    c.set_ann_style({})
+    panel.close()
 
-    from genomeflow.widgets.genome_browser_window import GenomeBrowserWindow
-
-    session = gt.session_path_for(genome)
-    gt.write_session(session, genome, [])
-    win = GenomeBrowserWindow(session, genome)
-    win.open_session()
-    win._app_state(Qt.ApplicationState.ApplicationInactive)
-    assert win.panel.canvas._inactive_hint
-    win.panel.canvas.viewport().grab()            # draws the hint
-    win._app_state(Qt.ApplicationState.ApplicationActive)
-    assert not win.panel.canvas._inactive_hint
-    win.close()
+def test_reverse_complement_row_only_with_the_bases(qapp, genome):
+    _session, panel = _browser(qapp, genome)
+    c = panel.canvas
+    panel._set_sequence_rows(revcomp=True)
+    c.show_range(0, 4000)                      # too far out for letters
+    assert not c.letters() and "revcomp" not in c._track_y()
+    c.show_range(110, 140)                     # letters
+    assert c.letters() and "revcomp" in c._track_y()
+    panel._set_sequence_rows(revcomp=False)
+    panel.close()

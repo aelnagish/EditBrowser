@@ -10,10 +10,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Qt
+from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtGui import QAction, QGuiApplication, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QCheckBox,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
@@ -542,6 +543,94 @@ class GenePanel(QWidget):
         self.editor.canvas.viewport().update()
 
 
+class IsoformDialog(QDialog):
+    """Isoforms the reads point to, each one splicing event on an existing transcript.
+    Hovering a row lights its isoform up on the track; a click ticks it (again: unticks);
+    the ticked ones are drawn in the normal colours there and are added."""
+
+    hovered = Signal(object)        # row index, or None
+    ticked = Signal(object)         # set of ticked row indexes
+
+    def __init__(self, gene, found, parent=None) -> None:
+        super().__init__(parent)
+        self.found = found
+        self.setWindowTitle(f"Isoforms of {gene.id} from the reads")
+        box = QVBoxLayout(self)
+        self.table = QTableWidget(len(found), 4, self)
+        self.table.setHorizontalHeaderLabels(["Add", "Event", "Reads", "Exons"])
+        self.table.verticalHeader().setVisible(False)
+        self.ticks: list = []
+        # no cell or row lights up blue: a row's state is its tick, and the track
+        self.table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setMouseTracking(True)
+        self.table.cellEntered.connect(lambda r, _c: self._hover(r))
+        self.table.viewport().installEventFilter(self)
+        head = self.table.horizontalHeader()
+        head.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        head.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        head.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        self.table.setColumnWidth(0, 44)
+        top = max((c.reads for c in found if c.junction is not None), default=0)
+        rh = self.table.fontMetrics().height() + 6
+        self._row = None
+        for r, cand in enumerate(found):
+            # the tick box in the middle of its column (a cell widget, so it centres)
+            holder = QWidget(self)
+            lay = QHBoxLayout(holder)
+            lay.setContentsMargins(0, 0, 0, 0)
+            lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            tick = QCheckBox(holder)
+            tick.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            lay.addWidget(tick)
+            self.ticks.append(tick)
+            # ticked to start with: a junction many reads splice; intron retention never
+            # (the depth counts reads of both strands, an antisense gene's too)
+            tick.setChecked(cand.junction is not None and cand.reads >= max(10, top * 0.2))
+            tick.toggled.connect(lambda _on: self.ticked.emit(self.ticked_rows()))
+            self.table.setCellWidget(r, 0, holder)
+            event = QTableWidgetItem(cand.text)
+            event.setToolTip(cand.text)
+            self.table.setItem(r, 1, event)
+            self.table.setItem(r, 2, QTableWidgetItem(f"{cand.reads:,}"))
+            self.table.setItem(r, 3, QTableWidgetItem(str(len(cand.exons))))
+            self.table.setRowHeight(r, rh)
+        self.table.verticalHeader().setDefaultSectionSize(rh)
+        # a click on a row ticks it, a second click unticks it
+        self.table.cellClicked.connect(self._toggle)
+        box.addWidget(self.table, 1)
+        self.resize(820, min(420, 110 + rh * len(found)))     # no empty space under few rows
+        buttons = QDialogButtonBox(self)
+        buttons.addButton("Add isoform", QDialogButtonBox.ButtonRole.AcceptRole)
+        buttons.addButton(QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        box.addWidget(buttons)
+
+    def eventFilter(self, obj, event) -> bool:
+        from PySide6.QtCore import QEvent
+
+        if obj is self.table.viewport() and event.type() == QEvent.Type.Leave:
+            self._hover(None)
+        return False
+
+    def _hover(self, row) -> None:
+        if row != self._row:
+            self._row = row
+            self.hovered.emit(row)
+
+    def _toggle(self, row: int, col: int) -> None:
+        if col != 0:                        # the box itself toggles by itself
+            self.ticks[row].toggle()
+
+    def ticked_rows(self) -> set:
+        return {r for r, b in enumerate(self.ticks) if b.isChecked()}
+
+    def chosen(self) -> list:
+        return [c for r, c in enumerate(self.found) if self.ticks[r].isChecked()]
+
+
 class GeneEditor(QObject):
     def __init__(self, owner) -> None:
         super().__init__(owner)
@@ -552,7 +641,18 @@ class GeneEditor(QObject):
         self.actions: dict[str, QAction] = {}
         self._make_actions()
         self.canvas.geneSelectionChanged.connect(self.refresh)
+        from genomeflow.widgets.team_ui import TeamMenu
+
+        self.team = TeamMenu(self)
         self.canvas.geneEdgeMoved.connect(self._edge_moved)
+
+    def attach_team(self, section) -> None:
+        """The Team buttons in their own rail section, shown with an editing track."""
+        from genomeflow.widgets.team_ui import TeamPanel
+
+        self.team_section = section
+        self.team_panel = TeamPanel(self.team)
+        section.content.addWidget(self.team_panel)
 
     def attach(self, section) -> None:
         """Show the editor in a section of the navigator rail. It takes the rail's width
@@ -601,6 +701,12 @@ class GeneEditor(QObject):
         track = self.track()
         if self.section is not None:
             self.section.holder.setVisible(track is not None)
+        team_section = getattr(self, "team_section", None)
+        if team_section is not None:
+            # always there in the genome browser: Join a team needs no editing track yet
+            team_section.holder.setVisible(True)
+            if team_section.body.isVisible():
+                self.team_panel.refresh()
         support = None
         got = track.primary() if track is not None else None
         if got is not None and self.canvas.model is not None:
@@ -831,6 +937,52 @@ class GeneEditor(QObject):
             t, g = got
             self._select(t, self.run(lambda: t.doc.duplicate_gene(g.id), t))
 
+    def predict_isoforms(self) -> None:
+        """Alternative isoforms of the gene from the reads' splice junctions (and depth
+        through introns): the curator ticks the ones to add as transcripts."""
+        got = self._gene_target()
+        if got is None:
+            return
+        t, g = got
+        c = self.canvas
+        junctions = c.read_introns(g.start, g.end)
+        if junctions is None:
+            QMessageBox.information(
+                self.owner, "Predict isoforms",
+                "No reads are shown over this gene: load a BAM / CRAM track and zoom in "
+                "until its reads show, then try again.")
+            return
+        found = gm.predict_isoforms(g, junctions, depth=c.mean_depth)
+        if not found:
+            QMessageBox.information(self.owner, "Predict isoforms",
+                                    f"The reads show no other isoform of {g.id}.")
+            return
+        fetch = self._fetch()
+        if fetch is not None:                  # the CDS each would get, shown on the track
+            for cand in found:
+                best = gm.best_orf(gm.merge_intervals(cand.exons), cand.strand,
+                                   fetch)
+                cand.cds = best[1] if best is not None else []
+        dialog = IsoformDialog(g, found, self.owner)
+        c.set_isoform_preview(t, g.id, found)
+        c.set_isoform_ticked(t, dialog.ticked_rows())
+        dialog.hovered.connect(lambda row: c.set_isoform_current(t, row))
+        dialog.ticked.connect(lambda rows: c.set_isoform_ticked(t, rows))
+        try:
+            ok = dialog.exec() == QDialog.DialogCode.Accepted
+        finally:
+            c.set_isoform_preview(None)
+        if not ok:
+            return
+        fetch = self._fetch()
+        last = None
+        for cand in dialog.chosen():
+            note = f"Isoform from reads - {cand.kind} ({cand.reads:,} reads)"
+            last = self.run(lambda cand=cand, note=note: t.doc.add_transcript(
+                g.id, cand.strand, cand.exons, label="Isoform from reads", fetch=fetch,
+                attrs={"Note": note}), t) or last
+        self._select(t, last)
+
     def copy_transcript(self) -> None:
         got = self._selected()
         if got is not None:
@@ -997,16 +1149,20 @@ class GeneEditor(QObject):
         self.run(lambda: t.doc.set_tag(tr.id, tag.strip()), t)
 
     def delete_transcript(self) -> None:
+        """Delete the selected transcript, or all of them when several are selected."""
         got = self._selected()
         if got is not None:
             t, _g, tr = got
-            self.run(lambda: t.doc.delete_transcript(tr.id), t)
+            tids = [x for x in t.selected if x in t.doc.tx_gene] or [tr.id]
+            self.run(lambda: t.doc.delete_transcripts(tids), t)
 
     def delete_gene(self) -> None:
+        """Delete the gene, or every selected gene."""
         got = self._gene_target()
         if got is not None:
             t, g = got
-            self.run(lambda: t.doc.delete_gene(g.id), t)
+            ids = [x for x in t.genes_sel if x in t.doc.genes] or [g.id]
+            self.run(lambda: t.doc.delete_genes(ids), t)
 
     def flip_strand(self) -> None:
         got = self._selected()
@@ -1320,6 +1476,7 @@ class GeneEditor(QObject):
         act("new", "New transcript in this gene", self.new_transcript, "Alt+N")
         act("copy", "Duplicate transcript", self.copy_transcript, "Alt+C")
         act("dup_gene", "Duplicate gene", self.duplicate_gene, "Alt+Shift+C")
+        act("isoforms", "Predict isoforms from reads…", self.predict_isoforms, "Alt+Shift+I")
         act("rename", "Rename transcript…", self.rename_transcript, "Alt+R")
         act("rename_gene", "Rename gene…", self.rename_gene)
         act("attrs", "Information editor…", self.edit_attributes, "Alt+E")
@@ -1374,9 +1531,13 @@ class GeneEditor(QObject):
         for key in ("copy", "rename", "flip", "delete", "split_t", "add_exon", "del_exon",
                     "split_e", "merge_e", "predict", "cds_start", "cds_stop", "cds_clear"):
             a[key].setEnabled(picked)
-        for key in ("new", "dup_gene", "rename_gene", "attrs", "delete_gene"):
+        for key in ("new", "dup_gene", "rename_gene", "attrs", "delete_gene", "isoforms"):
             a[key].setEnabled(gene)
         a["merge_t"].setEnabled(two)
+        n_tx = len(t.selected) if t else 0
+        a["delete"].setText(f"Delete {n_tx} transcripts" if n_tx > 1 else "Delete transcript")
+        n_g = len(t.genes_sel) if t else 0
+        a["delete_gene"].setText(f"Delete {n_g} genes" if n_g > 1 else "Delete gene")
         a["merge_g"].setEnabled(two_genes)
 
     _proxy = False      # True while a right-click menu is filled
@@ -1409,7 +1570,7 @@ class GeneEditor(QObject):
         cds = menu.addMenu("CDS")
         self._add(cds, "predict", "", "cds_start", "cds_stop", "cds_clear")
         tr = menu.addMenu("Transcript")
-        self._add(tr, "new", "copy", "rename", "flip", "", "split_t", "merge_t",
+        self._add(tr, "new", "copy", "isoforms", "rename", "flip", "", "split_t", "merge_t",
                   "", "delete")
         gene = menu.addMenu("Gene")
         self._add(gene, "new_gene", "dup_gene", "rename_gene", "merge_g", "", "delete_gene")
@@ -1465,7 +1626,7 @@ class GeneEditor(QObject):
 
     def _fill_gene_menu(self, menu: QMenu) -> None:
         """Right-click on a gene's bar: what one does to a gene."""
-        self._add(menu, "new", "dup_gene", "rename_gene", "merge_g")
+        self._add(menu, "new", "isoforms", "dup_gene", "rename_gene", "merge_g")
         self._types_menu(menu)
         menu.addSeparator()
         menu.addAction("Get genomic sequence", lambda: self.copy_gene_sequence())
@@ -1474,7 +1635,7 @@ class GeneEditor(QObject):
 
     def _fill_transcript_menu(self, menu: QMenu) -> None:
         """Right-click on a transcript: what one does to a transcript."""
-        self._add(menu, "copy")
+        self._add(menu, "copy", "isoforms")
         # Exon and CDS commands straight in the menu, under a heading each (no submenus)
         menu.addSection("Exon")
         self._add(menu, "add_exon", "del_exon", "split_e", "merge_e")
@@ -1545,7 +1706,9 @@ class GeneEditor(QObject):
                 if it.info["_gid"] not in t.genes_sel:
                     t.select_gene(it.info["_gid"])
             elif it is not None:
-                tid = it.info["_tid"]
+                tid = it.info.get("_tid")
+                if tid is None:
+                    return False               # a predicted isoform: no commands
                 if tid not in t.selected:
                     exon = next((k for k, (s, e, _q) in enumerate(it.blocks)
                                  if s <= c.track_menu_bp < e), None)

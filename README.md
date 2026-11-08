@@ -75,6 +75,26 @@ not touch are written back line for line. Every edit is also added to
 `<name>.curated.gff3.journal` with the time and the genes before and after it: unsaved
 edits come back after a crash, and undo reaches past a save or a restart.
 
+## Curate as a team
+
+GenomeFlow keeps every version of a curated annotation with **genome_vcs**, a version
+control engine made for gene models (no git, no server, no account; see
+`genome_vcs/SPEC.md`). Its history lives in `<file>.gvcs` beside the annotation. The team
+shares one more `.gvcs` file, the *shared copy*, in a folder everyone reaches (a network
+drive, Dropbox, even a USB stick). The **Team** menu (also in the sidebar's Team section):
+
+1. **Start a team project** (the first curator, once): your name, then a folder for the
+   shared copy. You work on your own branch, `curator/<name>`.
+2. **Join a team** (everyone else, once): pick the shared copy (`*.team.gvcs`) and a
+   folder for your copy; the annotation opens for editing on your own branch.
+3. Edit genes, then **Save as commit** and **Share my work**.
+4. **Get others' work**: pick a colleague's branch; it is merged gene by gene, and
+   transcript by transcript when you both edited different transcripts of one gene. A
+   gene you both changed differently is a conflict: **Resolve conflicts** shows what each
+   of you changed and lets you keep yours, theirs, or the version before both.
+5. **What did I change?**, **History** (undo a commit, restore an older version) and
+   **History of this gene**.
+
 ## Test
 
 ```bash

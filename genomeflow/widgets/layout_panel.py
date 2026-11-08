@@ -84,12 +84,8 @@ class LayoutPanel(QWidget):
         form.addRow("Strand + / −", colors)
         box.addLayout(form)
         self.arrows = QCheckBox("Strand arrows", self)
-        self.strand_all = QCheckBox("Gene models on every track in these colours", self)
-        self.strand_all.setToolTip("Otherwise only the editing track; the others are "
-                                   "coloured by feature type")
-        for w in (self.arrows, self.strand_all):
-            w.toggled.connect(lambda _on: self._emit())
-            box.addWidget(w)
+        self.arrows.toggled.connect(lambda _on: self._emit())
+        box.addWidget(self.arrows)
         reset = QPushButton("Reset to defaults", self)
         reset.clicked.connect(lambda: (self.set_style(ANN_STYLE_DEFAULT), self._emit()))
         box.addWidget(reset)
@@ -116,7 +112,6 @@ class LayoutPanel(QWidget):
             self.forward.set_color(st["forward"])
             self.reverse.set_color(st["reverse"])
             self.arrows.setChecked(bool(st["arrows"]))
-            self.strand_all.setChecked(bool(st["gene_strand"]))
         finally:
             self._filling = False
 
@@ -124,7 +119,7 @@ class LayoutPanel(QWidget):
         return {"label": self.label.currentData(), "model_h": self.model_h.value(),
                 "gap": self.gap.value(), "label_pt": self.label_pt.value(),
                 "forward": self.forward.color, "reverse": self.reverse.color,
-                "arrows": self.arrows.isChecked(), "gene_strand": self.strand_all.isChecked()}
+                "arrows": self.arrows.isChecked()}
 
     def _emit(self) -> None:
         if not self._filling:

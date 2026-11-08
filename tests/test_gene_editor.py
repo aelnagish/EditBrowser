@@ -1034,6 +1034,46 @@ def test_names_below_never_overlap(qapp, browser, monkeypatch):
     c.set_ann_style({})
 
 
+def test_names_below_sit_on_a_cleared_pixel_rect(qapp, browser, monkeypatch):
+    """Names under the model must wipe the bar's anti-aliased edge first and land on
+    whole pixels — otherwise dark strand colours make the text look bold after a track
+    is moved."""
+    from PySide6.QtGui import QPainter
+
+    c = browser.canvas
+    c.set_ann_style({"label": "below", "label_pt": 7})
+    c.show_range(900, 1800)
+    qapp.processEvents()
+    # put the editing track under the original: the dark reverse-strand colour is what
+    # used to bleed into the name and look faux-bold
+    if c.tracks.index(_track(browser)) == 0 and len(c.tracks) > 1:
+        c.move_track(0, 1)
+    fills, texts = [], []
+    orig_fill, orig_text = QPainter.fillRect, QPainter.drawText
+
+    def fill_spy(self, *a):
+        if a and hasattr(a[0], "left"):
+            fills.append(a[0])
+        return orig_fill(self, *a)
+
+    def text_spy(self, *a):
+        if len(a) >= 3 and isinstance(a[-1], str) and a[-1] in ("t1", "t2", "GeneA"):
+            r = a[0]
+            texts.append((a[-1], r.left(), r.top(), self.font().bold()))
+            assert any(abs(f.left() - r.left()) < 0.5 and abs(f.top() - r.top()) < 0.5
+                       for f in fills[-20:]), "name drawn without clearing under it"
+        return orig_text(self, *a)
+
+    monkeypatch.setattr(QPainter, "fillRect", fill_spy)
+    monkeypatch.setattr(QPainter, "drawText", text_spy)
+    c.viewport().repaint()
+    assert texts
+    for _name, left, top, bold in texts:
+        assert left == int(left) and top == int(top)
+        assert not bold
+    c.set_ann_style({})
+
+
 def test_matching_edges_are_green_through_the_tracks(qapp, browser, tmp_path, monkeypatch):
     from PySide6.QtGui import QPainter
 
@@ -1155,36 +1195,44 @@ def test_a_new_transcript_gets_its_longest_orf(browser):
     assert t.doc.done[-1].label == "New transcript" and len(t.doc.done) == 1
 
 
-def test_unsupported_splice_edge_gets_a_red_line(qapp, browser, tmp_path, monkeypatch):
+def _spy_lines(c, monkeypatch):
     from PySide6.QtGui import QPainter
 
-    c = browser.canvas
-    t = _track(browser)
-    sam = tmp_path / "r.sam"
-    rows = ["@SQ\tSN:chr1\tLN:6000"]
-    rows += [f"r{k}\t0\tchr1\t1141\t60\t50M220N50M\t*\t0\t0\t{'A' * 100}\t*"
-             for k in range(4)]                    # reads splice 1190-1410, not 1200-1400
-    sam.write_text("\n".join(rows) + "\n")
-    c.add_track(gt.open_track(sam))
-    c.show_range(1000, 1700)
-    t.select("t1")
-    qapp.processEvents()
     lines = []
     orig = QPainter.drawLine
 
     def spy(self, *a):
         if hasattr(a[0], "x"):
-            lines.append((round(a[0].x()), self.pen().color().name()))
+            pen = self.pen()
+            lines.append((round(a[0].x()), round(a[1].x()), round(a[0].y()),
+                          round(a[1].y()), pen.color().name(), pen.style()))
         return orig(self, *a)
 
     monkeypatch.setattr(QPainter, "drawLine", spy)
     c.viewport().repaint()
-    red = {x for x, col in lines if col == "#d6452f"}
-    assert round(c.x_of(1200)) in red and round(c.x_of(1400)) in red
-    assert round(c.x_of(1000)) not in red                  # the outer end is left alone
+    return lines
 
 
-def test_splice_edges_are_green_only_when_reads_splice_that_intron(qapp, browser, tmp_path):
+def test_edge_lines_show_without_any_reads(qapp, browser, monkeypatch):
+    c = browser.canvas
+    t = _track(browser)
+    c.show_range(1000, 1700)
+    t.select("t1")
+    qapp.processEvents()
+    lines = _spy_lines(c, monkeypatch)
+    vertical = {x0: col for x0, x1, y0, y1, col, _s in lines if x0 == x1 and y0 != y1}
+    for bp in (1000, 1200, 1400):              # as in the annotation it came from: right
+        assert vertical.get(round(c.x_of(bp))) == "#1e9e5a"
+    t.doc.set_exon_edge("t1", 1, "start", 1380)
+    t.sync()
+    lines = _spy_lines(c, monkeypatch)
+    vertical = {x0: col for x0, x1, y0, y1, col, _s in lines if x0 == x1 and y0 != y1}
+    assert vertical.get(round(c.x_of(1380))) == "#d6452f"        # nothing has it: red
+
+
+def test_intron_support_is_drawn_on_the_intron(qapp, browser, tmp_path, monkeypatch):
+    from PySide6.QtCore import Qt as _Qt
+
     c = browser.canvas
     t = _track(browser)
     sam = tmp_path / "r.sam"
@@ -1198,8 +1246,100 @@ def test_splice_edges_are_green_only_when_reads_splice_that_intron(qapp, browser
     t.select("t1")
     qapp.processEvents()
     v = c.edge_verdicts(*c.visible_span())
-    assert v[1200] is False and v[1400] is False     # not the same intron: both red
+    assert v[1200] is True and v[1400] is True        # right edges, read-backed or not
+
+    def intron(lines, a, b):
+        return [(col, st) for x0, x1, y0, y1, col, st in lines
+                if y0 == y1 and x0 == round(c.x_of(a)) and x1 == round(c.x_of(b))]
+
+    lines = _spy_lines(c, monkeypatch)
+    assert ("#d6452f", _Qt.PenStyle.DashLine) in intron(lines, 1200, 1400)   # no read
     t.doc.set_exon_edge("t1", 1, "start", 1390)
     t.sync()
     v = c.edge_verdicts(*c.visible_span())
-    assert v[1200] is True and v[1390] is True       # reads splice exactly 1200-1390
+    assert v[1200] is True and v[1390] is True
+    lines = _spy_lines(c, monkeypatch)
+    assert ("#1e9e5a", _Qt.PenStyle.SolidLine) in intron(lines, 1200, 1390)  # reads
+
+
+def test_without_reads_a_canonical_splice_site_is_a_right_edge(qapp, browser):
+    c = browser.canvas
+    t = _track(browser)
+    src = next(x for x in c.tracks if x is not t and x.kind == gt.KIND_ANNOTATION)
+    c.tracks.remove(src)                          # no other track to match either
+    try:
+        c.show_range(1000, 1700)
+        t.select("t1")
+        v = c.edge_verdicts(*c.visible_span())
+        assert v[1200] is True and v[1400] is True     # GT..AG
+        assert v[1000] is None and v[1600] is None     # outer ends: neutral
+        t.doc.set_exon_edge("t1", 1, "start", 1380)
+        t.sync()
+        v = c.edge_verdicts(*c.visible_span())
+        assert v[1200] is False and v[1380] is False   # GT..CC: not a splice site
+    finally:
+        c.tracks.insert(0, src)
+
+
+def test_predict_isoforms_adds_the_ticked_ones(qapp, browser, tmp_path, monkeypatch):
+    from genomeflow.widgets import gene_editor as ge
+
+    c = browser.canvas
+    t = _track(browser)
+    sam = tmp_path / "r.sam"
+    rows = ["@SQ\tSN:chr1\tLN:6000"]
+    rows += [f"r{k}\t0\tchr1\t1151\t60\t50M240N50M\t*\t0\t0\t{'A' * 100}\t*"
+             for k in range(10)]                    # 1200-1440: a later acceptor
+    sam.write_text("\n".join(rows) + "\n")
+    c.add_track(gt.open_track(sam))
+    c.show_range(900, 1700)
+    t.select("t1")
+    qapp.processEvents()
+    seen = []
+    def run(self):
+        seen.append(self.found)
+        # drawn grey in the track, under the gene's transcripts
+        items = [it for it, _r in t.fetch("chr1", 0, 6000) if "_preview" in it.info]
+        assert len(items) == 1 and items[0].blocks[0][:2] == (1000, 1200)
+        assert items[0].thick                            # with its CDS
+        self._hover(0)
+        assert t.preview_current == 0                    # the row under the mouse, framed
+        assert t.preview_on == {0}                       # ticked: normal colours
+        self._toggle(0, 1)                               # a click on the row: unticked
+        assert not self.chosen() and t.preview_on == set()
+        self._toggle(0, 1)                               # again: ticked
+        assert self.chosen() == self.found and t.preview_on == {0}
+        return 1
+
+    monkeypatch.setattr(ge.IsoformDialog, "exec", run)
+    browser.genes.predict_isoforms()
+    [cand] = seen[0]
+    assert cand.kind == "alternative 3' site" and cand.exons == [(1000, 1200), (1440, 1600)]
+    g = t.doc.genes["g1"]
+    assert len(g.transcripts) == 2
+    new = g.transcripts[1]
+    assert new.exons == [(1000, 1200), (1440, 1600)] and "Isoform from reads" in \
+        new.attrs["Note"]
+    assert t.selected == [new.id]
+    assert not t.previews and not any("_preview" in it.info
+                                       for it, _r in t.fetch("chr1", 0, 6000))
+    browser.genes.undo()
+    assert len(t.doc.genes["g1"].transcripts) == 1
+
+
+def test_delete_removes_every_selected_transcript_in_one_undo(browser):
+    t = _track(browser)
+    g = browser.genes
+    t.select("t1")
+    g.copy_transcript()
+    g.copy_transcript()
+    ids = [x.id for x in t.doc.genes["g1"].transcripts]
+    assert len(ids) == 3
+    t.select(ids[0])
+    t.select(ids[1], add=True)
+    g._update_actions()
+    assert g.actions["delete"].text() == "Delete 2 transcripts"
+    g.delete_transcript()
+    assert [x.id for x in t.doc.genes["g1"].transcripts] == [ids[2]]
+    g.undo()
+    assert [x.id for x in t.doc.genes["g1"].transcripts] == ids

@@ -26,7 +26,7 @@ genomeflow = "genomeflow.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["genomeflow*"]
+include = ["genomeflow*", "genome_vcs*"]
 
 [tool.setuptools.package-data]
 genomeflow = ["assets/icons/*"]

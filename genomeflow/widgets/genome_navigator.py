@@ -824,7 +824,7 @@ class NavigatorRail(QWidget):
         self.tracks_count.setStyleSheet(f"color: {muted};")
         self.tracks_section.right.addWidget(self.tracks_count)
         self.tracks_box = QVBoxLayout()
-        self.tracks_box.setSpacing(2)
+        self.tracks_box.setSpacing(8)          # room between the track names
         self.tracks_section.content.addLayout(self.tracks_box)
         self.tracks_empty = QLabel("Add tracks from the Tracks menu or by dropping files "
                                    "on the view.", body)
@@ -1104,6 +1104,9 @@ class NavigatorRail(QWidget):
         self.track_boxes = []
         for i, (name, shown, tip) in enumerate(tracks):
             box = _ElidedCheck(name)
+            small = QFont(box.font())
+            small.setPointSizeF(max(8.0, small.pointSizeF() - 1.5))   # a little smaller
+            box.setFont(small)
             box.setChecked(shown)
             box.setToolTip(f"{tip}\nDrag up or down to change the track order"
                            if tip else "Drag up or down to change the track order")

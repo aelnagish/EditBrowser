@@ -569,6 +569,7 @@ class GeneDocument:
         self.undone: list[Edit] = []
         self.unsaved = 0
         self.changed: set[str] = set()       # sequences touched by the last edit
+        self.curator = ""                     # stamped on the genes edited (team work)
         self.on_seq: dict[str, dict[str, None]] = {}       # sequence -> its genes
         self._new_serial = 0
         self.journal = self.path.with_name(self.path.name + JOURNAL_SUFFIX) if journal else None
@@ -648,9 +649,13 @@ class GeneDocument:
                     t.id = f"{base}.{k}"
                 seen.add(t.id)
         after: dict[str, Gene | None] = {}
+        stamp = time.strftime("%Y-%m-%d")
         for gid, g in work.items():
             if not g.transcripts:
                 continue                   # its last transcript went: so does the gene
+            if self.curator:
+                g.attrs["last_curator"] = escape(self.curator)
+                g.attrs["last_edited"] = stamp
             g.raw = None
             g.transcripts.sort(key=lambda t: (t.start, t.end))
             after[gid] = g
@@ -869,7 +874,8 @@ class GeneDocument:
         return tid
 
     def add_transcript(self, gene_id: str, strand: str, exons, *,
-                       label: str = "New transcript", fetch=None) -> str:
+                       label: str = "New transcript", fetch=None,
+                       attrs: dict | None = None) -> str:
         """A new transcript of the gene; returns its ID. With ``fetch`` (the reference)
         its longest ORF becomes its CDS at once (on the gene's strand when it has one)."""
         exons = merge_intervals(exons)
@@ -886,7 +892,8 @@ class GeneDocument:
                 strand, cds = best
 
         def change(work: dict[str, Gene]) -> None:
-            work[gene_id].transcripts.append(Transcript(tid, strand, exons=exons, cds=cds))
+            work[gene_id].transcripts.append(Transcript(tid, strand, exons=exons, cds=cds,
+                                                        attrs=dict(attrs or {})))
 
         self._edit(label, [gene_id], change)
         return self.genes[gene_id].transcripts[-1].id if gene_id in self.genes else tid
@@ -939,11 +946,37 @@ class GeneDocument:
 
         self._edit("Delete transcript", [g.id], change)
 
-    def delete_gene(self, gene_id: str) -> None:
-        def change(work: dict[str, Gene]) -> None:
-            work[gene_id].transcripts = []
+    def delete_transcripts(self, tids) -> None:
+        """Delete several transcripts in one edit (one undo)."""
+        tids = [x for x in dict.fromkeys(tids) if x in self.tx_gene]
+        if not tids:
+            return
+        if len(tids) == 1:
+            return self.delete_transcript(tids[0])
+        genes = list(dict.fromkeys(self.tx_gene[x] for x in tids))
+        gone = set(tids)
 
-        self._edit("Delete gene", [gene_id], change)
+        def change(work: dict[str, Gene]) -> None:
+            for gid in genes:
+                work[gid].transcripts = [x for x in work[gid].transcripts if x.id not in gone]
+
+        self._edit(f"Delete {len(tids)} transcripts", genes, change)
+
+    def delete_gene(self, gene_id: str) -> None:
+        self.delete_genes([gene_id])
+
+    def delete_genes(self, gene_ids) -> None:
+        """Delete genes in one edit (one undo)."""
+        gene_ids = [g for g in dict.fromkeys(gene_ids) if g in self.genes]
+        if not gene_ids:
+            return
+
+        def change(work: dict[str, Gene]) -> None:
+            for gid in gene_ids:
+                work[gid].transcripts = []
+
+        self._edit("Delete gene" if len(gene_ids) == 1 else f"Delete {len(gene_ids)} genes",
+                   gene_ids, change)
 
     def flip_strand(self, tid: str) -> None:
         """The other strand. The old CDS means nothing there, so it goes."""
@@ -1730,6 +1763,117 @@ def review(t: Transcript, others: list[Transcript], junctions: dict | None,
                     sum(1 for x in all_edges if x in edges), reads, sugg)
 
 
+@dataclass
+class IsoformCandidate:
+    """An alternative isoform the reads point to: one splicing event applied to an
+    existing transcript (``based_on``)."""
+    kind: str                 # exon skipping, alternative 5'/3' site, intron retention…
+    text: str
+    exons: list[tuple[int, int]]
+    reads: int                # reads behind the event (its junction, or the depth)
+    based_on: str
+    strand: str
+    junction: tuple[int, int] | None = None
+    cds: list[tuple[int, int]] = field(default_factory=list)   # its longest ORF, if known
+
+
+ISOFORM_MIN_READS = 3        # a junction needs this many reads to make an isoform
+ISOFORM_MIN_FRACTION = 0.05  # … and this share of the gene's best junction
+RETENTION_FRACTION = 0.3     # an intron covered at this share of its junction's reads
+
+
+def _place_junction(exons: list[tuple[int, int]], a: int, b: int):
+    """The exons with the intron [a, b) put in: the exon or intron each end falls in is
+    cut or stretched to it. None when an end falls outside the transcript."""
+    if not exons or a <= exons[0][0] or b >= exons[-1][1] or b - a < MIN_INTRON:
+        return None
+    left = [(s, min(e, a)) for s, e in exons if s < a]
+    right = [(max(s, b), e) for s, e in exons if e > b]
+    if not left or not right:
+        return None
+    if left[-1][1] < a:                   # a falls in an intron: that exon reaches a
+        left[-1] = (left[-1][0], a)
+    if right[0][0] > b:
+        right[0] = (b, right[0][1])
+    return left + right
+
+
+def predict_isoforms(gene: Gene, junctions: dict, depth=None, *,
+                     min_reads: int = ISOFORM_MIN_READS,
+                     min_fraction: float = ISOFORM_MIN_FRACTION) -> list[IsoformCandidate]:
+    """Alternative isoforms of a gene from the reads: for each transcript and each well
+    supported read junction it does not use, the transcript with that junction spliced
+    in (exon skipping, an alternative 5' or 3' site, both, or a new intron inside an
+    exon); with ``depth(a, b)`` (mean read depth), introns the reads also run through
+    give an intron-retention isoform. Isoforms the gene has already, or found twice,
+    are left out; the best supported come first."""
+    if not gene.transcripts:
+        return []
+    lo, hi = gene.start, gene.end
+    inside = {k: n for k, n in (junctions or {}).items() if lo < k[0] and k[1] < hi}
+    top = max(inside.values(), default=0)
+    floor = max(min_reads, top * min_fraction)
+    have = {tuple(t.exons) for t in gene.transcripts}
+    found: dict[tuple, IsoformCandidate] = {}
+    events: set = set()     # each event once, on the first transcript it fits
+
+    def offer(c: IsoformCandidate) -> None:
+        key = tuple(merge_intervals(c.exons))
+        event = (c.kind, c.junction or (c.exons, ))
+        if c.kind == "intron retention":
+            event = (c.kind, c.text.split("(")[1].split(")")[0])
+        if key in have or event in events:
+            return
+        events.add(event)
+        if key not in found or found[key].reads < c.reads:
+            found[key] = c
+
+    for t in gene.transcripts:
+        introns = t.introns()
+        starts = {s for s, _e in introns}
+        ends = {e for _s, e in introns}
+        rev = t.strand == "-"
+        for (a, b), n in inside.items():
+            if n < floor or (a, b) in introns:
+                continue
+            exons = _place_junction(t.exons, a, b)
+            if exons is None:
+                continue
+            skipped = [k for k, (s, e) in enumerate(t.exons) if a <= s and e <= b]
+            same_a, same_b = a in starts, b in ends
+            if skipped and same_a and same_b:
+                nums = [(len(t.exons) - k if rev else k + 1) for k in skipped]
+                kind = "exon skipping"
+                what = f"skips exon{'s' if len(nums) > 1 else ''} " + \
+                       ", ".join(str(x) for x in sorted(nums))
+            elif not any(s < b and a < e for s, e in introns):
+                kind, what = "intron in an exon", "splices out part of an exon"
+            elif same_a or same_b:
+                donor_moved = (not same_a) != rev       # + strand: the left end is 5'
+                kind = "alternative 5' site" if donor_moved else "alternative 3' site"
+                what = f"a new {'donor' if donor_moved else 'acceptor'} site"
+            else:
+                kind, what = "alternative 5' and 3' sites", "both ends move"
+            offer(IsoformCandidate(kind, f"{kind}: {what}; junction {a + 1:,}–{b:,}, "
+                                   f"{n:,} reads (from {t.id})", exons, n, t.id, t.strand,
+                                   (a, b)))
+        if depth is not None:
+            for k, (s, e) in enumerate(introns):
+                if e - s > 5000:
+                    continue
+                d = depth(s, e)
+                n = (junctions or {}).get((s, e), 0)
+                if d >= max(min_reads, RETENTION_FRACTION * n):
+                    exons = t.exons[:k] + [(t.exons[k][0], t.exons[k + 1][1])] + \
+                        t.exons[k + 2:]
+                    num = len(introns) - k if rev else k + 1
+                    offer(IsoformCandidate(
+                        "intron retention", f"intron retention: keeps intron {num} "
+                        f"({s + 1:,}–{e:,}), depth {d:,.0f} vs {n:,} spliced reads "
+                        f"(from {t.id})", exons, int(round(d)), t.id, t.strand))
+    return sorted(found.values(), key=lambda c: (-c.reads, c.text))
+
+
 def _cds_only(t: Transcript) -> Transcript:
     return Transcript(t.id, t.strand, exons=t.cds)
 
@@ -1933,6 +2077,10 @@ class GeneEditTrack(gt.Track):
         self.genes_sel: list[str] = []          # genes picked by their bar
         self.exon: int | None = None
         self.revision = 0
+        # predicted isoforms shown (grey) under their gene's transcripts, not in the file
+        self.previews: dict[str, list] = {}
+        self.preview_current: int | None = None      # framed (under the mouse)
+        self.preview_on: set = set()                  # ticked: normal colours
         for seqid in self.doc.seqids():
             self._rebuild(seqid)
 
@@ -1958,6 +2106,13 @@ class GeneEditTrack(gt.Track):
         for g in self.doc.genes_on(seqid):
             items.append(self._gene_item(g))
             items += [self._item(g, t) for t in g.transcripts]
+            for k, c in enumerate(self.previews.get(g.id, ())):
+                exons = merge_intervals(c.exons)
+                items.append(gt.TrackItem(
+                    exons[0][0], exons[-1][1], c.strand, f"{k + 1}. {c.kind} ({c.reads:,})",
+                    "predicted", info={"ID": f"prediction {k + 1}", "Parent": g.id,
+                                       "_preview": k},
+                    blocks=[(s, e, 0) for s, e in exons], thick=list(c.cds)))
         self._gene_rows = {}
         if items:
             self._chroms[seqid] = gt.ChromIndex(items)
@@ -1981,7 +2136,7 @@ class GeneEditTrack(gt.Track):
         genes = [it for it in ix.items if "_gid" in it.info]
         sizes: dict[str, int] = {}
         for it in ix.items:
-            if "_tid" in it.info:
+            if "_gid" not in it.info:          # a transcript, or a predicted isoform
                 sizes[it.info["Parent"]] = sizes.get(it.info["Parent"], 0) + 1
         taken: list[list[tuple[int, int]]] = []          # per row: (start, end) used
 
@@ -2028,9 +2183,35 @@ class GeneEditTrack(gt.Track):
         got = cache[id(ix)] = (rows, len(taken))
         return got
 
+    def set_previews(self, gene_id: str | None, cands) -> None:
+        """Show predicted isoforms of a gene under its transcripts (None: none)."""
+        seqids = {self.doc.genes[g].seqid for g in self.previews if g in self.doc.genes}
+        self.previews = {gene_id: list(cands)} if gene_id and cands else {}
+        self.preview_current = None
+        self.preview_on = set()
+        if gene_id in self.doc.genes:
+            seqids.add(self.doc.genes[gene_id].seqid)
+        for seqid in seqids:
+            self._rebuild(seqid)
+        self.revision += 1
+
     def layout_version(self, ref_id: str, start: int, end: int):
         """Changes with every edit, so the drawn tiles of this track are redrawn."""
         return self.revision
+
+    def reload(self) -> None:
+        """Read the file again (it was changed outside: another git branch, a merge).
+        The edit journal no longer fits it and is set aside; git keeps the history."""
+        curator = self.doc.curator
+        self.doc = GeneDocument(self.path)
+        self.doc.curator = curator
+        self.warnings = list(self.doc.warnings)
+        self._chroms = {}
+        self.__dict__.pop("_gene_base", None)
+        self.selected, self.genes_sel, self.exon = [], [], None
+        for seqid in self.doc.seqids():
+            self._rebuild(seqid)
+        self.revision += 1
 
     def sync(self) -> None:
         """Bring the drawn items up to the document after an edit."""

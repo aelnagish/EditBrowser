@@ -610,6 +610,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
     trackContextMenu = Signal(int, object)  # extra track index, global QPoint
     sequenceContextMenu = Signal(int, object)  # bp clicked on the reference rows, global QPoint
     tracksReordered = Signal()              # a track was dragged to a new place
+    tracksRemoveRequested = Signal(object)  # list of track indices (Delete / menu)
     trackItemClicked = Signal(int, object, object)  # track index, item, global QPoint
     regionSelectionChanged = Signal()       # a region was selected on the ruler, or cleared
     bookmarkRequested = Signal()            # B pressed in the genome browser
@@ -1113,7 +1114,8 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             if m.browser and not detailed:
                 # optional rows under the reference: its reverse complement and the
                 # amino-acid translation in 3 or 6 frames (right-click the sequence)
-                if self.seq_revcomp:
+                if self.seq_revcomp and self.letters():
+                    # only once the bases are drawn: before that it is just a grey bar
                     out["revcomp"] = y
                     y += TRACK_H
                 frames = self.translation_frames()
@@ -1866,7 +1868,6 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
                 p.resetTransform()
                 if pin:
                     self._paint_pinned(p, w, pin, bp0, bp1, bg)
-                self._paint_inactive_hint(p)
                 self._place_sel_chip()
                 self._spans_sig = tuple(self._extra_spans)
                 page = self.header_h()
@@ -3255,6 +3256,7 @@ class ContigViewPanel(QWidget):
         self.setAcceptDrops(True)          # track files dropped from the file panel
         self.canvas.trackContextMenu.connect(self._track_menu)
         self.canvas.tracksReordered.connect(self._remember_tracks)
+        self.canvas.tracksRemoveRequested.connect(self._remove_tracks)
         self.canvas.trackItemClicked.connect(self._show_track_item)
         self.canvas.viewChanged.connect(self._sync_track_inspector)
         self.canvas.viewChanged.connect(self._sync_locus)
@@ -3504,6 +3506,9 @@ class ContigViewPanel(QWidget):
         layout_sec.toggled.connect(lambda on: _write("rail_layout", bool(on)))
         self.layout_panel.styleChanged.connect(self._set_ann_style)
         self.genes.attach(self._rail.add_section("Gene editor"))
+        team_sec = self._rail.add_section("Team")
+        self.genes.attach_team(team_sec)
+        team_sec.toggled.connect(lambda on: self.genes.refresh() if on else None)
         self._view_split.addWidget(self._rail)
         self._view_split.setStretchFactor(0, 1)
         self._view_split.setStretchFactor(1, 0)
@@ -4931,7 +4936,12 @@ class ContigViewPanel(QWidget):
             act.setEnabled(ok)
         menu.addSeparator()
         menu.addAction("Open the file", lambda: self.openRequested.emit(t.path))
-        menu.addAction("Remove track", lambda: self._remove_track(i))
+        selected = [k for k in self.canvas.selected_tracks if k >= 0]
+        if len(selected) > 1 and i in selected:
+            menu.addAction(f"Remove {len(selected)} tracks",
+                           lambda: self._remove_tracks(selected))
+        else:
+            menu.addAction("Remove track", lambda: self._remove_track(i))
         for w in t.warnings:
             act = menu.addAction(w)
             act.setEnabled(False)
@@ -5147,6 +5157,9 @@ class ContigViewPanel(QWidget):
         super().dropEvent(event)
 
     def _track_menu(self, i: int, global_pos) -> None:
+        # right-click outside the selection: that track alone; inside: keep the set
+        if i not in self.canvas.selected_tracks:
+            self.canvas.set_selected_track(i)
         menu = QMenu(self)
         if not self.genes.fill_context_menu(menu, i):
             self._fill_track_menu(menu, i)
@@ -5373,14 +5386,23 @@ class ContigViewPanel(QWidget):
         self._remember_tracks()
 
     def _remove_track(self, i: int) -> None:
-        self.genes.save_track(self.canvas.tracks[i])
-        self.canvas.remove_track(i)
+        self._remove_tracks([i])
+
+    def _remove_tracks(self, indices) -> None:
+        """Remove one or more tracks (selection, Delete, or the track menu)."""
+        idxs = sorted({int(i) for i in indices if 0 <= int(i) < len(self.canvas.tracks)})
+        if not idxs:
+            return
+        for i in idxs:
+            self.genes.save_track(self.canvas.tracks[i])
+        self.canvas.remove_tracks(idxs)
         self._remember_tracks()
         self.genes.refresh()
 
     def _remove_all_tracks(self) -> None:
         self.genes.save_all()
         self.canvas.set_tracks([])
+        self.canvas.selected_tracks = []
         self._remember_tracks()
         self.genes.refresh()
 
