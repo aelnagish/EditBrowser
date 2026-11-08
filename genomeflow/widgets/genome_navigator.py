@@ -326,7 +326,11 @@ class ChromosomeMap(QWidget):
         return -1
 
     def _bar(self, i: int) -> QRectF:
-        longest = max((n for _c, n in self.chroms), default=1) or 1
+        longest = getattr(self, "_longest", None)
+        if longest is None or longest[0] is not self.chroms:
+            longest = self._longest = (self.chroms, max((n for _c, n in self.chroms),
+                                                        default=1) or 1)
+        longest = longest[1]
         x0 = self.NAME_W
         full = max(10.0, self.width() - x0 - 6)
         n = self.chroms[i][1]
@@ -1000,10 +1004,16 @@ class NavigatorRail(QWidget):
 
     def set_view(self, chrom: str, a: int, b: int) -> None:
         changed = chrom != self.map.current
+        if not changed and self.map.view == (a, b):
+            return
+        old = self.map.row_of(self.map.current)
         self.map.current = chrom
         self.map.view = (a, b)
         self.map.view_w = b - a
-        self.map.update()
+        # only the rows that change are drawn again (not every sequence's density bar)
+        for i in {old, self.map.row_of(chrom)}:
+            if i >= 0:
+                self.map.update(0, i * self.map.ROW_H, self.map.width(), self.map.ROW_H)
         if changed:
             self._scroll_to_current()
 

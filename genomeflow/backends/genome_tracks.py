@@ -1363,6 +1363,41 @@ class _BamRegion:
             out.extend((ix.items[i], rows[i]) for i in ix.query(start, end))
         return out
 
+    def _lanes_of(self, ix) -> np.ndarray:
+        lanes = getattr(ix, "_lanes_np", None)
+        if lanes is None or getattr(ix, "_lanes_of", None) is not ix._lanes:
+            lanes = ix._lanes_np = np.asarray(ix._lanes, dtype=np.int64)
+            ix._lanes_of = ix._lanes
+        return lanes
+
+    def query_below(self, start: int, end: int, rows: int) -> list[tuple[TrackItem, int]]:
+        """Like ``query``, but only the reads in rows 0..rows-1 (the ones a track of
+        that height shows): a deep place has far more reads than rows."""
+        out = []
+        for ix in self._chunks_for(start, end):
+            lo, hi = ix.query_range(start, end)
+            if hi <= lo:
+                continue
+            lanes = self._lanes_of(ix)
+            sel = np.nonzero((ix.ends[lo:hi] > start) & (lanes[lo:hi] < rows))[0] + lo
+            items = ix.items
+            out.extend((items[i], int(lanes[i])) for i in sel.tolist())
+        return out
+
+    def max_row(self, start: int, end: int) -> int:
+        """The lowest row used by the reads overlapping [start, end) (-1: none),
+        without making a Python object per read."""
+        top = -1
+        for ix in self._chunks_for(start, end):
+            lo, hi = ix.query_range(start, end)
+            if hi <= lo:
+                continue
+            idx = np.nonzero(ix.ends[lo:hi] > start)[0]
+            if not len(idx):
+                continue
+            top = max(top, int(self._lanes_of(ix)[idx + lo].max()))
+        return top
+
     def count(self, start: int, end: int) -> int:
         n = 0
         for ix in self._chunks_for(start, end):
@@ -1787,6 +1822,17 @@ class IndexedBamTrack(Track):
         r = self._region_for(ref_id, start, end)
         return r.query(start, end) if r is not None else []
 
+    def fetch_shown(self, ref_id: str, start: int, end: int,
+                    rows: int) -> list[tuple[TrackItem, int]]:
+        """``fetch`` limited to the reads in the first ``rows`` rows."""
+        r = self._region_for(ref_id, start, end)
+        return r.query_below(start, end, rows) if r is not None else []
+
+    def max_row_in(self, ref_id: str, start: int, end: int) -> int:
+        """The lowest row of the reads overlapping [start, end) (-1: none)."""
+        r = self._region_for(ref_id, start, end)
+        return r.max_row(start, end) if r is not None else -1
+
     def row_count(self, ref_id: str) -> int:
         r = self._region
         return len(r.last_end) if r is not None else 0
@@ -1878,7 +1924,25 @@ class IndexedBamTrack(Track):
         r = self._region_for(ref_id, start, end)
         if r is None:
             return np.zeros((0, 5), dtype=np.int64)
-        return _window_junctions(list(r._chunks_for(start, end)), start, end)
+        chunks = list(r._chunks_for(start, end))
+        # the junctions of a set of loaded chunks are merged once; a window of them
+        # is then a cheap filter (panning asks for a new window every frame)
+        key = (id(r), tuple(id(ix) for ix in chunks))
+        cache = self.__dict__.setdefault("_junction_cache", {})
+        hit = cache.get(key)
+        # the chunks themselves are kept with it: an id is only theirs while they live
+        got = hit[1] if hit is not None and all(
+            a is b for a, b in zip(hit[0], chunks)) else None
+        if got is None:
+            lo = min((int(ix.starts.min()) for ix in chunks if len(ix)), default=start)
+            hi = max((int(ix.ends.max()) for ix in chunks if len(ix)), default=end)
+            got = _window_junctions(chunks, lo - 1, hi + 1)
+            cache[key] = (tuple(chunks), got)
+            while len(cache) > 6:
+                cache.pop(next(iter(cache)))
+        if not len(got):
+            return got
+        return got[(got[:, 1] > start) & (got[:, 0] < end)]
 
     def reload_coverage(self) -> None:
         self._cov_cache = load_coverage_cache(self.path)

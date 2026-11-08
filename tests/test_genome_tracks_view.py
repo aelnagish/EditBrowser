@@ -2086,3 +2086,35 @@ def test_reverse_complement_row_only_with_the_bases(qapp, genome):
     assert c.letters() and "revcomp" in c._track_y()
     panel._set_sequence_rows(revcomp=False)
     panel.close()
+
+
+def test_zoom_steps_stretch_the_tiles_until_the_zoom_stops(qapp, tmp_path):
+    from genomeflow.widgets import contig_view as cv
+
+    fa = tmp_path / "g.fa"
+    fa.write_text(">c\n" + "ACGT" * 5000 + "\n")
+    ann = tmp_path / "a.gff3"
+    ann.write_text("".join(f"c\t.\tgene\t{s}\t{s + 300}\t.\t+\t.\tID=g{s}\n"
+                           for s in range(100, 19000, 700)))
+    session = tmp_path / "s.rvgb"
+    gt.write_session(session, fa, [{"path": str(ann)}])
+    panel = cv.ContigViewPanel(session)
+    panel.resize(900, 400)
+    panel.show()
+    c = panel.canvas
+    import time
+
+    t0 = time.time()
+    while len(c.tracks) < 1 and time.time() - t0 < 10:
+        qapp.processEvents()
+    c.show_range(2000, 6000)
+    c.viewport().repaint()
+    drawn = len(c._tile_cache)
+    c.zoom(1.2)
+    assert c._zoom_live
+    c.viewport().repaint()
+    assert len(c._tile_cache) == drawn            # nothing drawn anew mid-zoom
+    c._end_zoom_preview()
+    c.viewport().repaint()
+    assert not c._zoom_live and len(c._tile_cache) > drawn
+    panel.close()

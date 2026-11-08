@@ -154,6 +154,9 @@ def run_app(file: Path | None = None) -> int:
     # hold the interpreter 5 ms at a time by default, so the window answers the mouse
     # in jerks then: 1 ms keeps menus and hovers smooth while tracks load
     sys.setswitchinterval(0.001)
+    from genomeflow.ui.gc_tuning import quiet_gc
+
+    quiet_gc()
     argv = [APP_NAME, *sys.argv[1:]]
     app = QApplication(argv)
     install_macos_stderr_fd_filter()

@@ -1247,6 +1247,8 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             self.viewChanged.emit()
             return
         was_letters = self.letters()
+        if getattr(self.model, "browser", False) and hasattr(self, "begin_zoom_preview"):
+            self.begin_zoom_preview()
         bp = (anchor_x - self.label_w + self.horizontalScrollBar().value()) / self.ppb
         fit = (self._data_w() - 12) / max(1, self.model.length)
         self.ppb = min(MAX_PPB, max(fit, self.ppb * factor))

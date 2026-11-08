@@ -492,7 +492,9 @@ class GenomeTracksMixin:
         memo = t.__dict__.get("_view_rows_memo")
         if memo is not None and memo[0] == key:
             return memo[1]
-        if t.count_in(m.ref_id, a, b) > 20_000:
+        if hasattr(t, "max_row_in"):
+            n = t.max_row_in(m.ref_id, a, b) + 1     # reads: counted in numpy
+        elif t.count_in(m.ref_id, a, b) > 20_000:
             n = t.row_count(m.ref_id)          # very many: the rows of the sequence
         else:
             n = max((r for _it, r in t.fetch(m.ref_id, a, b)), default=-1) + 1
@@ -579,15 +581,19 @@ class GenomeTracksMixin:
             y += GROUP_HEAD_H + shown * rh
         return groups, y
 
-    def _placed(self, t, a: int, b: int):
+    def _placed(self, t, a: int, b: int, shown_only: bool = False):
         """(item, y offset under the coverage or None when its row is not shown) of the
-        alignments in [a, b], in groups and sorted as the track settings say."""
+        alignments in [a, b], in groups and sorted as the track settings say.
+        ``shown_only``: the reads in hidden rows may be left out."""
         m = self.model
         rh = self._row_h(t)
         groups, _h = self._layout(t)
         perm = self._sort_perm(t)
         if not t.grouped:
             shown = groups[0][2] if groups else 0
+            if shown_only and not perm and hasattr(t, "fetch_shown"):
+                # a deep place: only the reads of the rows shown become Python objects
+                return [(it, row * rh) for it, row in t.fetch_shown(m.ref_id, a, b, shown)]
             out = []
             for it, row in t.fetch(m.ref_id, a, b):
                 row = perm.get((None, row), row) if perm else row
@@ -1226,6 +1232,17 @@ class GenomeTracksMixin:
                     hash(tuple(sorted(colors.items()))), getattr(self, "_tiles_epoch", 0),
                     extra_key)
         clip = p.clipBoundingRect() if p.hasClipping() else None
+        if getattr(self, "_zoom_live", False) and not extra and any(
+                (*base_key, k) not in cache for k in range(k0, k1 + 1)) \
+                and self._paint_zoom_preview(p, cache, base_key, top, height, hval, k0, k1):
+            # zooming: the tiles drawn at the zoom before, stretched; drawn anew when
+            # the zoom stops (_end_zoom_preview)
+            self._cx0, self._cx1 = float(self.label_w), float(w)
+            if t.kind == gt.KIND_ANNOTATION:
+                pal = self.palette()
+                self._paint_annotation_track(p, t, top, bp0, bp1,
+                                             pal.color(pal.ColorRole.Text), shapes=False)
+            return
         for k in range(k0, k1 + 1):
             x = self.label_w + k * tw - hval
             if (clip is not None and not extra
@@ -1261,6 +1278,58 @@ class GenomeTracksMixin:
             self._paint_annotation_track(p, t, top, bp0, bp1, pal.color(pal.ColorRole.Text),
                                          shapes=False)
 
+    # ---------------------------------------------------------------- zoom previews
+
+    ZOOM_SETTLE_MS = 140    # a zoom step this long ago ends the zoom: draw it properly
+
+    def begin_zoom_preview(self) -> None:
+        """A zoom step: until the zoom stops, the tracks show their tiles from before,
+        stretched (drawing every tile anew at each step is what made zooming slow)."""
+        from PySide6.QtCore import QTimer
+
+        self._zoom_live = True
+        timer = getattr(self, "_zoom_timer", None)
+        if timer is None:
+            timer = self._zoom_timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._end_zoom_preview)
+        timer.start(self.ZOOM_SETTLE_MS)
+
+    def _end_zoom_preview(self) -> None:
+        self._zoom_live = False
+        self.viewport().update()
+
+    def _paint_zoom_preview(self, p, cache, base_key, top, height, hval, k0, k1) -> bool:
+        """Draw the cached tiles of another zoom level of this track, stretched to the
+        current one. False when there are none to show."""
+        tw = self.TILE_PX
+        same = base_key[:2]
+        rest = base_key[3:9]
+        dpr = base_key[9]
+        by_ppb: dict = {}
+        for key, pm in cache.items():
+            if key[:2] == same and key[3:9] == rest and key[9] == dpr and key[2] != self.ppb:
+                by_ppb.setdefault(key[2], []).append((key[-1], pm))
+        if not by_ppb:
+            return False
+        # the zoom level nearest to this one
+        old = min(by_ppb, key=lambda v: abs(np.log(v / self.ppb)))
+        scale = self.ppb / old
+        p.save()
+        p.setClipRect(QRectF(self.label_w, top, self._data_w(), height),
+                      Qt.ClipOperation.IntersectClip)
+        drew = False
+        for k, pm in by_ppb[old]:
+            bp0 = k * tw / old
+            x = self.label_w + bp0 * self.ppb - hval
+            wpx = tw * scale
+            if x + wpx < self.label_w or x > self.label_w + self._data_w():
+                continue
+            p.drawPixmap(QRectF(x, top, wpx, height), pm, QRectF(0, 0, pm.width(), pm.height()))
+            drew = True
+        p.restore()
+        return drew
+
     def _queue_prerender(self) -> None:
         """After the view has been still for a moment, draw the picture tiles just left
         and right of it, so the next pan step only copies them."""
@@ -1286,6 +1355,9 @@ class GenomeTracksMixin:
             vp.render(QPixmap(vp.size()))
         finally:
             self._extra_tiles = 0
+        from genomeflow.ui.gc_tuning import collect_when_still
+
+        collect_when_still()       # the view is still: tidy memory now, not mid-pan
 
     def _draw_body(self, p: QPainter, t, top: int, a: int, b: int, labels: bool = True) -> None:
         pal = self.palette()
@@ -2080,7 +2152,7 @@ class GenomeTracksMixin:
         mate_lines: list = []
         intron_lines: list = []
         intron_rects: list = []   # collapsed: each splice gap as a light-blue block (IGV)
-        for it, yoff in self._placed(t, a, b + 1):
+        for it, yoff in self._placed(t, a, b + 1, shown_only=alleles is None):
             if alleles is not None and ref:
                 if it.cs:
                     gt.cs_details(it)

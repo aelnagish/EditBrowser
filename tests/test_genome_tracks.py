@@ -486,3 +486,54 @@ def test_splice_junctions_are_counted_per_strand(tmp_path):
     # a SAM read's blocks give the same junctions (gap >= MIN_INTRON)
     it = gt.TrackItem(0, 900, blocks=[(0, 50, 0), (450, 500, 50), (505, 900, 100)])
     assert gt.item_junctions(it) == [(50, 450, 2)]
+
+
+def test_bam_row_counts_and_shown_reads_match_a_full_fetch(tmp_path):
+    t = gt.IndexedBamTrack(_many_reads_bam(tmp_path))
+    t.TILE = 5000
+    for a, b in ((1000, 4000), (20000, 26000), (59000, 60000)):
+        every = t.fetch("c1", a, b)
+        assert t.max_row_in("c1", a, b) == max((r for _i, r in every), default=-1)
+        for rows in (1, 3, 50):
+            got = t.fetch_shown("c1", a, b, rows)
+            want = [(i.name, r) for i, r in every if r < rows]
+            assert sorted((i.name, r) for i, r in got) == sorted(want)
+
+
+def test_bam_junctions_of_a_window_match_a_fresh_count(tmp_path):
+    pysam = pytest.importorskip("pysam")
+    lines = ["@SQ\tSN:c1\tLN:20000"]
+    for i in range(30):
+        s = 1000 + i * 300
+        lines.append(f"r{i}\t0\tc1\t{s + 1}\t60\t50M200N50M\t*\t0\t0\t*\t*")
+    sam = tmp_path / "j.sam"
+    sam.write_text("\n".join(lines) + "\n")
+    bam = tmp_path / "j.bam"
+    pysam.sort("-o", str(bam), str(sam))
+    pysam.index(str(bam))
+    t = gt.IndexedBamTrack(bam)
+    for a, b in ((1000, 3000), (2000, 5000), (1000, 3000), (8000, 9000)):
+        got = t.junctions("c1", a, b)
+        r = t._region_for("c1", a, b)
+        want = gt._window_junctions(list(r._chunks_for(a, b)), a, b)
+        assert got.tolist() == want.tolist()
+
+
+def test_quiet_gc_leaves_full_collections_to_idle_moments():
+    import gc
+
+    from genomeflow.ui import gc_tuning
+
+    old = gc.get_threshold()
+    try:
+        gc_tuning.quiet_gc()
+        assert gc.get_threshold()[2] >= 1_000_000
+        gc_tuning._last[0] = 0
+        gc_tuning.collect_when_still()
+        assert gc.get_freeze_count() > 0
+        before = gc_tuning._last[0]
+        gc_tuning.collect_when_still()             # too soon: nothing
+        assert gc_tuning._last[0] == before
+    finally:
+        gc.unfreeze()
+        gc.set_threshold(*old)
