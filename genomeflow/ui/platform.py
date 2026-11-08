@@ -23,3 +23,55 @@ def reveal_in_file_manager(path: Path) -> None:
         subprocess.run(command, check=False)
     except OSError:
         pass
+
+
+def _cocoa():
+    """(objc library, NSApp) on macOS, or None."""
+    if platform.system() != "Darwin":
+        return None
+    import ctypes
+    import ctypes.util
+
+    try:
+        objc = ctypes.cdll.LoadLibrary(ctypes.util.find_library("objc"))
+        ctypes.cdll.LoadLibrary(ctypes.util.find_library("AppKit"))
+    except OSError:
+        return None
+    objc.objc_getClass.restype = ctypes.c_void_p
+    objc.sel_registerName.restype = ctypes.c_void_p
+    send = objc.objc_msgSend
+    send.restype = ctypes.c_void_p
+    send.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    app = send(objc.objc_getClass(b"NSApplication"), objc.sel_registerName(b"sharedApplication"))
+    return (objc, app) if app else None
+
+
+def bring_app_to_front() -> bool:
+    """macOS: make GenomeFlow the active app. Started from Terminal or a .command file
+    it otherwise stays in the background, and a window of an app in the background does
+    not follow the mouse (menus do not open their submenus on hover until a click
+    activates it). Returns whether the app is active now; elsewhere it does nothing."""
+    got = _cocoa()
+    if got is None:
+        return False
+    import ctypes
+
+    objc, app = got
+    sel = objc.sel_registerName
+    send0 = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(
+        ("objc_msgSend", objc))
+    activate = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_bool)(
+        ("objc_msgSend", objc))
+    activate(app, sel(b"activateIgnoringOtherApps:"), True)       # before macOS 14
+    responds = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p,
+                                ctypes.c_void_p)(("objc_msgSend", objc))
+    if responds(app, sel(b"respondsToSelector:"), sel(b"activate")):
+        send0(app, sel(b"activate"))                               # macOS 14 and later
+    me = send0(objc.objc_getClass(b"NSRunningApplication"), sel(b"currentApplication"))
+    if me:
+        with_options = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p,
+                                        ctypes.c_ulong)(("objc_msgSend", objc))
+        with_options(me, sel(b"activateWithOptions:"), 1 | 2)     # all windows, ignoring others
+    is_active = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)(
+        ("objc_msgSend", objc))
+    return bool(is_active(app, objc.sel_registerName(b"isActive")))

@@ -72,8 +72,23 @@ GENE_REVERSE = QColor("#3f7fbf")
 GENE_SELECTED = QColor("#d6452f")
 GENE_EDGE_GRAB = 5        # px either side of an exon edge that drag it
 GENE_MARKS_SPAN = 2_000_000     # wider views: splice sites are not checked
-GENE_SNAP_PX = 5          # a dragged edge this near an evidence edge snaps to it
+# the Layout section: how annotation tracks are drawn (one setting for all of them)
+ANN_STYLE_DEFAULT = {
+    "label": "on",            # on the model, "below" it, or "off"
+    "model_h": 11,            # px: a gene model's height
+    "gap": 3,                 # px between rows
+    "label_pt": 7,            # the names' font size
+    "forward": "#d9a21b",     # the editing track's + and - strand colours
+    "reverse": "#3f7fbf",
+    "arrows": True,           # strand chevrons along features
+    "gene_strand": True,      # gene models on every track in the editing track's colours
+}
+GENE_SNAP_PX = 8          # a dragged edge this near an evidence edge snaps to it
 GENE_MATCH = QColor("#1e9e5a")    # an exon edge that evidence shares (Apollo's edge match)
+MATCH_SPAN = 20_000       # the green edge-match marks show in views up to this wide
+COVERAGE_EDGE_SPAN = 50_000     # coverage steps count as edges in views up to this wide
+COVERAGE_EDGE_MIN = 5           # ... where the mean depth on the high side is at least this
+COVERAGE_EDGE_W = 10            # ... over this many bases on each side
 
 
 class _no_ctx:
@@ -126,6 +141,26 @@ def _is_variant(t) -> bool:
 
 def _is_junction(t) -> bool:
     return getattr(t, "kind", None) == gt.KIND_JUNCTION
+
+
+def _tid_of(t, it) -> str:
+    """The transcript an item stands for: itself, or a gene's first transcript."""
+    tid = it.info.get("_tid")
+    if tid is None:
+        g = t.doc.genes.get(it.info.get("_gid", ""))
+        tid = g.transcripts[0].id if g and g.transcripts else None
+    return tid
+
+
+_GENE_KINDS = {"gene", "pseudogene", "ncrna_gene", "transposable_element_gene"}
+_TRANSCRIPT_KINDS = {"mrna", "transcript", "ncrna", "lnc_rna", "lncrna", "mirna", "snrna",
+                     "snorna", "trna", "rrna", "primary_transcript", "pseudogenic_transcript"}
+
+
+def _is_gene_model(it) -> bool:
+    """A gene or one of its transcripts (not a repeat, a region, a BED interval)."""
+    kind = (it.kind or "").lower()
+    return kind in _GENE_KINDS or kind in _TRANSCRIPT_KINDS or bool(it.blocks and it.thick)
 
 
 def _is_gene_edit(t) -> bool:
@@ -267,10 +302,22 @@ class GenomeTracksMixin:
         if _is_variant(t):
             return VAR_SQUISH_H if squished else VAR_ROW_H
         if t.kind == gt.KIND_ANNOTATION:
-            return ANN_SQUISH_H if squished else ANN_ROW_H
+            if squished:
+                return ANN_SQUISH_H
+            st = self.ann_style()
+            below = st["label_pt"] + 5 if st["label"] == "below" else 0
+            return int(st["model_h"]) + int(st["gap"]) + below
         if self._mode(t) == MODE_COLLAPSED:
             return ALN_COLLAPSE_H
         return ALN_SQUISH_H if squished else ALN_ROW_H
+
+    def ann_style(self) -> dict:
+        """The Layout settings, with the defaults for anything not set."""
+        return {**ANN_STYLE_DEFAULT, **(getattr(self, "_ann_style", None) or {})}
+
+    def set_ann_style(self, style: dict) -> None:
+        self._ann_style = {k: v for k, v in style.items() if k in ANN_STYLE_DEFAULT}
+        self._tracks_changed()
 
     def rows_height(self, t) -> int:
         """The most room in pixels a track's rows may take (under an alignment
@@ -1110,6 +1157,7 @@ class GenomeTracksMixin:
             self._queue_prerender()
         colors = getattr(self, "type_colors", {}) or {}
         base_key = (id(t), m.ref_id, self.ppb, self._mode(t), self._shown_rows(t), height,
+                    repr(sorted(self.ann_style().items())),
                     repr(self._layout(t)[0]) if t.kind != gt.KIND_ANNOTATION else None,
                     t.layout_version(m.ref_id, bp0, bp1 + 1), dpr,
                     hash(tuple(sorted(colors.items()))), getattr(self, "_tiles_epoch", 0),
@@ -1213,13 +1261,19 @@ class GenomeTracksMixin:
         max_rows = self._shown_rows(t)
         squished = self._mode(t) == MODE_SQUISHED
         colors = getattr(self, "type_colors", {}) or {}
+        st = self.ann_style()
         font = QFont(p.font())
-        font.setPointSize(7)
+        font.setPointSize(int(st["label_pt"]))
         p.setFont(font)
         fm = QFontMetrics(font)
-        body_h = rh - 3 if not squished else rh - 1
+        body_h = int(st["model_h"]) if not squished else rh - 1
+        below = st["label"] == "below"
+        if st["label"] == "off":
+            labels = False
         named: set = set()        # (row, name): one name per feature (and per gene's parts)
+        placed: dict[int, list[tuple[float, float]]] = {}   # row -> names written there
         editable = _is_gene_edit(t)
+        fwd, rev = QColor(st["forward"]), QColor(st["reverse"])
         for it, row in t.fetch(m.ref_id, bp0, bp1 + 1):
             if row >= max_rows:
                 # a row below the track's height is hidden (the "more rows" mark says so),
@@ -1228,16 +1282,39 @@ class GenomeTracksMixin:
             y = top + row * rh
             x0, x1 = self.x_of(it.start), self.x_of(it.end)
             color = _type_color(it.kind, colors)
-            if editable:
-                color = GENE_REVERSE if it.strand == "-" else GENE_FORWARD
+            if editable or (st["gene_strand"] and it.strand in ("+", "-")
+                            and _is_gene_model(it)):
+                # one colour system for gene models: amber + strand, blue - strand, the
+                # gene's own bar darker than its transcripts
+                color = rev if it.strand == "-" else fwd
+                if "_gid" in it.info or it.kind.lower() in _GENE_KINDS:
+                    color = color.darker(135)
             if shapes:
-                self._draw_feature(p, it, x0, x1, y, body_h, color, squished)
+                self._draw_feature(p, it, x0, x1, y, body_h, color, squished,
+                                   ticks=bool(st["arrows"]))
             if not labels or squished or not it.name or (row, it.name) in named:
                 continue
             text_w = fm.horizontalAdvance(it.name)
             vis0 = max(x0, getattr(self, "_cx0", self.label_w))
             vis1 = min(x1, getattr(self, "_cx1", self.viewport().width()))
-            if it.blocks:
+            if below:
+                # the name under the model, plain text, centred on its visible part
+                if vis1 - vis0 < 4:
+                    continue
+                cx = max(vis0 + text_w / 2, min((vis0 + vis1) / 2, vis1 - text_w / 2)) \
+                    if vis1 - vis0 > text_w else (vis0 + vis1) / 2
+                rect = QRectF(cx - text_w / 2 - 2, y + body_h + 1, text_w + 4,
+                              st["label_pt"] + 4)
+                # zoomed out, names would run into each other: a name that would touch
+                # one already written in its row is left out (zoom in to see it)
+                lo, hi = rect.left() - 4, rect.right() + 4
+                if any(a < hi and lo < b for a, b in placed.get(row, ())):
+                    continue
+                placed.setdefault(row, []).append((lo, hi))
+                # an editing track: a transcript the checks flag gets its name in red
+                p.setPen(GENE_SELECTED if editable and self._gene_flagged(t, it) else fg)
+                p.drawText(rect, Qt.AlignmentFlag.AlignCenter, it.name)
+            elif it.blocks:
                 label = self._gene_label(it, color, y + 1, body_h, text_w, vis0, vis1)
                 if label is None:
                     continue
@@ -1276,6 +1353,24 @@ class GenomeTracksMixin:
 
     # ---------------------------------------------------------------- curated gene models
 
+    def _gene_flagged(self, t, it) -> bool:
+        """Whether the checks (splice sites, frame, start, stop, inner stops) flag the
+        transcript ``it`` stands for; remembered until the next edit."""
+        tid = it.info.get("_tid")
+        if tid is None or tid not in t.doc.tx_gene:
+            return False
+        cache = t.__dict__.setdefault("_flag_cache", {})
+        key = (tid, t.revision, id(self.model))
+        got = cache.get(key)
+        if got is None:
+            from genomeflow.backends import gene_models as gm
+
+            if len(cache) > 20_000:
+                cache.clear()
+            _g, tr = t.doc.find(tid)
+            got = cache[key] = bool(gm.check_transcript(tr, self._reference_bases()))
+        return got
+
     def _reference_bases(self):
         """fetch(start, end) on the loaded sequence, or None without one."""
         m = self.model
@@ -1306,26 +1401,91 @@ class GenomeTracksMixin:
         return out
 
     def evidence_edges(self, a: int, b: int) -> set:
-        """Exon / block edges of the other annotation tracks and the ends of the introns
-        reads show, over [a, b): what an exon edge can match or snap to."""
+        """Exon / block edges of the other annotation tracks, the ends of the introns
+        reads show and the steps of the read depth, over [a, b): what an exon edge can
+        match or snap to. The annotation an editing track was copied from is not
+        evidence (it holds every edge as it was), so its edges are left out."""
         m = self.model
         if m is None:
             return set()
         key = (m.ref_id, a, b, getattr(self, "_tiles_epoch", 0),
                tuple(id(x) for x in self.tracks))
+        from genomeflow.backends import gene_models as gm
+
+        copies = {x.path for x in self.tracks if _is_gene_edit(x)}
         got = getattr(self, "_edge_cache", None)
         if got is not None and got[0] == key:
             return got[1]
         edges: set = set()
         for x in self.tracks:
-            if x.kind == gt.KIND_ANNOTATION and not _is_gene_edit(x):
+            if x.kind == gt.KIND_ANNOTATION and not _is_gene_edit(x) \
+                    and gm.curated_path(x.path) not in copies:
                 for it, _r in x.fetch(m.ref_id, a, b):
                     for blk in it.ref_blocks:
                         edges.update((blk[0], blk[1]))
         for s, e in (self.read_introns(a, b) or {}):
             edges.update((s, e))
+        edges.update(self._coverage_edges(a, b))
         self._edge_cache = (key, edges)
         return edges
+
+    def snap_edges(self, a: int, b: int, drag: dict) -> set:
+        """What a dragged exon edge snaps to: the evidence, and also the edges of the
+        annotation the editing track came from and of the other transcripts on it (to
+        line isoforms up). Its own starting place counts only when the evidence has it,
+        so an edge does not stick where the old annotation put it."""
+        m = self.model
+        edges = set(self.evidence_edges(a, b))
+        independent = drag["from"] in edges
+        if m is not None:
+            from genomeflow.backends import gene_models as gm
+
+            t = drag["track"]
+            for x in self.tracks:
+                if x is t:
+                    for it, _r in x.fetch(m.ref_id, a, b):
+                        if it.info.get("_tid") not in (None, drag["tid"]):
+                            for blk in it.blocks:
+                                edges.update((blk[0], blk[1]))
+                elif x.kind == gt.KIND_ANNOTATION and not _is_gene_edit(x) \
+                        and gm.curated_path(x.path) == t.path:
+                    for it, _r in x.fetch(m.ref_id, a, b):
+                        for blk in it.ref_blocks:
+                            edges.update((blk[0], blk[1]))
+        if not independent:
+            edges.discard(drag["from"])
+        return edges
+
+    def _coverage_edges(self, a: int, b: int) -> set:
+        """Where the read depth clearly steps up or down: the mean depth over
+        COVERAGE_EDGE_W bases on one side is at least COVERAGE_EDGE_MIN and at least
+        three times that on the other side, and the step is the sharpest one nearby.
+        These are the ends of transcripts and exons the reads show; the small ups and
+        downs of a pile of reads do not count."""
+        m = self.model
+        out: set = set()
+        if m is None or b - a > COVERAGE_EDGE_SPAN or b - a < 2 * COVERAGE_EDGE_W:
+            return out
+        w = COVERAGE_EDGE_W
+        for x in self.tracks:
+            if x.kind != gt.KIND_ALIGNMENT or not x.reads_visible(a, b):
+                continue
+            d = x.coverage(m.ref_id, a, b, b - a)
+            if d is None or len(d) < 2 * w:
+                continue
+            d = np.asarray(d, dtype=float)
+            c = np.concatenate([[0.0], np.cumsum(d)])
+            i = np.arange(w, len(d) - w + 1)
+            left = (c[i] - c[i - w]) / w
+            right = (c[i + w] - c[i]) / w
+            hi, lo = np.maximum(left, right), np.minimum(left, right)
+            ok = (hi >= COVERAGE_EDGE_MIN) & (lo * 3 <= hi)
+            jump = np.where(ok, hi - lo, 0.0)
+            for k in np.nonzero(ok)[0].tolist():
+                near = jump[max(0, k - w):k + w + 1]
+                if jump[k] >= near.max():         # the sharpest step around here
+                    out.add(int(a + i[k]))
+        return out
 
     def _paint_gene_marks(self, p, t, top, bp0, bp1, rh, max_rows, body_h) -> None:
         """Over a curated track: non-canonical splice sites (red), introns no read shows
@@ -1342,7 +1502,7 @@ class GenomeTracksMixin:
             bad = QColor("#d6452f")
             star = QColor("#c77700")
             for it, row in shown:
-                if row >= max_rows:
+                if row >= max_rows or "_tid" not in it.info:
                     continue
                 y = top + row * rh
                 _g, tr = t.doc.find(it.info["_tid"])
@@ -1365,7 +1525,15 @@ class GenomeTracksMixin:
         pen = QPen(GENE_SELECTED, 1.5, Qt.PenStyle.DashLine)
         chosen = set(t.selected)
         for it, row in shown:
-            tid = it.info["_tid"]
+            gid = it.info.get("_gid")
+            if gid is not None and gid in getattr(t, "genes_sel", ()) and row < max_rows:
+                y = top + row * rh
+                p.setPen(pen)
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawRect(QRectF(self.x_of(it.start) - 2, y, self.x_of(it.end)
+                                  - self.x_of(it.start) + 4, body_h + 2))
+                continue
+            tid = it.info.get("_tid")
             if tid not in chosen or row >= max_rows:
                 continue
             y = top + row * rh
@@ -1373,24 +1541,23 @@ class GenomeTracksMixin:
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawRect(QRectF(self.x_of(it.start) - 2, y, self.x_of(it.end)
                               - self.x_of(it.start) + 4, body_h + 2))
-            if t.selected[0] == tid and bp1 - bp0 <= GENE_MARKS_SPAN:
-                edges = self.evidence_edges(bp0, bp1)
-                for s, e, _q in it.blocks:
-                    for x in (s, e):
-                        if x in edges:
-                            xx = self.x_of(x)
-                            p.fillRect(QRectF(xx - 1.5, y - 2, 3, body_h + 6), GENE_MATCH)
             if t.selected[0] == tid and t.exon is not None and t.exon < len(it.blocks) \
                     and len(it.blocks) > 1:
                 s, e, _q = it.blocks[t.exon]
                 p.setPen(QPen(GENE_SELECTED, 2))
                 p.drawRect(QRectF(self.x_of(s), y + 1, self.x_of(e) - self.x_of(s), body_h))
+            if t.selected[0] == tid and bp1 - bp0 <= MATCH_SPAN:
+                # drawn after the selected exon's frame, so the frame never hides them
+                for x, ok in self.edge_verdicts(bp0, bp1).items():
+                    if ok:
+                        xx = self.x_of(x)
+                        p.fillRect(QRectF(xx - 1.5, y - 2, 3, body_h + 6), GENE_MATCH)
         drag = self._gene_drag
         if drag is not None and drag["track"] is t:
             self._paint_gene_drag(p, t, drag, top, rh, max_rows, body_h, shown)
 
     def _paint_gene_drag(self, p, t, drag, top, rh, max_rows, body_h, shown) -> None:
-        row = next((r for it, r in shown if it.info["_tid"] == drag["tid"]), None)
+        row = next((r for it, r in shown if it.info.get("_tid") == drag["tid"]), None)
         if row is None or row >= max_rows:
             return
         y = top + row * rh
@@ -1398,10 +1565,13 @@ class GenomeTracksMixin:
         s, e = tr.exons[drag["index"]]
         s, e = (drag["pos"], e) if drag["side"] == "start" else (s, drag["pos"])
         x0, x1 = self.x_of(s), self.x_of(e)
-        p.fillRect(QRectF(x0, y + 1, x1 - x0, body_h), QColor(214, 69, 47, 70))
+        p.fillRect(QRectF(x0, y + 1, x1 - x0, body_h),
+                   QColor(30, 158, 90, 70) if drag.get("snapped") else QColor(214, 69, 47, 70))
         x = self.x_of(drag["pos"])
-        p.setPen(QPen(GENE_SELECTED, 1))
+        p.setPen(QPen(GENE_MATCH if drag.get("snapped") else GENE_SELECTED, 1))
         text = f"{drag['pos'] + (1 if drag['side'] == 'start' else 0):,}"
+        if drag.get("snapped"):
+            p.setPen(QPen(GENE_MATCH, 1))
         site = self._gene_edge_bases(tr, drag)
         if site:
             text += f"  {site}"
@@ -1445,7 +1615,9 @@ class GenomeTracksMixin:
         for it, r in t.fetch(m.ref_id, bp - slack, bp + slack + 1):
             if r != row or r >= self._shown_rows(t):
                 continue
-            tid = it.info["_tid"]
+            tid = it.info.get("_tid")
+            if tid is None:
+                continue
             for k, (s, e, _q) in enumerate(it.blocks):
                 for side, edge in (("start", s), ("end", e)):
                     d = abs(self.x_of(edge) - pos.x())
@@ -1493,9 +1665,8 @@ class GenomeTracksMixin:
             # snap to an evidence edge nearby (hold Shift for a free drag)
             reach = GENE_SNAP_PX / max(self.ppb, 1e-9)
             span = self.visible_span() or (edge, edge)
-            # never back to where the edge started (the original annotation shares it)
-            near = [x for x in self.evidence_edges(*span) if abs(x - edge) <= reach
-                    and lo <= x <= hi and x != d["from"]]
+            near = [x for x in self.snap_edges(*span, d) if abs(x - edge) <= reach
+                    and lo <= x <= hi]
             if near:
                 edge = min(near, key=lambda x: abs(x - edge))
                 d["snapped"] = True
@@ -1515,9 +1686,13 @@ class GenomeTracksMixin:
                 t.select(None)
         else:
             it = hits[0]
-            bp = self.bp_at_pos(event.position())
-            exon = next((k for k, (s, e, _q) in enumerate(it.blocks) if s <= bp < e), None)
-            t.select(it.info["_tid"], add=add, exon=exon)
+            if "_gid" in it.info:
+                t.select_gene(it.info["_gid"], add=add)       # the gene's bar: the gene
+            else:
+                bp = self.bp_at_pos(event.position())
+                exon = next((k for k, (s, e, _q) in enumerate(it.blocks) if s <= bp < e),
+                            None)
+                t.select(it.info["_tid"], add=add, exon=exon)
         self.viewport().update()
         self.geneSelectionChanged.emit()
 
@@ -1787,8 +1962,20 @@ class GenomeTracksMixin:
         if later:
             self._paint_read_details(p, t, later, a, b, body, font, letters)
         if clip_marks:
-            p.setPen(QPen(_CLIP, 2 if ppb >= 0.5 else 1.5))
-            p.drawLines(clip_marks)
+            # a read clipped right at an exon edge of the selected transcript backs that
+            # edge: its mark is green, like the edge itself; the other clips stay red
+            span = self.visible_span()
+            near = span is not None and span[1] - span[0] <= MATCH_SPAN
+            xs = [self.x_of(e) for e in self.selected_exon_edges()] if near else []
+            ok = [ln for ln in clip_marks if any(abs(ln.x1() - x) <= 1.5 for x in xs)]
+            other = [ln for ln in clip_marks if ln not in ok] if ok else clip_marks
+            width = 2 if ppb >= 0.5 else 1.5
+            if other:
+                p.setPen(QPen(_CLIP, width))
+                p.drawLines(other)
+            if ok:
+                p.setPen(QPen(GENE_MATCH, width))
+                p.drawLines(ok)
         if alleles:
             self._paint_allele_bars(p, t, rows_top - 2 - ALN_COV_H, a, b, alleles)
 
@@ -2137,6 +2324,10 @@ class GenomeTracksMixin:
             self._gene_drag = {"i": i, "track": t, "tid": tid, "index": index,
                                "side": side, "pos": tr.exons[index][side == "end"],
                                "from": tr.exons[index][side == "end"]}
+            span = self.visible_span()
+            # an edge already on a boundary the evidence shows starts out snapped (green)
+            self._gene_drag["snapped"] = bool(
+                span and self._gene_drag["from"] in self.evidence_edges(*span))
             self.viewport().setCursor(Qt.CursorShape.SizeHorCursor)
             self.viewport().update()
             return True
@@ -2612,6 +2803,70 @@ class GenomeTracksMixin:
         d = self._gene_drag
         return None if d is None or self.model is None else self.x_of(d["pos"])
 
+    def edge_verdicts(self, a: int, b: int) -> dict[int, bool]:
+        """For the selected transcript's exon edges in [a, b): True (green) or False
+        (red); an edge left out gets no mark. A splice edge (beside an intron) is green
+        only when reads splice across that very intron, both ends together; when no
+        reads are loaded here, an edge another track shares counts instead, and nothing
+        is red. The transcript's outer ends are green when the evidence shares them
+        (another track, or a clear step in the read depth), else unmarked."""
+        tr = None
+        for t in self.tracks:
+            if _is_gene_edit(t) and t.selected and t.selected[0] in t.doc.tx_gene:
+                tr = t.doc.find(t.selected[0])[1]
+                break
+        if tr is None:
+            return {}
+        shared = self.evidence_edges(a, b)
+        reads = self.read_introns(a, b) or {}
+        out: dict[int, bool] = {}
+        for s, e in tr.introns():
+            ok = (s, e) in reads if reads else None
+            for x in (s, e):
+                if ok is None:
+                    if x in shared:
+                        out[x] = True
+                else:
+                    out[x] = ok
+        for x in (tr.start, tr.end):
+            if x in shared:
+                out[x] = True
+        return out
+
+    def selected_exon_edges(self) -> list[int]:
+        """Exon edges of the transcript selected on an editing track (none: [])."""
+        for t in self.tracks:
+            if _is_gene_edit(t) and t.selected and t.selected[0] in t.doc.tx_gene:
+                _g, tr = t.doc.find(t.selected[0])
+                return [x for s, e in tr.exons for x in (s, e)]
+        return []
+
+    def _paint_match_lines(self, p: QPainter, h: float) -> None:
+        """Apollo's edge matching, in green: each exon edge of the selected transcript
+        that the evidence shares gets a faint line down through every track, so the
+        model's edge and the reads' or features' edge line up visibly."""
+        m = self.model
+        span = self.visible_span() if m is not None else None
+        edges = self.selected_exon_edges()
+        if not edges or span is None or span[1] - span[0] > MATCH_SPAN \
+                or self._gene_drag is not None:
+            return
+        verdicts = self.edge_verdicts(*span)
+        good = QColor(GENE_MATCH)
+        good.setAlpha(150)
+        bad = QColor(GENE_SELECTED)
+        bad.setAlpha(170)
+        p.save()
+        p.setClipping(False)
+        for e, ok in verdicts.items():
+            if not span[0] <= e <= span[1]:
+                continue
+            p.setPen(QPen(good if ok else bad, 1, Qt.PenStyle.DashLine))
+            x = self.x_of(e)
+            if x >= self.label_w:
+                p.drawLine(QPointF(x, 0), QPointF(x, h))
+        p.restore()
+
     def _paint_gene_guide(self, p: QPainter, h: float) -> None:
         """While an exon edge is dragged: a line through every track (ruler, reads,
         other annotations) at the new edge, to line it up with the evidence."""
@@ -2620,8 +2875,39 @@ class GenomeTracksMixin:
             return
         p.save()
         p.setClipping(False)
-        p.setPen(QPen(GENE_SELECTED, 1))
+        snapped = bool(self._gene_drag and self._gene_drag.get("snapped"))
+        # green and a little thicker while the edge sits on an evidence edge (snapped)
+        p.setPen(QPen(GENE_MATCH, 2) if snapped else QPen(GENE_SELECTED, 1))
         p.drawLine(QPointF(x, 0), QPointF(x, h))
+        p.restore()
+
+    def set_inactive_hint(self, on: bool) -> None:
+        if bool(on) != bool(getattr(self, "_inactive_hint", False)):
+            self._inactive_hint = bool(on)
+            self.viewport().update()
+
+    def _paint_inactive_hint(self, p: QPainter) -> None:
+        if not getattr(self, "_inactive_hint", False):
+            return
+        text = "Click the view once: macOS sends pinch zoom and menu hover only after that"
+        p.save()
+        p.resetTransform()
+        p.setClipping(False)
+        font = QFont(p.font())
+        font.setPointSize(9)
+        p.setFont(font)
+        w = QFontMetrics(font).horizontalAdvance(text) + 20
+        vp = self.viewport()
+        r = QRectF((vp.width() - w) / 2, vp.height() - 34, w, 24)
+        pal = self.palette()
+        bg = QColor(pal.color(pal.ColorRole.ToolTipBase))
+        bg.setAlpha(240)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setPen(QPen(pal.color(pal.ColorRole.Mid), 1))
+        p.setBrush(bg)
+        p.drawRoundedRect(r, 8, 8)
+        p.setPen(pal.color(pal.ColorRole.ToolTipText))
+        p.drawText(r, Qt.AlignmentFlag.AlignCenter, text)
         p.restore()
 
     def _drop_index(self, y: float) -> int:
@@ -2643,6 +2929,7 @@ class GenomeTracksMixin:
             self._paint_ruler_edges(p, self.x_of(sel[0]), self.x_of(sel[1]), sel[0] + 1,
                                     sel[1] if sel[1] - sel[0] > 1 else sel[0] + 1)
         self._paint_ruler_hover(p, h)
+        self._paint_match_lines(p, h)
         self._paint_gene_guide(p, h)
         if self._ruler_drag is not None:
             x0, x1 = sorted(self._ruler_drag)

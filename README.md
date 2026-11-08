@@ -44,9 +44,9 @@ status, with how many are approved).
      edges nearby (hold Shift as well for a free drag); the position and splice bases show.
    - Right-click a read or feature on another track: new gene, add as isoform, or have the
      selected exon take its 5′ end, 3′ end or both ends.
-   - Right-click the transcript: Exon (add, delete, **Make intron** at the nearest GT…AG,
-     split, merge), CDS (predict the longest ORF, start / end here, remove), Transcript,
-     Gene (type: coding, pseudogene, ncRNA, tRNA…), Get sequence.
+   - Right-click the transcript: Exon (add, delete, **Split exon** at the best GT…AG near
+     the click, merge), CDS (predict the longest ORF, start / end here, remove), Transcript,
+     Change annotation type (coding, pseudogene, ncRNA, tRNA…), Get sequence.
 4. Check the protein (Get sequence > Protein) against a database when in doubt.
 5. Record it: **Information editor** (Alt+E) for name, symbol, description, status,
    comments (with standard ones), cross-references and GO terms. Then **Approve and next**
@@ -64,10 +64,9 @@ Undo goes back step by step; the gene's **History** reverts it to any earlier ve
 | Alt+A, Alt+E | Approve and next, Information editor |
 | Alt+G, Alt+N, Alt+C | New gene, new transcript, copy transcript |
 | Alt+R, Del | Rename, delete transcript |
-| Alt+X, Alt+D, Alt+I, Alt+P | Add exon, delete exon, make intron, predict CDS |
+| Alt+X, Alt+D, Alt+I, Alt+P | Add exon, delete exon, split exon, predict CDS |
 
-More in the **Genes** menu: **Transcript via BLAT** places a pasted sequence in the
-marked region or the view, when `blat` is on the PATH; **Paste GFF3 / GTF**;
+More in the **Genes** menu: **Paste GFF3 / GTF**;
 **Export this region**; **Split for a team** and **Merge team parts** (overlapping genes
 stay in one part; a place changed in two parts goes to `<merged>.conflict`).
 

@@ -1924,3 +1924,73 @@ def test_holding_s_does_not_flicker_select_mode(qapp, genome):
     assert c.tracks_hover_cursor(pos) == Qt.CursorShape.CrossCursor
     c.set_select_mode(False)
     panel.close()
+
+
+def test_layout_section_changes_annotation_drawing(qapp, genome):
+    _session, panel = _browser(qapp, genome)
+    c = panel.canvas
+    lp = panel.layout_panel
+    t = c.tracks[0]
+    assert t.kind == gt.KIND_ANNOTATION
+    before = c._row_h(t)
+    lp.model_h.setValue(16)
+    lp.gap.setValue(6)
+    assert c._row_h(t) == 22 and c.ann_style()["model_h"] == 16
+    lp.label.setCurrentIndex(lp.label.findData("below"))
+    assert c._row_h(t) == 22 + c.ann_style()["label_pt"] + 5
+    lp.label_pt.setValue(9)
+    lp.arrows.setChecked(False)
+    lp.strand_all.setChecked(True)
+    c.show_range(0, 4000)
+    panel.grab()                                  # draws with every setting
+    lp.label.setCurrentIndex(lp.label.findData("off"))
+    panel.grab()
+    lp.findChild(type(lp.label.parent()), None)
+    from PySide6.QtWidgets import QPushButton
+
+    next(b for b in lp.findChildren(QPushButton) if b.text() == "Reset to defaults").click()
+    assert c._row_h(t) == before
+    assert panel._rail.findChild(type(lp)) is lp
+    panel.close()
+
+
+def test_plain_gff_gene_models_use_the_editing_colours(qapp, genome, monkeypatch):
+    from PySide6.QtGui import QColor
+
+    _session, panel = _browser(qapp, genome)
+    c = panel.canvas
+    c.set_ann_style({})
+    t = c.tracks[0]
+    used = {}
+    real = c._draw_feature
+
+    def spy(p, it, x0, x1, y, body_h, color, *a, **k):
+        used[it.name] = QColor(color).name()
+        return real(p, it, x0, x1, y, body_h, color, *a, **k)
+
+    monkeypatch.setattr(c, "_draw_feature", spy)
+    c.show_range(0, 4000)
+    c._tracks_changed()
+    panel.grab()
+    amber = QColor("#d9a21b").darker(135).name()
+    assert used.get("GeneA") == amber                  # a + strand gene, darker bar
+    assert used.get("Gypsy-7") != amber                # a TE keeps its type colour
+    assert t.kind == gt.KIND_ANNOTATION
+    panel.close()
+
+
+def test_inactive_app_hint(qapp, genome):
+    from PySide6.QtCore import Qt
+
+    from genomeflow.widgets.genome_browser_window import GenomeBrowserWindow
+
+    session = gt.session_path_for(genome)
+    gt.write_session(session, genome, [])
+    win = GenomeBrowserWindow(session, genome)
+    win.open_session()
+    win._app_state(Qt.ApplicationState.ApplicationInactive)
+    assert win.panel.canvas._inactive_hint
+    win.panel.canvas.viewport().grab()            # draws the hint
+    win._app_state(Qt.ApplicationState.ApplicationActive)
+    assert not win.panel.canvas._inactive_hint
+    win.close()

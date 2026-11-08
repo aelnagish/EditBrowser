@@ -150,6 +150,10 @@ class WindowManager(QObject):
 
 
 def run_app(file: Path | None = None) -> int:
+    # files are read on worker threads while the window is up; Python lets a thread
+    # hold the interpreter 5 ms at a time by default, so the window answers the mouse
+    # in jerks then: 1 ms keeps menus and hovers smooth while tracks load
+    sys.setswitchinterval(0.001)
     argv = [APP_NAME, *sys.argv[1:]]
     app = QApplication(argv)
     install_macos_stderr_fd_filter()

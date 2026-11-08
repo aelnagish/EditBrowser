@@ -56,6 +56,7 @@ ANNOTATION_TYPES = (
     ("snRNA", "gene", "snRNA", False),
     ("snoRNA", "gene", "snoRNA", False),
     ("miRNA", "gene", "miRNA", False),
+    ("Transposable element gene", "transposable_element_gene", "mRNA", True),
 )
 MIN_INTRON = 10            # Make intron: the shortest intron it makes
 CURATED_SUFFIX = ".curated.gff3"
@@ -632,7 +633,20 @@ class GeneDocument:
         are never changed afterwards, so going back is a swap."""
         before: dict[str, Gene | None] = {gid: self.genes[gid] for gid in gene_ids}
         work = {gid: copy.deepcopy(g) for gid, g in before.items()}
+        # a transcript ID used by a gene this edit does not touch would make two
+        # transcripts share it (a copy, a gene put back by Revert): give it another
+        others = {tid for tid, gid in self.tx_gene.items() if gid not in before}
         change(work)
+        seen: set[str] = set()
+        for g in work.values():
+            for t in g.transcripts:
+                if t.id in others or t.id in seen:
+                    base, k = t.id, 2
+                    while f"{base}.{k}" in others or f"{base}.{k}" in seen or \
+                            f"{base}.{k}" in self.genes:
+                        k += 1
+                    t.id = f"{base}.{k}"
+                seen.add(t.id)
         after: dict[str, Gene | None] = {}
         for gid, g in work.items():
             if not g.transcripts:
@@ -855,7 +869,9 @@ class GeneDocument:
         return tid
 
     def add_transcript(self, gene_id: str, strand: str, exons, *,
-                       label: str = "New transcript") -> str:
+                       label: str = "New transcript", fetch=None) -> str:
+        """A new transcript of the gene; returns its ID. With ``fetch`` (the reference)
+        its longest ORF becomes its CDS at once (on the gene's strand when it has one)."""
         exons = merge_intervals(exons)
         if not exons:
             raise EditError("A transcript needs at least one exon.")
@@ -863,12 +879,17 @@ class GeneDocument:
         while f"{gene_id}.{k}" in self.tx_gene:
             k += 1
         tid = f"{gene_id}.{k}"
+        cds: list[tuple[int, int]] = []
+        if fetch is not None:
+            best = best_orf(exons, strand, fetch)
+            if best is not None:
+                strand, cds = best
 
         def change(work: dict[str, Gene]) -> None:
-            work[gene_id].transcripts.append(Transcript(tid, strand, exons=exons))
+            work[gene_id].transcripts.append(Transcript(tid, strand, exons=exons, cds=cds))
 
         self._edit(label, [gene_id], change)
-        return tid
+        return self.genes[gene_id].transcripts[-1].id if gene_id in self.genes else tid
 
     def copy_transcript(self, tid: str) -> str:
         """Another isoform of the gene, the same as this one."""
@@ -887,6 +908,28 @@ class GeneDocument:
 
         self._edit("Copy transcript", [g.id], change)
         return new
+
+    def duplicate_gene(self, gene_id: str) -> str:
+        """A copy of the whole gene, with new IDs, at the same place (it is drawn in a
+        row of its own), to edit into another model. Returns its first transcript's ID."""
+        g0 = self.genes[gene_id]
+        gid = self._new_id(f"{gene_id}_copy")
+        tids: list[str] = []
+
+        def change(work: dict[str, Gene]) -> None:
+            g = copy.deepcopy(g0)
+            g.id, g.raw, g.extras = gid, None, []
+            if "Name" in g.attrs:
+                g.attrs["Name"] = escape(f"{unescape(g.attrs['Name'])} copy")
+            for k, t in enumerate(g.transcripts, 1):
+                t.id = f"{gid}.{k}"
+                t.extras = []
+                t.attrs.pop("Name", None)
+                tids.append(t.id)
+            work[gid] = g
+
+        self._edit("Duplicate gene", [], change)
+        return self.genes[gid].transcripts[0].id       # as it ended up (IDs stay unique)
 
     def delete_transcript(self, tid: str) -> None:
         g, _t = self.find(tid)
@@ -975,29 +1018,69 @@ class GeneDocument:
 
         self._in_transcript(label, tid, change)
 
-    def make_intron(self, tid: str, bp: int, fetch, min_intron: int = MIN_INTRON) -> tuple:
-        """An intron in the exon at ``bp`` between the nearest canonical splice sites:
-        a GT…AG (on the minus strand CT…AC on the genome) around ``bp``, leaving exon on
-        both sides. Returns the intron [start, end)."""
+    def make_intron(self, tid: str, bp: int, fetch, min_intron: int = MIN_INTRON,
+                    window: int | None = None, reads: dict | None = None,
+                    span: tuple[int, int] | None = None, edge_window: int = 50) -> tuple:
+        """An intron in the exon at ``bp``, never beyond that exon.
+
+        Without ``span``: around ``bp``, within ``window`` bp of it when given. With
+        ``span`` (a marked region, the intron as the user sees it): its ends searched
+        within ``edge_window`` bp of the region's ends.
+
+        An intron the reads show there wins (``reads``: (start, end) -> reads): the one
+        holding ``bp`` first, then the one with most reads. Else the best scoring GT…AG
+        (CT…AC on the genome for the minus strand), see ``best_intron``. Raises
+        EditError when there is neither. Returns the intron [start, end)."""
         _g, t0 = self.find(tid)
         hit = next(((s, e) for s, e in t0.exons if s <= bp < e), None)
         if hit is None:
             raise EditError("Right-click inside an exon.")
         s, e = hit
-        seq = fetch(s, e).upper()
-        donor, acceptor = ("CT", "AC") if t0.strand == "-" else ("GT", "AG")
-        k = bp - s
-        left = [i for i in range(1, min(k, len(seq) - 2) + 1) if seq[i:i + 2] == donor]
-        right = [j for j in range(max(k + 1, 2), len(seq)) if seq[j - 2:j] == acceptor]
+        if span is not None:
+            ew = edge_window
+            left = (max(s + 1, span[0] - ew), min(e - 1, span[0] + ew))
+            right = (max(s + 1, span[1] - ew), min(e - 1, span[1] + ew))
+            lo, hi = left[0], right[1]
+        else:
+            left = right = None
+            lo, hi = (s, e) if window is None else (max(s, bp - window), min(e, bp + window))
         best = None
-        for i in sorted(left, key=lambda i: k - i):
-            j = next((j for j in right if j - i >= min_intron), None)
-            if j is not None:
-                best = (s + i, s + j)
-                break
+        if reads:
+            seen = []
+            for (a, b), n in reads.items():
+                if not (s < a and b < e and b - a >= min_intron and n > 0):
+                    continue
+                if span is not None:
+                    if not (left[0] <= a <= left[1] and right[0] <= b <= right[1]):
+                        continue
+                    near = abs(a - span[0]) + abs(b - span[1])
+                    seen.append((n, -near, a, b))
+                else:
+                    if not (lo <= a and b <= hi):
+                        continue
+                    holds = a <= bp < b
+                    near = 0 if holds else min(abs(a - bp), abs(b - bp))
+                    seen.append((holds, -near, n, a, b))
+            if seen and span is None:
+                # the read intron at the click, else the nearest one; a few stray reads
+                # do not count beside a well supported one
+                top = max(x[2] for x in seen)
+                strong = [x for x in seen if x[2] >= max(2, 0.2 * top)] or seen
+                got = max(strong)
+                best = got[-2], got[-1]
+            elif seen:
+                got = max(seen)
+                best = got[-2], got[-1]
         if best is None:
-            raise EditError(f"No {donor}…{acceptor} pair around this position leaves exon "
-                            "on both sides. Use Split exon for a plain cut.")
+            coding = bool(clip_to(t0.cds, s, e))
+            mid = (span[0] + span[1]) // 2 if span is not None else bp
+            best = best_intron(fetch(s, e).upper(), s, t0.strand, mid, lo, hi, min_intron,
+                               keep_frame=coding, left=left, right=right)
+        if best is None:
+            donor, acceptor = ("CT", "AC") if t0.strand == "-" else ("GT", "AG")
+            where = f" within {window:,} bp" if window and span is None else ""
+            raise EditError(f"No {donor}…{acceptor} pair{where} around this position leaves "
+                            "exon on both sides.")
         self.split_exon(tid, *best)
         self.done[-1].label = "Make intron"
         return best
@@ -1106,6 +1189,15 @@ class GeneDocument:
                 work[gene_id] = copy.deepcopy(old)
 
         self._edit("Revert gene", [gene_id] if gene_id in self.genes else [], change)
+
+    def restore_original(self, gene_id: str) -> None:
+        """The gene as the annotation had it before any edit (a gene added since goes);
+        one more edit, so Undo brings the changes back."""
+        hist = self.gene_history(gene_id)
+        if not hist:
+            raise EditError("This gene has not been changed.")
+        self.revert_gene(gene_id, hist[0][0])
+        self.done[-1].label = "Restore to original"
 
     def split_transcript(self, tid: str, bp: int) -> str:
         """Two genes from one transcript (a wrongly fused locus): what lies left of
@@ -1401,6 +1493,76 @@ def best_orf(exons, strand: str, fetch, min_len: int = 0):
         return None
     s, (a, b), probe = best
     return s, spliced_to_genome(probe, a, b)
+
+
+def _donor_score(seq: str, i: int) -> float:
+    """How much the bases at an exon/intron border (intron from ``i``) look like the
+    consensus MAG|GTRAGT."""
+    score = 0.0
+    for k, ok in ((2, "AG"), (3, "A"), (4, "G"), (5, "T")):
+        score += 1.0 if seq[i + k:i + k + 1] and seq[i + k] in ok else 0.0
+    for k, ok in ((-3, "AC"), (-2, "A"), (-1, "G")):
+        if i + k >= 0:
+            score += 0.5 if seq[i + k] in ok else 0.0
+    return score
+
+
+def _acceptor_score(seq: str, j: int) -> float:
+    """How much the end of an intron at ``j`` looks like a pyrimidine tract then YAG."""
+    score = 1.0 if j >= 3 and seq[j - 3] in "CT" else 0.0
+    tract = seq[max(0, j - 20):max(0, j - 3)]
+    if tract:
+        score += 3.0 * sum(1 for c in tract if c in "CT") / len(tract)
+    return score
+
+
+def best_intron(seq: str, start: int, strand: str, bp: int, lo: int, hi: int,
+                min_intron: int = MIN_INTRON, keep_frame: bool = False,
+                left: tuple[int, int] | None = None, right: tuple[int, int] | None = None):
+    """The most likely intron in an exon (``seq`` its bases on the genome from
+    ``start``) around ``bp``: a GT at one side of ``bp`` and an AG at the other, both in
+    [lo, hi), leaving exon on both sides, scored by how well the splice sites match the
+    consensus, a length that keeps the reading frame (``keep_frame``) and nearness to
+    ``bp``. Read along the transcript (reverse complement on the minus strand).
+    Returns [start, end) on the genome, or None."""
+    n = len(seq)
+    rev = strand == "-"
+    s = reverse_complement(seq) if rev else seq
+    to_t = (lambda g: n - 1 - (g - start)) if rev else (lambda g: g - start)
+    k = to_t(bp)
+    a, b = sorted((to_t(lo), to_t(hi - 1)))
+    donors = [i for i in range(max(1, a), min(k, n - 2) + 1) if s[i:i + 2] == "GT"]
+    acceptors = [j for j in range(max(k + 1, 2), min(n - 1, b + 1) + 1)
+                 if s[j - 2:j] == "AG"]
+    best = None
+
+    def genome(i: int, j: int) -> tuple[int, int]:
+        return (start + n - j, start + n - i) if rev else (start + i, start + j)
+
+    for i in donors:
+        d = _donor_score(s, i)
+        for j in acceptors:
+            length = j - i
+            if length < min_intron:
+                continue
+            if left is not None or right is not None:
+                gs, ge = genome(i, j)        # its genomic ends near the marked ends only
+                if left is not None and not left[0] <= gs <= left[1]:
+                    continue
+                if right is not None and not right[0] <= ge <= right[1]:
+                    continue
+            score = d + _acceptor_score(s, j)
+            if keep_frame and length % 3 == 0:
+                score += 1.0
+            score -= 0.002 * (abs(k - i) + abs(j - k))
+            if best is None or score > best[0]:
+                best = (score, i, j)
+    if best is None:
+        return None
+    _sc, i, j = best
+    if rev:
+        return start + n - j, start + n - i
+    return start + i, start + j
 
 
 def spliced_to_genome(t: Transcript, a: int, b: int) -> list[tuple[int, int]]:
@@ -1768,6 +1930,7 @@ class GeneEditTrack(gt.Track):
         self.warnings = list(self.doc.warnings)
         self.settings["editable"] = True
         self.selected: list[str] = []
+        self.genes_sel: list[str] = []          # genes picked by their bar
         self.exon: int | None = None
         self.revision = 0
         for seqid in self.doc.seqids():
@@ -1784,14 +1947,86 @@ class GeneEditTrack(gt.Track):
         return gt.TrackItem(t.start, t.end, t.strand, name, t.kind, info=info,
                             blocks=[(s, e, 0) for s, e in t.exons], thick=list(t.cds))
 
+    def _gene_item(self, g: Gene) -> gt.TrackItem:
+        info = {k: unescape(v) for k, v in g.attrs.items()}
+        info.update(ID=g.id, _gid=g.id)
+        return gt.TrackItem(g.start, g.end, g.strand, g.name, g.kind, info=info)
+
     def _rebuild(self, seqid: str) -> None:
-        items = [self._item(g, t) for g in self.doc.genes_on(seqid) for t in g.transcripts]
+        """A bar for each gene, its transcripts in the rows right under it."""
+        items = []
+        for g in self.doc.genes_on(seqid):
+            items.append(self._gene_item(g))
+            items += [self._item(g, t) for t in g.transcripts]
+        self._gene_rows = {}
         if items:
             self._chroms[seqid] = gt.ChromIndex(items)
         else:
             self._chroms.pop(seqid, None)
         self._alias = {}
         self._filtered = {}
+
+    GENE_GAP = 2      # bp kept free between genes that share rows
+
+    def _rows_of(self, ix, ref_id: str):
+        """Each gene is a block of rows (the gene, then its transcripts), packed so
+        blocks never overlap: one can see which transcripts belong to which gene.
+        Genes keep the rows they had: after an edit only a gene that no longer fits
+        where it was (it overlaps one that grew) moves, to the nearest free rows."""
+        cache = self.__dict__.setdefault("_gene_rows", {})
+        got = cache.get(id(ix))
+        if got is not None:
+            return got
+        memory: dict[str, int] = self.__dict__.setdefault("_gene_base", {})
+        genes = [it for it in ix.items if "_gid" in it.info]
+        sizes: dict[str, int] = {}
+        for it in ix.items:
+            if "_tid" in it.info:
+                sizes[it.info["Parent"]] = sizes.get(it.info["Parent"], 0) + 1
+        taken: list[list[tuple[int, int]]] = []          # per row: (start, end) used
+
+        def free(r: int, h: int, a: int, b: int) -> bool:
+            for k in range(r, r + h):
+                if k < len(taken) and any(s < b and a < e for s, e in taken[k]):
+                    return False
+            return True
+
+        def put(r: int, h: int, a: int, b: int) -> None:
+            while len(taken) < r + h:
+                taken.append([])
+            for k in range(r, r + h):
+                taken[k].append((a, b))
+
+        base: dict[str, int] = {}
+        # genes with a row from before go first, in their old order, then the new ones
+        known = sorted((g for g in genes if g.info["_gid"] in memory),
+                       key=lambda g: (memory[g.info["_gid"]], g.start))
+        fresh = sorted((g for g in genes if g.info["_gid"] not in memory),
+                       key=lambda g: (g.start, g.end))
+        for g in known + fresh:
+            gid = g.info["_gid"]
+            h = 1 + sizes.get(gid, 0)
+            a, b = g.start, g.end + self.GENE_GAP
+            r = memory.get(gid, 0)
+            if not free(r, h, a, b):
+                r = 0
+                while not free(r, h, a, b):
+                    r += 1
+            put(r, h, a, b)
+            base[gid] = r
+            memory[gid] = r
+        order: dict[str, int] = {}
+        rows: list[int] = []
+        for it in ix.items:
+            if "_gid" in it.info:
+                rows.append(base[it.info["_gid"]])
+            else:
+                gid = it.info["Parent"]
+                k = order.get(gid, 0)
+                order[gid] = k + 1
+                rows.append(base.get(gid, 0) + 1 + k)
+        got = cache[id(ix)] = (rows, len(taken))
+        return got
 
     def layout_version(self, ref_id: str, start: int, end: int):
         """Changes with every edit, so the drawn tiles of this track are redrawn."""
@@ -1804,6 +2039,7 @@ class GeneEditTrack(gt.Track):
             self._rebuild(seqid)
         self.doc.changed = set()
         self.selected = [t for t in self.selected if t in self.doc.tx_gene]
+        self.genes_sel = [g for g in self.genes_sel if g in self.doc.genes]
         if not self.selected:
             self.exon = None
         else:
@@ -1815,9 +2051,23 @@ class GeneEditTrack(gt.Track):
         return self.resolve(ref_id) or ref_id
 
     def primary(self) -> tuple[Gene, Transcript] | None:
+        # a selection may outlive its transcript (deleted elsewhere): drop it then
+        self.selected = [x for x in self.selected if x in self.doc.tx_gene]
         return self.doc.find(self.selected[0]) if self.selected else None
 
+    def select_gene(self, gid: str | None, *, add: bool = False) -> None:
+        """Select a gene (its bar), not one of its transcripts."""
+        self.selected, self.exon = [], None
+        if gid is None:
+            self.genes_sel = []
+        elif add:
+            self.genes_sel = [g for g in self.genes_sel if g != gid] + (
+                [] if gid in self.genes_sel else [gid])
+        else:
+            self.genes_sel = [gid]
+
     def select(self, tid: str | None, *, add: bool = False, exon: int | None = None) -> None:
+        self.genes_sel = []
         if tid is None:
             self.selected, self.exon = [], None
         elif add:

@@ -375,20 +375,20 @@ def test_track_follows_the_edits(tmp_path):
     p.write_text(GFF)
     t = gm.GeneEditTrack(p)
     assert t.name == "ann (editing)" and t.settings["editable"]
-    assert len(t.fetch("chr1", 0, 60)) == 2
+    assert len([it for it, _r in t.fetch("chr1", 0, 60) if "_tid" in it.info]) == 2
     t.select("t1", exon=1)
     t.doc.delete_exon("t1", 0)
     t.sync()
     assert t.exon is None
-    assert [it.blocks for it, _r in t.fetch("chr1", 0, 20)] == []
+    assert [it.blocks for it, _r in t.fetch("chr1", 0, 20) if "_tid" in it.info] == []
     t.doc.delete_transcript("t1")
     t.sync()
     assert not t.selected
     tid = t.doc.new_gene("chr9", "+", [(0, 10)])
     t.sync()
-    assert t.fetch("chr9", 0, 10)[0][0].info["_tid"] == tid
+    assert [it.info.get("_tid") for it, _r in t.fetch("chr9", 0, 10)] == [None, tid]
     assert t.neighbour_gene("chr1", 0, 1).id == "g2"
-    assert t.search("g2")[1] == 1
+    assert t.search("g2")[0][0][1].info.get("_gid") == "g2"      # the gene first
 
 
 def test_has_gene_models(tmp_path):
@@ -528,3 +528,136 @@ def test_a_new_gene_gets_its_orf_and_strand(tmp_path):
     assert len(d.done) == 1                              # one step to undo
     tid = d.new_gene("chr9", ".", [(0, 6)], fetch=lambda s, e: "CCCCCC"[s:e])
     assert d.find(tid)[1].cds == [] and d.find(tid)[1].strand == "."
+
+
+def test_make_intron_within_a_window_and_from_reads(tmp_path):
+    #   GT at 100 and 140, AG ending at 160 and 400
+    genome = list("C" * 500)
+    genome[100:102] = "GT"
+    genome[140:142] = "GT"
+    genome[158:160] = "AG"
+    genome[398:400] = "AG"
+    genome = "".join(genome)
+    p = tmp_path / "a.gff3"
+    p.write_text("c\t.\tgene\t1\t500\t.\t+\t.\tID=g\nc\t.\tmRNA\t1\t500\t.\t+\t.\tID=t;Parent=g\n"
+                 "c\t.\texon\t1\t500\t.\t+\t.\tParent=t\n")
+    d = gm.GeneDocument(p, journal=False)
+    f = lambda s, e: genome[s:e]                        # noqa: E731
+    assert d.make_intron("t", 150, f, window=300) == (140, 160)
+    d.undo()
+    with pytest.raises(gm.EditError):
+        d.make_intron("t", 300, f, window=50)            # nothing that near
+    assert d.make_intron("t", 150, f, window=300, reads={(100, 400): 7}) == (100, 400)
+
+
+def test_duplicate_gene(doc):
+    tid = doc.duplicate_gene("g1")
+    g, t = doc.find(tid)
+    assert g.id == "g1_copy" and tid == "g1_copy.1" and g.name == "GeneA copy"
+    assert t.exons == doc.find("t1")[1].exons and t.cds == doc.find("t1")[1].cds
+    assert "ID=g1_copy;" in doc.text() and doc.text().count("ID=t1;") == 1
+    doc.undo()
+    assert "g1_copy" not in doc.genes
+
+
+def test_best_intron_prefers_consensus_splice_sites():
+    # click at 60; a weak GT…AG pair (12-110) and a strong one (30 GTAAGT … CTTTTTTTTCAG 95)
+    seq = list("A" * 150)
+    seq[12:14] = "GT"
+    seq[108:110] = "AG"
+    seq[27:36] = "CAGGTAAGT"                   # MAG|GTAAGT, intron from 30
+    seq[80:95] = "TTCTTTTTTTTTCAG"             # pyrimidine tract then CAG, intron to 95
+    seq = "".join(seq)
+    assert gm.best_intron(seq, 1000, "+", 1060, 1000, 1150, 40) == (1030, 1095)
+    rc = gm.reverse_complement(seq)            # the same gene on the minus strand
+    got = gm.best_intron(rc, 1000, "-", 1000 + 149 - 60, 1000, 1150, 40)
+    assert got == (1000 + 150 - 95, 1000 + 150 - 30)
+    assert gm.best_intron(seq, 1000, "+", 1060, 1050, 1070, 40) is None   # window too small
+
+
+def test_genes_keep_their_rows_after_edits(tmp_path):
+    rows = ["##gff-version 3"]
+    spans = [(1, 100), (50, 150), (120, 200), (300, 400), (350, 450)]
+    for k, (a, b) in enumerate(spans, 1):
+        rows += [f"c\t.\tgene\t{a}\t{b}\t.\t+\t.\tID=g{k}",
+                 f"c\t.\tmRNA\t{a}\t{b}\t.\t+\t.\tID=t{k};Parent=g{k}",
+                 f"c\t.\texon\t{a}\t{b}\t.\t+\t.\tParent=t{k}"]
+    p = tmp_path / "a.curated.gff3"
+    p.write_text("\n".join(rows) + "\n")
+    t = gm.GeneEditTrack(p)
+
+    def bases():
+        return {it.info["_gid"]: r for it, r in t.fetch("c", 0, 500) if "_gid" in it.info}
+
+    before = bases()
+    t.doc.copy_transcript("t4")            # g4 grows by a row
+    t.sync()
+    after = bases()
+    assert after["g4"] == before["g4"]
+    unaffected = [g for g in before if g not in ("g4", "g5")]
+    assert all(after[g] == before[g] for g in unaffected)
+    t.doc.copy_transcript("t1")
+    t.sync()
+    assert bases()["g1"] == before["g1"]
+
+
+def test_transcript_ids_stay_unique(tmp_path):
+    """A gene put back by Revert, or a copy, never shares a transcript ID with another
+    gene (it used to, and the drawn track then kept a deleted transcript)."""
+    p = tmp_path / "a.curated.gff3"
+    p.write_text(GFF)
+    t = gm.GeneEditTrack(p)
+    d = t.doc
+    first = d.duplicate_gene("g1")                  # g1_copy with g1_copy.1
+    d.delete_gene("g1_copy")
+    k = d.gene_history("g1_copy")[-1][0]
+    second = d.duplicate_gene("g1")                 # g1_copy again, g1_copy.1 again
+    d.revert_gene("g1_copy", k)                     # the first copy, back
+    ids = [x.id for g in d.genes.values() for x in g.transcripts]
+    assert len(ids) == len(set(ids))
+    t.sync()
+    d.delete_gene(d.tx_gene[second] if second in d.tx_gene else "g1_copy")
+    t.sync()
+    for ix in t._chroms.values():
+        for it in ix.items:
+            assert it.info.get("_tid") is None or it.info["_tid"] in d.tx_gene
+    assert first
+
+
+def _one_exon(tmp_path, genome):
+    p = tmp_path / "a.gff3"
+    p.write_text(f"c\t.\tgene\t1\t{len(genome)}\t.\t+\t.\tID=g\n"
+                 f"c\t.\tmRNA\t1\t{len(genome)}\t.\t+\t.\tID=t;Parent=g\n"
+                 f"c\t.\texon\t1\t{len(genome)}\t.\t+\t.\tParent=t\n")
+    return gm.GeneDocument(p, journal=False)
+
+
+def test_split_prefers_the_read_intron_even_off_the_click(tmp_path):
+    genome = "C" * 1000
+    d = _one_exon(tmp_path, genome)
+    f = lambda s, e: genome[s:e]                        # noqa: E731
+    # the click (500) is just outside the read intron 300-480: still that intron
+    assert d.make_intron("t", 500, f, window=300, reads={(300, 480): 6}) == (300, 480)
+
+
+def test_marked_region_moves_to_nearby_splice_sites_or_stays(tmp_path):
+    seq = list("C" * 1000)
+    seq[310:316] = "GTAAGT"                             # donor 10 bp right of the mark
+    seq[580:600] = "TTTTTTTTTTTTTTTTTCAG"               # acceptor ending 600
+    genome = "".join(seq)
+    d = _one_exon(tmp_path, genome)
+    f = lambda s, e: genome[s:e]                        # noqa: E731
+    assert d.make_intron("t", 450, f, span=(300, 590)) == (310, 600)
+    d2 = _one_exon(tmp_path, genome)
+    with pytest.raises(gm.EditError):                   # nothing near the mark's ends
+        d2.make_intron("t", 450, f, span=(100, 800))
+    d3 = _one_exon(tmp_path, genome)                    # reads near the ends win
+    assert d3.make_intron("t", 450, f, span=(300, 590), reads={(305, 595): 3}) == (305, 595)
+
+
+def test_split_takes_the_nearest_well_supported_read_intron(tmp_path):
+    genome = "C" * 1000
+    d = _one_exon(tmp_path, genome)
+    f = lambda s, e: genome[s:e]                        # noqa: E731
+    reads = {(300, 340): 8, (400, 460): 30, (355, 365): 1}
+    assert d.make_intron("t", 350, f, window=300, reads=reads) == (300, 340)

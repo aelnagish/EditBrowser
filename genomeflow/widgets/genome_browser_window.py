@@ -212,8 +212,36 @@ class GenomeBrowserWindow(QMainWindow):
         self.show()
         self.raise_()
         self.activateWindow()
+        self._to_front()
         self.panel.load(self.session)
         remember_session(self.session)
+
+    def _app_state(self, state) -> None:
+        """macOS gives trackpad gestures (pinch zoom) and menu hover only to the active
+        app. Started from Terminal, GenomeFlow may stay in the background until its
+        window is clicked: say so on the view until then."""
+        from PySide6.QtCore import Qt as _Qt
+
+        inactive = state != _Qt.ApplicationState.ApplicationActive
+        self.panel.canvas.set_inactive_hint(inactive and self.isVisible())
+
+    def _to_front(self) -> None:
+        """Make the app the active one (macOS), once now and once after loading: an app
+        left in the background ignores mouse hover, so menus would not open their
+        submenus until the window was clicked."""
+        from PySide6.QtCore import QTimer
+
+        from genomeflow.ui.platform import bring_app_to_front
+
+        from PySide6.QtGui import QGuiApplication
+
+        bring_app_to_front()
+        QTimer.singleShot(400, bring_app_to_front)
+        app = QGuiApplication.instance()
+        if app is not None and not getattr(self, "_state_hooked", False):
+            self._state_hooked = True
+            app.applicationStateChanged.connect(self._app_state)
+            QTimer.singleShot(1500, lambda: self._app_state(app.applicationState()))
 
     def closeEvent(self, event) -> None:
         self.panel.genes.save_all()

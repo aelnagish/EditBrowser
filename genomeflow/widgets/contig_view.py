@@ -1866,6 +1866,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
                 p.resetTransform()
                 if pin:
                     self._paint_pinned(p, w, pin, bp0, bp1, bg)
+                self._paint_inactive_hint(p)
                 self._place_sel_chip()
                 self._spans_sig = tuple(self._extra_spans)
                 page = self.header_h()
@@ -3491,6 +3492,17 @@ class ContigViewPanel(QWidget):
         # genome browser: chromosomes, bookmarks and recent places instead of options
         self._rail = NavigatorRail(self)
         self._rail.hide()
+        # Layout (how annotation tracks are drawn), then the gene editor, below Find
+        from genomeflow.widgets.layout_panel import LayoutPanel
+
+        self.canvas.set_ann_style(_read_json("ann_style", {}) or {})
+        layout_sec = self._rail.add_section("Layout")
+        self.layout_panel = LayoutPanel(self.canvas.ann_style(), layout_sec.body)
+        layout_sec.content.addWidget(self.layout_panel)
+        layout_sec.holder.show()
+        layout_sec.set_open(_read_bool("rail_layout", True))
+        layout_sec.toggled.connect(lambda on: _write("rail_layout", bool(on)))
+        self.layout_panel.styleChanged.connect(self._set_ann_style)
         self.genes.attach(self._rail.add_section("Gene editor"))
         self._view_split.addWidget(self._rail)
         self._view_split.setStretchFactor(0, 1)
@@ -5433,6 +5445,10 @@ class ContigViewPanel(QWidget):
         if paths:
             self._load_tracks(paths, [e.get("settings", {}) for e in entries
                                       if Path(e.get("path", "")).is_file()], remember=False)
+
+    def _set_ann_style(self, style: dict) -> None:
+        self.canvas.set_ann_style(style)
+        _write_json("ann_style", style)
 
     def _current_locus(self) -> str:
         m = self.canvas.model
