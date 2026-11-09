@@ -2243,8 +2243,8 @@ class GenomeTracksMixin:
                 if collapsed:
                     for (_s0, e0, _q0), (s1, _e1, _q1) in zip(parts, parts[1:]):
                         if s1 - e0 >= INTRON_MIN_GAP:
-                            intron_rects.append(QRectF(x_base + e0 * ppb, y,
-                                                       (s1 - e0) * ppb, body))
+                            intron_rects.append((x_base + e0 * ppb, y,
+                                                 (s1 - e0) * ppb, body))
                 else:
                     intron_lines.append(QLineF(x_base + parts[0][1] * ppb, y + body / 2,
                                                x_base + parts[-1][0] * ppb, y + body / 2))
@@ -2267,13 +2267,13 @@ class GenomeTracksMixin:
                             [QPointF(d, 0), QPointF(0, mid_), QPointF(d, body)] if rev else
                             [QPointF(0, 0), QPointF(d, mid_), QPointF(0, body)])
                     if rev:
-                        rc.append(QRectF(bx0 + d, y, bw - d, body))
+                        rc.append((bx0 + d, y, bw - d, body))
                         polys[key].append(tri.translated(bx0, y))
                     else:
-                        rc.append(QRectF(bx0, y, bw - d, body))
+                        rc.append((bx0, y, bw - d, body))
                         polys[key].append(tri.translated(bx0 + bw - d, y))
                 else:
-                    rc.append(QRectF(bx0, y, bw, body))
+                    rc.append((bx0, y, bw, body))
             if clip_min:
                 left, right = style.clips(it)
                 if left >= clip_min:
@@ -2289,25 +2289,38 @@ class GenomeTracksMixin:
             p.drawLines(mate_lines)
         if intron_rects:
             # stacked, the gaps read as blue columns: where reads splice, and how many
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(_INTRON_FILL)
-            p.drawRects(intron_rects)
-            p.setBrush(Qt.BrushStyle.NoBrush)
+            from genomeflow.ui.gpu_rects import paint_solid_rects
+
+            if not paint_solid_rects(p, intron_rects, _INTRON_FILL):
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(_INTRON_FILL)
+                p.drawRects([QRectF(*r) for r in intron_rects])
+                p.setBrush(Qt.BrushStyle.NoBrush)
         if intron_lines:
             # whatever the reads' colour, so a splice reads as one grey band
             p.setPen(QPen(_INTRON_LINE, 1))
             p.drawLines(intron_lines)
         p.setPen(Qt.PenStyle.NoPen)
+        bar_batch: list[tuple] = []
         for key, (fill, _pen) in fills.items():
-            if rects[key] or polys[key]:
+            if rects[key]:
+                cr, cg, cb, ca = fill.redF(), fill.greenF(), fill.blueF(), fill.alphaF()
+                bar_batch.extend((x, y, w, h, cr, cg, cb, ca) for x, y, w, h in rects[key])
+        from genomeflow.ui.gpu_rects import paint_colored_rects
+
+        if not paint_colored_rects(p, bar_batch):
+            for key, (fill, _pen) in fills.items():
+                if not rects[key]:
+                    continue
                 p.setBrush(fill)
-                if rects[key]:
-                    p.drawRects(rects[key])
-                if polys[key]:
-                    path = QPainterPath()
-                    for poly in polys[key]:
-                        path.addPolygon(poly)
-                    p.drawPath(path)
+                p.drawRects([QRectF(x, y, w, h) for x, y, w, h in rects[key]])
+        for key, (fill, _pen) in fills.items():
+            if polys[key]:
+                p.setBrush(fill)
+                path = QPainterPath()
+                for poly in polys[key]:
+                    path.addPolygon(poly)
+                p.drawPath(path)
         p.setBrush(Qt.BrushStyle.NoBrush)
         if later:
             self._paint_read_details(p, t, later, a, b, body, font, letters)
@@ -2347,17 +2360,26 @@ class GenomeTracksMixin:
                 step = 8
                 if nq and 0 <= k < nq:
                     step = round(style.quality_alpha(quals[k]) * 8)
-                rect = QRectF(x_base + pos * ppb, y, w, body)
+                rect = (x_base + pos * ppb, y, w, body)
                 boxes.setdefault((base, step), []).append(rect)
                 if letters:
-                    texts.append((rect, base))
+                    texts.append((QRectF(*rect), base))
         p.setPen(Qt.PenStyle.NoPen)
+        mis_batch: list[tuple] = []
+        styled: list[tuple] = []
         for (base, step), rs in boxes.items():
             c = QColor(self._colors.get(base, (QColor("#888888"), None))[0])
             if step < 8:
                 c.setAlphaF(step / 8)
-            p.setBrush(c)
-            p.drawRects(rs)
+            styled.append((c, rs))
+            cr, cg, cb, ca = c.redF(), c.greenF(), c.blueF(), c.alphaF()
+            mis_batch.extend((x, y, ww, hh, cr, cg, cb, ca) for x, y, ww, hh in rs)
+        from genomeflow.ui.gpu_rects import paint_colored_rects
+
+        if not paint_colored_rects(p, mis_batch):
+            for c, rs in styled:
+                p.setBrush(c)
+                p.drawRects([QRectF(x, y, w, h) for x, y, w, h in rs])
         p.setBrush(Qt.BrushStyle.NoBrush)
         for rect, base in texts:
             p.setPen(self._colors.get(base, (None, QColor("#000000")))[1])
@@ -2410,12 +2432,22 @@ class GenomeTracksMixin:
                 parts.append((ref[pos].upper(), ref_n))
             for base, n in parts:
                 h = min(depth, peak) * scale * (n / depth)
-                bars.setdefault(base, []).append(QRectF(x, y - h, w, h))
+                bars.setdefault(base, []).append((x, y - h, w, h))
                 y -= h
         p.setPen(Qt.PenStyle.NoPen)
+        allele_batch: list[tuple] = []
+        styled_bars: list[tuple] = []
         for base, rs in bars.items():
-            p.setBrush(self._colors.get(base, (QColor("#888888"), None))[0])
-            p.drawRects(rs)
+            c = self._colors.get(base, (QColor("#888888"), None))[0]
+            styled_bars.append((c, rs))
+            cr, cg, cb, ca = c.redF(), c.greenF(), c.blueF(), c.alphaF()
+            allele_batch.extend((x, y, ww, hh, cr, cg, cb, ca) for x, y, ww, hh in rs)
+        from genomeflow.ui.gpu_rects import paint_colored_rects
+
+        if not paint_colored_rects(p, allele_batch):
+            for c, rs in styled_bars:
+                p.setBrush(c)
+                p.drawRects([QRectF(x, y, w, h) for x, y, w, h in rs])
         p.setBrush(Qt.BrushStyle.NoBrush)
 
     def _paint_color_legend(self, p: QPainter, t, y: float, y_end: float,

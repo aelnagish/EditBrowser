@@ -681,6 +681,9 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         self._feature_rows: list[int] = []
         self._feature_row_count = 0
         self._colors = _base_colors()
+        from genomeflow.ui.gpu_rects import warmup
+
+        warmup()          # Metal / D3D / Vulkan rasterizer for dense alignment rectangles
         self.viewport().setMouseTracking(True)
         self.viewport().grabGesture(Qt.GestureType.PinchGesture)
         self.viewport().setAttribute(Qt.WidgetAttribute.WA_AcceptTouchEvents, True)
