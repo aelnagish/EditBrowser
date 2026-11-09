@@ -877,10 +877,16 @@ class GeneEditor(QObject):
 
     def add_files(self, paths: list[Path]) -> None:
         """Files the user adds. A gene annotation can also open for editing: the normal
-        track and, under it, the one to edit."""
+        track and, under it, the one to edit. Paths already present as a main track
+        (not only as a splice-junction overlay) are skipped with a warning."""
+        fresh, dup = self.owner._partition_new_tracks(list(paths))
+        if dup:
+            self.owner._warn_tracks_already_added(dup)
+        if not fresh:
+            return
         settings: list[dict] = []
         out: list[Path] = []
-        for p in paths:
+        for p in fresh:
             out.append(p)
             settings.append({})
             if gm.has_gene_models(p) and self.ask_mode(p):

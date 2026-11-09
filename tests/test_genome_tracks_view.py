@@ -316,6 +316,38 @@ def test_multiple_tracks_select_and_delete(qapp, genome, tmp_path):
     panel.close()
 
 
+def test_multi_select_menu_applies_mode_and_group(qapp, genome, tmp_path):
+    """Squished / Group by on one selected track updates every selected track."""
+    from genomeflow.backends import alignment_style as style
+    from genomeflow.widgets.genome_tracks_view import MODE_EXPANDED, MODE_SQUISHED
+
+    bed = tmp_path / "b.bed"
+    bed.write_text("chr1\t10\t50\tA\n")
+    paf2 = tmp_path / "r2.paf"
+    paf2.write_text(
+        "q2\t100\t0\t100\t+\tchr1\t10000\t400\t500\t99\t100\t60\n")
+    _session, panel = _browser(qapp, genome)
+    c = panel.canvas
+    c.add_track(gt.open_track(bed), above_reads=True)
+    c.add_track(gt.open_track(paf2), above_reads=True)
+    qapp.processEvents()
+    ann = [i for i, t in enumerate(c.tracks) if t.kind == gt.KIND_ANNOTATION]
+    assert len(ann) >= 2
+    c.selected_tracks = [ann[0], ann[1]]
+    panel._set_track_mode(ann[0], MODE_SQUISHED)
+    assert all(c.tracks[i].settings.get("mode") == MODE_SQUISHED for i in ann[:2])
+    untouched = [i for i in range(len(c.tracks)) if i not in ann[:2]]
+    assert untouched and all(
+        c.tracks[i].settings.get("mode", MODE_EXPANDED) != MODE_SQUISHED for i in untouched)
+
+    aln = [i for i, t in enumerate(c.tracks) if t.kind == gt.KIND_ALIGNMENT]
+    assert len(aln) >= 2
+    c.selected_tracks = list(aln)
+    panel._set_track_setting(aln[0], "group_by", style.COLOR_STRAND)
+    assert all(c.tracks[i].settings.get("group_by") == style.COLOR_STRAND for i in aln)
+    panel.close()
+
+
 def test_rail_folds_hides_and_picks_the_density_track(qapp, genome):
     _session, panel = _browser(qapp, genome)
     r = panel._rail
@@ -706,6 +738,49 @@ def test_feature_popup_copies_its_sequence_and_files_drop_in_as_tracks(qapp, gen
     assert "".join(fasta.splitlines()[1:]) == ("ACGT" * 2500)[100:900]
     pop.copy_seq.click()
     assert QGuiApplication.clipboard().text() == fasta
+
+
+def test_duplicate_add_warns_and_junction_alone_does_not_block_bam(
+        qapp, genome, tmp_path, monkeypatch):
+    """Already-open files get a warning; a leftover splice-junction track must not stop
+    the BAM from being added again after the reads were removed."""
+    from pathlib import Path
+
+    from PySide6.QtCore import QMimeData, QUrl
+
+    bam = _snp_bam(tmp_path)
+    _session, panel = _open_bam(qapp, genome, bam)
+    c = panel.canvas
+    warned = []
+    monkeypatch.setattr(panel, "_warn_tracks_already_added",
+                        lambda paths: warned.append([Path(p).name for p in paths]))
+    # same BAM again: warn, no second alignment track
+    before = len(c.tracks)
+    panel.genes.add_files([bam])
+    assert warned and bam.name in warned[0]
+    assert len([t for t in c.tracks if t.kind == gt.KIND_ALIGNMENT]) == 1
+    assert len(c.tracks) == before
+
+    # junctions share the BAM path; remove only the alignment and leave a junction
+    aln_i = next(i for i, t in enumerate(c.tracks) if t.kind == gt.KIND_ALIGNMENT)
+    j = gt.JunctionTrack(bam, source=c.tracks[aln_i])
+    c.tracks.insert(aln_i, j)
+    c._tracks_changed()
+    # removing the BAM also clears its junction overlay
+    aln_i = next(i for i, t in enumerate(c.tracks) if t.kind == gt.KIND_ALIGNMENT)
+    c.remove_tracks([aln_i])
+    assert not any(t.kind == gt.KIND_ALIGNMENT for t in c.tracks)
+    assert not any(t.kind == gt.KIND_JUNCTION and t.path == bam for t in c.tracks)
+
+    # orphan junction alone must not block re-adding the BAM
+    c.add_track(gt.JunctionTrack(bam))
+    warned.clear()
+    fresh, dup = panel._partition_new_tracks([bam])
+    assert fresh == [bam] and dup == []
+    mime = QMimeData()
+    mime.setUrls([QUrl.fromLocalFile(str(bam))])
+    assert panel._dropped_tracks(mime) == [bam]
+    panel.close()
 
 
 def test_trackpad_scrolls_the_browser_faster(qapp, genome, tmp_path):

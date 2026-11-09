@@ -4923,7 +4923,8 @@ class ContigViewPanel(QWidget):
             act.setCheckable(True)
             act.setChecked(has_j)
             act.toggled.connect(lambda on: self._toggle_junction_track(i, bool(on)))
-            menu.addAction("Sashimi plot…", lambda: self.open_sashimi([i]))
+            menu.addAction("Sashimi plot…",
+                           lambda: self.open_sashimi(self._menu_targets(i)))
             for label, key in (("Shade MAPQ 0 reads", "shade_mapq"),
                                ("Fade low-quality bases", "shade_quality"),
                                ("Mark soft clips ≥ 20 bp", "flag_clips")):
@@ -4932,17 +4933,19 @@ class ContigViewPanel(QWidget):
                 act.setCheckable(True)
                 act.setChecked(bool(t.settings.get(key, True)))
         if isinstance(t, gt.IndexedBamTrack):
-            menu.addAction("Compute whole-genome coverage", lambda: self._build_coverage(i))
+            menu.addAction("Compute whole-genome coverage",
+                           lambda: self._build_coverage(i))
         menu.addSeparator()
         n = len(self.canvas.tracks)
+        # move keeps a single track: reordering a multi-selection is a separate job
         for label, dst, ok in (("Move up", i - 1, i > 0), ("Move down", i + 1, i < n - 1),
                                ("Move to top", 0, i > 0), ("Move to bottom", n - 1, i < n - 1)):
             act = menu.addAction(label, lambda d=dst: self.canvas.move_track(i, d))
             act.setEnabled(ok)
         menu.addSeparator()
         menu.addAction("Open the file", lambda: self.openRequested.emit(t.path))
-        selected = [k for k in self.canvas.selected_tracks if k >= 0]
-        if len(selected) > 1 and i in selected:
+        selected = self._menu_targets(i)
+        if len(selected) > 1:
             menu.addAction(f"Remove {len(selected)} tracks",
                            lambda: self._remove_tracks(selected))
         else:
@@ -5042,8 +5045,9 @@ class ContigViewPanel(QWidget):
             menu.addAction("Clear the sort", lambda: self._set_track_setting(i, "sort", None))
 
     def sort_track(self, i: int, by: str, bp: int | None = None, tag_name: str = "") -> None:
-        """Sort the rows of track i by the reads over reference position bp (IGV's
-        "Sort alignments by"); bp defaults to the middle of the view."""
+        """Sort the rows of track i (and any other selected tracks) by the reads over
+        reference position bp (IGV's "Sort alignments by"); bp defaults to the middle
+        of the view."""
         m = self.canvas.model
         if m is None:
             return
@@ -5051,7 +5055,12 @@ class ContigViewPanel(QWidget):
                 "ref": m.ref_id}
         if tag_name:
             spec["tag"] = tag_name
-        self._set_track_setting(i, "sort", spec)
+        for j in self._menu_targets(i):
+            if self.canvas.tracks[j].kind != gt.KIND_ALIGNMENT:
+                continue
+            self.canvas.tracks[j].settings["sort"] = dict(spec)
+        self.canvas._tracks_changed()
+        self._remember_tracks()
 
     def _ask_sort_tag(self, i: int, bp: int) -> None:
         name = self._ask_tag_name("Sort by tag",
@@ -5067,19 +5076,31 @@ class ContigViewPanel(QWidget):
         name = name.strip()
         return name if ok and len(name) == 2 else ""
 
+    def _menu_targets(self, i: int) -> list[int]:
+        """Tracks a context-menu action should change: every selected track when the
+        right-clicked one is in a multi-selection (same idea as Remove N tracks),
+        otherwise just ``i``."""
+        n = len(self.canvas.tracks)
+        selected = [k for k in self.canvas.selected_tracks if 0 <= k < n]
+        if len(selected) > 1 and i in selected:
+            return list(selected)
+        return [i] if 0 <= i < n else []
+
     def _ask_tag(self, i: int, tag_key: str, mode_key: str) -> None:
         t = self.canvas.tracks[i]
         name = self._ask_tag_name("Group by tag" if mode_key == "group_by" else "Colour by tag",
                                   t.settings.get(tag_key, "HP"))
         if name:
-            t.settings[tag_key] = name
+            for j in self._menu_targets(i):
+                self.canvas.tracks[j].settings[tag_key] = name
             self._set_track_setting(i, mode_key, "tag")
 
     def _ask_color_tag(self, i: int) -> None:
         self._ask_tag(i, "color_tag", "color_by")
 
     def _set_track_setting(self, i: int, key: str, value) -> None:
-        if not 0 <= i < len(self.canvas.tracks):
+        targets = self._menu_targets(i)
+        if not targets:
             return
         if key == "sort_by":                # from the side panel: sort at the view middle
             if value:
@@ -5088,12 +5109,11 @@ class ContigViewPanel(QWidget):
             else:
                 self._set_track_setting(i, "sort", None)
             return
-        if value is None:
-            self.canvas.tracks[i].settings.pop(key, None)
-            self.canvas._tracks_changed()
-            self._remember_tracks()
-            return
-        self.canvas.tracks[i].settings[key] = value
+        for j in targets:
+            if value is None:
+                self.canvas.tracks[j].settings.pop(key, None)
+            else:
+                self.canvas.tracks[j].settings[key] = value
         self.canvas._tracks_changed()
         self._remember_tracks()
 
@@ -5133,33 +5153,85 @@ class ContigViewPanel(QWidget):
 
     # drag files from the file panel (or Finder) onto the view to add them as tracks
 
-    def _dropped_tracks(self, mime) -> list[Path]:
+    def _primary_track_paths(self) -> set[Path]:
+        """Paths that already have their main track. Splice-junction overlays share the
+        BAM path but must not block adding the reads again after the BAM was removed."""
+        return {Path(t.path) for t in self.canvas.tracks if t.kind != gt.KIND_JUNCTION}
+
+    def _partition_new_tracks(self, paths: list[Path]) -> tuple[list[Path], list[Path]]:
+        """Split into (not yet in the view, already present as a primary track)."""
+        have = self._primary_track_paths()
+        resolved = {}
+        for h in have:
+            try:
+                resolved[h.resolve()] = h
+            except OSError:
+                resolved[h] = h
+        fresh, dup = [], []
+        seen: set[Path] = set()
+        for raw in paths:
+            p = Path(raw)
+            if not p.is_file() or gt.track_kind_for(p) is None:
+                continue
+            try:
+                key = p.resolve()
+            except OSError:
+                key = p
+            if key in seen:
+                continue
+            seen.add(key)
+            if p in have or key in resolved:
+                dup.append(p)
+            else:
+                fresh.append(p)
+        return fresh, dup
+
+    def _warn_tracks_already_added(self, paths: list[Path]) -> None:
+        if not paths:
+            return
+        from PySide6.QtWidgets import QMessageBox
+
+        names = "\n".join(f"• {p.name}" for p in paths)
+        one = len(paths) == 1
+        QMessageBox.warning(
+            self, "Add tracks",
+            f"{'This file is' if one else 'These files are'} already in the view:\n\n{names}")
+
+    def _drop_candidate_paths(self, mime) -> list[Path]:
         if not mime.hasUrls() or self.canvas.model is None or not self._data.get("contigs"):
             return []
-        paths = [Path(u.toLocalFile()) for u in mime.urls() if u.isLocalFile()]
-        have = {t.path for t in self.canvas.tracks}
-        return [p for p in paths if p.is_file() and p not in have
-                and gt.track_kind_for(p) is not None]
+        return [Path(u.toLocalFile()) for u in mime.urls()
+                if u.isLocalFile() and Path(u.toLocalFile()).is_file()
+                and gt.track_kind_for(Path(u.toLocalFile())) is not None]
+
+    def _dropped_tracks(self, mime) -> list[Path]:
+        """New track files from a drop (duplicates left out). Kept for callers/tests."""
+        fresh, _dup = self._partition_new_tracks(self._drop_candidate_paths(mime))
+        return fresh
 
     def dragEnterEvent(self, event) -> None:  # noqa: N802
-        if self._dropped_tracks(event.mimeData()):
+        if self._drop_candidate_paths(event.mimeData()):
             event.acceptProposedAction()
         else:
             super().dragEnterEvent(event)
 
     def dragMoveEvent(self, event) -> None:  # noqa: N802
-        if self._dropped_tracks(event.mimeData()):
+        if self._drop_candidate_paths(event.mimeData()):
             event.acceptProposedAction()
         else:
             super().dragMoveEvent(event)
 
     def dropEvent(self, event) -> None:  # noqa: N802
-        paths = self._dropped_tracks(event.mimeData())
-        if paths:
-            event.acceptProposedAction()
-            self.genes.add_files(paths)
+        paths = self._drop_candidate_paths(event.mimeData())
+        if not paths:
+            super().dropEvent(event)
             return
-        super().dropEvent(event)
+        event.acceptProposedAction()
+        fresh, dup = self._partition_new_tracks(paths)
+        if dup:
+            self._warn_tracks_already_added(dup)
+        if fresh:
+            self.genes.add_files(fresh)
 
     def _track_menu(self, i: int, global_pos) -> None:
         # right-click outside the selection: that track alone; inside: keep the set
@@ -5240,11 +5312,20 @@ class ContigViewPanel(QWidget):
         loader.start()
 
     def _set_track_mode(self, i: int, mode: str) -> None:
-        self.canvas.set_track_mode(i, mode)
+        from genomeflow.widgets.genome_tracks_view import MODE_COLLAPSED
+
+        for j in self._menu_targets(i):
+            t = self.canvas.tracks[j]
+            if mode == MODE_COLLAPSED and t.kind in (
+                    gt.KIND_ANNOTATION, gt.KIND_VARIANT, gt.KIND_SIGNAL, gt.KIND_JUNCTION):
+                continue
+            t.settings["mode"] = mode
+        self.canvas._tracks_changed()
         self._remember_tracks()
 
     def _set_track_rows(self, i: int, n: int) -> None:
-        self.canvas.tracks[i].settings["max_rows"] = n
+        for j in self._menu_targets(i):
+            self.canvas.tracks[j].settings["max_rows"] = n
         self.canvas._tracks_changed()
         self._remember_tracks()
 
@@ -5277,21 +5358,30 @@ class ContigViewPanel(QWidget):
                                   lambda n=n: self._set_track_setting(i, "min_junction", n))
             act.setCheckable(True)
             act.setChecked(cur == n)
-        menu.addAction("Sashimi plot…", lambda: self.open_sashimi([i]))
+        menu.addAction("Sashimi plot…",
+                       lambda: self.open_sashimi(self._menu_targets(i)))
         menu.addSeparator()
 
     def _toggle_junction_track(self, i: int, on: bool) -> None:
-        """Add (just above the alignment track) or remove its splice junction track."""
-        t = self.canvas.tracks[i]
-        have = [k for k, x in enumerate(self.canvas.tracks)
-                if x.kind == gt.KIND_JUNCTION and x.path == t.path]
-        if on and not have:
-            j = gt.JunctionTrack(t.path, source=t)
-            self.canvas.tracks.insert(i, j)
+        """Add (just above each alignment track) or remove its splice junction track."""
+        targets = [j for j in self._menu_targets(i)
+                   if self.canvas.tracks[j].kind == gt.KIND_ALIGNMENT]
+        if not targets:
+            return
+        if on:
+            for j in sorted(targets, reverse=True):
+                t = self.canvas.tracks[j]
+                if any(x.kind == gt.KIND_JUNCTION and x.path == t.path
+                       for x in self.canvas.tracks):
+                    continue
+                self.canvas.tracks.insert(j, gt.JunctionTrack(t.path, source=t))
             self.canvas._tracks_changed()
-        elif not on and have:
-            for k in reversed(have):
-                del self.canvas.tracks[k]
+        else:
+            paths = {self.canvas.tracks[j].path for j in targets}
+            for k in reversed(range(len(self.canvas.tracks))):
+                x = self.canvas.tracks[k]
+                if x.kind == gt.KIND_JUNCTION and x.path in paths:
+                    del self.canvas.tracks[k]
             self.canvas._tracks_changed()
         self._remember_tracks()
 
@@ -5375,7 +5465,8 @@ class ContigViewPanel(QWidget):
             self._set_track_setting(i, "color", c.name())
 
     def _set_track_height(self, i: int, px: int | str | None) -> None:
-        self.canvas.set_track_height(i, px)
+        for j in self._menu_targets(i):
+            self.canvas.set_track_height(j, px)
         self._remember_tracks()
 
     def _set_blast_side(self, i: int, side: str) -> None:
@@ -5414,23 +5505,32 @@ class ContigViewPanel(QWidget):
     def _build_coverage(self, i: int) -> None:
         from PySide6.QtCore import QThread
 
-        t = self.canvas.tracks[i]
+        targets = [j for j in self._menu_targets(i)
+                   if isinstance(self.canvas.tracks[j], gt.IndexedBamTrack)]
+        if not targets:
+            return
 
         class _Cov(QThread):
-            done = Signal(str)
+            done = Signal(int, str)
+
+            def __init__(self_inner, index: int, path) -> None:
+                super().__init__()
+                self_inner.index = index
+                self_inner.path = path
 
             def run(self_inner) -> None:
                 try:
-                    gt.build_bam_coverage(t.path)
-                    self_inner.done.emit("")
+                    gt.build_bam_coverage(self_inner.path)
+                    self_inner.done.emit(self_inner.index, "")
                 except (gt.TrackError, OSError, ValueError) as exc:
-                    self_inner.done.emit(str(exc))
+                    self_inner.done.emit(self_inner.index, str(exc))
 
-        job = _Cov(self)
-        self._cov_job = job
-        t.warnings.append("Computing whole-genome coverage…")
+        self._cov_jobs = getattr(self, "_cov_jobs", [])
 
-        def finished(err: str) -> None:
+        def finished(index: int, err: str) -> None:
+            if not 0 <= index < len(self.canvas.tracks):
+                return
+            t = self.canvas.tracks[index]
             t.warnings[:] = [w for w in t.warnings if not w.startswith("Computing")]
             if err:
                 t.warnings.append(f"Coverage failed: {err}")
@@ -5438,9 +5538,14 @@ class ContigViewPanel(QWidget):
                 t.reload_coverage()
             self.canvas.viewport().update()
 
-        job.done.connect(finished)
-        job.finished.connect(job.deleteLater)
-        job.start()
+        for j in targets:
+            t = self.canvas.tracks[j]
+            t.warnings.append("Computing whole-genome coverage…")
+            job = _Cov(j, t.path)
+            self._cov_jobs.append(job)
+            job.done.connect(finished)
+            job.finished.connect(job.deleteLater)
+            job.start()
 
     def _remember_tracks(self) -> None:
         """Tracks of an .rvmap are remembered per file; a session file is rewritten."""

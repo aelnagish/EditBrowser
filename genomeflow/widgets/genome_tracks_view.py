@@ -284,10 +284,17 @@ class GenomeTracksMixin:
         self.remove_tracks([index])
 
     def remove_tracks(self, indices) -> None:
-        """Drop one or more tracks by index; selection is cleared."""
+        """Drop one or more tracks by index; selection is cleared. Removing an
+        alignment track also drops its splice-junction overlay (same file path)."""
         keep = {int(i) for i in indices if 0 <= int(i) < len(self.tracks)}
         if not keep:
             return
+        # junctions are a view of a BAM/SAM: they must not outlive the reads
+        bam_paths = {self.tracks[i].path for i in keep
+                     if self.tracks[i].kind == gt.KIND_ALIGNMENT}
+        if bam_paths:
+            keep |= {i for i, t in enumerate(self.tracks)
+                     if t.kind == gt.KIND_JUNCTION and t.path in bam_paths}
         self.tracks = [t for i, t in enumerate(self.tracks) if i not in keep]
         self.selected_tracks = []
         self._tracks_changed()
