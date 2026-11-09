@@ -85,7 +85,7 @@ ANN_STYLE_DEFAULT = {
     "arrows": True,           # strand chevrons along features
 }
 GENE_SNAP_PX = 8          # a dragged edge this near an evidence edge snaps to it
-GENE_MATCH = QColor("#1e9e5a")    # an exon edge that evidence shares (Apollo's edge match)
+GENE_MATCH = QColor("#1e9e5a")    # canonical splice edge (vertical) / RNA-supported intron
 PREVIEW_GREY = QColor("#a3a3a3")    # predicted isoforms, not added yet
 MATCH_SPAN = 100_000      # the green edge-match marks show in views up to this wide
 COVERAGE_EDGE_SPAN = 100_000    # coverage steps count as edges in views up to this wide
@@ -1474,7 +1474,8 @@ class GenomeTracksMixin:
                     continue
                 placed.setdefault(row, []).append((lo, hi))
                 p.fillRect(rect, base)
-                # an editing track: a transcript the checks flag gets its name in red
+                # editing track: name goes red when any check fails (canonical splice,
+                # RNA intron support when reads are loaded, CDS/start/stop/…)
                 p.setPen(GENE_SELECTED if editable and self._gene_flagged(t, it) else fg)
                 p.drawText(rect, Qt.AlignmentFlag.AlignCenter, it.name)
             elif it.blocks:
@@ -1500,6 +1501,8 @@ class GenomeTracksMixin:
                         x0 + (8 if it.strand == "-" else 0) + 7)
                     patch = QRectF(left, rect.top(), right - left, rect.height()) & rect
                     p.fillRect(patch, fill)
+                if editable and self._gene_flagged(t, it):
+                    pen = GENE_SELECTED
                 p.setPen(pen)
                 p.drawText(rect, Qt.AlignmentFlag.AlignCenter, it.name)
             elif vis1 - vis0 > text_w + 10:
@@ -1508,7 +1511,11 @@ class GenomeTracksMixin:
                                                  x0 + 7)
                 patch = QRectF(round(left), round(y + 1), round(right - left), body_h)
                 p.fillRect(patch, color)
-                p.setPen(QColor("#ffffff") if color.lightness() < 150 else QColor("#000000"))
+                if editable and self._gene_flagged(t, it):
+                    p.setPen(GENE_SELECTED)
+                else:
+                    p.setPen(QColor("#ffffff") if color.lightness() < 150
+                             else QColor("#000000"))
                 p.drawText(patch, Qt.AlignmentFlag.AlignCenter, it.name)
             else:
                 continue
@@ -1532,21 +1539,26 @@ class GenomeTracksMixin:
         return got
 
     def _gene_flagged(self, t, it) -> bool:
-        """Whether the checks (splice sites, frame, start, stop, inner stops) flag the
-        transcript ``it`` stands for; remembered until the next edit."""
+        """Whether any check flags the transcript ``it`` stands for: non-canonical
+        splice sites, missing RNA intron support when reads are loaded, CDS / start /
+        stop / frame issues. The name is drawn red when this is true."""
         tid = it.info.get("_tid")
         if tid is None or tid not in t.doc.tx_gene:
             return False
+        _g, tr = t.doc.find(tid)
+        support = self.read_introns(tr.start, tr.end, strand=tr.strand)
         cache = t.__dict__.setdefault("_flag_cache", {})
-        key = (tid, t.revision, id(self.model))
+        key = (tid, t.revision, id(self.model),
+               None if support is None else
+               (getattr(self, "_tiles_epoch", 0), getattr(self, "_reads_epoch", 0)))
         got = cache.get(key)
         if got is None:
             from genomeflow.backends import gene_models as gm
 
             if len(cache) > 20_000:
                 cache.clear()
-            _g, tr = t.doc.find(tid)
-            got = cache[key] = bool(gm.check_transcript(tr, self._reference_bases()))
+            got = cache[key] = bool(gm.check_transcript(
+                tr, self._reference_bases(), support))
         return got
 
     def _reference_bases(self):
@@ -1809,15 +1821,15 @@ class GenomeTracksMixin:
             self.viewport().update()        # the frame is drawn over the tiles
 
     def _paint_gene_marks(self, p, t, top, bp0, bp1, rh, max_rows, body_h) -> None:
-        """Over a curated track: non-canonical splice sites (red), whether reads splice
-        each intron (drawn on the intron line: solid green when reads splice it, red
-        dashes and a star when none does), the selected
-        transcripts and the exon edge being dragged."""
-        from genomeflow.backends import gene_models as gm
-
+        """Over a curated track: non-canonical splice sites (red ticks), RNA intron
+        support on the intron line only when alignment tracks are loaded (solid green
+        when same-strand reads splice that exact intron, red dashes and a star when
+        none do — no intron colour with no RNA), the selected transcripts and the exon
+        edge being dragged. Vertical green bars use canonical boundaries only
+        (``edge_verdicts``), not RNA."""
         fetch = self._reference_bases()
         marks = bp1 - bp0 <= GENE_MARKS_SPAN
-        # any alignment track in view: whether to draw intron support at all
+        # alignment track showing reads here: only then colour the intron line
         has_reads = marks and self.read_introns(bp0, bp1) is not None
         shown = t.fetch(self.model.ref_id, bp0, bp1 + 1)
         font = QFont(p.font())
@@ -2325,11 +2337,12 @@ class GenomeTracksMixin:
         if later:
             self._paint_read_details(p, t, later, a, b, body, font, letters)
         if clip_marks:
-            # a read clipped right at an exon edge of the selected transcript backs that
-            # edge: its mark is green, like the edge itself; the other clips stay red
+            # clips at a canonical splice edge of the selected transcript: green, like
+            # that edge; every other clip stays red (RNA support is the intron line)
             span = self.visible_span()
             near = span is not None and span[1] - span[0] <= MATCH_SPAN
-            xs = [self.x_of(e) for e in self.selected_exon_edges()] if near else []
+            xs = [self.x_of(e) for e, good in self.edge_verdicts(*span).items() if good] \
+                if near else []
             ok = [ln for ln in clip_marks if any(abs(ln.x1() - x) <= 1.5 for x in xs)]
             other = [ln for ln in clip_marks if ln not in ok] if ok else clip_marks
             width = 2 if ppb >= 0.5 else 1.5
@@ -3228,15 +3241,12 @@ class GenomeTracksMixin:
         return None if d is None or self.model is None else self.x_of(d["pos"])
 
     def edge_verdicts(self, a: int, b: int) -> dict[int, bool | None]:
-        """For every exon edge of the selected transcript: True (green) when the edge is
-        right: another annotation track has it (the one the editing track came from
-        too), a read intron ends there, or the read depth steps there; with no reads
-        loaded, an intron edge on a canonical splice site (GT..AG, GC..AG, AT..AC) is
-        right too. Otherwise False (red), but None (grey) for the transcript's outer
-        ends, which nothing in the sequence marks. Only same-strand evidence counts —
-        an opposite-strand feature or junction does not turn the vertical match line
-        green. Whether reads splice an intron is drawn on the intron itself
-        (``_paint_gene_marks``)."""
+        """For every exon edge of the selected transcript: True (green vertical bar /
+        guide) only when that edge is a canonical splice boundary (GT..AG, GC..AG,
+        AT..AC on the reference). False (red) for other internal edges; None (grey) for
+        the transcript's outer ends. RNA support does not affect this — it colours the
+        intron line in ``_paint_gene_marks`` instead (and leaves that line uncoloured
+        when no alignment track is loaded)."""
         tr = track = None
         for t in self.tracks:
             if _is_gene_edit(t) and t.selected and t.selected[0] in t.doc.tx_gene:
@@ -3244,18 +3254,15 @@ class GenomeTracksMixin:
                 break
         if tr is None:
             return {}
-        want = _strand_want(tr.strand)
-        shared = self.evidence_edges(a, b, strand=want) | self.source_edges(a, b, strand=want)
         canonical: set = set()
-        if self.read_introns(a, b) is None:
-            fetch = self._reference_bases()
-            if fetch is not None:
-                for site in self._splice_sites_of(track, tr, fetch):
-                    if site.canonical:
-                        canonical.update((site.start, site.end))
+        fetch = self._reference_bases()
+        if fetch is not None:
+            for site in self._splice_sites_of(track, tr, fetch):
+                if site.canonical:
+                    canonical.update((site.start, site.end))
         out: dict[int, bool | None] = {}
         for x in (v for s, e in tr.exons for v in (s, e)):
-            if x in shared or x in canonical:
+            if x in canonical:
                 out[x] = True
             else:
                 out[x] = None if x in (tr.start, tr.end) else False
@@ -3270,9 +3277,9 @@ class GenomeTracksMixin:
         return []
 
     def _paint_match_lines(self, p: QPainter, h: float) -> None:
-        """Apollo's edge matching: every exon edge of the selected transcript gets a
-        faint line down through every track, green where the evidence shares the edge
-        and red where nothing does, so edges line up (or not) visibly."""
+        """Every exon edge of the selected transcript gets a faint line down through
+        every track: green on a canonical splice boundary, red on other internal
+        edges, grey on the outer ends."""
         m = self.model
         span = self.visible_span() if m is not None else None
         edges = self.selected_exon_edges()

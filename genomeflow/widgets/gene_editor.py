@@ -354,8 +354,10 @@ class GenePanel(QWidget):
             "<span style='color:#d6452f'>▌</span> splice site not GT-AG / GC-AG / AT-AC"
             "<br><span style='color:#c77700'>★</span> intron that no read spans"
             " (shown when reads are loaded)"
-            "<br><span style='color:#1e9e5a'>▌</span> exon edge another track or the "
-            "reads share", self)
+            "<br><span style='color:#1e9e5a'>▌</span> canonical splice edge"
+            " (GT-AG / GC-AG / AT-AC)"
+            "<br><span style='color:#d6452f'>name</span> turns red when any of these"
+            " (or CDS start/stop/frame) fails", self)
         self.legend.setWordWrap(True)
         self.legend.setStyleSheet("color: palette(mid); font-size: 11px;")
         box.addWidget(self.legend)
@@ -441,7 +443,6 @@ class GenePanel(QWidget):
         self.approve.setEnabled(True)
         self.review.setEnabled(True)
         g, t = got
-        self.title.setText(f"<b>{t.name}</b>")
         tag = f" · {t.tag}" if t.tag else ""
         n = sum(e - s for s, e in t.cds)
         self.sub.setText(f"{g.name} · {g.seqid}:{t.start + 1:,}–{t.end:,} ({t.strand}) · "
@@ -458,12 +459,15 @@ class GenePanel(QWidget):
             item.setData(Qt.ItemDataRole.UserRole + 1, fix)
             self.fixes.addItem(item)
         self.fixes.setVisible(bool(ev.suggestions))
-        found = gm.check_transcript(t, fetch)
+        found = gm.check_transcript(t, fetch, support)
         self.issues.setVisible(bool(found))
         for issue in found:
             item = QListWidgetItem(issue.text)
             item.setData(Qt.ItemDataRole.UserRole, issue.pos)
             self.issues.addItem(item)
+        # track name is red on any failing check; mirror that in the panel title
+        self.title.setText(
+            f"<b style='color:#d6452f'>{t.name}</b>" if found else f"<b>{t.name}</b>")
         sites = {(x.start, x.end): x for x in gm.splice_sites(t, fetch)} if fetch else {}
         parts = t.parts()
         self.exons.setRowCount(len(parts))

@@ -42,6 +42,8 @@ _MAX_RECTS = 2_000_000
 _SHADER_DIR = Path(__file__).resolve().parent / "shaders"
 _renderer: "_RectWidget | None" = None
 _unavailable = False
+# parentless QRhiWidget.show() keeps isVisible() true (even with WA_DontShowOnScreen),
+# so macOS leaves the dock icon lit after the browser closes — always hide after use.
 
 
 def _load_shader(name: str) -> QShader:
@@ -78,6 +80,7 @@ class _RectWidget(QRhiWidget):
     def __init__(self) -> None:
         super().__init__()
         self.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
         self.instances = np.zeros((0, 8), np.float32)
         self.works = False
         self._built = False
@@ -206,9 +209,15 @@ class _RectWidget(QRhiWidget):
             self.setFixedColorBufferSize(size)
             self._size = size
             self.pipe = None          # the render-pass changed with the texture
-        if not self.isVisible():
+        was = self.isVisible()
+        if not was:
             self.show()
-        image = self.grabFramebuffer()
+        try:
+            image = self.grabFramebuffer()
+        finally:
+            # must not stay "visible": a parentless shown widget blocks app quit
+            if not was:
+                self.hide()
         if image.isNull() or self.rhi() is None:
             self.works = False
             return None
@@ -235,6 +244,20 @@ def _widget() -> "_RectWidget | None":
     return _renderer
 
 
+def shutdown() -> None:
+    """Drop the offscreen GPU widget so it cannot keep the process alive in the dock."""
+    global _renderer
+    w = _renderer
+    _renderer = None
+    if w is None:
+        return
+    try:
+        w.hide()
+        w.deleteLater()
+    except Exception:
+        pass
+
+
 def warmup() -> bool:
     """Create the GPU rasterizer once the application exists. Safe to call again.
     False when this process has no GPU (offscreen tests, software GL). A failure
@@ -251,7 +274,6 @@ def warmup() -> bool:
             return False
         if widget.rhi() is not None:
             return widget.works
-        widget.show()
         image = widget.raster(4, 4, np.zeros((0, 8), np.float32))
         if widget.rhi() is None or image is None:
             _unavailable = True
@@ -260,6 +282,36 @@ def warmup() -> bool:
     except Exception:
         _unavailable = True
         return False
+
+
+def _painter_bounds(painter) -> tuple[QRectF, float] | tuple[None, float]:
+    """The paint target's rectangle in the painter's world coordinates, and its DPR.
+
+    Tile painters translate the world (``translate(-x, -top)``) and often have no
+    clip; ``clipBoundingRect()`` is then empty or a zero-size point, and falling
+    back to ``device.rect()`` mixes device pixels with logical coords — that
+    stretched BAM reads into tall vertical streaks when the track was resized.
+    """
+    from PySide6.QtCore import QPointF, QRectF
+
+    device = painter.device()
+    if device is None:
+        return None, 1.0
+    dpr = float(device.devicePixelRatioF()) or 1.0
+    # logical size of the paint device (pixmaps store device pixels)
+    lw = float(device.width()) / dpr
+    lh = float(device.height()) / dpr
+    if lw < 1 or lh < 1:
+        return None, dpr
+    inv, ok = painter.transform().inverted()
+    origin = inv.map(QPointF(0, 0)) if ok else QPointF(0, 0)
+    bounds = QRectF(origin.x(), origin.y(), lw, lh)
+    clip = painter.clipBoundingRect() if painter.hasClipping() else QRectF()
+    if not clip.isEmpty():
+        bounds = bounds.intersected(clip)
+    if bounds.isEmpty():
+        return None, dpr
+    return bounds, dpr
 
 
 def paint_colored_rects(painter, items: list[tuple]) -> bool:
@@ -275,15 +327,9 @@ def paint_colored_rects(painter, items: list[tuple]) -> bool:
     widget = _widget()
     if widget is None or widget.rhi() is None:
         return False
-    bounds = painter.clipBoundingRect()
-    device = painter.device()
-    if bounds.isEmpty() and device is not None:
-        bounds = device.rect()
-    if bounds.isEmpty():
+    bounds, dpr = _painter_bounds(painter)
+    if bounds is None:
         return False
-    dpr = float(device.devicePixelRatioF()) if device is not None else 1.0
-    if dpr <= 0:
-        dpr = 1.0
     pw = max(1, int(round(bounds.width() * dpr)))
     ph = max(1, int(round(bounds.height() * dpr)))
     if pw * ph > _MAX_PIXELS:

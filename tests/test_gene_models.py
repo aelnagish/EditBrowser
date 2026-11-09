@@ -173,6 +173,16 @@ def test_splice_sites_and_checks(doc):
     assert any("not GT…AG" in x for x in texts)
 
 
+def test_missing_read_support_is_an_issue_only_when_rna_is_loaded():
+    t = gm.Transcript("x", "+", exons=[(0, 10), (20, 30)])
+    intron = (10, 20)
+    assert gm.check_transcript(t, None) == []
+    assert gm.check_transcript(t, None, support=None) == []
+    texts = [i.text for i in gm.check_transcript(t, None, support={})]
+    assert any("no read support" in x for x in texts)
+    assert gm.check_transcript(t, None, support={intron: 3}) == []
+
+
 def test_splice_sites_on_the_minus_strand():
     t = gm.Transcript("x", "-", exons=[(0, 4), (12, 16)])
     seq = "AAAACTGGGGACAAAA"       # the intron reads CT…AC here: GT…AG on the minus strand

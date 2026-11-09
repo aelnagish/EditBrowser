@@ -657,18 +657,24 @@ class _Section(QWidget):
     right, and its content."""
 
     toggled = Signal(bool)
+    HEAD_H = 24          # header row (title + ▶ / ▼)
 
     def __init__(self, title: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(6)
+        lay.setSpacing(4)
         row = QHBoxLayout()
-        row.setSpacing(6)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(4)
+        title_font = QFont(self.font())
+        base = title_font.pointSizeF() or 12.0
+        title_font.setPointSizeF(base + 0.5)     # slightly above the panel default
         self.arrow = QLabel(self)
-        self.arrow.setFixedWidth(12)
-        af = QFont(self.font())
-        af.setPointSizeF(max(6.0, af.pointSizeF() * 0.75))
+        self.arrow.setFixedSize(14, self.HEAD_H)
+        self.arrow.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        af = QFont(title_font)
+        af.setPointSizeF(max(7.0, title_font.pointSizeF() * 0.75))
         self.arrow.setFont(af)
         self.arrow.setCursor(Qt.CursorShape.PointingHandCursor)
         self.arrow.mousePressEvent = lambda e: self.head.toggle()  # type: ignore[method-assign]
@@ -680,22 +686,24 @@ class _Section(QWidget):
         self.head.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
         self.head.setToolTip(f"Show or hide {title}")
         self.head.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.head.setStyleSheet("QToolButton { border: none; padding: 0px; background: transparent; }")
+        self.head.setFont(title_font)
+        self.head.setFixedHeight(self.HEAD_H)
+        self.head.setStyleSheet(
+            "QToolButton { border: none; padding: 0px; margin: 0px; background: transparent; }")
         self.head.setText(title)
-        tf = QFont(self.font())
-        tf.setPointSizeF(tf.pointSizeF() + 1)
-        self.head.setFont(tf)
         self._title = title
         self.head.toggled.connect(self._on_toggle)
         row.addWidget(self.head)
         row.addStretch(1)
         self.right = QHBoxLayout()
+        self.right.setContentsMargins(0, 0, 0, 0)
+        self.right.setSpacing(2)
         row.addLayout(self.right)
         lay.addLayout(row)
         self.body = QWidget(self)
         self.content = QVBoxLayout(self.body)
-        self.content.setContentsMargins(0, 0, 0, 0)
-        self.content.setSpacing(6)
+        self.content.setContentsMargins(0, 2, 0, 0)
+        self.content.setSpacing(4)
         lay.addWidget(self.body)
         self._on_toggle(True)
 
@@ -754,8 +762,8 @@ class NavigatorRail(QWidget):
         body.setObjectName("navigatorBody")
         scroll.setWidget(body)
         lay = QVBoxLayout(body)
-        lay.setContentsMargins(14, 12, 14, 12)
-        lay.setSpacing(8)
+        lay.setContentsMargins(12, 8, 12, 8)
+        lay.setSpacing(6)          # a little air between section headers; rules add the break
         self._body = body
         muted = _palette_colors(self)[2].name()
 
@@ -763,7 +771,9 @@ class NavigatorRail(QWidget):
         self.genome = _Section("Genome", body)
         self.genome.toggled.connect(lambda on: self.sectionToggled.emit("genome", on))
         self.genome_count = QLabel("", body)
+        self.genome_count.setFont(self.genome.head.font())
         self.genome_count.setStyleSheet(f"color: {muted};")
+        self.genome_count.setFixedHeight(_Section.HEAD_H)
         self.genome.right.addWidget(self.genome_count)
         dens = QHBoxLayout()
         dens.setSpacing(6)
@@ -825,7 +835,9 @@ class NavigatorRail(QWidget):
         self.tracks_section = _Section("Tracks", body)
         self.tracks_section.toggled.connect(lambda on: self.sectionToggled.emit("tracks", on))
         self.tracks_count = QLabel("", body)
+        self.tracks_count.setFont(self.tracks_section.head.font())
         self.tracks_count.setStyleSheet(f"color: {muted};")
+        self.tracks_count.setFixedHeight(_Section.HEAD_H)
         self.tracks_section.right.addWidget(self.tracks_count)
         self.tracks_box = QVBoxLayout()
         self.tracks_box.setSpacing(2)          # the track names close together
@@ -846,7 +858,10 @@ class NavigatorRail(QWidget):
         self.add_btn = QToolButton(body)
         self.add_btn.setText("+ Add (B)")
         self.add_btn.setAutoRaise(True)
-        self.add_btn.setStyleSheet("QToolButton { color: #3d7be0; border: none; }")
+        self.add_btn.setFont(self.bm_section.head.font())
+        self.add_btn.setFixedHeight(_Section.HEAD_H)
+        self.add_btn.setStyleSheet(
+            "QToolButton { color: #3d7be0; border: none; padding: 0px; margin: 0px; }")
         self.add_btn.clicked.connect(self.addBookmarkRequested)
         self.add_btn.setToolTip("Bookmark the selected region or the middle of the view "
                                 "(B)")
@@ -854,10 +869,11 @@ class NavigatorRail(QWidget):
         self.bm_more = QToolButton(body)
         self.bm_more.setText("⋯")
         self.bm_more.setAutoRaise(True)
+        self.bm_more.setFixedHeight(_Section.HEAD_H)
         self.bm_more.setToolTip("Import bookmarks from a BED file, or export them as BED")
         self.bm_more.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.bm_more.setStyleSheet(
-            "QToolButton { border: none; padding: 0px 4px; }"
+            "QToolButton { border: none; padding: 0px 4px; margin: 0px; }"
             "QToolButton::menu-indicator { image: none; width: 0px; }")
         more = QMenu(self.bm_more)
         self.import_action = more.addAction("Import from BED file…")

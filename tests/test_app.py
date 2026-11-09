@@ -28,6 +28,20 @@ def test_fasta_opens_a_window_and_writes_a_session(qapp, tmp_path):
     win.close()
 
 
+def test_closing_the_last_window_shuts_down_the_gpu_widget(qapp, tmp_path, monkeypatch):
+    """A shown parentless GPU widget would otherwise leave GenomeFlow in the dock."""
+    from genomeflow.ui import gpu_rects
+
+    stopped = []
+    monkeypatch.setattr(gpu_rects, "shutdown", lambda: stopped.append(True))
+    manager = WindowManager()
+    assert manager.open_path(_fasta(tmp_path))
+    win = manager.windows[0]
+    win.close()
+    qapp.processEvents()
+    assert stopped
+
+
 def test_rvmap_opens_in_a_window(qapp, tmp_path):
     path = tmp_path / "x.rvmap"
     path.write_text(json.dumps({"format": mr.RVMAP_FORMAT, "version": 1, "title": "x to ref",

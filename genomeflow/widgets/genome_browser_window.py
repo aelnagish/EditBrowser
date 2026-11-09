@@ -234,4 +234,8 @@ class GenomeBrowserWindow(QMainWindow):
     def closeEvent(self, event) -> None:
         self.panel.genes.save_all()
         QSettings().setValue(_GEOMETRY_KEY, self.saveGeometry())
+        # offscreen GPU rect widget can otherwise keep the process (and dock icon) alive
+        from genomeflow.ui import gpu_rects
+
+        gpu_rects.shutdown()
         super().closeEvent(event)

@@ -1653,19 +1653,26 @@ def splice_sites(t: Transcript, fetch) -> list[SpliceSite]:
     return out
 
 
-def check_transcript(t: Transcript, fetch) -> list[Issue]:
-    """What looks wrong with a gene model. ``fetch`` may be None: no sequence checks."""
+def check_transcript(t: Transcript, fetch, support: dict | None = None) -> list[Issue]:
+    """What looks wrong with a gene model. ``fetch`` may be None: no sequence checks.
+    ``support`` is ``{(intron start, end): read count}`` when RNA is loaded, or None
+    when no alignment track is present (then missing read support is not an issue)."""
     out: list[Issue] = []
     if t.cds and (t.cds[0][0] < t.start or t.cds[-1][1] > t.end
                   or sum(e - s for s, e in t.cds)
                   != sum(e - s for s, e in clip_to(t.exons, t.cds[0][0], t.cds[-1][1]))):
         out.append(Issue("CDS does not follow the exons", t.cds[0][0]))
+    if fetch is not None:
+        for site in splice_sites(t, fetch):
+            if not site.canonical:
+                out.append(Issue(f"Intron {site.start + 1:,}–{site.end:,} is "
+                                 f"{site.donor}…{site.acceptor}, not GT…AG", site.start))
+    if support is not None:
+        for s, e in t.introns():
+            if not support.get((s, e), 0):
+                out.append(Issue(f"Intron {s + 1:,}–{e:,} has no read support", s))
     if fetch is None:
         return out
-    for site in splice_sites(t, fetch):
-        if not site.canonical:
-            out.append(Issue(f"Intron {site.start + 1:,}–{site.end:,} is "
-                             f"{site.donor}…{site.acceptor}, not GT…AG", site.start))
     if not t.cds:
         if t.kind.lower() == "mrna":
             out.append(Issue("mRNA without a CDS"))

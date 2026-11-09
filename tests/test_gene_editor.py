@@ -1030,6 +1030,26 @@ def test_flagged_transcript_names_are_red_below_the_model(qapp, browser, monkeyp
     c.set_ann_style({})
 
 
+def test_name_is_red_when_rna_does_not_support_an_intron(qapp, browser, tmp_path):
+    c = browser.canvas
+    t = _track(browser)
+    browser.genes.run(lambda: t.doc.predict_cds("t1", c._reference_bases()), t)
+    it1 = next(it for it, _r in t.fetch("chr1", 900, 1700) if it.info.get("_tid") == "t1")
+    assert not c._gene_flagged(t, it1)             # no RNA yet: intron colour is idle
+    sam = tmp_path / "r.sam"
+    # reads elsewhere only — the model's 1200–1400 intron is unsupported
+    rows = ["@SQ\tSN:chr1\tLN:6000"]
+    rows += [f"r{k}\t0\tchr1\t2001\t60\t50M100N50M\t*\t0\t0\t{'A' * 100}\t*"
+             for k in range(4)]
+    sam.write_text("\n".join(rows) + "\n")
+    c.add_track(gt.open_track(sam))
+    c.show_range(1000, 1700)
+    qapp.processEvents()
+    assert c.read_introns(*c.visible_span()) is not None
+    it1 = next(it for it, _r in t.fetch("chr1", 900, 1700) if it.info.get("_tid") == "t1")
+    assert c._gene_flagged(t, it1)
+
+
 def test_names_below_never_overlap(qapp, browser, monkeypatch):
     from PySide6.QtGui import QPainter
 
@@ -1102,7 +1122,8 @@ def test_names_below_sit_on_a_cleared_pixel_rect(qapp, browser, monkeypatch):
     c.set_ann_style({})
 
 
-def test_matching_edges_are_green_through_the_tracks(qapp, browser, tmp_path, monkeypatch):
+def test_canonical_edges_are_green_through_the_tracks(qapp, browser, tmp_path, monkeypatch):
+    """Vertical green guides follow GT..AG, even when RNA also covers the intron."""
     from PySide6.QtGui import QPainter
 
     c = browser.canvas
@@ -1116,7 +1137,7 @@ def test_matching_edges_are_green_through_the_tracks(qapp, browser, tmp_path, mo
     c.show_range(1000, 1700)
     t.select("t1")
     qapp.processEvents()
-    assert {1200, 1400} <= c.evidence_edges(*c.visible_span())
+    assert c.edge_verdicts(*c.visible_span())[1200] is True
     lines = []
     orig = QPainter.drawLine
 
@@ -1249,13 +1270,15 @@ def test_edge_lines_show_without_any_reads(qapp, browser, monkeypatch):
     qapp.processEvents()
     lines = _spy_lines(c, monkeypatch)
     vertical = {x0: col for x0, x1, y0, y1, col, _s in lines if x0 == x1 and y0 != y1}
-    for bp in (1000, 1200, 1400):              # as in the annotation it came from: right
-        assert vertical.get(round(c.x_of(bp))) == "#1e9e5a"
+    # vertical colour is canonical only (outer ends stay grey)
+    assert vertical.get(round(c.x_of(1000))) == "#808080"
+    assert vertical.get(round(c.x_of(1200))) == "#1e9e5a"
+    assert vertical.get(round(c.x_of(1400))) == "#1e9e5a"
     t.doc.set_exon_edge("t1", 1, "start", 1380)
     t.sync()
     lines = _spy_lines(c, monkeypatch)
     vertical = {x0: col for x0, x1, y0, y1, col, _s in lines if x0 == x1 and y0 != y1}
-    assert vertical.get(round(c.x_of(1380))) == "#d6452f"        # nothing has it: red
+    assert vertical.get(round(c.x_of(1380))) == "#d6452f"        # not GT..AG: red
 
 
 def test_intron_support_is_drawn_on_the_intron(qapp, browser, tmp_path, monkeypatch):
@@ -1274,7 +1297,7 @@ def test_intron_support_is_drawn_on_the_intron(qapp, browser, tmp_path, monkeypa
     t.select("t1")
     qapp.processEvents()
     v = c.edge_verdicts(*c.visible_span())
-    assert v[1200] is True and v[1400] is True        # right edges, read-backed or not
+    assert v[1200] is True and v[1400] is True        # GT..AG vertical bars
 
     def intron(lines, a, b):
         return [(col, st) for x0, x1, y0, y1, col, st in lines
@@ -1285,12 +1308,29 @@ def test_intron_support_is_drawn_on_the_intron(qapp, browser, tmp_path, monkeypa
     t.doc.set_exon_edge("t1", 1, "start", 1390)
     t.sync()
     v = c.edge_verdicts(*c.visible_span())
-    assert v[1200] is True and v[1390] is True
+    # RNA matches 1200-1390 but the site is no longer canonical → red verticals
+    assert v[1200] is False and v[1390] is False
     lines = _spy_lines(c, monkeypatch)
     assert ("#1e9e5a", _Qt.PenStyle.SolidLine) in intron(lines, 1200, 1390)  # reads
 
 
-def test_without_reads_a_canonical_splice_site_is_a_right_edge(qapp, browser):
+def test_without_rna_the_intron_line_is_not_coloured(qapp, browser, monkeypatch):
+    from PySide6.QtCore import Qt as _Qt
+
+    c = browser.canvas
+    t = _track(browser)
+    c.show_range(1000, 1700)
+    t.select("t1")
+    qapp.processEvents()
+    assert c.read_introns(*c.visible_span()) is None
+    lines = _spy_lines(c, monkeypatch)
+    intron = [(col, st) for x0, x1, y0, y1, col, st in lines
+              if y0 == y1 and x0 == round(c.x_of(1200)) and x1 == round(c.x_of(1400))]
+    assert ("#1e9e5a", _Qt.PenStyle.SolidLine) not in intron
+    assert ("#d6452f", _Qt.PenStyle.DashLine) not in intron
+
+
+def test_without_reads_a_canonical_splice_site_is_a_right_edge(qapp, browser, tmp_path):
     c = browser.canvas
     t = _track(browser)
     src = next(x for x in c.tracks if x is not t and x.kind == gt.KIND_ANNOTATION)
@@ -1305,6 +1345,16 @@ def test_without_reads_a_canonical_splice_site_is_a_right_edge(qapp, browser):
         t.sync()
         v = c.edge_verdicts(*c.visible_span())
         assert v[1200] is False and v[1380] is False   # GT..CC: not a splice site
+        # RNA at a non-canonical edge still does not green the vertical bar
+        sam = tmp_path / "r.sam"
+        rows = ["@SQ\tSN:chr1\tLN:6000"]
+        rows += [f"r{k}\t0\tchr1\t1151\t60\t50M180N50M\t*\t0\t0\t{'A' * 100}\t*"
+                 for k in range(4)]
+        sam.write_text("\n".join(rows) + "\n")
+        c.add_track(gt.open_track(sam))
+        v = c.edge_verdicts(*c.visible_span())
+        assert v[1200] is False and v[1380] is False
+        assert (1200, 1380) in (c.read_introns(*c.visible_span(), strand="+") or {})
     finally:
         c.tracks.insert(0, src)
 

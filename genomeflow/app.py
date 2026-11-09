@@ -13,7 +13,7 @@ from genomeflow.qt_runtime import (
 
 configure_qt_runtime()
 
-from PySide6.QtCore import QObject, QUrl
+from PySide6.QtCore import QObject, Qt, QUrl
 from PySide6.QtGui import QDesktopServices, QGuiApplication
 from PySide6.QtWidgets import QApplication, QFileDialog, QMainWindow, QMessageBox, QWidget
 
@@ -98,18 +98,19 @@ class WindowManager(QObject):
                 w.activateWindow()
                 return
         app = QApplication.instance()
-        quits = app.quitOnLastWindowClosed()
         app.setQuitOnLastWindowClosed(False)     # the swap closes the only window
         if replace_window is not None:
             replace_window.close()               # saves its size, which the new one reuses
             self.windows = [w for w in self.windows if w is not replace_window]
         win = GenomeBrowserWindow(session, reference, None)
+        win.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         win.setStyleSheet(self._style())
         win.openRequested.connect(self._open_file)
         win.genomeRequested.connect(lambda s_, w_=win: self._on_genome_requested(w_, s_))
+        win.destroyed.connect(self._on_window_destroyed)
         self.windows.append(win)
         win.open_session()
-        app.setQuitOnLastWindowClosed(quits)
+        app.setQuitOnLastWindowClosed(True)
 
     def _on_genome_requested(self, win, session) -> None:
         """The genome drop-down of a window: another genome replaces that window's."""
@@ -127,6 +128,7 @@ class WindowManager(QObject):
         from genomeflow.widgets.contig_view import ContigViewPanel
 
         win = QMainWindow()
+        win.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         win.setWindowTitle(f"{APP_NAME} — {path.name}")
         win.setStyleSheet(self._style())
         panel = ContigViewPanel(None, win)
@@ -136,10 +138,29 @@ class WindowManager(QObject):
         if screen is not None:
             area = screen.availableGeometry()
             win.resize(int(area.width() * 0.85), int(area.height() * 0.85))
+        win.destroyed.connect(self._on_window_destroyed)
         self.windows.append(win)
         win.show()
         panel.load(path)
         return True
+
+    def _on_window_destroyed(self, *_args) -> None:
+        """Last browser gone: drop the offscreen GPU widget and leave the dock."""
+        self.windows = [w for w in self.windows if w is not None]
+        try:
+            from shiboken6 import isValid
+
+            self.windows = [w for w in self.windows if isValid(w) and w.isVisible()]
+        except Exception:
+            self.windows = [w for w in self.windows if w.isVisible()]
+        if self.windows:
+            return
+        from genomeflow.ui import gpu_rects
+
+        gpu_rects.shutdown()
+        app = QApplication.instance()
+        if app is not None and not app.closingDown():
+            app.quit()
 
     def _open_file(self, path) -> None:
         path = Path(path)
