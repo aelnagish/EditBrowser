@@ -169,6 +169,20 @@ def _is_gene_edit(t) -> bool:
     return bool(getattr(t, "editable", False))
 
 
+def _same_strand(item_strand: str, want: str | None) -> bool:
+    """True when ``item_strand`` may count as evidence for a transcript on ``want``.
+    Opposite-strand features are excluded; unknown (``.`` / empty) still matches."""
+    if want not in ("+", "-"):
+        return True
+    s = item_strand if item_strand in ("+", "-") else ""
+    return not s or s == want
+
+
+def _strand_want(strand: str | None) -> str | None:
+    """``+`` / ``-`` unchanged; anything else means no strand filter."""
+    return strand if strand in ("+", "-") else None
+
+
 def _edit_modifier(mods) -> bool:
     """Alt / Option or Ctrl / Cmd: the keys held to drag an exon edge. (Control on a Mac
     arrives as Meta, and makes a click a right-click, so it is not one of them.)"""
@@ -1552,10 +1566,12 @@ class GenomeTracksMixin:
         lo = max(0, (a // w) * w - w)
         return lo, lo + 4 * w
 
-    def read_introns(self, a: int, b: int, only=None) -> dict | None:
+    def read_introns(self, a: int, b: int, only=None, strand: str | None = None) -> dict | None:
         """{(intron start, end): reads} from the alignment tracks over [a, b) (and
         around it), or None while no alignment track shows reads there. ``only``: just
-        these tracks."""
+        these tracks. ``strand`` ``+`` / ``-``: only that strand's junctions (plus
+        unstranded); the other strand is left out so a gene does not match opposite
+        transcription."""
         m = self.model
         tracks = [x for x in self.tracks if x.kind == gt.KIND_ALIGNMENT
                   and x.reads_visible(a, b) and (only is None or x in only)]
@@ -1564,7 +1580,8 @@ class GenomeTracksMixin:
         wa, wb = self._wide(a, b)
         if all(x.reads_visible(wa, wb) for x in tracks):
             a, b = wa, wb
-        key = (m.ref_id, a, b, getattr(self, "_tiles_epoch", 0),
+        want = _strand_want(strand)
+        key = (m.ref_id, a, b, want, getattr(self, "_tiles_epoch", 0),
                getattr(self, "_reads_epoch", 0), tuple(id(x) for x in tracks))
         got = self._gene_support
         if got is not None and got[0] == key:
@@ -1573,7 +1590,15 @@ class GenomeTracksMixin:
         for x in tracks:
             for row in x.junctions(m.ref_id, a, b):
                 k = (int(row[0]), int(row[1]))
-                out[k] = out.get(k, 0) + int(row[2] + row[3] + row[4])
+                plus, minus, unk = int(row[2]), int(row[3]), int(row[4])
+                if want == "+":
+                    n = plus + unk
+                elif want == "-":
+                    n = minus + unk
+                else:
+                    n = plus + minus + unk
+                if n:
+                    out[k] = out.get(k, 0) + n
         self._gene_support = (key, out)
         return out
 
@@ -1607,17 +1632,22 @@ class GenomeTracksMixin:
                     total = np.asarray(d, dtype=float) + (0 if total is None else total)
         return total
 
-    def evidence_edges(self, a: int, b: int) -> set:
+    def evidence_edges(self, a: int, b: int, strand: str | None = None) -> set:
         """Exon / block edges of the other annotation tracks, the ends of the introns
         reads show and the steps of the read depth, over [a, b): what an exon edge can
         match or snap to. The annotation an editing track was copied from is not
-        evidence (it holds every edge as it was), so its edges are left out."""
+        evidence (it holds every edge as it was), so its edges are left out.
+        ``strand`` ``+`` / ``-``: only same-strand (or unstranded) features and
+        junctions — the opposite strand is ignored so the magnet does not pull to the
+        wrong direction."""
         m = self.model
         if m is None:
             return set()
         narrow = b - a
         a, b = self._wide(a, b)          # reused while the view pans
-        key = (m.ref_id, a, b, narrow <= COVERAGE_EDGE_SPAN, getattr(self, "_tiles_epoch", 0),
+        want = _strand_want(strand)
+        key = (m.ref_id, a, b, want, narrow <= COVERAGE_EDGE_SPAN,
+               getattr(self, "_tiles_epoch", 0),
                getattr(self, "_reads_epoch", 0), tuple(id(x) for x in self.tracks))
         from genomeflow.backends import gene_models as gm
 
@@ -1630,9 +1660,11 @@ class GenomeTracksMixin:
             if x.kind == gt.KIND_ANNOTATION and not _is_gene_edit(x) \
                     and gm.curated_path(x.path) not in copies:
                 for it, _r in x.fetch(m.ref_id, a, b):
+                    if not _same_strand(getattr(it, "strand", "."), want):
+                        continue
                     for blk in it.ref_blocks:
                         edges.update((blk[0], blk[1]))
-        for s, e in (self.read_introns(a, b) or {}):
+        for s, e in (self.read_introns(a, b, strand=want) or {}):
             edges.update((s, e))
         if narrow <= COVERAGE_EDGE_SPAN:
             # the depth comes from the coverage profile, which new reads do not change:
@@ -1645,14 +1677,16 @@ class GenomeTracksMixin:
         self._edge_cache = (key, edges)
         return edges
 
-    def source_edges(self, a: int, b: int) -> set:
+    def source_edges(self, a: int, b: int, strand: str | None = None) -> set:
         """Exon edges of the annotations the editing tracks were copied from, over
-        [a, b). Not evidence for snapping, but an edge still there is a right edge."""
+        [a, b). Not evidence for snapping, but an edge still there is a right edge.
+        ``strand`` keeps opposite-strand models from counting as a match."""
         m = self.model
         if m is None:
             return set()
         a, b = self._wide(a, b)
-        key = (m.ref_id, a, b, getattr(self, "_tiles_epoch", 0),
+        want = _strand_want(strand)
+        key = (m.ref_id, a, b, want, getattr(self, "_tiles_epoch", 0),
                tuple(id(x) for x in self.tracks))
         got = getattr(self, "_source_edge_cache", None)
         if got is not None and got[0] == key:
@@ -1665,6 +1699,8 @@ class GenomeTracksMixin:
             if x.kind == gt.KIND_ANNOTATION and not _is_gene_edit(x) \
                     and gm.curated_path(x.path) in copies:
                 for it, _r in x.fetch(m.ref_id, a, b):
+                    if not _same_strand(getattr(it, "strand", "."), want):
+                        continue
                     for blk in it.ref_blocks:
                         edges.update((blk[0], blk[1]))
         self._source_edge_cache = (key, edges)
@@ -1674,23 +1710,36 @@ class GenomeTracksMixin:
         """What a dragged exon edge snaps to: the evidence, and also the edges of the
         annotation the editing track came from and of the other transcripts on it (to
         line isoforms up). Its own starting place counts only when the evidence has it,
-        so an edge does not stick where the old annotation put it."""
+        so an edge does not stick where the old annotation put it. Only same-strand
+        edges count (the transcript's strand)."""
         m = self.model
-        edges = set(self.evidence_edges(a, b))
+        t = drag["track"]
+        _g, tr = t.doc.find(drag["tid"])
+        want = _strand_want(tr.strand)
+        edges = set(self.evidence_edges(a, b, strand=want))
         independent = drag["from"] in edges
         if m is not None:
             from genomeflow.backends import gene_models as gm
 
-            t = drag["track"]
             for x in self.tracks:
                 if x is t:
                     for it, _r in x.fetch(m.ref_id, a, b):
-                        if it.info.get("_tid") not in (None, drag["tid"]):
-                            for blk in it.blocks:
-                                edges.update((blk[0], blk[1]))
+                        tid = it.info.get("_tid")
+                        if tid in (None, drag["tid"]):
+                            continue
+                        if tid in t.doc.tx_gene:
+                            _og, other = t.doc.find(tid)
+                            if not _same_strand(other.strand, want):
+                                continue
+                        elif not _same_strand(getattr(it, "strand", "."), want):
+                            continue
+                        for blk in it.blocks:
+                            edges.update((blk[0], blk[1]))
                 elif x.kind == gt.KIND_ANNOTATION and not _is_gene_edit(x) \
                         and gm.curated_path(x.path) == t.path:
                     for it, _r in x.fetch(m.ref_id, a, b):
+                        if not _same_strand(getattr(it, "strand", "."), want):
+                            continue
                         for blk in it.ref_blocks:
                             edges.update((blk[0], blk[1]))
         if not independent:
@@ -1767,12 +1816,14 @@ class GenomeTracksMixin:
         from genomeflow.backends import gene_models as gm
 
         fetch = self._reference_bases()
-        support = self.read_introns(bp0, bp1) if bp1 - bp0 <= GENE_MARKS_SPAN else None
+        marks = bp1 - bp0 <= GENE_MARKS_SPAN
+        # any alignment track in view: whether to draw intron support at all
+        has_reads = marks and self.read_introns(bp0, bp1) is not None
         shown = t.fetch(self.model.ref_id, bp0, bp1 + 1)
         font = QFont(p.font())
         font.setPointSize(8)
         p.setFont(font)
-        if bp1 - bp0 <= GENE_MARKS_SPAN and (fetch is not None or support is not None):
+        if marks and (fetch is not None or has_reads):
             bad = QColor("#d6452f")
             star = QColor("#c77700")
             for it, row in shown:
@@ -1787,7 +1838,9 @@ class GenomeTracksMixin:
                     for bp in (site.start, site.end):
                         x = self.x_of(bp)
                         p.fillRect(QRectF(x - 1, y, 2, body_h + 2), bad)
-                if support is not None:
+                if has_reads:
+                    # only same-strand junctions: opposite transcription is not support
+                    support = self.read_introns(bp0, bp1, strand=tr.strand) or {}
                     mid = y + 1 + body_h / 2
                     for s, e in tr.introns():
                         x0, x1 = self.x_of(s), self.x_of(e)
@@ -2622,9 +2675,11 @@ class GenomeTracksMixin:
                                "side": side, "pos": tr.exons[index][side == "end"],
                                "from": tr.exons[index][side == "end"]}
             span = self.visible_span()
-            # an edge already on a boundary the evidence shows starts out snapped (green)
+            # an edge already on a boundary the evidence shows starts out snapped (green);
+            # only same-strand evidence counts
             self._gene_drag["snapped"] = bool(
-                span and self._gene_drag["from"] in self.evidence_edges(*span))
+                span and self._gene_drag["from"] in self.evidence_edges(
+                    *span, strand=tr.strand))
             self.viewport().setCursor(Qt.CursorShape.SizeHorCursor)
             self.viewport().update()
             return True
@@ -3146,8 +3201,10 @@ class GenomeTracksMixin:
         too), a read intron ends there, or the read depth steps there; with no reads
         loaded, an intron edge on a canonical splice site (GT..AG, GC..AG, AT..AC) is
         right too. Otherwise False (red), but None (grey) for the transcript's outer
-        ends, which nothing in the sequence marks. Whether reads splice an intron is
-        drawn on the intron itself (``_paint_gene_marks``)."""
+        ends, which nothing in the sequence marks. Only same-strand evidence counts —
+        an opposite-strand feature or junction does not turn the vertical match line
+        green. Whether reads splice an intron is drawn on the intron itself
+        (``_paint_gene_marks``)."""
         tr = track = None
         for t in self.tracks:
             if _is_gene_edit(t) and t.selected and t.selected[0] in t.doc.tx_gene:
@@ -3155,7 +3212,8 @@ class GenomeTracksMixin:
                 break
         if tr is None:
             return {}
-        shared = self.evidence_edges(a, b) | self.source_edges(a, b)
+        want = _strand_want(tr.strand)
+        shared = self.evidence_edges(a, b, strand=want) | self.source_edges(a, b, strand=want)
         canonical: set = set()
         if self.read_introns(a, b) is None:
             fetch = self._reference_bases()

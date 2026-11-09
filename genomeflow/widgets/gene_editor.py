@@ -449,7 +449,7 @@ class GenePanel(QWidget):
                          + (f"CDS {n:,} bp" if t.cds else "no CDS") + tag)
         others = [x for x in g.transcripts if x.id != t.id]
         span = (t.start, t.end)
-        edges = self.editor.canvas.evidence_edges(*span)
+        edges = self.editor.canvas.evidence_edges(*span, strand=t.strand)
         ev = gm.review(t, others, support, edges)
         self.evidence.setText(ev.text())
         for fix in ev.suggestions:
@@ -830,7 +830,8 @@ class GeneEditor(QObject):
         support = None
         got = track.primary() if track is not None else None
         if got is not None and self.canvas.model is not None:
-            support = self.canvas.read_introns(got[1].start, got[1].end)
+            support = self.canvas.read_introns(got[1].start, got[1].end,
+                                              strand=got[1].strand)
         self.panel.show_state(track, self._fetch(), support)
         self._update_actions()
 
@@ -1068,7 +1069,7 @@ class GeneEditor(QObject):
         c = self.canvas
 
         def make(chosen) -> list:
-            junctions = c.read_introns(g.start, g.end, only=chosen) or {}
+            junctions = c.read_introns(g.start, g.end, only=chosen, strand=g.strand) or {}
             return gm.predict_isoforms(
                 g, junctions, depth=lambda a, b: c.mean_depth(a, b, only=chosen), base=base)
 
@@ -1085,7 +1086,7 @@ class GeneEditor(QObject):
         c = self.canvas
 
         def make(chosen) -> list:
-            junctions = c.read_introns(g.start, g.end, only=chosen) or {}
+            junctions = c.read_introns(g.start, g.end, only=chosen, strand=g.strand) or {}
             cov = c.depth_profile(g.start, g.end, only=chosen)
             if cov is None:
                 return []
@@ -1412,7 +1413,7 @@ class GeneEditor(QObject):
         if fetch is not None:
             w = self.SPLIT_WINDOW
             lo, hi = (marked[0] - w, marked[1] + w) if marked else (bp - w, bp + w)
-            reads = c.read_introns(max(0, lo), hi)
+            reads = c.read_introns(max(0, lo), hi, strand=tr.strand)
             try:
                 self.run_quiet(lambda: t.doc.make_intron(
                     tr.id, bp, fetch, min_intron=SPLIT_MIN_INTRON, window=w, reads=reads,

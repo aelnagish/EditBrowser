@@ -475,6 +475,33 @@ def test_snap_to_evidence_while_dragging(qapp, browser, tmp_path):
     c.mouseReleaseEvent(_mouse(c, QEvent.Type.MouseButtonRelease, near))
     assert t.doc.find("t1")[1].exons[0] == (1000, 1230)
 
+
+def test_opposite_strand_evidence_does_not_magnet_or_match(qapp, browser, tmp_path):
+    """A + transcript ignores −-strand edges: no magnet snap, no green match line."""
+    c = browser.canvas
+    t = _track(browser)
+    est = tmp_path / "opp.bed"
+    # opposite strand only: would otherwise pull the exon end to 1230 / paint it green
+    est.write_text("chr1\t950\t1230\topp\t0\t-\n")
+    c.add_track(gt.open_track(est))
+    c.show_range(1000, 1500)
+    span = c.visible_span()
+    assert 1230 in c.evidence_edges(*span)                 # unfiltered still sees it
+    assert 1230 not in c.evidence_edges(*span, strand="+")
+    assert 1230 in c.evidence_edges(*span, strand="-")
+    t.doc.set_exon_edge("t1", 0, "end", 1230)
+    t.sync()
+    t.select("t1")
+    v = c.edge_verdicts(*span)
+    assert v[1230] is False                                # − EST must not green it
+    y = _row_y(browser, t)
+    c.mousePressEvent(_mouse(c, QEvent.Type.MouseButtonPress, QPointF(c.x_of(1230), y)))
+    near = QPointF(c.x_of(1230) - 2, y)
+    c.mouseMoveEvent(_mouse(c, QEvent.Type.MouseMove, near))
+    # magnet must not hold the edge on the − feature
+    assert not (c._gene_drag and c._gene_drag["snapped"] and c._gene_drag["pos"] == 1230)
+    c.mouseReleaseEvent(_mouse(c, QEvent.Type.MouseButtonRelease, near))
+
 def test_match_exon_to_evidence(browser):
     c = browser.canvas
     t = _track(browser)
