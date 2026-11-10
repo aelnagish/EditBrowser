@@ -19,7 +19,9 @@ BAM / CRAM are never read whole when they are indexed: with pysam (macOS /
 Linux) only the visible window is fetched, padded and cached, and reads are
 only fetched below ``BAM_READ_WINDOW``. Wider views show coverage from a
 ``.rvcov.npz`` cache built once in the background (``build_bam_coverage``), or
-a hint to zoom in. Without pysam (Windows wheels do not exist) a small BAM
+a hint to zoom in. The same ``.rvcov.npz`` also stores splice junctions
+(``__junc__<chrom>``) for the editing track's RNA checks when the BAM is
+unchanged. Without pysam (Windows wheels do not exist) a small BAM
 (< ``BAM_MEMORY_LIMIT``) is decoded by a pure-Python reader into memory, and a
 larger one gets a clear message. ``samtools`` on PATH is used for CRAM.
 
@@ -195,15 +197,28 @@ class ChromIndex:
 
 
 def _max_per_point(values: np.ndarray, n: int) -> np.ndarray:
-    """``n`` maxima over equal slices of ``values`` (each slice at least one value)."""
+    """``n`` maxima over equal slices of ``values`` (each slice at least one value).
+
+    Avoid ``np.maximum.reduceat``: duplicate start indices (common when ``n`` is
+    close to ``size``) yield empty segments and dropped / zero bins — coverage
+    then vanished on some tiles while neighbours still drew.
+    """
     if n <= 0:
         return np.zeros(0, dtype=np.float32)
     size = values.size
     if size == 0:
         return np.zeros(n, dtype=np.float32)
-    idx = np.minimum((np.arange(n) * size) // n, size - 1)
-    return np.maximum.reduceat(values, idx).astype(np.float32) if n <= size else \
-        values[idx].astype(np.float32)
+    if n >= size:
+        # denser than one sample per base: pick nearest bases
+        idx = np.minimum((np.arange(n) * size) // n, size - 1)
+        return values[idx].astype(np.float32, copy=False)
+    edges = np.linspace(0, size, n + 1).astype(np.int64)
+    out = np.empty(n, dtype=np.float32)
+    for i in range(n):
+        a = int(edges[i])
+        b = max(a + 1, int(edges[i + 1]))
+        out[i] = float(values[a:b].max())
+    return out
 
 
 def pack_rows(starts: np.ndarray, ends: np.ndarray, gap: int = 2) -> tuple[list[int], int]:
@@ -1142,6 +1157,68 @@ def _bam_hardlinks(path: Path) -> list[Path]:
     return out or [path]
 
 
+def _share_cache_with_hardlinks(path: Path, cache: Path) -> None:
+    """Give each hard-linked BAM its own ``.rvcov.npz`` name (same bytes)."""
+    import os
+    import shutil
+
+    for sib in _bam_hardlinks(path):
+        dest = coverage_cache_path(sib)
+        try:
+            if dest.resolve() == cache.resolve():
+                continue
+        except OSError:
+            if dest == cache:
+                continue
+        try:
+            if dest.exists():
+                dest.unlink()
+            os.link(cache, dest)
+        except OSError:
+            try:
+                shutil.copy2(cache, dest)
+            except OSError:
+                pass
+
+
+def _junc_key(chrom: str) -> str:
+    return f"__junc__{chrom}"
+
+
+def _add_junction(store: dict, chrom: str, start: int, end: int, strand: int) -> None:
+    """Accumulate one splice into store[chrom][(start, end)] = [+, -, ?]."""
+    bucket = store.setdefault(chrom, {})
+    key = (int(start), int(end))
+    counts = bucket.get(key)
+    if counts is None:
+        counts = bucket[key] = [0, 0, 0]
+    counts[min(2, max(0, int(strand)))] += 1
+
+
+def _junction_arrays(store: dict) -> dict[str, np.ndarray]:
+    """chrom → (N, 5) int64 rows of (start, end, +, -, ?)."""
+    out: dict[str, np.ndarray] = {}
+    for chrom, bucket in store.items():
+        if not bucket:
+            out[chrom] = np.zeros((0, 5), dtype=np.int64)
+            continue
+        rows = [[s, e, c[0], c[1], c[2]] for (s, e), c in bucket.items()]
+        out[chrom] = np.asarray(rows, dtype=np.int64)
+    return out
+
+
+def _strand_from_pysam(aln) -> int:
+    """0 +, 1 −, 2 unknown — same codes as ``item_junctions``."""
+    for tag in ("XS", "TS"):
+        if aln.has_tag(tag):
+            v = aln.get_tag(tag)
+            strand = 0 if v == "+" else 1 if v == "-" else 2
+            if tag == "TS" and aln.is_reverse and strand < 2:
+                strand = 1 - strand
+            return strand
+    return 2
+
+
 class _WindowCache:
     def __init__(self, size: int = 6) -> None:
         self._data: OrderedDict = OrderedDict()
@@ -1542,6 +1619,16 @@ class JunctionTrack(Track):
     def reads_visible(self, start: int, end: int) -> bool:
         return self._src().reads_visible(start, end)
 
+    def has_junction_cache(self) -> bool:
+        src = self._src()
+        fn = getattr(src, "has_junction_cache", None)
+        return bool(fn()) if callable(fn) else False
+
+    def has_spliced_reads(self) -> bool:
+        src = self._src()
+        fn = getattr(src, "has_spliced_reads", None)
+        return bool(fn()) if callable(fn) else False
+
     def fetch(self, ref_id: str, start: int, end: int) -> list[tuple[TrackItem, int]]:
         return []
 
@@ -1635,7 +1722,7 @@ class IndexedBamTrack(Track):
         self._cache = _WindowCache(size=16)
         self._region = None          # (name, start, end, ChromIndex, serial)
         self._region_serial = 0
-        self._cov_cache = load_coverage_cache(self.path)
+        self._cov_cache, self._junc_cache, self._junc_count = load_bam_caches(self.path)
         try:
             self.read_groups = {str(g.get("ID")): {k: str(v) for k, v in g.items() if k != "ID"}
                                 for g in self._bam.header.to_dict().get("RG", []) if "ID" in g}
@@ -1938,21 +2025,47 @@ class IndexedBamTrack(Track):
         key = self.resolve(ref_id)
         if key is None:
             return None
-        # Prefer the whole-genome cache whenever it exists: a picture-tile window can
-        # be < BAM_READ_WINDOW even when the view is zoomed out, and fetching reads
-        # just for coverage made wide multi-BAM views lag.
-        if self._cov_cache is not None and key in self._cov_cache:
-            prof = self._cov_cache[key]
-            return window_profile(prof, self._cov_cache["__bin__"], start, end, n)
+        # Zoomed in (reads shown): use live per-base depth so the histogram matches
+        # ``coverage_peak`` / "depth max". The ``.rvcov.npz`` cache is 1 kb means —
+        # using it here made bars look empty against a true peak of hundreds.
         if self.reads_visible(start, end):
             r = self._region_for(ref_id, start, end)
-            return _max_per_point(r.depth(start, end), n) if r is not None else None
+            if r is not None:
+                return _max_per_point(r.depth(start, end), n)
+            # tiles still loading: coarse cache is better than a blank band
+            if self._cov_cache is not None and key in self._cov_cache:
+                return window_profile(self._cov_cache[key], self._cov_cache["__bin__"],
+                                      start, end, n)
+            return None
+        # Zoomed out: cache only (no read fetch just for coverage).
+        if self._cov_cache is not None and key in self._cov_cache:
+            return window_profile(self._cov_cache[key], self._cov_cache["__bin__"],
+                                  start, end, n)
         return None
 
     def find(self, text: str, limit: int = 50) -> list[tuple[str, TrackItem]]:
         return []
 
+    def has_junction_cache(self) -> bool:
+        """True when ``.rvcov.npz`` has junction arrays (same file as coverage)."""
+        return self._junc_cache is not None
+
+    def has_spliced_reads(self) -> bool:
+        """True when the junction cache found at least one CIGAR ``N`` splice
+        (RNA-seq). False for unspliced / DNA BAMs after a cache build, or when
+        junctions have not been scanned yet."""
+        return self._junc_count is not None and self._junc_count > 0
+
     def junctions(self, ref_id: str, start: int, end: int) -> np.ndarray:
+        # whole-genome cache (same .rvcov.npz as coverage): no BAM tile wait
+        if self._junc_cache is not None:
+            key = self.resolve(ref_id)
+            if key is None:
+                return np.zeros((0, 5), dtype=np.int64)
+            got = self._junc_cache.get(key)
+            if got is None or not len(got):
+                return np.zeros((0, 5), dtype=np.int64)
+            return got[(got[:, 1] > start) & (got[:, 0] < end)]
         if not self.reads_visible(start, end):
             return np.zeros((0, 5), dtype=np.int64)
         r = self._region_for(ref_id, start, end)
@@ -1961,9 +2074,9 @@ class IndexedBamTrack(Track):
         chunks = list(r._chunks_for(start, end))
         # the junctions of a set of loaded chunks are merged once; a window of them
         # is then a cheap filter (panning asks for a new window every frame)
-        key = (id(r), tuple(id(ix) for ix in chunks))
+        ckey = (id(r), tuple(id(ix) for ix in chunks))
         cache = self.__dict__.setdefault("_junction_cache", {})
-        hit = cache.get(key)
+        hit = cache.get(ckey)
         # the chunks themselves are kept with it: an id is only theirs while they live
         got = hit[1] if hit is not None and all(
             a is b for a, b in zip(hit[0], chunks)) else None
@@ -1971,7 +2084,7 @@ class IndexedBamTrack(Track):
             lo = min((int(ix.starts.min()) for ix in chunks if len(ix)), default=start)
             hi = max((int(ix.ends.max()) for ix in chunks if len(ix)), default=end)
             got = _window_junctions(chunks, lo - 1, hi + 1)
-            cache[key] = (tuple(chunks), got)
+            cache[ckey] = (tuple(chunks), got)
             while len(cache) > 6:
                 cache.pop(next(iter(cache)))
         if not len(got):
@@ -1979,7 +2092,7 @@ class IndexedBamTrack(Track):
         return got[(got[:, 1] > start) & (got[:, 0] < end)]
 
     def reload_coverage(self) -> None:
-        self._cov_cache = load_coverage_cache(self.path)
+        self._cov_cache, self._junc_cache, self._junc_count = load_bam_caches(self.path)
 
 
 class BamItem:
@@ -2200,38 +2313,266 @@ def bam_tags(buf: bytes) -> dict[str, object]:
     return out
 
 
-# Coverage cache for BAM (built once, read at wide zoom)
+# Coverage + junction cache for BAM (one file, built once)
+
+# Skip unmapped (4) + secondary (256) + supplementary (2048).
+_RVC_SKIP_FLAGS = 0x904
+# Shard large contigs so many cores stay busy (one chrom alone used to serialize).
+_RVC_SHARD_BP = 2_000_000
+_RVC_MAX_WORKERS = 32
+
+
+def _rvc_strand_fast(aln) -> int:
+    """0 +, 1 −, 2 unknown — avoid double ``has_tag`` lookups."""
+    try:
+        v = aln.get_tag("XS")
+    except KeyError:
+        try:
+            v = aln.get_tag("TS")
+        except KeyError:
+            return 2
+        strand = 0 if v == "+" else 1 if v == "-" else 2
+        if aln.is_reverse and strand < 2:
+            strand = 1 - strand
+        return strand
+    return 0 if v == "+" else 1 if v == "-" else 2
+
+
+def _rvc_scan_on_bam(bam, name: str, length: int, start: int, end: int,
+                     bin_size: int) -> tuple[str, np.ndarray, dict, int]:
+    """Scan ``[start, end)`` using an already-open BAM handle.
+
+    A read is owned by the shard that contains ``reference_start`` so overlapping
+    fetches never double-count. Coverage uses a sparse difference array (same
+    mean as the old full-chrom reshape) plus one CIGAR pass for junctions.
+    """
+    n = -(-length // bin_size)
+    # Pad past ``end`` so a long alignment that starts in this shard still fits.
+    pad = 1 << 17  # 128 kb
+    local_lo = start
+    local_hi = min(n * bin_size, end + pad)
+    diff = np.zeros(local_hi - local_lo + 1, dtype=np.int32)
+    bucket: dict = {}
+    for a in bam.fetch(name, start, end):
+        if a.flag & _RVC_SKIP_FLAGS:
+            continue
+        rs = a.reference_start
+        if rs < start or rs >= end:
+            continue
+        for s, e in a.get_blocks():
+            if s < local_lo:
+                s = local_lo
+            if e > local_hi:
+                e = local_hi
+            if e <= s:
+                continue
+            diff[s - local_lo] += 1
+            diff[e - local_lo] -= 1
+        cig = a.cigartuples
+        if not cig:
+            continue
+        # Cheap "any N?" without building a list of ops twice.
+        has_n = False
+        for op, _ln in cig:
+            if op == 3:
+                has_n = True
+                break
+        if not has_n:
+            continue
+        strand = _rvc_strand_fast(a)
+        ref = rs
+        for op, ln in cig:
+            if op == 3:
+                key = (ref, ref + ln)
+                counts = bucket.get(key)
+                if counts is None:
+                    counts = bucket[key] = [0, 0, 0]
+                counts[strand if strand < 2 else 2] += 1
+                ref += ln
+            elif op == 0 or op == 2 or op == 7 or op == 8:
+                ref += ln
+    depth = np.cumsum(diff[:-1])
+    sums = np.zeros(n, dtype=np.float64)
+    # depth[i] = coverage at genome coordinate local_lo + i. Fold into bin sums
+    # (zeros past ``length`` match the old n*bin_size reshape mean).
+    usable = min(len(depth), max(0, length - local_lo))
+    if usable:
+        d = depth[:usable]
+        offset = local_lo % bin_size
+        bin_i = local_lo // bin_size
+        if offset and bin_i < n:
+            take = min(usable, bin_size - offset)
+            sums[bin_i] += float(d[:take].sum())
+            d = d[take:]
+            bin_i += 1
+        n_full = min(len(d) // bin_size, max(0, n - bin_i))
+        if n_full:
+            sums[bin_i:bin_i + n_full] += d[:n_full * bin_size].reshape(
+                n_full, bin_size).sum(axis=1)
+            d = d[n_full * bin_size:]
+            bin_i += n_full
+        if len(d) and bin_i < n:
+            sums[bin_i] += float(d.sum())
+    return name, sums, bucket, max(1, end - start)
+
+
+def _rvc_scan_batch(path_str: str, mode: str, open_kw: dict, bin_size: int,
+                    shards: list[tuple[str, int, int, int]],
+                    ) -> list[tuple[str, np.ndarray, dict, int]]:
+    """One process: open the BAM once, scan every shard in ``shards``."""
+    import pysam
+
+    out: list[tuple[str, np.ndarray, dict, int]] = []
+    with pysam.AlignmentFile(path_str, mode, threads=1, **(open_kw or {})) as bam:
+        for name, length, start, end in shards:
+            out.append(_rvc_scan_on_bam(bam, name, length, start, end, bin_size))
+    return out
+
+
+def _rvc_scan_shard(path_str: str, mode: str, open_kw: dict, name: str, length: int,
+                    start: int, end: int, bin_size: int,
+                    ) -> tuple[str, np.ndarray, dict, int]:
+    """Single-shard helper (tests / serial path)."""
+    return _rvc_scan_batch(path_str, mode, open_kw or {}, bin_size,
+                           [(name, length, start, end)])[0]
+
+
+def _rvc_plan_shards(refs: list[tuple[str, int]], shard_bp: int
+                     ) -> list[tuple[str, int, int, int]]:
+    """(name, length, start, end) covering every base; large contigs are split."""
+    shards: list[tuple[str, int, int, int]] = []
+    for name, length in refs:
+        if length <= shard_bp:
+            shards.append((name, length, 0, length))
+            continue
+        for s in range(0, length, shard_bp):
+            shards.append((name, length, s, min(length, s + shard_bp)))
+    return shards
+
+
+def _rvc_partition_shards(shards: list[tuple[str, int, int, int]], n_batches: int
+                          ) -> list[list[tuple[str, int, int, int]]]:
+    """Spread shards into ``n_batches`` lists balanced by base count."""
+    if n_batches <= 1 or len(shards) <= 1:
+        return [shards]
+    n_batches = min(n_batches, len(shards))
+    batches: list[list[tuple[str, int, int, int]]] = [[] for _ in range(n_batches)]
+    weights = [0] * n_batches
+    # largest first → greedy into the lightest batch
+    ordered = sorted(shards, key=lambda x: x[3] - x[2], reverse=True)
+    for sh in ordered:
+        i = weights.index(min(weights))
+        batches[i].append(sh)
+        weights[i] += sh[3] - sh[2]
+    return [b for b in batches if b]
 
 
 def build_bam_coverage(path: Path, *, bin_size: int = 1000,
                        progress: Callable[[str, float], None] | None = None,
-                       cancel: Callable[[], bool] | None = None) -> Path:
-    """Mean depth per ``bin_size`` bin for every sequence of a BAM, saved as
-    ``<bam>.rvcov.npz``. Uses pysam when present, else the pure-Python reader."""
+                       cancel: Callable[[], bool] | None = None,
+                       workers: int | None = None,
+                       reference_fasta: Path | None = None,
+                       shard_bp: int | None = None) -> Path:
+    """Mean depth per ``bin_size`` bin and splice junctions for every sequence,
+    saved together as ``<bam>.rvcov.npz`` (coverage keys + ``__junc__<chrom>``).
+
+    With pysam, the genome is split into ~2 Mb shards and scanned across multiple
+    processes (one BAM handle per process; true multi-core). Without pysam, a
+    single-threaded pure-Python pass is used.
+    """
+    import os
+    from concurrent.futures import ProcessPoolExecutor, as_completed
+
     path = Path(path)
     profiles: dict[str, np.ndarray] = {}
+    junc_store: dict = {}
     if pysam_available():
+        import multiprocessing as mp
+
         import pysam
 
-        with pysam.AlignmentFile(str(path), "rb") as bam:
-            total = sum(bam.lengths) or 1
-            done = 0
-            for name, length in zip(bam.references, bam.lengths):
-                n = -(-length // bin_size)
-                diff = np.zeros(n * bin_size + 1, dtype=np.int32)
-                for a in bam.fetch(name) if bam.has_index() else ():
+        open_kw: dict = {}
+        if path.suffix.lower() == ".cram" and reference_fasta:
+            open_kw["reference_filename"] = str(reference_fasta)
+        mode = "rc" if path.suffix.lower() == ".cram" else "rb"
+        with pysam.AlignmentFile(str(path), mode, threads=1, **open_kw) as bam:
+            refs = list(zip(bam.references, bam.lengths))
+            if not bam.has_index():
+                raise TrackError(f"{path.name} has no index (.bai / .csi). "
+                                 "Sort and index it first (samtools sort, samtools index).")
+        total = sum(length for _n, length in refs) or 1
+        chunk = shard_bp if shard_bp is not None else _RVC_SHARD_BP
+        shards = _rvc_plan_shards(refs, chunk)
+        cpu = max(1, os.cpu_count() or 4)
+        n_workers = workers if workers is not None else min(
+            _RVC_MAX_WORKERS, cpu, max(1, len(shards)))
+        path_str = str(path)
+        done_bases = 0
+        acc = {name: np.zeros(-(-length // bin_size), dtype=np.float64)
+               for name, length in refs}
+
+        def _merge_bucket(chrom: str, bucket: dict) -> None:
+            dest = junc_store.setdefault(chrom, {})
+            for key, counts in bucket.items():
+                got = dest.get(key)
+                if got is None:
+                    dest[key] = list(counts)
+                else:
+                    got[0] += counts[0]
+                    got[1] += counts[1]
+                    got[2] += counts[2]
+
+        def _consume(name: str, sums: np.ndarray, bucket: dict, weight: int) -> None:
+            nonlocal done_bases
+            acc[name][:len(sums)] += sums
+            if bucket:
+                _merge_bucket(name, bucket)
+            done_bases += weight
+            if progress:
+                progress(name, min(1.0, done_bases / total))
+
+        if n_workers <= 1 or len(shards) <= 1:
+            for name, length, s, e in shards:
+                if cancel is not None and cancel():
+                    raise TrackError("Cancelled.")
+                for row in _rvc_scan_batch(path_str, mode, open_kw, bin_size,
+                                           [(name, length, s, e)]):
+                    _consume(*row)
+        else:
+            # Several batches per worker: each opens the BAM once for its shards
+            # (amortized), while progress still advances mid-run. "spawn" avoids
+            # forking a Qt/GUI parent (unsafe on macOS). Fall back to a serial
+            # multi-batch walk if processes cannot start (restricted CI, etc.).
+            n_batches = max(n_workers, min(len(shards), n_workers * 3))
+            batches = _rvc_partition_shards(shards, n_batches)
+            ctx = mp.get_context("spawn")
+            try:
+                pool = ProcessPoolExecutor(max_workers=n_workers, mp_context=ctx)
+            except (OSError, PermissionError, RuntimeError):
+                pool = None
+            if pool is None:
+                for batch in batches:
                     if cancel is not None and cancel():
                         raise TrackError("Cancelled.")
-                    if a.is_unmapped or a.is_secondary or a.is_supplementary:
-                        continue
-                    for s, e in a.get_blocks():
-                        diff[s] += 1
-                        diff[min(e, len(diff) - 1)] -= 1
-                depth = np.cumsum(diff[:n * bin_size])
-                profiles[name] = depth.reshape(n, bin_size).mean(axis=1).astype(np.float32)
-                done += length
-                if progress:
-                    progress(name, done / total)
+                    for row in _rvc_scan_batch(path_str, mode, open_kw, bin_size, batch):
+                        _consume(*row)
+            else:
+                with pool:
+                    futures = {
+                        pool.submit(_rvc_scan_batch, path_str, mode, open_kw,
+                                    bin_size, batch): batch
+                        for batch in batches
+                    }
+                    for fut in as_completed(futures):
+                        if cancel is not None and cancel():
+                            for other in futures:
+                                other.cancel()
+                            raise TrackError("Cancelled.")
+                        for row in fut.result():
+                            _consume(*row)
+
+        for name, length in refs:
+            profiles[name] = (acc[name] / bin_size).astype(np.float32)
     else:
         by: dict[str, list[tuple[int, int]]] = {}
         for k, (chrom, it) in enumerate(iter_bam(path, keep_seq=False)):
@@ -2241,41 +2582,43 @@ def build_bam_coverage(path: Path, *, bin_size: int = 1000,
                 continue
             by.setdefault(chrom, []).extend((s, e) for s, e, _q in it.blocks or
                                             [(it.start, it.end, 0)])
+            for s, e, strand in item_junctions(it):
+                _add_junction(junc_store, chrom, s, e, strand)
         for chrom, spans in by.items():
             arr = np.array(spans, dtype=np.int64)
             profiles[chrom] = coverage_bins(arr[:, 0], arr[:, 1], bin_size)
+        if progress:
+            progress(path.name, 1.0)
     out = coverage_cache_path(path)
     mtime = path.stat().st_mtime
+    junc_arrays = _junction_arrays(junc_store)
+    junc_count = int(sum(int(a[:, 2:].sum()) for a in junc_arrays.values() if len(a)))
+    payload = {**profiles, **{_junc_key(c): a for c, a in junc_arrays.items()}}
+    # ``__junc_ok__`` marks a cache that scanned junctions (even if none found),
+    # so older coverage-only files stay distinct. ``__junc_count__`` is the total
+    # supporting-read count (0 → unspliced / DNA).
     np.savez_compressed(out, __bin__=np.array([bin_size]), __mtime__=np.array([mtime]),
-                        **profiles)
-    # hard-linked BAM copies (mapped2.bam, …) share the reads — give each its own
-    # cache name so every track can load coverage without recomputing
-    import os
-    import shutil
-
-    for sib in _bam_hardlinks(path):
-        dest = coverage_cache_path(sib)
-        if dest.resolve() == out.resolve():
-            continue
-        try:
-            if dest.exists():
-                dest.unlink()
-            os.link(out, dest)
-        except OSError:
-            try:
-                shutil.copy2(out, dest)
-            except OSError:
-                pass
+                        __junc_ok__=np.array([1]), __junc_count__=np.array([junc_count]),
+                        **payload)
+    _share_cache_with_hardlinks(path, out)
     return out
 
 
-def load_coverage_cache(path: Path) -> dict | None:
-    """Load ``<bam>.rvcov.npz``, or the same cache from a hard-linked BAM copy."""
+def load_bam_caches(path: Path) -> tuple[dict | None, dict | None, int | None]:
+    """Load ``<bam>.rvcov.npz`` → ``(coverage, junctions, junc_count)``.
+
+    Coverage: chrom → depth profile, plus ``__bin__``.
+    Junctions: chrom → (N, 5) array of (start, end, +, -, ?), or None if the
+    file is an older coverage-only cache. An empty dict means junctions were
+    scanned and none found. ``junc_count`` is the total supporting reads
+    (0 = unspliced), or None when the file never scanned junctions.
+    Hard-linked BAM copies share the file.
+    """
     path = Path(path)
     try:
         bam_mtime = path.stat().st_mtime
     except OSError:
-        return None
+        return None, None, None
     seen: set[Path] = set()
     candidates = [coverage_cache_path(path)]
     for sib in _bam_hardlinks(path):
@@ -2292,12 +2635,36 @@ def load_coverage_cache(path: Path) -> dict | None:
             data = np.load(cache)
             if float(data["__mtime__"][0]) < bam_mtime - 1:
                 continue
-            out = {k: data[k] for k in data.files if not k.startswith("__")}
-            out["__bin__"] = int(data["__bin__"][0])
-            return out
+            cov: dict = {}
+            junc: dict = {}
+            junc_ok = False
+            junc_count: int | None = None
+            for k in data.files:
+                if k == "__junc_ok__":
+                    junc_ok = True
+                elif k == "__junc_count__":
+                    junc_count = int(data[k][0])
+                    junc_ok = True
+                elif k.startswith("__junc__"):
+                    junc[k[len("__junc__"):]] = np.asarray(data[k], dtype=np.int64)
+                    junc_ok = True
+                elif k.startswith("__"):
+                    continue
+                else:
+                    cov[k] = data[k]
+            cov["__bin__"] = int(data["__bin__"][0])
+            if junc_ok and junc_count is None:
+                junc_count = int(sum(int(a[:, 2:].sum()) for a in junc.values() if len(a)))
+            return cov, (junc if junc_ok else None), junc_count
         except (OSError, ValueError, KeyError, zlib.error):
             continue
-    return None
+    return None, None, None
+
+
+def load_coverage_cache(path: Path) -> dict | None:
+    """Load coverage from ``<bam>.rvcov.npz`` (junctions ignored)."""
+    cov, _junc, _n = load_bam_caches(path)
+    return cov
 
 
 # --------------------------------------------------------------------------

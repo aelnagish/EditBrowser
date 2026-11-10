@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import itertools
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -194,6 +195,16 @@ def test_indexed_bam_window_and_cache(tmp_path):
     cov = t.coverage("c1", 0, gt.BAM_READ_WINDOW + 1, 10)
     assert cov is not None and cov.max() > 0
     assert gt.load_coverage_cache(bam)["c1"][1] == pytest.approx(0.8)
+    # same file scanned junctions: none → unspliced / DNA
+    assert t.has_junction_cache() and not t.has_spliced_reads()
+    assert t.junctions("c1", 0, gt.BAM_READ_WINDOW + 1).shape == (0, 5)
+    _cov, _junc, n = gt.load_bam_caches(bam)
+    assert n == 0
+    # zoomed in: live depth (not 1 kb cache means) so bars match "depth max"
+    t.fetch("c1", 0, 200)
+    live = t.coverage("c1", 0, 200, 50)
+    assert live is not None and live.max() >= 1
+    assert t.coverage_peak("c1", 0, 200) >= live.max() - 1e-6
 
 
 def test_coverage_cache_is_shared_across_hardlinked_bams(tmp_path):
@@ -507,6 +518,46 @@ def test_splice_junctions_are_counted_per_strand(tmp_path):
     # a SAM read's blocks give the same junctions (gap >= MIN_INTRON)
     it = gt.TrackItem(0, 900, blocks=[(0, 50, 0), (450, 500, 50), (505, 900, 100)])
     assert gt.item_junctions(it) == [(50, 450, 2)]
+
+
+def test_rvcov_parallel_matches_single_thread(tmp_path):
+    bam = _spliced_bam(tmp_path)
+    gt.build_bam_coverage(bam, bin_size=100, workers=1)
+    cov1, junc1, n1 = gt.load_bam_caches(bam)
+    # rebuild with several workers + small shards — same junctions and depth
+    bam.with_name(bam.name + ".rvcov.npz").unlink(missing_ok=True)
+    gt.build_bam_coverage(bam, bin_size=100, workers=4, shard_bp=1500)
+    cov2, junc2, n2 = gt.load_bam_caches(bam)
+    assert n1 == n2 and junc1["chr1"].tolist() == junc2["chr1"].tolist()
+    assert cov1["chr1"].tolist() == cov2["chr1"].tolist()
+
+
+def test_rvcov_stores_coverage_and_junctions(tmp_path):
+    """One ``.rvcov.npz`` holds depth profiles and splice junctions together."""
+    bam = _spliced_bam(tmp_path)
+    out = gt.build_bam_coverage(bam, bin_size=100)
+    cov, junc, n = gt.load_bam_caches(bam)
+    assert out.is_file() and cov is not None and junc is not None
+    assert "__bin__" in cov and "chr1" in cov
+    assert junc["chr1"].tolist() == [[150, 550, 3, 2, 0], [580, 1580, 0, 2, 0]]
+    assert n == 3 + 2 + 2   # supporting reads across both junctions
+    t = gt.open_track(bam)
+    assert isinstance(t, gt.IndexedBamTrack)
+    assert t.has_junction_cache() and t.has_spliced_reads()
+    # wide zoom uses the cache (no BAM tiles)
+    wide = gt.BAM_READ_WINDOW + 1
+    assert t.junctions("chr1", 0, wide).tolist() == [[150, 550, 3, 2, 0], [580, 1580, 0, 2, 0]]
+    assert t.coverage("chr1", 0, wide, 100) is not None
+    # hard-linked BAM shares the same file
+    import os
+    link = tmp_path / "rna2.bam"
+    os.link(bam, link)
+    bai = Path(str(bam) + ".bai")
+    if bai.is_file():
+        os.link(bai, Path(str(link) + ".bai"))
+    cov2, junc2, n2 = gt.load_bam_caches(link)
+    assert junc2 is not None and junc2["chr1"].tolist() == junc["chr1"].tolist()
+    assert n2 == n
 
 
 def test_bam_row_counts_and_shown_reads_match_a_full_fetch(tmp_path):

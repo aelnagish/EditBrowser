@@ -2247,6 +2247,8 @@ class GeneEditTrack(gt.Track):
         self.selected: list[str] = []
         self.genes_sel: list[str] = []          # genes picked by their bar
         self.exon: int | None = None
+        self._select_anchor: str | None = None  # Shift-click range starts here
+        self._gene_anchor: str | None = None
         self.revision = 0
         # predicted isoforms shown (grey) under their gene's transcripts, not in the file
         self.previews: dict[str, list] = {}
@@ -2414,29 +2416,65 @@ class GeneEditTrack(gt.Track):
         self.selected = [x for x in self.selected if x in self.doc.tx_gene]
         return self.doc.find(self.selected[0]) if self.selected else None
 
-    def select_gene(self, gid: str | None, *, add: bool = False) -> None:
+    def visible_transcript_ids(self, ref_id: str, start: int, end: int) -> list[str]:
+        """Transcript IDs in on-screen row order for Shift-click range selection."""
+        return [it.info["_tid"] for it, _row in self.fetch(ref_id, start, end)
+                if "_tid" in it.info]
+
+    def visible_gene_ids(self, ref_id: str, start: int, end: int) -> list[str]:
+        """Gene-bar IDs in on-screen row order."""
+        return [it.info["_gid"] for it, _row in self.fetch(ref_id, start, end)
+                if "_gid" in it.info]
+
+    @staticmethod
+    def _range_ids(order: list[str], anchor: str, tip: str) -> list[str] | None:
+        if anchor not in order or tip not in order:
+            return None
+        a, b = order.index(anchor), order.index(tip)
+        lo, hi = sorted((a, b))
+        return order[lo:hi + 1]
+
+    def select_gene(self, gid: str | None, *, add: bool = False,
+                    extend: bool = False, order: list[str] | None = None) -> None:
         """Select a gene (its bar), not one of its transcripts."""
-        self.selected, self.exon = [], None
+        self.selected, self.exon, self._select_anchor = [], None, None
         if gid is None:
-            self.genes_sel = []
+            self.genes_sel, self._gene_anchor = [], None
+        elif extend and self._gene_anchor and order:
+            spanned = self._range_ids(order, self._gene_anchor, gid)
+            if spanned is not None:
+                self.genes_sel = spanned
+                return
+            # anchor not in view: fall through to a plain select
+            self.genes_sel, self._gene_anchor = [gid], gid
         elif add:
             self.genes_sel = [g for g in self.genes_sel if g != gid] + (
                 [] if gid in self.genes_sel else [gid])
+            if gid in self.genes_sel:
+                self._gene_anchor = gid
         else:
-            self.genes_sel = [gid]
+            self.genes_sel, self._gene_anchor = [gid], gid
 
-    def select(self, tid: str | None, *, add: bool = False, exon: int | None = None) -> None:
-        self.genes_sel = []
+    def select(self, tid: str | None, *, add: bool = False, extend: bool = False,
+               exon: int | None = None, order: list[str] | None = None) -> None:
+        self.genes_sel, self._gene_anchor = [], None
         if tid is None:
-            self.selected, self.exon = [], None
+            self.selected, self.exon, self._select_anchor = [], None, None
+        elif extend and self._select_anchor and order:
+            spanned = self._range_ids(order, self._select_anchor, tid)
+            if spanned is not None:
+                self.selected, self.exon = spanned, None
+                return
+            self.selected, self.exon, self._select_anchor = [tid], exon, tid
         elif add:
             if tid in self.selected:
                 self.selected.remove(tid)
             else:
                 self.selected.append(tid)
+                self._select_anchor = tid
             self.exon = None
         else:
-            self.selected, self.exon = [tid], exon
+            self.selected, self.exon, self._select_anchor = [tid], exon, tid
 
     def neighbour_gene(self, ref_id: str, bp: int, step: int) -> Gene | None:
         """The next gene after ``bp`` (or the one before, ``step`` < 0) on the sequence."""

@@ -1430,6 +1430,27 @@ def test_delete_removes_every_selected_transcript_in_one_undo(browser):
     assert [x.id for x in t.doc.genes["g1"].transcripts] == ids
 
 
+def test_shift_click_selects_a_range_of_transcripts(browser):
+    t = _track(browser)
+    g = browser.genes
+    t.select("t1")
+    g.copy_transcript()
+    g.copy_transcript()
+    ids = [x.id for x in t.doc.genes["g1"].transcripts]
+    assert len(ids) == 3
+    order = t.visible_transcript_ids("chr1", 0, 6000)
+    assert ids[0] in order and ids[-1] in order
+    t.select(ids[0])
+    t.select(ids[-1], extend=True, order=order)
+    a, b = order.index(ids[0]), order.index(ids[-1])
+    lo, hi = sorted((a, b))
+    assert t.selected == order[lo:hi + 1]
+    # Cmd-style toggle still works on a selected tip
+    tip = t.selected[-1]
+    t.select(tip, add=True)
+    assert tip not in t.selected
+
+
 def test_predict_isoforms_reads_from_the_chosen_mapping_tracks(qapp, browser, tmp_path,
                                                                monkeypatch):
     from genomeflow.widgets import gene_editor as ge

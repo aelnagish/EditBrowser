@@ -556,8 +556,9 @@ class GenomeTracksMixin:
         if t.settings.get("hidden"):
             return 0                     # unticked in the side panel's Tracks list
         if _is_custom(t):
-            # zoomed out: junction arcs are not drawn — keep a short note strip
-            if _is_junction(t) and not self._aln_reads_here(t):
+            # zoomed out without a junction cache: short note strip; with cache, arcs
+            if _is_junction(t) and not self._aln_reads_here(t) and not getattr(
+                    t, "has_junction_cache", lambda: False)():
                 return WIDE_JUNCTION_H + TRACK_GAP
             return self.rows_height(t) + TRACK_GAP
         if t.kind == gt.KIND_ANNOTATION:
@@ -893,7 +894,8 @@ class GenomeTracksMixin:
         m = self.model
         a = max(0, self.bp_at(self.label_w))
         b = max(a + 1, self.bp_at(w))
-        if not t.reads_visible(a, b):
+        cached = getattr(t, "has_junction_cache", lambda: False)()
+        if not t.reads_visible(a, b) and not cached:
             return f"Zoom in below {gt.BAM_READ_WINDOW // 1000:,} kb to see the junctions"
         j = t.junctions(m.ref_id, a, b)
         least = int(t.settings.get("min_junction", 1))
@@ -1221,7 +1223,8 @@ class GenomeTracksMixin:
                 cut = self.MORE_H if self._hidden_rows(t) else 0
                 self._blit_rects.append((top, h - TRACK_GAP - cut))
             self._paint_body(p, t, top, h - TRACK_GAP, *span,
-                             extra_key=self._tile_peak)
+                             extra_key=(self._tile_peak,
+                                        t.settings.get("coverage_scale", "linear")))
             if t.grouped:
                 self._paint_group_heads(p, t, top + ALN_COV_H + 2, h, w)
             return
@@ -1259,7 +1262,8 @@ class GenomeTracksMixin:
         tw = max(64, self.TILE_PX // 4)
         qa, qb = a - (a % tw), b + (tw - (b % tw)) % tw
         cov_rev = id(getattr(t, "_cov_cache", None))
-        key = (id(t), m.ref_id, qa, qb, dw, body_h, note, cov_rev, dpr)
+        key = (id(t), m.ref_id, qa, qb, dw, body_h, note, cov_rev, dpr,
+               t.settings.get("coverage_scale", "linear"))
         cache = getattr(self, "_wide_map_cache", None)
         if cache is None:
             cache = self._wide_map_cache = OrderedDict()
@@ -1360,12 +1364,20 @@ class GenomeTracksMixin:
         layout_key = None
         if t.kind != gt.KIND_ANNOTATION and self._aln_reads_here(t):
             layout_key = repr(self._layout(t)[0])
+        # editing track: splice ticks live in tiles. RNA intron colour waits until
+        # BAM tiles for the view are loaded — otherwise every arriving BAM tile
+        # bumped reads_epoch and rebuilt the whole editing track (felt "stuck").
+        edit_key = None
+        if t.kind == gt.KIND_ANNOTATION and _is_gene_edit(t):
+            rna = self._rna_support_ready()
+            edit_key = (getattr(t, "revision", 0),
+                        getattr(self, "_reads_epoch", 0) if rna else "loading")
         base_key = (id(t), m.ref_id, self.ppb, self._mode(t), self._shown_rows(t), height,
                     repr(sorted(self.ann_style().items())),
                     layout_key,
                     t.layout_version(m.ref_id, bp0, bp1 + 1), dpr,
                     hash(tuple(sorted(colors.items()))), getattr(self, "_tiles_epoch", 0),
-                    extra_key)
+                    extra_key, edit_key)
         clip = p.clipBoundingRect() if p.hasClipping() else None
         # moving the camera: stretch last-good tiles (LOD0) instead of rebuilding
         if self._view_busy() and not extra and any(
@@ -1554,11 +1566,25 @@ class GenomeTracksMixin:
         if t.kind == gt.KIND_ANNOTATION:
             self._paint_annotation_track(p, t, top, a, b, pal.color(pal.ColorRole.Text),
                                          labels=labels)
+            # bake splice / intron checks into tiles so pan only blits them
+            if _is_gene_edit(t) and not labels:
+                rh = self._row_h(t)
+                body_h = int(self.ann_style()["model_h"]) if self._mode(t) != MODE_SQUISHED \
+                    else rh - 1
+                self._paint_gene_checks(p, t, top, a, b, rh, self._shown_rows(t), body_h)
         else:
             self._paint_coverage_bars(p, t, top, a, b, getattr(self, "_tile_peak", 1.0))
             # past the read window tiles are coverage-only (see _paint_aln_track)
             if self._aln_reads_here(t):
                 self._paint_alignment_rows(p, t, top + ALN_COV_H + 2, a, b)
+
+    def _coverage_bar_heights(self, cov: np.ndarray, peak: float, scale: str) -> np.ndarray:
+        """Map depths to 0..1 for the coverage strip (linear or log)."""
+        peak = max(float(peak), 1e-6)
+        clipped = np.minimum(np.asarray(cov, dtype=np.float64), peak)
+        if scale == "log":
+            return np.log1p(clipped) / np.log1p(peak)
+        return clipped / peak
 
     def _paint_coverage_bars(self, p, t, top, a, b, peak) -> None:
         x0, x1 = self.x_of(a), self.x_of(b)
@@ -1568,9 +1594,11 @@ class GenomeTracksMixin:
             return
         from PySide6.QtGui import QPolygonF
 
+        scale = str(t.settings.get("coverage_scale", "linear"))
+        frac = self._coverage_bar_heights(cov, peak, scale)
         base = top + ALN_COV_H - 1
         step = (x1 - x0) / len(cov)
-        ys = (base - np.minimum(cov, peak) * ((ALN_COV_H - 4) / peak)).tolist()
+        ys = (base - frac * (ALN_COV_H - 4)).tolist()
         xs = (x0 + np.arange(len(cov) + 1) * step).tolist()
         pts = [QPointF(x0, base)]
         for i, y in enumerate(ys):
@@ -1603,6 +1631,12 @@ class GenomeTracksMixin:
         editable = _is_gene_edit(t)
         fwd, rev = QColor(st["forward"]), QColor(st["reverse"])
         base = self.palette().color(self.palette().ColorRole.Base)
+        # one junction scan for the whole view (not once per transcript name)
+        flag_support = {}
+        if editable and labels:
+            flag_support[None] = self.read_introns(bp0, bp1)
+            flag_support["+"] = self.read_introns(bp0, bp1, strand="+")
+            flag_support["-"] = self.read_introns(bp0, bp1, strand="-")
         for it, row in t.fetch(m.ref_id, bp0, bp1 + 1):
             if row >= max_rows:
                 # a row below the track's height is hidden (the "more rows" mark says so),
@@ -1654,7 +1688,9 @@ class GenomeTracksMixin:
                 p.fillRect(rect, base)
                 # editing track: name goes red when any check fails (canonical splice,
                 # RNA intron support when reads are loaded, CDS/start/stop/…)
-                p.setPen(GENE_SELECTED if editable and self._gene_flagged(t, it) else fg)
+                flagged = editable and self._gene_flagged(
+                    t, it, support=flag_support.get(it.strand, flag_support.get(None)))
+                p.setPen(GENE_SELECTED if flagged else fg)
                 p.drawText(rect, Qt.AlignmentFlag.AlignCenter, it.name)
             elif it.blocks:
                 label = self._gene_label(it, color, y + 1, body_h, text_w, vis0, vis1)
@@ -1679,7 +1715,8 @@ class GenomeTracksMixin:
                         x0 + (8 if it.strand == "-" else 0) + 7)
                     patch = QRectF(left, rect.top(), right - left, rect.height()) & rect
                     p.fillRect(patch, fill)
-                if editable and self._gene_flagged(t, it):
+                if editable and self._gene_flagged(
+                        t, it, support=flag_support.get(it.strand, flag_support.get(None))):
                     pen = GENE_SELECTED
                 p.setPen(pen)
                 p.drawText(rect, Qt.AlignmentFlag.AlignCenter, it.name)
@@ -1689,7 +1726,8 @@ class GenomeTracksMixin:
                                                  x0 + 7)
                 patch = QRectF(round(left), round(y + 1), round(right - left), body_h)
                 p.fillRect(patch, color)
-                if editable and self._gene_flagged(t, it):
+                if editable and self._gene_flagged(
+                        t, it, support=flag_support.get(it.strand, flag_support.get(None))):
                     p.setPen(GENE_SELECTED)
                 else:
                     p.setPen(QColor("#ffffff") if color.lightness() < 150
@@ -1699,7 +1737,10 @@ class GenomeTracksMixin:
                 continue
             named.add((row, it.name))
         if editable and labels:
-            self._paint_gene_marks(p, t, top, bp0, bp1, rh, max_rows, body_h)
+            # splice / intron checks are in the tiles; only selection / drag on top
+            self._paint_gene_marks(p, t, top, bp0, bp1, rh, max_rows, body_h,
+                                   checks=getattr(self, "_wrap_origin", None) is not None
+                                   or getattr(self, "_exporting", False))
 
     # ---------------------------------------------------------------- curated gene models
 
@@ -1716,19 +1757,23 @@ class GenomeTracksMixin:
             got = cache[key] = gm.splice_sites(tr, fetch)
         return got
 
-    def _gene_flagged(self, t, it) -> bool:
+    def _gene_flagged(self, t, it, support=...) -> bool:
         """Whether any check flags the transcript ``it`` stands for: non-canonical
         splice sites, missing RNA intron support when reads are loaded, CDS / start /
-        stop / frame issues. The name is drawn red when this is true."""
+        stop / frame issues. The name is drawn red when this is true.
+        ``support``: precomputed intron→read counts for the view (avoids one BAM
+        junction scan per transcript while painting)."""
         tid = it.info.get("_tid")
         if tid is None or tid not in t.doc.tx_gene:
             return False
         _g, tr = t.doc.find(tid)
-        support = self.read_introns(tr.start, tr.end, strand=tr.strand)
+        if support is ...:
+            support = self.read_introns(tr.start, tr.end, strand=tr.strand)
         cache = t.__dict__.setdefault("_flag_cache", {})
         key = (tid, t.revision, id(self.model),
                None if support is None else
-               (getattr(self, "_tiles_epoch", 0), getattr(self, "_reads_epoch", 0)))
+               (getattr(self, "_tiles_epoch", 0), getattr(self, "_reads_epoch", 0),
+                id(support) if support is not None else 0))
         got = cache.get(key)
         if got is None:
             from genomeflow.backends import gene_models as gm
@@ -1756,19 +1801,70 @@ class GenomeTracksMixin:
         lo = max(0, (a // w) * w - w)
         return lo, lo + 4 * w
 
+    def _aln_gives_junctions(self, x, a: int, b: int) -> bool:
+        """Whether this alignment track should supply splice evidence here.
+
+        Spliced RNA with a cache always counts. Unspliced / DNA after a cache
+        build does not. Without a cache, only zoomed-in (reads visible) tracks
+        are used — live tile junctions.
+        """
+        if getattr(x, "has_junction_cache", lambda: False)():
+            return bool(getattr(x, "has_spliced_reads", lambda: False)())
+        return bool(x.reads_visible(a, b))
+
+    def _rna_support_ready(self) -> bool:
+        """True when RNA junction evidence is available: a spliced ``.rvcov.npz``
+        cache, or every in-view alignment track that still needs tiles has them."""
+        m = self.model
+        span = self.visible_span()
+        if m is None or span is None:
+            return False
+        a, b = int(span[0]), int(span[1])
+        tracks = [x for x in self.tracks if x.kind == gt.KIND_ALIGNMENT]
+        if not tracks:
+            return False
+        usable = False
+        for x in tracks:
+            if getattr(x, "has_junction_cache", lambda: False)():
+                if getattr(x, "has_spliced_reads", lambda: False)():
+                    usable = True
+                continue
+            if not x.reads_visible(a, b):
+                continue
+            usable = True
+            complete = getattr(x, "tile_complete", None)
+            if complete is not None and not complete(m.ref_id, a, b):
+                return False
+            loaded = getattr(x, "loaded_near", None)
+            if loaded is not None and not loaded(m.ref_id, a, b + 1):
+                return False
+        return usable
+
     def read_introns(self, a: int, b: int, only=None, strand: str | None = None) -> dict | None:
         """{(intron start, end): reads} from the alignment tracks over [a, b) (and
-        around it), or None while no alignment track shows reads there. ``only``: just
-        these tracks. ``strand`` ``+`` / ``-``: only that strand's junctions (plus
-        unstranded); the other strand is left out so a gene does not match opposite
-        transcription."""
+        around it), or None while no alignment track can supply junctions. ``only``:
+        just these tracks. ``strand`` ``+`` / ``-``: only that strand's junctions
+        (plus unstranded); the other strand is left out so a gene does not match
+        opposite transcription. Unspliced / DNA BAMs (empty junction cache) are
+        skipped."""
         m = self.model
-        tracks = [x for x in self.tracks if x.kind == gt.KIND_ALIGNMENT
-                  and x.reads_visible(a, b) and (only is None or x in only)]
-        if m is None or not tracks:
+        if m is None:
+            return None
+        tracks = []
+        for x in self.tracks:
+            if x.kind != gt.KIND_ALIGNMENT or (only is not None and x not in only):
+                continue
+            if self._aln_gives_junctions(x, a, b):
+                tracks.append(x)
+        if not tracks:
+            return None
+        # while BAM tiles are still arriving, skip junction scans — the editing
+        # track was rebuilding on every tile and freezing navigation
+        if only is None and not self._rna_support_ready():
             return None
         wa, wb = self._wide(a, b)
-        if all(x.reads_visible(wa, wb) for x in tracks):
+        if all(getattr(x, "has_spliced_reads", lambda: False)()
+               or x.reads_visible(wa, wb) for x in tracks):
             a, b = wa, wb
         want = _strand_want(strand)
         key = (m.ref_id, a, b, want, getattr(self, "_tiles_epoch", 0),
@@ -1998,55 +2094,64 @@ class GenomeTracksMixin:
             track.preview_current = current
             self.viewport().update()        # the frame is drawn over the tiles
 
-    def _paint_gene_marks(self, p, t, top, bp0, bp1, rh, max_rows, body_h) -> None:
-        """Over a curated track: non-canonical splice sites (red ticks), RNA intron
-        support on the intron line only when alignment tracks are loaded (solid green
-        when same-strand reads splice that exact intron, red dashes and a star when
-        none do — no intron colour with no RNA), the selected transcripts and the exon
-        edge being dragged. Vertical green bars use canonical boundaries only
-        (``edge_verdicts``), not RNA."""
+    def _paint_gene_checks(self, p, t, top, bp0, bp1, rh, max_rows, body_h) -> None:
+        """Non-canonical splice ticks and RNA intron support (green / red dashed).
+        Drawn into tiles so navigation only copies them."""
         fetch = self._reference_bases()
         marks = bp1 - bp0 <= GENE_MARKS_SPAN
-        # alignment track showing reads here: only then colour the intron line
         has_reads = marks and self.read_introns(bp0, bp1) is not None
+        if not marks or (fetch is None and not has_reads):
+            return
         shown = t.fetch(self.model.ref_id, bp0, bp1 + 1)
         font = QFont(p.font())
         font.setPointSize(8)
         p.setFont(font)
-        if marks and (fetch is not None or has_reads):
-            bad = QColor("#d6452f")
-            star = QColor("#c77700")
-            for it, row in shown:
-                if row >= max_rows or "_tid" not in it.info:
+        bad = QColor("#d6452f")
+        star = QColor("#c77700")
+        support_by = {}
+        for it, row in shown:
+            if row >= max_rows or "_tid" not in it.info:
+                continue
+            y = top + row * rh
+            _g, tr = t.doc.find(it.info["_tid"])
+            sites = self._splice_sites_of(t, tr, fetch) if fetch is not None else []
+            for site in sites:
+                if site.canonical:
                     continue
-                y = top + row * rh
-                _g, tr = t.doc.find(it.info["_tid"])
-                sites = self._splice_sites_of(t, tr, fetch) if fetch is not None else []
-                for site in sites:
-                    if site.canonical:
-                        continue
-                    for bp in (site.start, site.end):
-                        x = self.x_of(bp)
-                        p.fillRect(QRectF(x - 1, y, 2, body_h + 2), bad)
-                if has_reads:
-                    # only same-strand junctions: opposite transcription is not support
-                    support = self.read_introns(bp0, bp1, strand=tr.strand) or {}
-                    mid = y + 1 + body_h / 2
-                    for s, e in tr.introns():
-                        x0, x1 = self.x_of(s), self.x_of(e)
-                        n = support.get((s, e), 0)
-                        if n:
-                            p.setPen(QPen(GENE_MATCH, 2.5))
-                            p.drawLine(QPointF(x0, mid), QPointF(x1, mid))
-                            continue
-                        p.setPen(QPen(bad, 2, Qt.PenStyle.DashLine))
-                        p.drawLine(QPointF(x0, mid), QPointF(x1, mid))
-                        if x1 - x0 > 10:
-                            p.setPen(star)
-                            p.drawText(QRectF((x0 + x1) / 2 - 6, y - 1, 12, body_h + 3),
-                                       Qt.AlignmentFlag.AlignCenter, "★")
+                for bp in (site.start, site.end):
+                    x = self.x_of(bp)
+                    p.fillRect(QRectF(x - 1, y, 2, body_h + 2), bad)
+            if not has_reads:
+                continue
+            # only same-strand junctions: opposite transcription is not support
+            if tr.strand not in support_by:
+                support_by[tr.strand] = self.read_introns(bp0, bp1, strand=tr.strand) or {}
+            support = support_by[tr.strand]
+            mid = y + 1 + body_h / 2
+            for s, e in tr.introns():
+                x0, x1 = self.x_of(s), self.x_of(e)
+                n = support.get((s, e), 0)
+                if n:
+                    p.setPen(QPen(GENE_MATCH, 2.5))
+                    p.drawLine(QPointF(x0, mid), QPointF(x1, mid))
+                    continue
+                p.setPen(QPen(bad, 2, Qt.PenStyle.DashLine))
+                p.drawLine(QPointF(x0, mid), QPointF(x1, mid))
+                if x1 - x0 > 10:
+                    p.setPen(star)
+                    p.drawText(QRectF((x0 + x1) / 2 - 6, y - 1, 12, body_h + 3),
+                               Qt.AlignmentFlag.AlignCenter, "★")
+
+    def _paint_gene_marks(self, p, t, top, bp0, bp1, rh, max_rows, body_h,
+                          *, checks: bool = True) -> None:
+        """Over a curated track: optional splice/intron checks, then the selected
+        transcripts and the exon edge being dragged. Vertical green bars use
+        canonical boundaries only (``edge_verdicts``), not RNA."""
+        if checks:
+            self._paint_gene_checks(p, t, top, bp0, bp1, rh, max_rows, body_h)
         if getattr(self, "_exporting", False):
             return
+        shown = t.fetch(self.model.ref_id, bp0, bp1 + 1)
         pen = QPen(GENE_SELECTED, 1.5, Qt.PenStyle.DashLine)
         chosen = set(t.selected)
         for it, row in shown:
@@ -2201,25 +2306,36 @@ class GenomeTracksMixin:
             self._update_gene_track(d["track"])
 
     def _gene_click(self, i: int, t, hits, event) -> None:
-        """A click on a curated track selects; Shift or Cmd / Ctrl+click adds to it."""
+        """A click on a curated track selects.
+
+        Cmd / Ctrl+click toggles; Shift+click selects the range from the last
+        plain click (anchor) to this model, in on-screen row order.
+        """
         mods = event.modifiers()
-        add = bool(mods & (Qt.KeyboardModifier.ShiftModifier
-                           | Qt.KeyboardModifier.ControlModifier
+        add = bool(mods & (Qt.KeyboardModifier.ControlModifier
                            | Qt.KeyboardModifier.MetaModifier))
+        extend = bool(mods & Qt.KeyboardModifier.ShiftModifier) and not add
+        span = self.visible_span()
         if not hits:
-            if not add:
+            if not add and not extend:
                 t.select(None)
         else:
             it = hits[0]
             if "_gid" in it.info:
-                t.select_gene(it.info["_gid"], add=add)       # the gene's bar: the gene
+                order = t.visible_gene_ids(self.model.ref_id, *span) if span and extend \
+                    else None
+                t.select_gene(it.info["_gid"], add=add, extend=extend, order=order)
             elif "_tid" not in it.info:
                 pass                                           # a predicted isoform
             else:
                 bp = self.bp_at_pos(event.position())
                 exon = next((k for k, (s, e, _q) in enumerate(it.blocks) if s <= bp < e),
                             None)
-                t.select(it.info["_tid"], add=add, exon=exon)
+                order = t.visible_transcript_ids(self.model.ref_id, *span) \
+                    if span and extend else None
+                # range select: no single-exon focus
+                t.select(it.info["_tid"], add=add, extend=extend,
+                         exon=None if extend else exon, order=order)
         self.viewport().update()
         self.geneSelectionChanged.emit()
 
@@ -2720,6 +2836,8 @@ class GenomeTracksMixin:
                 peak = getattr(self, "_cov_max", {}).get(id(t))
                 if peak:
                     note = f"depth max {peak:,.0f}"
+                    if t.settings.get("coverage_scale") == "log":
+                        note += " · log"
                 if self.model is not None and \
                         not t.grouped and t.row_count(self.model.ref_id) > self._shown_rows(t):
                     note += " · more rows hidden" if note else "more rows hidden"

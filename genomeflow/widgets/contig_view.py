@@ -4930,6 +4930,14 @@ class ContigViewPanel(QWidget):
                 act.setCheckable(True)
                 act.setChecked(t.genome_side == value)
         if t.kind not in (gt.KIND_ANNOTATION, gt.KIND_VARIANT) and not signal:
+            cov_scale = menu.addMenu("Coverage scale")
+            cur_scale = t.settings.get("coverage_scale", "linear")
+            for label, value in (("Linear (real depth)", "linear"),
+                                 ("Log", "log")):
+                act = cov_scale.addAction(
+                    label, lambda v=value: self._set_track_setting(i, "coverage_scale", v))
+                act.setCheckable(True)
+                act.setChecked(cur_scale == value)
             self._fill_color_menu(menu.addMenu("Colour by"), i)
             self._fill_group_menu(menu.addMenu("Group by"), i)
             bp = getattr(self.canvas, "track_menu_bp", None)
@@ -4958,7 +4966,7 @@ class ContigViewPanel(QWidget):
                 act.setCheckable(True)
                 act.setChecked(bool(t.settings.get(key, True)))
         if isinstance(t, gt.IndexedBamTrack):
-            menu.addAction("Compute whole-genome coverage",
+            menu.addAction("Compute coverage and junctions",
                            lambda: self._build_coverage(i))
         menu.addSeparator()
         n = len(self.canvas.tracks)
@@ -5285,8 +5293,12 @@ class ContigViewPanel(QWidget):
             self.genes.add_files([Path(f) for f in files])
 
     def _load_tracks(self, paths: list[Path], settings: list[dict] | None = None, *,
-                     remember: bool = True) -> None:
-        """Read track files off the UI thread (a large PAF / SAM takes seconds)."""
+                     remember: bool = True, offer_coverage: bool | None = None) -> None:
+        """Read track files off the UI thread (a large PAF / SAM takes seconds).
+
+        ``offer_coverage``: after a fresh BAM appears, ask whether to build the
+        coverage/junction cache (defaults to ``remember`` — skip on session restore).
+        """
         if not paths:
             return
         from PySide6.QtCore import QThread
@@ -5294,6 +5306,7 @@ class ContigViewPanel(QWidget):
         names = self._reference_names()
         ref = self._reference_fasta()
         settings = settings or [{} for _ in paths]
+        ask_cov = remember if offer_coverage is None else offer_coverage
 
         class _Loader(QThread):
             done = Signal(list, list)
@@ -5331,6 +5344,8 @@ class ContigViewPanel(QWidget):
                 from PySide6.QtWidgets import QMessageBox
 
                 QMessageBox.warning(self, "Add tracks", "\n\n".join(errors))
+            if ask_cov:
+                self._offer_coverage_build(ok)
 
         loader.done.connect(finished)
         loader.finished.connect(loader.deleteLater)
@@ -5527,53 +5542,240 @@ class ContigViewPanel(QWidget):
         self._remember_tracks()
         self.genes.refresh()
 
-    def _build_coverage(self, i: int) -> None:
-        from PySide6.QtCore import QThread
+    def _offer_coverage_build(self, tracks: list) -> None:
+        """Ask whether to build ``.rvcov.npz`` for newly added indexed BAMs without a cache."""
+        need = [t for t in tracks if isinstance(t, gt.IndexedBamTrack)
+                and getattr(t, "_cov_cache", None) is None]
+        if not need:
+            return
+        from PySide6.QtWidgets import QMessageBox
 
+        # No leading bullet: long BAM names wrap and left a lone "•" looking like ".".
+        if len(need) == 1:
+            listed = need[0].path.name
+        else:
+            listed = "\n".join(t.path.name for t in need[:8])
+            if len(need) > 8:
+                listed += f"\nand {len(need) - 8} more"
+        box = QMessageBox(self)
+        box.setWindowTitle("Coverage and junctions")
+        box.setText(
+            f"Build a coverage index for "
+            f"{'this BAM' if len(need) == 1 else f'{len(need)} BAM files'}?")
+        box.setInformativeText(
+            f"{listed}\n\n"
+            "The track is already open. An index makes wide-zoom coverage fast, and "
+            "records splice junctions for RNA-seq (DNA / unspliced BAMs get coverage "
+            "only, no junctions). You can also build it later from the track menu.")
+        yes = box.addButton("Build now", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Not now", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() is not yes:
+            return
+        indices = []
+        for t in need:
+            try:
+                indices.append(self.canvas.tracks.index(t))
+            except ValueError:
+                continue
+        self._build_coverage_indices(indices)
+
+    def _build_coverage(self, i: int) -> None:
         targets = [j for j in self._menu_targets(i)
                    if isinstance(self.canvas.tracks[j], gt.IndexedBamTrack)]
+        self._build_coverage_indices(targets)
+
+    def _coverage_progress_dialog(self) -> QDialog:
+        """Fixed-width modern progress UI (label length must not resize the bar)."""
+        from PySide6.QtWidgets import QProgressBar, QPushButton
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Coverage and junctions")
+        dlg.setWindowModality(Qt.WindowModality.WindowModal)
+        dlg.setFixedWidth(420)
+        dlg.setMinimumHeight(132)
+        root = QVBoxLayout(dlg)
+        root.setContentsMargins(20, 18, 20, 16)
+        root.setSpacing(10)
+
+        title = QLabel("Computing coverage and junctions")
+        title.setStyleSheet("font-size: 13px; font-weight: 600;")
+        root.addWidget(title)
+
+        file_lbl = QLabel("…")
+        file_lbl.setWordWrap(True)
+        file_lbl.setStyleSheet("color: #5a6570; font-size: 12px;")
+        root.addWidget(file_lbl)
+
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 2, 0, 0)
+        chrom_lbl = QLabel("")
+        chrom_lbl.setStyleSheet("color: #8a949e; font-size: 11px;")
+        pct_lbl = QLabel("0%")
+        pct_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        pct_lbl.setStyleSheet("color: #3d7be0; font-size: 11px; font-weight: 600;")
+        row.addWidget(chrom_lbl, 1)
+        row.addWidget(pct_lbl)
+        root.addLayout(row)
+
+        bar = QProgressBar()
+        bar.setRange(0, 1000)
+        bar.setValue(0)
+        bar.setTextVisible(False)
+        bar.setFixedHeight(8)
+        bar.setStyleSheet(
+            "QProgressBar {"
+            "  background: #e8ecf1;"
+            "  border: none;"
+            "  border-radius: 4px;"
+            "}"
+            "QProgressBar::chunk {"
+            "  background: #3d7be0;"
+            "  border-radius: 4px;"
+            "}"
+        )
+        root.addWidget(bar)
+
+        cancel = QPushButton("Cancel")
+        cancel.setCursor(Qt.CursorShape.PointingHandCursor)
+        cancel.setFixedHeight(28)
+        cancel.setStyleSheet(
+            "QPushButton {"
+            "  background: #f3f5f7; border: none; border-radius: 6px;"
+            "  padding: 0 14px; color: #3a4450;"
+            "}"
+            "QPushButton:hover { background: #e5e9ee; }"
+            "QPushButton:pressed { background: #d8dde3; }"
+        )
+        root.addWidget(cancel, 0, Qt.AlignmentFlag.AlignRight)
+
+        dlg._file_lbl = file_lbl  # noqa: SLF001
+        dlg._chrom_lbl = chrom_lbl  # noqa: SLF001
+        dlg._pct_lbl = pct_lbl  # noqa: SLF001
+        dlg._bar = bar  # noqa: SLF001
+        dlg._cancel_btn = cancel  # noqa: SLF001
+        dlg._canceled = False
+
+        def _mark_cancel() -> None:
+            dlg._canceled = True
+            cancel.setEnabled(False)
+            chrom_lbl.setText("Cancelling…")
+
+        cancel.clicked.connect(_mark_cancel)
+        return dlg
+
+    def _build_coverage_indices(self, indices: list[int]) -> None:
+        """Build ``.rvcov.npz`` for the given track indices with a progress dialog."""
+        from PySide6.QtCore import QThread
+
+        targets = [j for j in indices
+                   if 0 <= j < len(self.canvas.tracks)
+                   and isinstance(self.canvas.tracks[j], gt.IndexedBamTrack)]
         if not targets:
             return
 
+        ref = self._reference_fasta()
+        jobs = [(j, self.canvas.tracks[j].path) for j in targets]
+        n_jobs = len(jobs)
+        dlg = self._coverage_progress_dialog()
+        dlg.show()
+
         class _Cov(QThread):
             done = Signal(int, str)
+            tick = Signal(str, str, float)   # file, chrom, overall 0..1
 
-            def __init__(self_inner, index: int, path) -> None:
+            def __init__(self_inner, items: list, reference) -> None:
                 super().__init__()
-                self_inner.index = index
-                self_inner.path = path
+                self_inner.items = items
+                self_inner.reference = reference
+                self_inner._cancel = False
+
+            def cancel(self_inner) -> None:
+                self_inner._cancel = True
 
             def run(self_inner) -> None:
-                try:
-                    gt.build_bam_coverage(self_inner.path)
-                    self_inner.done.emit(self_inner.index, "")
-                except (gt.TrackError, OSError, ValueError) as exc:
-                    self_inner.done.emit(self_inner.index, str(exc))
+                for k, (index, path) in enumerate(self_inner.items):
+                    if self_inner._cancel:
+                        self_inner.done.emit(index, "Cancelled.")
+                        return
+                    base = k / max(1, n_jobs)
+                    span = 1.0 / max(1, n_jobs)
+                    name = Path(path).name
+
+                    def on_prog(chrom: str, frac: float, b=base, s=span,
+                                fname=name) -> None:
+                        self_inner.tick.emit(fname, chrom, b + s * frac)
+
+                    try:
+                        gt.build_bam_coverage(
+                            path, progress=on_prog,
+                            cancel=lambda: self_inner._cancel,
+                            reference_fasta=self_inner.reference)
+                        self_inner.done.emit(index, "")
+                    except (gt.TrackError, OSError, ValueError) as exc:
+                        self_inner.done.emit(index, str(exc))
+                        if self_inner._cancel or str(exc) == "Cancelled.":
+                            return
+                self_inner.tick.emit("", "Done", 1.0)
 
         self._cov_jobs = getattr(self, "_cov_jobs", [])
+        finished_n = {"n": 0}
+        job = _Cov(jobs, ref)
+
+        def on_tick(fname: str, chrom: str, frac: float) -> None:
+            if dlg._canceled:  # noqa: SLF001
+                job.cancel()
+                return
+            if fname:
+                dlg._file_lbl.setText(fname)  # noqa: SLF001
+            dlg._chrom_lbl.setText(chrom)  # noqa: SLF001
+            pct = max(0, min(100, int(round(frac * 100))))
+            dlg._pct_lbl.setText(f"{pct}%")  # noqa: SLF001
+            dlg._bar.setValue(max(0, min(1000, int(round(frac * 1000)))))  # noqa: SLF001
+
+        def close_dlg() -> None:
+            dlg.close()
+            dlg.deleteLater()
 
         def finished(index: int, err: str) -> None:
+            finished_n["n"] += 1
             if not 0 <= index < len(self.canvas.tracks):
+                if finished_n["n"] >= n_jobs:
+                    close_dlg()
                 return
             t = self.canvas.tracks[index]
-            t.warnings[:] = [w for w in t.warnings if not w.startswith("Computing")]
-            if err:
+            t.warnings[:] = [w for w in t.warnings if not w.startswith("Computing")
+                             and not w.startswith("No splice junctions")
+                             and not w.startswith("Coverage ready")]
+            if err and err != "Cancelled.":
                 t.warnings.append(f"Coverage failed: {err}")
-            else:
-                # reload every BAM: hard-linked copies share the new .rvcov
+            elif not err:
                 for x in self.canvas.tracks:
                     if isinstance(x, gt.IndexedBamTrack):
                         x.reload_coverage()
+                if isinstance(t, gt.IndexedBamTrack):
+                    n = getattr(t, "_junc_count", None) or 0
+                    if t.has_spliced_reads():
+                        t.warnings.append(
+                            f"Coverage ready · {n:,} splice junction read"
+                            f"{'' if n == 1 else 's'}")
+                    else:
+                        t.warnings.append(
+                            "No splice junctions in this BAM (unspliced / DNA)")
             self.canvas.viewport().update()
+            if finished_n["n"] >= n_jobs or err == "Cancelled.":
+                close_dlg()
 
-        for j in targets:
-            t = self.canvas.tracks[j]
-            t.warnings.append("Computing whole-genome coverage…")
-            job = _Cov(j, t.path)
-            self._cov_jobs.append(job)
-            job.done.connect(finished)
-            job.finished.connect(job.deleteLater)
-            job.start()
+        for j, _p in jobs:
+            self.canvas.tracks[j].warnings.append("Computing coverage and junctions…")
+        self.canvas.viewport().update()
+
+        self._cov_jobs.append(job)
+        job.tick.connect(on_tick)
+        job.done.connect(finished)
+        dlg._cancel_btn.clicked.connect(job.cancel)  # noqa: SLF001
+        job.finished.connect(job.deleteLater)
+        job.start()
 
     def _remember_tracks(self) -> None:
         """Tracks of an .rvmap are remembered per file; a session file is rewritten."""
