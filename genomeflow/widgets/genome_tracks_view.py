@@ -337,6 +337,9 @@ class GenomeTracksMixin:
 
     def _tracks_changed(self) -> None:
         self._tiles_epoch = getattr(self, "_tiles_epoch", 0) + 1
+        pending = getattr(self, "_tile_bake_pending", None)
+        if pending is not None:
+            pending.clear()
         if getattr(self, "_tile_cache", None):
             self._tile_cache.clear()
         if getattr(self, "_wide_map_cache", None):
@@ -1534,12 +1537,16 @@ class GenomeTracksMixin:
 
     # Drawn rows are kept as pixmap tiles (TILE_PX wide, per zoom level): panning only
     # draws the tiles that come into view and copies the others. Missing tiles are
-    # built under a per-frame budget (game-style); the rest get a cheap LOD and
-    # refine on later frames / after interaction settles.
+    # built under a per-frame budget on the UI thread, and also queued to a background
+    # worker (QImage → swap into the cache) so mapping can appear mid-scroll without
+    # hitching the gesture. Idle prerender fills neighbouring tiles ahead of the pan.
     TILE_PX = 512
-    TILE_CACHE_BYTES = 256_000_000
-    TILES_PER_FRAME = 4       # full-quality tiles rasterized per paint (shared)
-    INTERACT_SETTLE_MS = 90   # pan/scroll quiet this long → full-quality refine
+    TILE_CACHE_BYTES = 768_000_000   # keep more pan/revisit + nearby-zoom tiles in RAM
+    PREFETCH_TILES = 3               # idle / mid-pan: bake this many tiles past each edge
+    TILES_PER_FRAME = 4              # full-quality tiles rasterized per paint (UI thread)
+    MAX_BAKE_INFLIGHT = 6            # background QImage bakes in flight
+    INTERACT_SETTLE_MS = 90          # pan/scroll quiet this long → full-quality refine
+    NEARBY_ZOOM_LOG = float(np.log(2.5))  # keep tiles within ~2.5× of current zoom longer
 
     def _reads_span(self, t, bp0: int, bp1: int, w: int):
         """(a, b) to draw reads for, or the reason (text) they are not drawn."""
@@ -1624,8 +1631,15 @@ class GenomeTracksMixin:
         hval = self.horizontalScrollBar().value()
         dpr = self.viewport().devicePixelRatioF()
         extra = getattr(self, "_extra_tiles", 0)   # idle: the tiles beside the view too
-        k0 = max(0, int(hval // tw) - extra)
-        k1 = int((hval + self._data_w()) // tw) + extra
+        # Prefetch neighbours while panning (not during live zoom — that stretch path
+        # must not bake a new ppb into the cache mid-gesture).
+        pan_live = bool(getattr(self, "_view_live", False)) \
+            and not bool(getattr(self, "_zoom_live", False))
+        prefetch = extra or (self.PREFETCH_TILES if pan_live else 0)
+        k0 = max(0, int(hval // tw) - prefetch)
+        k1 = int((hval + self._data_w()) // tw) + prefetch
+        vis_k0 = max(0, int(hval // tw) - extra)
+        vis_k1 = int((hval + self._data_w()) // tw) + extra
         if not extra:
             self._queue_prerender()
         colors = getattr(self, "type_colors", {}) or {}
@@ -1642,14 +1656,16 @@ class GenomeTracksMixin:
             edit_key = (getattr(t, "revision", 0),
                         getattr(self, "_reads_epoch", 0) if rna else "loading")
         tile_h = self._content_tile_h(t, height)
+        epoch = getattr(self, "_tiles_epoch", 0)
+        peak = getattr(self, "_tile_peak", 1.0)
         base_key = (id(t), m.ref_id, self.ppb, self._mode(t), self._shown_rows(t), tile_h,
                     repr(sorted(self.ann_style().items())),
                     layout_key,
                     t.layout_version(m.ref_id, bp0, bp1 + 1), dpr,
-                    hash(tuple(sorted(colors.items()))), getattr(self, "_tiles_epoch", 0),
+                    hash(tuple(sorted(colors.items()))), epoch,
                     extra_key, edit_key)
         clip = p.clipBoundingRect() if p.hasClipping() else None
-        missing = any((*base_key, k) not in cache for k in range(k0, k1 + 1))
+        missing = any((*base_key, k) not in cache for k in range(vis_k0, vis_k1 + 1))
         mapping = t.kind != gt.KIND_ANNOTATION
         stretched = False
         # camera moving, or mapping tiles not ready yet: stretch the last good picture
@@ -1665,7 +1681,7 @@ class GenomeTracksMixin:
             # Stretching old tiles + new labels left a second scale ghosted on screen.
             if not mapping and self._view_busy():
                 self._tiles_deferred = True
-                for k in range(k0, k1 + 1):
+                for k in range(vis_k0, vis_k1 + 1):
                     x = self.label_w + k * tw - hval
                     if (clip is not None
                             and not clip.intersects(QRectF(x, top, tw, height))):
@@ -1678,28 +1694,42 @@ class GenomeTracksMixin:
                 pal = self.palette()
                 self._paint_annotation_track(
                     p, t, top, bp0, bp1, pal.color(pal.ColorRole.Text), shapes=False)
+                if pan_live:
+                    self._enqueue_tile_range(
+                        t, base_key, top, tile_h, tw, dpr, hval, vis_k0, vis_k1, peak,
+                        epoch, p.font())
                 return
             stretched = self._paint_zoom_preview(
-                p, cache, base_key, top, height, hval, k0, k1) \
+                p, cache, base_key, top, height, hval, vis_k0, vis_k1) \
                 or self._paint_zoom_snapshot(p, t, top, height, hval)
             if mapping:
                 stretched = self._paint_loose_ppb_tiles(
-                    p, cache, base_key, top, height, hval, k0, k1) or stretched
+                    p, cache, base_key, top, height, hval, vis_k0, vis_k1) or stretched
             if self._view_busy():
+                # mid-pan: blit what we have; background workers bake real mapping tiles
+                # so reads appear while the camera is still moving. Live zoom stays
+                # stretch-only (no bake) so the gesture does not hitch.
+                self._tiles_deferred = True
+                if pan_live:
+                    self._enqueue_tile_range(
+                        t, base_key, top, tile_h, tw, dpr, hval, k0, k1, peak, epoch,
+                        p.font())
                 self._cx0, self._cx1 = float(self.label_w), float(w)
                 if stretched:
-                    self._tiles_deferred = True
+                    for k in range(vis_k0, vis_k1 + 1):
+                        pm = cache.get((*base_key, k))
+                        if pm is None:
+                            continue
+                        x = self.label_w + k * tw - hval
+                        p.drawPixmap(QPointF(x, top), pm)
                     return
-                # mapping: never coverage-LOD (that was the white flash). Fall through
-                # and blit any exact cached tiles; skip baking while the camera moves.
-                self._tiles_deferred = True
             elif stretched and mapping:
                 # settled but new tiles still building: keep the stretch under them
                 self._tiles_deferred = True
         budget = self._tile_budget()
         builds = getattr(self, "_tile_builds", 0)
         drew_tiles = False
-        for k in range(k0, k1 + 1):
+        for k in range(vis_k0, vis_k1 + 1):
             x = self.label_w + k * tw - hval
             if (clip is not None and not extra
                     and not clip.intersects(QRectF(x, top, tw, height))):
@@ -1709,8 +1739,11 @@ class GenomeTracksMixin:
             if pm is None:
                 a = max(0, int(k * tw / self.ppb) - 1)
                 b = min(m.length, int((k + 1) * tw / self.ppb) + 2)
+                if pan_live or builds >= budget:
+                    self._enqueue_tile_bake(
+                        key, t, a, b, x, top, tile_h, tw, dpr, peak, epoch, p.font())
                 if self._view_busy() and mapping:
-                    # mid-move: only blit cache hits, never bake or coverage-LOD
+                    # mid-move UI thread: only blit cache hits (worker fills the rest)
                     self._tiles_deferred = True
                     continue
                 if builds >= budget:
@@ -1724,35 +1757,28 @@ class GenomeTracksMixin:
                 if mapping and not t.tile_complete(m.ref_id, a, b):
                     self._tiles_deferred = True
                     continue
-                pm = QPixmap(int(tw * dpr), int(tile_h * dpr))
-                pm.setDevicePixelRatio(dpr)
-                pm.fill(Qt.GlobalColor.transparent)
-                tp = QPainter(pm)
-                tp.setFont(p.font())
-                tp.translate(-x, -top)
-                self._cx0, self._cx1 = float(x), float(x + tw)
-                # feature names are written once over the whole view, not per tile
-                self._draw_body(tp, t, top, a, b, labels=False)
-                tp.end()
+                pm = self._bake_tile_pixmap(
+                    t, a, b, x, top, tile_h, tw, dpr, peak, p.font())
                 builds += 1
                 self._tile_builds = builds
                 cache[key] = pm
-                used = sum(v.width() * v.height() * 4 for v in cache.values())
-                while len(cache) > 8 and used > self.TILE_CACHE_BYTES:
-                    _k, old = cache.popitem(last=False)
-                    used -= old.width() * old.height() * 4
+                self._trim_tile_cache(cache)
             else:
                 cache.move_to_end(key)
             p.drawPixmap(QPointF(x, top), pm)
             drew_tiles = True
+        # neighbours beyond the visible strip: worker-only (do not block this paint)
+        if pan_live and prefetch > extra:
+            self._enqueue_tile_range(
+                t, base_key, top, tile_h, tw, dpr, hval, k0, k1, peak, epoch, p.font())
         self._cx0, self._cx1 = float(self.label_w), float(w)
         if t.kind == gt.KIND_ANNOTATION:
             pal = self.palette()
             self._paint_annotation_track(p, t, top, bp0, bp1, pal.color(pal.ColorRole.Text),
                                          shapes=False)
         elif drew_tiles and not self._view_busy() and not extra \
-                and not any((*base_key, k) not in cache for k in range(k0, k1 + 1)):
-            self._store_zoom_snapshot(t, cache, base_key, top, height, hval, k0, k1)
+                and not any((*base_key, k) not in cache for k in range(vis_k0, vis_k1 + 1)):
+            self._store_zoom_snapshot(t, cache, base_key, top, height, hval, vis_k0, vis_k1)
 
     def _paint_tile_lod(self, p, t, top: int, a: int, b: int) -> None:
         """Motion / over-budget fallback: coverage (or annotation shapes) without
@@ -1763,6 +1789,207 @@ class GenomeTracksMixin:
                                          labels=False)
             return
         self._paint_coverage_bars(p, t, top, a, b, getattr(self, "_tile_peak", 1.0))
+
+    # ---------------------------------------------------------------- tile bake / cache
+
+    def _ensure_tile_bake(self) -> None:
+        """Background pool + GUI-thread bridge for QImage tile bakes."""
+        if getattr(self, "_bake_bridge", None) is not None:
+            return
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+
+        from PySide6.QtCore import QObject, Signal
+
+        class _BakeBridge(QObject):
+            ready = Signal(object, object, int)   # key, QImage, epoch
+
+        bridge = _BakeBridge(self)
+        bridge.ready.connect(self._on_tile_baked)
+        self._bake_bridge = bridge
+        self._tile_bake_pool = ThreadPoolExecutor(
+            max_workers=2, thread_name_prefix="tile-bake")
+        self._tile_bake_pending: set = set()
+        self._tile_bake_lock = threading.RLock()
+
+    def _shutdown_tile_bake(self) -> None:
+        pool = getattr(self, "_tile_bake_pool", None)
+        if pool is None:
+            return
+        self._tile_bake_pool = None
+        pending = getattr(self, "_tile_bake_pending", None)
+        if pending is not None:
+            pending.clear()
+        try:
+            pool.shutdown(wait=False, cancel_futures=True)
+        except TypeError:
+            pool.shutdown(wait=False)
+        except Exception:
+            pass
+
+    def _trim_tile_cache(self, cache) -> None:
+        """Drop oldest tiles first; prefer evicting zooms far from the camera."""
+        used = sum(v.width() * v.height() * 4 for v in cache.values())
+        cur = max(float(getattr(self, "ppb", 1.0) or 1.0), 1e-12)
+        lim = self.NEARBY_ZOOM_LOG
+        while len(cache) > 8 and used > self.TILE_CACHE_BYTES:
+            victim = None
+            for key in cache:
+                ppb = max(float(key[2] or 0.0), 1e-12)
+                if abs(np.log(ppb / cur)) > lim:
+                    victim = key
+                    break
+            if victim is None:
+                victim, old = cache.popitem(last=False)
+            else:
+                old = cache.pop(victim)
+            used -= old.width() * old.height() * 4
+
+    def _preserve_nearby_zoom_tiles(self) -> None:
+        """Keep tiles within ~2.5× of the current zoom hotter in the LRU."""
+        cache = getattr(self, "_tile_cache", None)
+        if not cache:
+            return
+        cur = max(float(self.ppb or 1.0), 1e-12)
+        lim = self.NEARBY_ZOOM_LOG
+        for key in list(cache.keys()):
+            ppb = max(float(key[2] or 0.0), 1e-12)
+            if abs(np.log(ppb / cur)) <= lim:
+                cache.move_to_end(key)
+
+    def _bake_tile_pixmap(self, t, a, b, x, top, tile_h, tw, dpr, peak, font):
+        """UI-thread bake into a QPixmap (settled / idle prerender path)."""
+        from PySide6.QtGui import QPixmap
+
+        self._ensure_tile_bake()
+        pm = QPixmap(int(tw * dpr), int(tile_h * dpr))
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(Qt.GlobalColor.transparent)
+        with self._tile_bake_lock:
+            old_peak = getattr(self, "_tile_peak", 1.0)
+            old_cx = (getattr(self, "_cx0", 0.0), getattr(self, "_cx1", 0.0))
+            self._tile_peak = peak
+            tp = QPainter(pm)
+            tp.setFont(font)
+            tp.translate(-x, -top)
+            self._cx0, self._cx1 = float(x), float(x + tw)
+            try:
+                self._draw_body(tp, t, top, a, b, labels=False)
+            finally:
+                tp.end()
+                self._tile_peak = old_peak
+                self._cx0, self._cx1 = old_cx
+        return pm
+
+    def _enqueue_tile_range(self, t, base_key, top, tile_h, tw, dpr, hval,
+                            k0, k1, peak, epoch, font) -> None:
+        cache = getattr(self, "_tile_cache", None) or {}
+        m = self.model
+        if m is None:
+            return
+        for k in range(k0, k1 + 1):
+            key = (*base_key, k)
+            if key in cache:
+                continue
+            x = self.label_w + k * tw - hval
+            a = max(0, int(k * tw / self.ppb) - 1)
+            b = min(m.length, int((k + 1) * tw / self.ppb) + 2)
+            self._enqueue_tile_bake(
+                key, t, a, b, x, top, tile_h, tw, dpr, peak, epoch, font)
+
+    def _enqueue_tile_bake(self, key, t, a, b, x, top, tile_h, tw, dpr,
+                           peak, epoch, font) -> None:
+        """Queue a background QImage bake; main thread swaps it into the cache."""
+        if getattr(self, "_exporting", False):
+            return
+        self._ensure_tile_bake()
+        pending = self._tile_bake_pending
+        if key in pending or len(pending) >= self.MAX_BAKE_INFLIGHT:
+            return
+        cache = getattr(self, "_tile_cache", None)
+        if cache is not None and key in cache:
+            return
+        mapping = t.kind != gt.KIND_ANNOTATION
+        if mapping and self.model is not None \
+                and not t.tile_complete(self.model.ref_id, a, b):
+            return
+        pending.add(key)
+        tid = id(t)
+        font = QFont(font)
+        self._tile_bake_pool.submit(
+            self._tile_bake_job, key, tid, a, b, float(x), int(top), int(tile_h),
+            int(tw), float(dpr), float(peak), int(epoch), font)
+
+    def _tile_bake_job(self, key, tid, a, b, x, top, tile_h, tw, dpr,
+                       peak, epoch, font) -> None:
+        """Worker: paint one tile into a QImage (CPU path; no QRhi)."""
+        bridge = getattr(self, "_bake_bridge", None)
+        delivered = False
+        try:
+            if epoch != getattr(self, "_tiles_epoch", 0):
+                return
+            t = next((tr for tr in getattr(self, "tracks", ()) if id(tr) == tid), None)
+            if t is None or self.model is None:
+                return
+            if t.kind != gt.KIND_ANNOTATION \
+                    and not t.tile_complete(self.model.ref_id, a, b):
+                return
+            img = QImage(int(tw * dpr), int(tile_h * dpr),
+                         QImage.Format.Format_ARGB32_Premultiplied)
+            if img.isNull():
+                return
+            img.setDevicePixelRatio(dpr)
+            img.fill(Qt.GlobalColor.transparent)
+            with self._tile_bake_lock:
+                if epoch != getattr(self, "_tiles_epoch", 0):
+                    return
+                old_peak = getattr(self, "_tile_peak", 1.0)
+                old_cx = (getattr(self, "_cx0", 0.0), getattr(self, "_cx1", 0.0))
+                self._tile_peak = peak
+                tp = QPainter(img)
+                tp.setFont(font)
+                tp.translate(-x, -top)
+                self._cx0, self._cx1 = float(x), float(x + tw)
+                try:
+                    self._draw_body(tp, t, top, a, b, labels=False)
+                finally:
+                    tp.end()
+                    self._tile_peak = old_peak
+                    self._cx0, self._cx1 = old_cx
+            if bridge is not None:
+                bridge.ready.emit(key, img, epoch)
+                delivered = True
+        except Exception:
+            pass
+        finally:
+            if not delivered:
+                pending = getattr(self, "_tile_bake_pending", None)
+                if pending is not None:
+                    pending.discard(key)
+
+    def _on_tile_baked(self, key, image, epoch: int) -> None:
+        pending = getattr(self, "_tile_bake_pending", None)
+        if pending is not None:
+            pending.discard(key)
+        if epoch != getattr(self, "_tiles_epoch", 0):
+            return
+        if image is None or image.isNull():
+            return
+        from collections import OrderedDict
+
+        from PySide6.QtGui import QPixmap
+
+        cache = getattr(self, "_tile_cache", None)
+        if cache is None:
+            cache = self._tile_cache = OrderedDict()
+        if key in cache:
+            return
+        pm = QPixmap.fromImage(image)
+        if pm.isNull():
+            return
+        cache[key] = pm
+        self._trim_tile_cache(cache)
+        self.viewport().update()
 
     # ---------------------------------------------------------------- zoom / pan previews
 
@@ -2041,7 +2268,8 @@ class GenomeTracksMixin:
             return
         if self._view_busy():
             return
-        self._extra_tiles = 1
+        self._preserve_nearby_zoom_tiles()
+        self._extra_tiles = self.PREFETCH_TILES
         try:
             # drawn off screen: only the tiles not in the cache yet cost anything
             vp.render(QPixmap(vp.size()))

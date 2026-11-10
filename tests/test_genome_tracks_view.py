@@ -1603,6 +1603,36 @@ def test_bam_loads_in_the_background_and_neighbour_tiles_are_drawn_ahead(
     c._prerender()
     assert len(c._tile_cache) > before
     assert c._extra_tiles == 0
+    assert c.PREFETCH_TILES >= 3
+
+
+def test_pan_bakes_mapping_tiles_off_ui_thread(qapp, genome, tmp_path):
+    """While panning, missing mapping tiles are baked on a worker and swapped in."""
+    import time
+
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    c = panel.canvas
+    c.show_range(100, 400)
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < 8:
+        c.viewport().repaint()
+        qapp.processEvents()
+        if c._tile_cache:
+            break
+    assert c._tile_cache
+    c.begin_view_interaction()
+    assert c._view_live and not getattr(c, "_zoom_live", False)
+    # clear so the next paint must miss and enqueue background bakes
+    c._tile_cache.clear()
+    c.viewport().repaint()
+    qapp.processEvents()
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and not c._tile_cache:
+        qapp.processEvents()
+        time.sleep(0.01)
+    assert c._tile_cache, "worker should swap mapping tiles in during pan"
+    c._end_view_interaction()
+    panel.close()
 
 
 def test_rail_sorts_sequences_and_finds_features(qapp, genome):

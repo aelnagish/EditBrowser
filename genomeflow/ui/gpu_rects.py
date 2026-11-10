@@ -332,8 +332,13 @@ def paint_colored_rects(painter, items: list[tuple]) -> bool:
     Coordinates are the painter's logical pixels. ``r, g, b, a`` are 0..1,
     straight alpha, later rectangles over earlier ones.
     """
+    import threading
+
     global _unavailable
     n = len(items)
+    # QRhi lives on the GUI thread; background tile bakes use QPainter instead.
+    if threading.current_thread() is not threading.main_thread():
+        return False
     if n < MIN_RECTS or _unavailable or not warmup():
         return False
     widget = _widget()

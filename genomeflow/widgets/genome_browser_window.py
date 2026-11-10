@@ -312,6 +312,10 @@ class GenomeBrowserWindow(QMainWindow):
     def closeEvent(self, event) -> None:
         self.panel.genes.save_all()
         QSettings().setValue(_GEOMETRY_KEY, self.saveGeometry())
+        # stop background tile bakers before tearing down the GPU helper
+        canvas = getattr(self.panel, "canvas", None)
+        if canvas is not None and hasattr(canvas, "_shutdown_tile_bake"):
+            canvas._shutdown_tile_bake()
         # offscreen GPU rect widget can otherwise keep the process (and dock icon) alive
         from genomeflow.ui import gpu_rects
 
