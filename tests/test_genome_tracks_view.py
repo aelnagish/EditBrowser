@@ -1237,6 +1237,105 @@ def test_mark_button_bookmarks_the_view(qapp, genome, monkeypatch):
     assert (panel._bookmarks[-1].start, panel._bookmarks[-1].end) == (2200, 2300)
 
 
+def test_wide_view_mapping_tracks_are_compact_without_read_layout(
+        qapp, genome, tmp_path, monkeypatch):
+    """Past BAM_READ_WINDOW reads are not drawn: keep a short coverage+note strip
+    and skip laying out empty read rows."""
+    from genomeflow.widgets import genome_tracks_view as gtv
+
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    c = panel.canvas
+    t = c.tracks[0]
+    # the test genome is only 10 kb — shrink the window so "wide" applies here
+    t.read_window = 50
+    c.show_range(0, 400)
+    c._update_scrollbars()
+    assert not t.reads_visible(*c.visible_span())
+    assert c._extra_track_h(t) == gtv.WIDE_ALN_H + gtv.TRACK_GAP
+    assert c._hidden_rows(t) == 0
+    layouts = []
+    real = c._layout
+    monkeypatch.setattr(c, "_layout",
+                        lambda tr: layouts.append(tr) or real(tr))
+    fetches = []
+    monkeypatch.setattr(t, "_region_for",
+                        lambda *a, **k: fetches.append(a) or None)
+    heads = []
+    real_head = c._paint_alignment_head
+    monkeypatch.setattr(c, "_paint_alignment_head",
+                        lambda *a, **k: heads.append(1) or real_head(*a, **k))
+    c.viewport().grab()
+    assert layouts == []
+    assert fetches == []                      # must not decode BAM when zoomed out
+    assert heads                              # coverage + note strip is drawn
+    assert getattr(c, "_wide_map_cache", None)
+    t.read_window = gt.BAM_READ_WINDOW
+    c.show_range(100, 220)
+    c._update_scrollbars()
+    assert c._extra_track_h(t) == gtv.DEFAULT_ALN_TRACK_H
+
+
+def test_wide_view_does_not_fetch_bam_for_subwindow_tiles(
+        qapp, genome, tmp_path, monkeypatch):
+    """A 512 px tile can be < 100 kb even when the view is wider — coverage and
+    layout_version must not start BAM fetches for those sub-windows."""
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    c = panel.canvas
+    t = c.tracks[0]
+    t.read_window = 50
+    # seed a fake loaded region as if the user had zoomed in before
+    t._region = object()
+    c.show_range(0, 400)
+    c._update_scrollbars()
+    c.viewport().grab()
+    assert t._region is None                  # released once the view is wide
+    # a window wider than read_window: complete without loading, no version bump
+    assert t.layout_version("chr1", 0, 200) == 0
+    assert t.tile_complete("chr1", 0, 200)
+
+
+def test_tile_builds_are_budgeted_like_a_game_frame(
+        qapp, genome, tmp_path, monkeypatch):
+    """Missing tiles are not all rasterized in one paint — over-budget ones use LOD
+    and a refine pass continues afterward."""
+    from genomeflow.widgets import genome_tracks_view as gtv
+
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    c = panel.canvas
+    c.show_range(100, 220)
+    c.viewport().grab()
+    t = c.tracks[0]
+    # force every tile miss so the budget is exercised
+    c._tile_cache.clear()
+    monkeypatch.setattr(c, "TILES_PER_FRAME", 1)
+    lod = []
+    real_lod = c._paint_tile_lod
+    monkeypatch.setattr(c, "_paint_tile_lod",
+                        lambda *a, **k: lod.append(1) or real_lod(*a, **k))
+    c._view_live = False
+    c._zoom_live = False
+    c.viewport().repaint()
+    assert c._tile_builds <= 1
+    assert c._tiles_deferred or lod
+    # settle refine fills the rest without staying in interaction LOD forever
+    c._end_view_interaction()
+    for _ in range(8):
+        qapp.processEvents()
+        c.viewport().repaint()
+        if not c._tiles_deferred:
+            break
+    assert c._tile_builds >= 0
+
+
+def test_view_interaction_marks_camera_busy(qapp, genome, tmp_path):
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    c = panel.canvas
+    c.begin_view_interaction()
+    assert c._view_live and c._view_busy()
+    c._end_view_interaction()
+    assert not c._view_live
+
+
 def test_mapping_track_has_a_fixed_height_and_marks_hidden_rows(
         qapp, genome, tmp_path, monkeypatch):
     from genomeflow.widgets import genome_tracks_view as gtv

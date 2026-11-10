@@ -691,7 +691,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         self.horizontalScrollBar().valueChanged.connect(self._on_hscroll)
         self.horizontalScrollBar().valueChanged.connect(lambda _v: self.viewChanged.emit())
         self.horizontalScrollBar().rangeChanged.connect(lambda _a, _b: self.viewChanged.emit())
-        self.verticalScrollBar().valueChanged.connect(self.viewport().update)
+        self.verticalScrollBar().valueChanged.connect(self._on_vscroll)
         self.verticalScrollBar().valueChanged.connect(
             lambda _v: self.viewChanged.emit() if self.wrap_active() else None)
         self.setMinimumHeight(220)
@@ -746,7 +746,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         s0, e0 = max(0, s0 - pad), min(m.length, e0 + pad)
         self.ppb = min(MAX_PPB, max(1e-6, (self._data_w() - 12) / max(1, e0 - s0)))
         self._update_scrollbars()
-        self.horizontalScrollBar().setValue(int(s0 * self.ppb))
+        self._scroll_to(int(s0 * self.ppb))
         self.viewport().update()
         self.viewChanged.emit()
 
@@ -1217,13 +1217,21 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
 
     # ---------------------------------------------------------------- zoom and scroll
 
+    def _scroll_to(self, value: int) -> None:
+        """Set the horizontal scroll without treating it as a user camera move."""
+        self._scroll_guard = getattr(self, "_scroll_guard", 0) + 1
+        try:
+            self.horizontalScrollBar().setValue(int(value))
+        finally:
+            self._scroll_guard -= 1
+
     def fit(self) -> None:
         if self.model is None:
             return
         self.ppb = max(1e-6, (self._data_w() - 12) / max(1, self.model.length))
         self._fit_ppb = self.ppb
         self._update_scrollbars()
-        self.horizontalScrollBar().setValue(0)
+        self._scroll_to(0)
         self.viewport().update()
         self.viewChanged.emit()
 
@@ -1245,7 +1253,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             if self.wrap_active() and keep is not None:
                 self._wrap_scroll_to(keep)
             elif keep is not None:
-                self.horizontalScrollBar().setValue(int(keep * self.ppb - self._data_w() / 2))
+                self._scroll_to(int(keep * self.ppb - self._data_w() / 2))
             self.viewport().update()
             self.viewChanged.emit()
             return
@@ -1259,7 +1267,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         if not was_letters and self.wrap_active():
             self._wrap_scroll_to(int(bp))          # just reached the bases: blocks start
         else:
-            self.horizontalScrollBar().setValue(int(bp * self.ppb - (anchor_x - self.label_w)))
+            self._scroll_to(int(bp * self.ppb - (anchor_x - self.label_w)))
         self.viewport().update()
         self.viewChanged.emit()
 
@@ -1274,7 +1282,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             self.viewport().update()
             self.viewChanged.emit()
             return
-        self.horizontalScrollBar().setValue(int(bp * self.ppb - self._data_w() / 2))
+        self._scroll_to(int(bp * self.ppb - self._data_w() / 2))
         self.viewport().update()
         self.viewChanged.emit()
 
@@ -1353,6 +1361,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         import time
 
         self._interactive_at = time.monotonic()   # scrolling: see _nav_sync_soon
+        self._mark_view_interaction()
         mods = event.modifiers()
         d = event.angleDelta()
         step = d.y() or d.x()           # macOS turns Shift + wheel into a sideways delta
@@ -1667,7 +1676,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         self._update_scrollbars()
         # centred: a short range shown at the maximum zoom sits in the middle
         mid = (start0 + end0) / 2 * self.ppb
-        self.horizontalScrollBar().setValue(int(mid - self._data_w() / 2))
+        self._scroll_to(int(mid - self._data_w() / 2))
         self.viewport().update()
         self.viewChanged.emit()
 
@@ -1801,6 +1810,19 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         bars already ask for exactly the redraw they need (_on_hscroll for
         sideways, a full update for up and down), so nothing more is done here."""
 
+    def _mark_view_interaction(self) -> None:
+        """User is moving the camera: keep tile builds in a frame budget (not on
+        programmatic show_range / zoom scrollbar writes)."""
+        if getattr(self, "_scroll_guard", 0):
+            return
+        if hasattr(self, "begin_view_interaction"):
+            self.begin_view_interaction()
+
+    def _on_vscroll(self, _value: int = 0) -> None:
+        """Vertical scroll: mark the camera as moving so tile builds stay in budget."""
+        self._mark_view_interaction()
+        self.viewport().update()
+
     def _on_hscroll(self, value: int) -> None:
         """Sideways scroll. Genome browser: the read tracks' pixels are shifted (the
         screen copies them) and only the strip that comes into view is drawn; the
@@ -1821,6 +1843,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
                 rects = []             # a track's height changed with the view: redraw all
         if (not dx or m is None or not m.browser or self.wrap_active() or not rects
                 or abs(dx) >= (w - self.label_w) // 2 or self._ruler_drag is not None):
+            self._mark_view_interaction()
             vp.update()
             return
         v = self.verticalScrollBar().value()
@@ -1837,6 +1860,8 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
                 continue
             vp.scroll(dx, 0, r)              # shifts the pixels, asks for the new strip
             rest = rest.subtracted(QRegion(r))
+        # new edge strip may need tiles: keep the frame light while scrolling
+        self._mark_view_interaction()
         vp.update(rest)
 
     def paintEvent(self, event) -> None:  # noqa: N802
@@ -5534,8 +5559,11 @@ class ContigViewPanel(QWidget):
             t.warnings[:] = [w for w in t.warnings if not w.startswith("Computing")]
             if err:
                 t.warnings.append(f"Coverage failed: {err}")
-            elif isinstance(t, gt.IndexedBamTrack):
-                t.reload_coverage()
+            else:
+                # reload every BAM: hard-linked copies share the new .rvcov
+                for x in self.canvas.tracks:
+                    if isinstance(x, gt.IndexedBamTrack):
+                        x.reload_coverage()
             self.canvas.viewport().update()
 
         for j in targets:

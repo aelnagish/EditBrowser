@@ -51,6 +51,9 @@ MIN_ROWS_H = 12           # a track dragged shorter still keeps one row
 RESIZE_GRAB = 4           # px either side of a track's bottom line that resize it
 MAX_DRAWN = 30_000        # alignments in view above this: coverage only
 MISMATCH_MIN_PPB = 0.5    # draw mismatches from 2 bp per pixel
+# past BAM_READ_WINDOW: coverage graph + note (no empty read-row stack)
+WIDE_ALN_H = ALN_COV_H + 2 + NOTE_H
+WIDE_JUNCTION_H = NOTE_H + 8
 
 GROUP_HEAD_H = 14         # band with a group's name, above its rows
 
@@ -329,6 +332,8 @@ class GenomeTracksMixin:
         self._tiles_epoch = getattr(self, "_tiles_epoch", 0) + 1
         if getattr(self, "_tile_cache", None):
             self._tile_cache.clear()
+        if getattr(self, "_wide_map_cache", None):
+            self._wide_map_cache.clear()
         self._update_scrollbars()
         self.viewport().update()
         self.viewChanged.emit()
@@ -539,15 +544,29 @@ class GenomeTracksMixin:
         t._view_group_rows_memo = (key, need)
         return need
 
+    def _aln_reads_here(self, t) -> bool:
+        """Whether this alignment/junction track draws reads in the current view
+        (False past BAM_READ_WINDOW: coverage / note only)."""
+        span = self.visible_span()
+        if span is None:
+            return True
+        return bool(t.reads_visible(span[0], span[1]))
+
     def _extra_track_h(self, t) -> int:
         if t.settings.get("hidden"):
             return 0                     # unticked in the side panel's Tracks list
         if _is_custom(t):
+            # zoomed out: junction arcs are not drawn — keep a short note strip
+            if _is_junction(t) and not self._aln_reads_here(t):
+                return WIDE_JUNCTION_H + TRACK_GAP
             return self.rows_height(t) + TRACK_GAP
         if t.kind == gt.KIND_ANNOTATION:
             if t.settings.get("show_all"):
                 return self._shown_rows(t) * self._row_h(t) + TRACK_GAP
             return self.rows_height(t) + TRACK_GAP
+        # zoomed out past the read window: no empty row stack under coverage
+        if not self._aln_reads_here(t):
+            return WIDE_ALN_H + TRACK_GAP
         return ALN_COV_H + 2 + self._layout(t)[1] + TRACK_GAP
 
     # ---------------------------------------------------------------- groups and sorting
@@ -748,6 +767,9 @@ class GenomeTracksMixin:
         last = len(self._extra_spans) - 1
         # read tracks whose pixels a sideways scroll may shift (see _on_hscroll)
         self._blit_rects = []
+        # one frame budget shared by every track (game loop: never stall on all tiles)
+        self._tile_builds = 0
+        self._tiles_deferred = False
         # browser: the page scrolls; tracks wholly above or below the view are skipped
         vis = None
         exporting = getattr(self, "_exporting", False)
@@ -766,25 +788,35 @@ class GenomeTracksMixin:
                 elif _is_variant(t):
                     self._paint_variant_track(p, t, top, h - TRACK_GAP, bp0, bp1, w)
                 elif _is_junction(t):
-                    self._link_junctions(t)
-                    t.source.on_tile_ready = self._tile_ready_soon
-                    with t.drawing() if not exporting else _no_ctx():
+                    # past the read window: no arcs, no BAM decode — note only
+                    if self._aln_reads_here(t):
+                        self._link_junctions(t)
+                        t.source.on_tile_ready = self._tile_ready_soon
+                        with t.drawing() if not exporting else _no_ctx():
+                            self._paint_junction_track(p, t, top, h - TRACK_GAP, bp0, bp1, w)
+                    else:
                         self._paint_junction_track(p, t, top, h - TRACK_GAP, bp0, bp1, w)
                 elif t.kind == gt.KIND_ANNOTATION:
                     self._paint_body(p, t, top, h - TRACK_GAP, bp0, bp1)
                 else:
-                    # a BAM never makes the view wait: tiles not decoded yet are read
-                    # in the background and the view is drawn again when they arrive
-                    drawing = getattr(t, "drawing", None) if not exporting else None
-                    if drawing is not None:
-                        t.on_tile_ready = self._tile_ready_soon
-                    with drawing() if drawing is not None else _no_ctx():
+                    # past 100 kb: do not enter BAM drawing/prefetch at all
+                    if not self._aln_reads_here(t):
                         self._paint_aln_track(p, t, top, h, bp0, bp1, w, mid)
+                    else:
+                        # tiles not decoded yet are read in the background
+                        drawing = getattr(t, "drawing", None) if not exporting else None
+                        if drawing is not None:
+                            t.on_tile_ready = self._tile_ready_soon
+                        with drawing() if drawing is not None else _no_ctx():
+                            self._paint_aln_track(p, t, top, h, bp0, bp1, w, mid)
                 self._paint_more_mark(p, t, top, h, w)
             except Exception as exc:  # noqa: BLE001 - a bad file must not break the view
                 p.setPen(mid)
                 p.drawText(QRectF(self.label_w + 6, top, w, NOTE_H),
                            Qt.AlignmentFlag.AlignVCenter, f"Cannot draw: {exc}")
+        # still missing full-quality tiles: continue next frame (like a game refine pass)
+        if self._tiles_deferred and not self._view_busy():
+            self._queue_tile_refine()
 
     def _signal_scale(self, t, vals: np.ndarray) -> tuple[float, float]:
         """(lowest, highest) of the drawn range: fixed in the track's settings, or
@@ -1168,6 +1200,13 @@ class GenomeTracksMixin:
         self.viewport().update()
 
     def _paint_aln_track(self, p, t, top, h, bp0, bp1, w, mid) -> None:
+        # Past BAM_READ_WINDOW the view must not touch BAM tiles at all: even a
+        # 512 px picture tile is often < 100 kb, which made coverage()/layout_version
+        # fetch reads for every track on every frame and kept the UI lagging.
+        if not self._aln_reads_here(t):
+            note = (f"Zoom in below {gt.BAM_READ_WINDOW // 1000:,} kb to see the reads")
+            self._paint_wide_mapping(p, t, top, bp0, bp1, w, mid, note)
+            return
         span = self._reads_span(t, bp0, bp1, w)
         if isinstance(span, tuple):
             # coverage and reads come from the tiles, coverage scaled to
@@ -1185,13 +1224,71 @@ class GenomeTracksMixin:
                              extra_key=self._tile_peak)
             if t.grouped:
                 self._paint_group_heads(p, t, top + ALN_COV_H + 2, h, w)
+            return
+        # Loading / too-many: status note over whatever coverage is ready
+        self._paint_alignment_head(p, t, top, bp0, bp1, w, mid, note=span)
+
+    def _release_mapping_region(self, t) -> None:
+        """Drop loaded BAM tiles when the view is past the read window so workers stop."""
+        if getattr(t, "_region", None) is None and not getattr(t, "_pending", None):
+            return
+        cancel = getattr(t, "_cancel_far", None)
+        if cancel is not None:
+            try:
+                cancel("", set())
+            except Exception:  # noqa: BLE001, S110
+                pass
+        t._region = None
+
+    def _paint_wide_mapping(self, p, t, top, bp0, bp1, w, mid, note: str) -> None:
+        """>100 kb: coverage graph from .rvcov (if built) + zoom note. No BAM decode
+        and no read rows — one cached strip per track so pan stays cheap."""
+        from collections import OrderedDict
+
+        from PySide6.QtGui import QPixmap
+
+        self._release_mapping_region(t)
+        m = self.model
+        x0 = int(self.label_w)
+        dw = max(1, int(w) - x0)
+        body_h = WIDE_ALN_H
+        dpr = self.viewport().devicePixelRatioF()
+        a = max(0, self.bp_at(x0))
+        b = max(a + 1, self.bp_at(w))
+        # quantize so small pans reuse the strip
+        tw = max(64, self.TILE_PX // 4)
+        qa, qb = a - (a % tw), b + (tw - (b % tw)) % tw
+        cov_rev = id(getattr(t, "_cov_cache", None))
+        key = (id(t), m.ref_id, qa, qb, dw, body_h, note, cov_rev, dpr)
+        cache = getattr(self, "_wide_map_cache", None)
+        if cache is None:
+            cache = self._wide_map_cache = OrderedDict()
+        pm = cache.get(key)
+        if pm is None:
+            pm = QPixmap(int(dw * dpr), int(body_h * dpr))
+            pm.setDevicePixelRatio(dpr)
+            pm.fill(Qt.GlobalColor.transparent)
+            tp = QPainter(pm)
+            tp.setFont(p.font())
+            tp.translate(-x0, -top)
+            self._paint_alignment_head(tp, t, top, bp0, bp1, w, mid, note=note)
+            tp.end()
+            cache[key] = pm
+            while len(cache) > 64:
+                cache.popitem(last=False)
         else:
-            self._paint_alignment_head(p, t, top, bp0, bp1, w, mid, note=span)
+            cache.move_to_end(key)
+        p.drawPixmap(QPointF(x0, top), pm)
+        self._blit_rects.append((top, body_h))
 
     # Drawn rows are kept as pixmap tiles (TILE_PX wide, per zoom level): panning only
-    # draws the tiles that come into view and copies the others.
+    # draws the tiles that come into view and copies the others. Missing tiles are
+    # built under a per-frame budget (game-style); the rest get a cheap LOD and
+    # refine on later frames / after interaction settles.
     TILE_PX = 512
     TILE_CACHE_BYTES = 256_000_000
+    TILES_PER_FRAME = 4       # full-quality tiles rasterized per paint (shared)
+    INTERACT_SETTLE_MS = 90   # pan/scroll quiet this long → full-quality refine
 
     def _reads_span(self, t, bp0: int, bp1: int, w: int):
         """(a, b) to draw reads for, or the reason (text) they are not drawn."""
@@ -1221,6 +1318,19 @@ class GenomeTracksMixin:
                 return float(f * mag)
         return float(raw)
 
+    def _view_busy(self) -> bool:
+        """Camera moving: pan / zoom in progress (prefer last-good / LOD)."""
+        return bool(getattr(self, "_zoom_live", False)
+                    or getattr(self, "_view_live", False))
+
+    def _tile_budget(self) -> int:
+        """How many full-quality tiles this paint may rasterize (shared across tracks)."""
+        if getattr(self, "_exporting", False) or getattr(self, "_extra_tiles", 0):
+            return 10_000                    # export / idle prerender: finish the job
+        if self._view_busy():
+            return 1                         # keep the frame light while moving
+        return self.TILES_PER_FRAME
+
     def _paint_body(self, p: QPainter, t, top: int, height: int, bp0: int, bp1: int,
                     extra_key=None) -> None:
         m = self.model
@@ -1246,24 +1356,29 @@ class GenomeTracksMixin:
         if not extra:
             self._queue_prerender()
         colors = getattr(self, "type_colors", {}) or {}
+        # wide BAM views skip group layout (no rows drawn) — keep the tile key cheap
+        layout_key = None
+        if t.kind != gt.KIND_ANNOTATION and self._aln_reads_here(t):
+            layout_key = repr(self._layout(t)[0])
         base_key = (id(t), m.ref_id, self.ppb, self._mode(t), self._shown_rows(t), height,
                     repr(sorted(self.ann_style().items())),
-                    repr(self._layout(t)[0]) if t.kind != gt.KIND_ANNOTATION else None,
+                    layout_key,
                     t.layout_version(m.ref_id, bp0, bp1 + 1), dpr,
                     hash(tuple(sorted(colors.items()))), getattr(self, "_tiles_epoch", 0),
                     extra_key)
         clip = p.clipBoundingRect() if p.hasClipping() else None
-        if getattr(self, "_zoom_live", False) and not extra and any(
+        # moving the camera: stretch last-good tiles (LOD0) instead of rebuilding
+        if self._view_busy() and not extra and any(
                 (*base_key, k) not in cache for k in range(k0, k1 + 1)) \
                 and self._paint_zoom_preview(p, cache, base_key, top, height, hval, k0, k1):
-            # zooming: the tiles drawn at the zoom before, stretched; drawn anew when
-            # the zoom stops (_end_zoom_preview)
             self._cx0, self._cx1 = float(self.label_w), float(w)
             if t.kind == gt.KIND_ANNOTATION:
                 pal = self.palette()
                 self._paint_annotation_track(p, t, top, bp0, bp1,
                                              pal.color(pal.ColorRole.Text), shapes=False)
             return
+        budget = self._tile_budget()
+        builds = getattr(self, "_tile_builds", 0)
         for k in range(k0, k1 + 1):
             x = self.label_w + k * tw - hval
             if (clip is not None and not extra
@@ -1272,6 +1387,14 @@ class GenomeTracksMixin:
             key = (*base_key, k)
             pm = cache.get(key)
             if pm is None:
+                a = max(0, int(k * tw / self.ppb) - 1)
+                b = min(m.length, int((k + 1) * tw / self.ppb) + 2)
+                if builds >= budget:
+                    # over budget: cheap LOD (coverage / shapes only), refine later
+                    self._tiles_deferred = True
+                    self._cx0, self._cx1 = float(x), float(x + tw)
+                    self._paint_tile_lod(p, t, top, a, b)
+                    continue
                 pm = QPixmap(int(tw * dpr), int(height * dpr))
                 pm.setDevicePixelRatio(dpr)
                 pm.fill(Qt.GlobalColor.transparent)
@@ -1279,11 +1402,11 @@ class GenomeTracksMixin:
                 tp.setFont(p.font())
                 tp.translate(-x, -top)
                 self._cx0, self._cx1 = float(x), float(x + tw)
-                a = max(0, int(k * tw / self.ppb) - 1)
-                b = min(m.length, int((k + 1) * tw / self.ppb) + 2)
                 # feature names are written once over the whole view, not per tile
                 self._draw_body(tp, t, top, a, b, labels=False)
                 tp.end()
+                builds += 1
+                self._tile_builds = builds
                 if t.tile_complete(m.ref_id, a, b):
                     cache[key] = pm
                     used = sum(v.width() * v.height() * 4 for v in cache.values())
@@ -1299,7 +1422,17 @@ class GenomeTracksMixin:
             self._paint_annotation_track(p, t, top, bp0, bp1, pal.color(pal.ColorRole.Text),
                                          shapes=False)
 
-    # ---------------------------------------------------------------- zoom previews
+    def _paint_tile_lod(self, p, t, top: int, a: int, b: int) -> None:
+        """Motion / over-budget fallback: coverage (or annotation shapes) without
+        expensive read geometry — same idea as a game's low LOD while the camera moves."""
+        if t.kind == gt.KIND_ANNOTATION:
+            pal = self.palette()
+            self._paint_annotation_track(p, t, top, a, b, pal.color(pal.ColorRole.Text),
+                                         labels=False)
+            return
+        self._paint_coverage_bars(p, t, top, a, b, getattr(self, "_tile_peak", 1.0))
+
+    # ---------------------------------------------------------------- zoom / pan previews
 
     ZOOM_SETTLE_MS = 140    # a zoom step this long ago ends the zoom: draw it properly
 
@@ -1318,7 +1451,41 @@ class GenomeTracksMixin:
 
     def _end_zoom_preview(self) -> None:
         self._zoom_live = False
+        self._view_live = False
         self.viewport().update()
+
+    def begin_view_interaction(self) -> None:
+        """Pan / scroll in progress: keep the frame light (LOD / stretch), refine
+        after the view settles — same idea as a game camera-move pass."""
+        from PySide6.QtCore import QTimer
+
+        self._view_live = True
+        timer = getattr(self, "_view_timer", None)
+        if timer is None:
+            timer = self._view_timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._end_view_interaction)
+        timer.start(self.INTERACT_SETTLE_MS)
+
+    def _end_view_interaction(self) -> None:
+        self._view_live = False
+        self.viewport().update()
+
+    def _queue_tile_refine(self) -> None:
+        """Next event-loop turn: continue rasterizing deferred tiles."""
+        from PySide6.QtCore import QTimer
+
+        if getattr(self, "_tile_refine_queued", False):
+            return
+        self._tile_refine_queued = True
+
+        def go():
+            self._tile_refine_queued = False
+            if self._view_busy():
+                return
+            self.viewport().update()
+
+        QTimer.singleShot(0, go)
 
     def _paint_zoom_preview(self, p, cache, base_key, top, height, hval, k0, k1) -> bool:
         """Draw the cached tiles of another zoom level of this track, stretched to the
@@ -1370,6 +1537,8 @@ class GenomeTracksMixin:
         vp = self.viewport()
         if not vp.isVisible() or self.model is None or not self.tracks:
             return
+        if self._view_busy():
+            return
         self._extra_tiles = 1
         try:
             # drawn off screen: only the tiles not in the cache yet cost anything
@@ -1387,7 +1556,9 @@ class GenomeTracksMixin:
                                          labels=labels)
         else:
             self._paint_coverage_bars(p, t, top, a, b, getattr(self, "_tile_peak", 1.0))
-            self._paint_alignment_rows(p, t, top + ALN_COV_H + 2, a, b)
+            # past the read window tiles are coverage-only (see _paint_aln_track)
+            if self._aln_reads_here(t):
+                self._paint_alignment_rows(p, t, top + ALN_COV_H + 2, a, b)
 
     def _paint_coverage_bars(self, p, t, top, a, b, peak) -> None:
         x0, x1 = self.x_of(a), self.x_of(b)

@@ -35,7 +35,8 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QApplication, QRhiWidget
 
 # Below this, building a QImage on the GPU costs more than QPainter.drawRects.
-MIN_RECTS = 2000
+# Kept low so dense BAM tiles (many tracks) hit the instanced path more often.
+MIN_RECTS = 400
 _MAX_PIXELS = 16_000_000
 _MAX_RECTS = 2_000_000
 

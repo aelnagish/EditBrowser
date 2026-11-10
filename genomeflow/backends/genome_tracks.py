@@ -1119,6 +1119,29 @@ def coverage_cache_path(path: Path) -> Path:
     return path.with_name(path.name + ".rvcov.npz")
 
 
+def _bam_hardlinks(path: Path) -> list[Path]:
+    """BAM / CRAM paths in the same folder that are the same file (hard links)."""
+    path = Path(path)
+    try:
+        st = path.stat()
+    except OSError:
+        return [path]
+    out: list[Path] = []
+    try:
+        for p in path.parent.iterdir():
+            if p.suffix.lower() not in (".bam", ".cram"):
+                continue
+            try:
+                s = p.stat()
+            except OSError:
+                continue
+            if s.st_ino == st.st_ino and s.st_dev == st.st_dev:
+                out.append(p)
+    except OSError:
+        return [path]
+    return out or [path]
+
+
 class _WindowCache:
     def __init__(self, size: int = 6) -> None:
         self._data: OrderedDict = OrderedDict()
@@ -1854,8 +1877,13 @@ class IndexedBamTrack(Track):
         return r.count(start, end) if r is not None else 0
 
     def layout_version(self, ref_id: str, start: int, end: int):
-        r = self._region_for(ref_id, start, end)
-        if r is None:
+        # never start a BAM fetch just to version tiles (wide views call this with
+        # sub-window ranges that are still under BAM_READ_WINDOW)
+        if not self.reads_visible(start, end):
+            return 0
+        r = self._region
+        if r is None or r.key != self.resolve(ref_id) or not r.covers(
+                start, end, self._lengths.get(self.resolve(ref_id) or "", end)):
             return 0
         return (r.serial, tuple(sorted(r.groups))) if self.grouped else r.serial
 
@@ -1898,6 +1926,9 @@ class IndexedBamTrack(Track):
         return memo[k]
 
     def tile_complete(self, ref_id: str, start: int, end: int) -> bool:
+        # coverage-only windows are complete without loading reads
+        if not self.reads_visible(start, end):
+            return True
         r = self._region
         key = self.resolve(ref_id)
         return r is not None and r.key == key and r.covers(start, end,
@@ -1907,12 +1938,15 @@ class IndexedBamTrack(Track):
         key = self.resolve(ref_id)
         if key is None:
             return None
-        if self.reads_visible(start, end):
-            r = self._region_for(ref_id, start, end)
-            return _max_per_point(r.depth(start, end), n) if r is not None else None
+        # Prefer the whole-genome cache whenever it exists: a picture-tile window can
+        # be < BAM_READ_WINDOW even when the view is zoomed out, and fetching reads
+        # just for coverage made wide multi-BAM views lag.
         if self._cov_cache is not None and key in self._cov_cache:
             prof = self._cov_cache[key]
             return window_profile(prof, self._cov_cache["__bin__"], start, end, n)
+        if self.reads_visible(start, end):
+            r = self._region_for(ref_id, start, end)
+            return _max_per_point(r.depth(start, end), n) if r is not None else None
         return None
 
     def find(self, text: str, limit: int = 50) -> list[tuple[str, TrackItem]]:
@@ -2211,24 +2245,59 @@ def build_bam_coverage(path: Path, *, bin_size: int = 1000,
             arr = np.array(spans, dtype=np.int64)
             profiles[chrom] = coverage_bins(arr[:, 0], arr[:, 1], bin_size)
     out = coverage_cache_path(path)
-    np.savez_compressed(out, __bin__=np.array([bin_size]), __mtime__=np.array(
-        [path.stat().st_mtime]), **profiles)
+    mtime = path.stat().st_mtime
+    np.savez_compressed(out, __bin__=np.array([bin_size]), __mtime__=np.array([mtime]),
+                        **profiles)
+    # hard-linked BAM copies (mapped2.bam, …) share the reads — give each its own
+    # cache name so every track can load coverage without recomputing
+    import os
+    import shutil
+
+    for sib in _bam_hardlinks(path):
+        dest = coverage_cache_path(sib)
+        if dest.resolve() == out.resolve():
+            continue
+        try:
+            if dest.exists():
+                dest.unlink()
+            os.link(out, dest)
+        except OSError:
+            try:
+                shutil.copy2(out, dest)
+            except OSError:
+                pass
     return out
 
 
 def load_coverage_cache(path: Path) -> dict | None:
-    cache = coverage_cache_path(Path(path))
-    if not cache.is_file():
-        return None
+    """Load ``<bam>.rvcov.npz``, or the same cache from a hard-linked BAM copy."""
+    path = Path(path)
     try:
-        data = np.load(cache)
-        if float(data["__mtime__"][0]) < Path(path).stat().st_mtime - 1:
-            return None
-        out = {k: data[k] for k in data.files if not k.startswith("__")}
-        out["__bin__"] = int(data["__bin__"][0])
-        return out
-    except (OSError, ValueError, KeyError, zlib.error):
+        bam_mtime = path.stat().st_mtime
+    except OSError:
         return None
+    seen: set[Path] = set()
+    candidates = [coverage_cache_path(path)]
+    for sib in _bam_hardlinks(path):
+        candidates.append(coverage_cache_path(sib))
+    for cache in candidates:
+        try:
+            key = cache.resolve()
+        except OSError:
+            key = cache
+        if key in seen or not cache.is_file():
+            continue
+        seen.add(key)
+        try:
+            data = np.load(cache)
+            if float(data["__mtime__"][0]) < bam_mtime - 1:
+                continue
+            out = {k: data[k] for k in data.files if not k.startswith("__")}
+            out["__bin__"] = int(data["__bin__"][0])
+            return out
+        except (OSError, ValueError, KeyError, zlib.error):
+            continue
+    return None
 
 
 # --------------------------------------------------------------------------

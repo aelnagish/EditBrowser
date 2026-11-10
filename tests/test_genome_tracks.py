@@ -196,6 +196,27 @@ def test_indexed_bam_window_and_cache(tmp_path):
     assert gt.load_coverage_cache(bam)["c1"][1] == pytest.approx(0.8)
 
 
+def test_coverage_cache_is_shared_across_hardlinked_bams(tmp_path):
+    """mapped2.bam hard-linked to mapped.bam should see the same .rvcov without
+    computing coverage again."""
+    import os
+
+    bam = _write_bam(tmp_path)
+    gt.build_bam_coverage(bam, bin_size=10)
+    link = tmp_path / "mapped2.bam"
+    os.link(bam, link)
+    bai = bam.with_suffix(bam.suffix + ".bai")
+    if bai.is_file():
+        os.link(bai, link.with_suffix(link.suffix + ".bai"))
+    # load by the link name: finds the original's cache (or a linked copy)
+    data = gt.load_coverage_cache(link)
+    assert data is not None and data["c1"][1] == pytest.approx(0.8)
+    t = gt.open_track(link)
+    assert isinstance(t, gt.IndexedBamTrack)
+    cov = t.coverage("c1", 0, gt.BAM_READ_WINDOW + 1, 10)
+    assert cov is not None and cov.max() > 0
+
+
 def test_build_coverage_without_pysam(tmp_path, monkeypatch):
     bam = _write_bam(tmp_path, index=False)
     monkeypatch.setattr(gt, "pysam_available", lambda: False)
