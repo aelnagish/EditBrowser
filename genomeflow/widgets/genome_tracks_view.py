@@ -44,8 +44,10 @@ VAR_SITE_H = 24             # a VCF track's variant band (allele frequency bars)
 VAR_ROW_H = 10              # one sample's genotype row (Squished: VAR_SQUISH_H)
 VAR_SQUISH_H = 4
 DEFAULT_VAR_ROWS = 30       # samples shown by default (Show all / a drag: more)
-JUNCTION_H = 70             # a splice junction track's default height
+JUNCTION_H = 90             # a splice junction track's default height (room for labels)
 JUNCTION_COLORS = ("#c8453a", "#3a6bc8", "#8a6aa8")    # + strand, - strand, unknown
+JUNCTION_LABEL_H = 12       # px: read-count / support-% label row
+JUNCTION_LABEL_GAP = 2      # px between stacked label layers
 DEFAULT_ALN_TRACK_H = 320   # a BAM / SAM track is at most this tall unless resized
 SHOW_ALL_MAX_H = 12_000     # Track height > Show all: as tall as the rows need, up to this
 MIN_ROWS_H = 12           # a track dragged shorter still keeps one row
@@ -76,7 +78,7 @@ DEFAULT_CLIP_MIN = 20     # mark soft clips of at least this many bases
 GENE_FORWARD = QColor("#d9a21b")    # a curated track: strands in two colours
 GENE_REVERSE = QColor("#3f7fbf")
 GENE_SELECTED = QColor("#d6452f")
-GENE_EDGE_GRAB = 5        # px either side of an exon edge that drag it
+GENE_EDGE_GRAB = 12       # px either side of an exon edge that drag it
 GENE_MARKS_SPAN = 2_000_000     # wider views: splice sites are not checked
 # the Layout section: how annotation tracks are drawn (one setting for all of them)
 ANN_STYLE_DEFAULT = {
@@ -262,7 +264,8 @@ class GenomeTracksMixin:
         self._track_drag_mods = Qt.KeyboardModifier.NoModifier
         self._track_resize: tuple[int, float, int] | None = None  # (track, y0, rows_h0)
         self._resize_hover: int | None = None                 # latched height-line track
-        self._split_v_override = False                       # app override cursor for height
+        self._split_v_override = False                       # an app override cursor is up
+        self._override_shape = None                          # SplitV (height) or SizeHor/SplitH (exon)
         self._track_drop: int | None = None                   # where it would land
         self._gene_drag: dict | None = None                   # exon edge being moved
         self._gene_support: tuple | None = None               # (key, introns with reads)
@@ -592,28 +595,32 @@ class GenomeTracksMixin:
                 best_i, best_d = i, d
         return best_i
 
-    def _apply_resize_cursor(self, on: bool) -> None:
-        """Height-resize cursor via the app override so a tooltip cannot steal it.
+    def _apply_resize_cursor(self, on) -> None:
+        """Resize cursor via the app override so a tooltip cannot steal it.
 
-        Setting SplitV only on the viewport flashed: Leave from QToolTip put the
-        arrow back while the pointer was still on the line. ContigCanvas.setCursor
-        then stuck SplitV in empty track space after the pointer had moved on.
+        Setting the cursor only on the viewport flashed: Leave from QToolTip put
+        the arrow back while the pointer was still on a track's bottom line or on
+        an exon edge. ``True`` is the up-down height cursor; a cursor shape (the
+        left-right exon edge) is used as given; ``False`` drops the override.
         """
         from PySide6.QtWidgets import QApplication
 
         app = QApplication.instance()
         if app is None:
             return
-        if on:
+        shape = Qt.CursorShape.SplitVCursor if on is True else (on or None)
+        if shape is not None:
             if not self._split_v_override:
-                app.setOverrideCursor(Qt.CursorShape.SplitVCursor)
+                app.setOverrideCursor(shape)
                 self._split_v_override = True
-            else:
-                app.changeOverrideCursor(Qt.CursorShape.SplitVCursor)
+            elif self._override_shape != shape:
+                app.changeOverrideCursor(shape)
+            self._override_shape = shape
             return
         if self._split_v_override:
             app.restoreOverrideCursor()
             self._split_v_override = False
+            self._override_shape = None
 
     def _rows_in_view(self, t) -> int:
         """Rows the features in view use (their rows are fixed per sequence, so
@@ -1027,9 +1034,40 @@ class GenomeTracksMixin:
         keep = depth >= least
         return j[keep], depth[keep]
 
+    def _junction_unspliced(self, t, s0: int, e0: int) -> int:
+        """Reads that run through the intron without splicing it (do not support the
+        junction): depth of continuous coverage in the intron interior."""
+        if e0 - s0 < 3 or self.model is None:
+            return 0
+        src = getattr(t, "source", None) or t
+        pad = max(1, (e0 - s0) // 10)
+        a, b = s0 + pad, e0 - pad
+        if b <= a:
+            a, b = s0, e0
+        n = max(8, min(64, b - a))
+        cov = src.coverage(self.model.ref_id, a, b, n)
+        if cov is None or not len(cov):
+            return 0
+        return max(0, int(round(float(np.median(cov)))))
+
+    @staticmethod
+    def _junction_support_pct(support: int, unspliced: int) -> int:
+        """Share of intron-crossing evidence that is this splice:
+        support / (support + unspliced through the intron)."""
+        total = max(0, int(support)) + max(0, int(unspliced))
+        if total <= 0:
+            return 0
+        return int(round(100.0 * max(0, int(support)) / total))
+
     def _paint_junction_track(self, p, t, top, h, bp0, bp1, w) -> None:
         """Arcs from intron start to end: + strand above the line, - strand below
-        (no strand: above), as high and as thick as the reads that span them."""
+        (no strand: above), as high and as thick as the reads that span them.
+
+        Each arc is labelled with its supporting reads and the splice share
+        (support / support + unspliced through the intron). Labels use the blank
+        half opposite the arc: reverse (−, blue, below) → upper blank region;
+        forward (+, red, above) → lower blank region. Overlapping labels stack in
+        layers; higher-read junctions keep the preferred layer and paint on top."""
         got = self._junction_arcs(t, bp0, bp1, w)
         pal = self.palette()
         mid_y = top + h / 2
@@ -1046,23 +1084,91 @@ class GenomeTracksMixin:
         self._junction_peak = getattr(self, "_junction_peak", {})
         self._junction_peak[id(t)] = peak
         room = h / 2 - 3
+        small = QFont(p.font())
+        small.setPointSize(7)
+        fm = QFontMetrics(small)
+        label_bg = QColor(pal.color(pal.ColorRole.Base))
+        label_bg.setAlpha(220)
+        arcs = []
+        for (s0, e0, plus, minus, _unk), d in zip(j.tolist(), depth.tolist()):
+            s0, e0, d = int(s0), int(e0), int(d)
+            strand = 0 if plus >= minus and plus else 1 if minus else 2
+            down = strand == 1
+            x0, x1 = self.x_of(s0), self.x_of(e0)
+            if x1 < self.label_w or x0 > w:
+                continue
+            hh = max(4.0, room * (0.3 + 0.7 * d / peak))   # a rare junction stays visible
+            apex = mid_y + (hh if down else -hh)
+            unspliced = self._junction_unspliced(t, s0, e0)
+            pct = self._junction_support_pct(d, unspliced)
+            text = f"{d:,} ({pct}%)"
+            tw = fm.horizontalAdvance(text) + 6
+            if down:
+                # blue / reverse arc below: label in the upper blank region
+                prefer_y = mid_y - JUNCTION_LABEL_H - 2
+                stack_dir = -1          # further up when labels collide
+            else:
+                # red / forward arc above: label in the lower blank region
+                prefer_y = mid_y + 2
+                stack_dir = 1           # further down when labels collide
+            arcs.append({"s0": s0, "e0": e0, "d": d, "down": down, "strand": strand,
+                         "x0": x0, "x1": x1, "hh": hh, "apex": apex,
+                         "text": text, "tw": tw, "prefer_y": prefer_y,
+                         "stack_dir": stack_dir,
+                         "unspliced": unspliced, "pct": pct})
+        # higher read counts paint last (on top) and claim preferred label layers first
+        arcs.sort(key=lambda a: a["d"])
+        labels = self._pack_junction_labels(arcs, top + 1, top + h - 1,
+                                            self.label_w, w)
         p.save()
         p.setClipRect(QRectF(self.label_w, top, w - self.label_w, h))
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         p.setBrush(Qt.BrushStyle.NoBrush)
-        for (s0, e0, plus, minus, _unk), d in zip(j.tolist(), depth.tolist()):
-            strand = 0 if plus >= minus and plus else 1 if minus else 2
-            down = strand == 1
-            x0, x1 = self.x_of(s0), self.x_of(e0)
-            hh = max(4.0, room * (0.3 + 0.7 * d / peak))   # a rare junction stays visible
-            color = QColor(JUNCTION_COLORS[strand])
+        for a in arcs:
+            color = QColor(JUNCTION_COLORS[a["strand"]])
             color.setAlpha(200)
-            p.setPen(QPen(color, max(1.0, min(5.0, 1 + 4 * d / peak))))
-            path = QPainterPath(QPointF(x0, mid_y))
-            ctrl = mid_y + (hh if down else -hh) * 4 / 3   # a cubic's apex is 3/4 of it
-            path.cubicTo(QPointF(x0, ctrl), QPointF(x1, ctrl), QPointF(x1, mid_y))
+            p.setPen(QPen(color, max(1.0, min(5.0, 1 + 4 * a["d"] / peak))))
+            path = QPainterPath(QPointF(a["x0"], mid_y))
+            ctrl = mid_y + (a["hh"] if a["down"] else -a["hh"]) * 4 / 3
+            path.cubicTo(QPointF(a["x0"], ctrl), QPointF(a["x1"], ctrl),
+                         QPointF(a["x1"], mid_y))
             p.drawPath(path)
+        p.setFont(small)
+        for rect, a in labels:
+            p.fillRect(rect, label_bg)
+            p.setPen(pal.color(pal.ColorRole.Text))
+            p.drawText(rect, Qt.AlignmentFlag.AlignCenter, a["text"])
         p.restore()
+
+    def _pack_junction_labels(self, arcs, top: float, bottom: float,
+                              left: float, right: float):
+        """Place labels without overlap: higher-read junctions keep the preferred
+        layer; others step along ``stack_dir``."""
+        placed: list[QRectF] = []
+        out: list[tuple[QRectF, dict]] = []
+        step = JUNCTION_LABEL_H + JUNCTION_LABEL_GAP
+        # claim preferred seats first: highest support first
+        for a in sorted(arcs, key=lambda x: -x["d"]):
+            tw = a["tw"]
+            x = max(left + 1, min((a["x0"] + a["x1"]) / 2 - tw / 2, right - tw - 1))
+            direction = int(a.get("stack_dir", 1 if not a["down"] else -1))
+            rect = None
+            for layer in range(24):
+                y = a["prefer_y"] + direction * layer * step
+                r = QRectF(x, y, tw, JUNCTION_LABEL_H)
+                if r.top() < top or r.bottom() > bottom:
+                    continue
+                if any(r.intersects(p.adjusted(-2, -1, 2, 1)) for p in placed):
+                    continue
+                rect = r
+                break
+            if rect is None:
+                continue
+            placed.append(rect)
+            out.append((rect, a))
+        # paint low → high so the busiest junctions sit on top
+        out.sort(key=lambda pair: pair[1]["d"])
+        return out
 
     def _junction_hover(self, t, pos: QPointF, dy: float, h: float) -> str | None:
         w = self.viewport().width()
@@ -1085,10 +1191,14 @@ class GenomeTracksMixin:
                 best, best_d = k, e0 - s0
         if best is None:
             return None
-        s0, e0, plus, minus, unk = j[best].tolist()
+        s0, e0, plus, minus, unk = (int(v) for v in j[best].tolist())
+        support = int(depth[best])
+        unspliced = self._junction_unspliced(t, s0, e0)
+        pct = self._junction_support_pct(support, unspliced)
         strand = "+" if plus >= minus and plus else "-" if minus else "unknown"
         return (f"Junction {s0 + 1:,}–{e0:,} ({e0 - s0:,} bp intron)\n"
-                f"{int(depth[best]):,} reads · strand {strand}"
+                f"{support:,} reads · {pct}% spliced"
+                f" ({unspliced:,} unspliced through intron) · strand {strand}"
                 + (f" (+ {plus}, - {minus}, ? {unk})" if (plus and minus) or unk and
                    (plus or minus) else ""))
 
@@ -2731,20 +2841,61 @@ class GenomeTracksMixin:
 
     def gene_edge_at(self, pos: QPointF):
         """(track index, transcript, exon index, "start" / "end") of the exon edge under
-        the pointer on a curated track, or None. A selected transcript goes first."""
+        the pointer on a curated track, or None. A selected transcript goes first.
+
+        Selected edges are hit by X alone anywhere in that curated track's band (the
+        green guide lines make the border look active over the whole track height).
+        """
         m = self.model
+        if hasattr(self, "_track_y"):
+            self._track_y()
         y = self._header_y(pos)
         if m is None or y is None or not self.in_header(pos) or pos.x() < self.label_w:
             return None
+        x = pos.x()
+        grab = GENE_EDGE_GRAB
+        best = None
+
+        def consider(i: int, tid: str, k: int, side: str, edge: int, selected: bool):
+            nonlocal best
+            d = abs(self.x_of(edge) - x)
+            if d > grab:
+                return
+            rank = (0 if selected else 1, d, i)
+            if best is None or rank < best[0]:
+                best = (rank, (i, tid, k, side))
+
+        # 1) Selected transcripts on any curated track: X near an exon edge and Y
+        #    inside that track (not only the one transcript row — green bars span it).
+        for i, t in enumerate(self.tracks):
+            if not _is_gene_edit(t) or not t.selected:
+                continue
+            if not (0 <= i < len(self._extra_spans)):
+                continue
+            top, th = self._extra_spans[i]
+            if th <= 0 or not (top <= y < top + th):
+                continue
+            for tid in t.selected:
+                found = t.doc.find(tid)
+                if found is None:
+                    continue
+                _g, tr = found
+                for k, (s, e) in enumerate(tr.exons):
+                    consider(i, tid, k, "start", s, True)
+                    consider(i, tid, k, "end", e, True)
+        if best is not None:
+            return best[1]
+
+        # 2) Unselected edge (Alt/Cmd drag): must be on the transcript's own row.
         i = self.track_at_y(y)
         if i < 0 or not _is_gene_edit(self.tracks[i]):
             return None
         t = self.tracks[i]
-        top, _h = self._extra_spans[i]
-        row = int((y - top) // self._row_h(t))
+        top, _th = self._extra_spans[i]
+        rh = self._row_h(t)
+        row = int((y - top) // rh) if rh > 0 else 0
         bp = self.bp_at_pos(pos)
-        slack = max(1, int(GENE_EDGE_GRAB / max(self.ppb, 1e-9)))
-        best = None
+        slack = max(1, int(grab / max(self.ppb, 1e-9)))
         for it, r in t.fetch(m.ref_id, bp - slack, bp + slack + 1):
             if r != row or r >= self._shown_rows(t):
                 continue
@@ -2752,12 +2903,8 @@ class GenomeTracksMixin:
             if tid is None:
                 continue
             for k, (s, e, _q) in enumerate(it.blocks):
-                for side, edge in (("start", s), ("end", e)):
-                    d = abs(self.x_of(edge) - pos.x())
-                    if d <= GENE_EDGE_GRAB:
-                        rank = (tid not in t.selected, d)
-                        if best is None or rank < best[0]:
-                            best = (rank, (i, tid, k, side))
+                consider(i, tid, k, "start", s, tid in t.selected)
+                consider(i, tid, k, "end", e, tid in t.selected)
         return best[1] if best else None
 
     def gene_track_changed(self, t) -> None:
@@ -3524,17 +3671,14 @@ class GenomeTracksMixin:
             self._ruler_drag = (pos.x(), pos.x())
             self.setFocus(Qt.FocusReason.MouseFocusReason)   # Enter / Esc for the selection
             return True
-        k = self.resize_edge_at(pos)
-        if k >= 0:
-            # drag a track's bottom line to set its height
-            self._track_resize = (k, pos.y(), self._rows_area_h(self.tracks[k]))
-            self._apply_resize_cursor(True)
-            return True
+        # an exon edge wins over the track's bottom height line: a short gene track's
+        # height latch used to cover the model and steal the left-right drag
         edge = self.gene_edge_at(pos) if event.button() == Qt.MouseButton.LeftButton else None
         if edge is not None and not _edit_modifier(event.modifiers()) and \
                 edge[1] not in self.tracks[edge[0]].selected:
             edge = None              # an unselected transcript: Alt / Cmd + drag, or select first
         if edge is not None:
+            self._resize_hover = None
             i, tid, index, side = edge
             t = self.tracks[i]
             t.select(tid, exon=index)
@@ -3559,8 +3703,17 @@ class GenomeTracksMixin:
                     self._gene_drag["from"], self._gene_drag)
             self._gene_drag["shown_kind"] = self._gene_drag_kind(self._gene_drag)
             self._gene_drag["shown_why"] = self._gene_drag.get("evidence_why")
-            self.viewport().setCursor(Qt.CursorShape.SizeHorCursor)
+            # left-right arrow, held as an app override so a tooltip cannot put
+            # the pointer back while the exon edge is dragged
+            self.viewport().unsetCursor()
+            self._apply_resize_cursor(Qt.CursorShape.SizeHorCursor)
             self.viewport().update()
+            return True
+        k = self.resize_edge_at(pos)
+        if k >= 0:
+            # drag a track's bottom line to set its height
+            self._track_resize = (k, pos.y(), self._rows_area_h(self.tracks[k]))
+            self._apply_resize_cursor(True)
             return True
         if self.tracks and pos.x() >= self.label_w and self.in_header(pos):
             y = self._header_y(pos)
@@ -3683,20 +3836,46 @@ class GenomeTracksMixin:
         return True
 
     def tracks_hover_cursor(self, pos: QPointF):
-        """Cursor hint: a resize arrow on a track's bottom line; None elsewhere, so the
-        arrow stays (the ruler is still dragged to zoom and names to reorder)."""
-        # the height line wins over select-mode's cross, so the up-down arrow shows
+        """Cursor hint: up-down on a track's bottom line, left-right on an exon edge.
+        None elsewhere, so the arrow stays (the ruler is still dragged to zoom and
+        names to reorder)."""
+        from PySide6.QtWidgets import QApplication
+
+        # exon edges first: a short gene track's height latch (bottom ±40 px) used to
+        # cover the whole model, so the pointer never became the left-right arrow
+        edge = self.gene_edge_at(pos)
+        if edge is not None and (edge[1] in self.tracks[edge[0]].selected
+                                 or _edit_modifier(QApplication.keyboardModifiers())):
+            self._resize_hover = None
+            return Qt.CursorShape.SizeHorCursor
+        # Green guide lines run through every track: still show the left-right arrow
+        # when the pointer is on that column, even over a BAM row under the gene track.
+        if pos.x() >= self.label_w and self._selected_exon_edge_x(pos.x()) is not None:
+            self._resize_hover = None
+            return Qt.CursorShape.SizeHorCursor
         if self.resize_edge_at(pos) >= 0:
             return Qt.CursorShape.SplitVCursor
         if getattr(self, "select_mode", False) and pos.x() >= self.label_w:
             return Qt.CursorShape.CrossCursor
-        from PySide6.QtWidgets import QApplication
-
-        edge = self.gene_edge_at(pos)
-        if edge is not None and (edge[1] in self.tracks[edge[0]].selected
-                                 or _edit_modifier(QApplication.keyboardModifiers())):
-            return Qt.CursorShape.SizeHorCursor
         return None
+
+    def _selected_exon_edge_x(self, x: float):
+        """Nearest selected exon edge within ``GENE_EDGE_GRAB`` of ``x``, or None."""
+        best = None
+        for t in self.tracks:
+            if not _is_gene_edit(t) or not t.selected:
+                continue
+            for tid in t.selected:
+                found = t.doc.find(tid)
+                if found is None:
+                    continue
+                _g, tr = found
+                for s, e in tr.exons:
+                    for edge in (s, e):
+                        d = abs(self.x_of(edge) - x)
+                        if d <= GENE_EDGE_GRAB and (best is None or d < best):
+                            best = d
+        return best
 
     def tracks_mouse_release(self, event) -> bool:
         drag = self._gene_drag
@@ -3704,6 +3883,14 @@ class GenomeTracksMixin:
             self._gene_drag = None
             self.viewport().unsetCursor()
             self.viewport().update()
+            hint = self.tracks_hover_cursor(event.position())
+            if hint in (Qt.CursorShape.SplitVCursor,
+                        Qt.CursorShape.SizeHorCursor,
+                        Qt.CursorShape.SplitHCursor):
+                self._apply_resize_cursor(
+                    True if hint == Qt.CursorShape.SplitVCursor else hint)
+            else:
+                self._apply_resize_cursor(False)
             if drag["pos"] != drag["from"]:
                 self.geneEdgeMoved.emit(drag["i"], drag["tid"], drag["index"], drag["side"],
                                         drag["pos"])

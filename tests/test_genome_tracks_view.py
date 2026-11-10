@@ -1800,6 +1800,33 @@ def test_junction_track_sashimi_and_saving_images(qapp, genome, tmp_path):
     v = c.verticalScrollBar().value()
     tip = c.track_tooltip(QPointF(c.x_of(300), top + 10 - v))
     assert tip and "Junction 151–550" in tip and "5 reads" in tip
+    assert "spliced" in tip and "unspliced through intron" in tip
+    # labels: supporting reads and the splice share (no unspliced through that intron → 100%)
+    assert c._junction_support_pct(5, 0) == 100
+    assert c._junction_support_pct(5, 5) == 50
+    assert c._junction_unspliced(j, 150, 550) == 0
+    packed = c._pack_junction_labels(
+        [{"d": 10, "down": False, "x0": 100.0, "x1": 200.0, "tw": 40,
+          "prefer_y": top + 8, "stack_dir": 1, "text": "10 (100%)"},
+         {"d": 3, "down": False, "x0": 110.0, "x1": 190.0, "tw": 40,
+          "prefer_y": top + 8, "stack_dir": 1, "text": "3 (100%)"}],
+        top + 1, top + h - 1, float(c.label_w), float(c.viewport().width()))
+    assert len(packed) == 2
+    # higher support keeps the preferred layer; the weaker one stacks below
+    by_d = {a["d"]: rect for rect, a in packed}
+    assert by_d[10].top() < by_d[3].top()
+    mid_y = top + h / 2
+    # reverse (blue) → upper blank; forward (red) → lower blank
+    blue = c._pack_junction_labels(
+        [{"d": 6, "down": True, "x0": 100.0, "x1": 200.0, "tw": 40,
+          "prefer_y": mid_y - 14, "stack_dir": -1, "text": "6 (55%)"}],
+        top + 1, top + h - 1, float(c.label_w), float(c.viewport().width()))
+    assert len(blue) == 1 and blue[0][0].bottom() <= mid_y + 1
+    red = c._pack_junction_labels(
+        [{"d": 45, "down": False, "x0": 100.0, "x1": 200.0, "tw": 48,
+          "prefer_y": mid_y + 2, "stack_dir": 1, "text": "45 (92%)"}],
+        top + 1, top + h - 1, float(c.label_w), float(c.viewport().width()))
+    assert len(red) == 1 and red[0][0].top() >= mid_y - 1
     # sashimi: depth and the arcs with their read counts
     panel.open_sashimi([1])
     dlg = panel._sashimi

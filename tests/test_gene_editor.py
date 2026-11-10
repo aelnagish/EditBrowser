@@ -570,6 +570,78 @@ def test_a_selected_transcript_drags_without_a_key(qapp, browser):
     assert abs(t.doc.find("t1")[1].exons[0][1] - 1260) <= 1
 
 
+def test_exon_edge_keeps_the_left_right_arrow(qapp, browser):
+    """Changing an exon edge shows a left-right arrow, and a tooltip cannot take it."""
+    from PySide6.QtCore import QPoint
+    from PySide6.QtGui import QCursor
+    from PySide6.QtWidgets import QApplication, QToolTip
+
+    c = browser.canvas
+    t = _track(browser)
+    y = _row_y(browser, t)
+    t.select("t1")
+    start = QPointF(c.x_of(1200), y)
+    c.mouseMoveEvent(_mouse(c, QEvent.Type.MouseMove, start))
+    assert c._override_shape == Qt.CursorShape.SizeHorCursor
+    cur = QApplication.overrideCursor()
+    assert cur is not None and cur.shape() == Qt.CursorShape.SizeHorCursor
+    tip_at = c.viewport().mapToGlobal(QPoint(int(start.x()), int(start.y())))
+    QCursor.setPos(tip_at)
+    qapp.processEvents()
+    QToolTip.showText(tip_at, "exon edge", c)
+    qapp.processEvents()
+    c.leaveEvent(QEvent(QEvent.Type.Leave))
+    qapp.processEvents()
+    assert c._override_shape == Qt.CursorShape.SizeHorCursor
+    c.mousePressEvent(_mouse(c, QEvent.Type.MouseButtonPress, start))
+    moved = QPointF(c.x_of(1240), y)
+    c.mouseMoveEvent(_mouse(c, QEvent.Type.MouseMove, moved))
+    assert c._gene_drag is not None
+    assert QApplication.overrideCursor().shape() == Qt.CursorShape.SizeHorCursor
+    c.mouseReleaseEvent(_mouse(c, QEvent.Type.MouseButtonRelease, moved))
+    QToolTip.hideText()
+    c._apply_resize_cursor(False)
+
+
+def test_exon_edge_cursor_beats_track_height_latch(qapp, browser):
+    """A short gene track's height grab must not hide the left-right exon cursor."""
+    c = browser.canvas
+    t = _track(browser)
+    i = c.tracks.index(t)
+    t.select("t1")
+    c._resize_hover = i
+    y = _row_y(browser, t)
+    edge = QPointF(c.x_of(1200), y)
+    assert c.tracks_hover_cursor(edge) == Qt.CursorShape.SizeHorCursor
+    assert c._resize_hover is None
+    c.mouseMoveEvent(_mouse(c, QEvent.Type.MouseMove, edge))
+    assert c._override_shape == Qt.CursorShape.SizeHorCursor
+    c._apply_resize_cursor(False)
+
+
+def test_exon_edge_cursor_over_lower_tracks(qapp, browser, tmp_path):
+    """Green guides cross every track: left-right cursor must work over BAM too."""
+    from genomeflow.widgets.genome_tracks_view import _is_gene_edit
+
+    c = browser.canvas
+    t = _track(browser)
+    t.select("t1")
+    bed = tmp_path / "cov.bed"
+    bed.write_text("chr1\t1000\t1500\tcov\t1\t+\n")
+    c.add_track(gt.open_track(bed))
+    c.show_range(1000, 1500)
+    browser.grab()
+    # pointer on the lower track, same X as the selected exon end
+    assert len(c.tracks) >= 2
+    i_low = len(c.tracks) - 1
+    top, th = c._extra_spans[i_low]
+    y = top + th * 0.5
+    pos = QPointF(c.x_of(1200), y)
+    assert c.track_at_y(y) == i_low
+    assert not _is_gene_edit(c.tracks[i_low])
+    assert c.tracks_hover_cursor(pos) == Qt.CursorShape.SizeHorCursor
+
+
 def test_an_edit_keeps_the_other_tracks_pictures(browser):
     c = browser.canvas
     t = _track(browser)

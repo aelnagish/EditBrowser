@@ -684,6 +684,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         from genomeflow.ui.gpu_rects import warmup
 
         warmup()          # Metal / D3D / Vulkan rasterizer for dense alignment rectangles
+        self.setMouseTracking(True)
         self.viewport().setMouseTracking(True)
         self.viewport().grabGesture(Qt.GestureType.PinchGesture)
         self.viewport().setAttribute(Qt.WidgetAttribute.WA_AcceptTouchEvents, True)
@@ -1332,7 +1333,34 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
     def viewportEvent(self, event) -> bool:  # noqa: N802
         if self._gesture(event):
             return True
+        # Hover cursor for exon edges: apply here so a missed mouseMoveEvent cannot
+        # leave the plain arrow on a green exon border.
+        if event.type() == QEvent.Type.MouseMove and self._gene_drag is None \
+                and self._track_resize is None and not self._edge_drag:
+            self._sync_hover_cursor(event.position())
         return super().viewportEvent(event)
+
+    def _sync_hover_cursor(self, pos: QPointF) -> None:
+        """Set the left-right / up-down resize cursor for the pointer at ``pos``."""
+        hint = self.tracks_hover_cursor(pos)
+        vp = self.viewport()
+        if hint == Qt.CursorShape.SplitVCursor:
+            self._apply_resize_cursor(True)
+            return
+        # SizeHor = exon edge; SplitH kept for older paths / label-edge style
+        if hint in (Qt.CursorShape.SizeHorCursor, Qt.CursorShape.SplitHCursor):
+            self._apply_resize_cursor(hint)
+            vp.setCursor(hint)
+            return
+        if self._on_edge(pos.x()):
+            self._apply_resize_cursor(False)
+            vp.setCursor(Qt.CursorShape.SplitHCursor)
+            return
+        self._apply_resize_cursor(False)
+        if hint is not None:
+            vp.setCursor(hint)
+        else:
+            vp.unsetCursor()
 
     def _gesture(self, event) -> bool:
         """Trackpad pinch zooms around the fingers.
@@ -1490,7 +1518,8 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         # A tooltip (or the viewport, which is a child) sends Leave while the pointer
         # is still over the tracks. The height cursor is an app override so a tooltip
         # Leave cannot steal it; only drop it once the pointer has actually left.
-        if not self._edge_drag and not self.viewport().rect().contains(
+        dragging = self._gene_drag is not None or self._track_resize is not None
+        if not self._edge_drag and not dragging and not self.viewport().rect().contains(
                 self.viewport().mapFromGlobal(QCursor.pos())):
             self._apply_resize_cursor(False)
             self._resize_hover = None
@@ -1706,27 +1735,22 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         if self.tracks_mouse_move(event):
             if self._track_resize is not None:
                 self._apply_resize_cursor(True)
+            elif self._gene_drag is not None:
+                self._apply_resize_cursor(Qt.CursorShape.SizeHorCursor)
+                self.viewport().setCursor(Qt.CursorShape.SizeHorCursor)
             QToolTip.hideText()
             return
-        vp = self.viewport()
-        hint = self.tracks_hover_cursor(pos)
-        if hint == Qt.CursorShape.SplitVCursor or self._track_resize is not None:
-            # App override: a QToolTip Leave used to put the arrow back on the line,
-            # and ContigCanvas.setCursor left SplitV stuck in empty track space.
-            self._apply_resize_cursor(True)
-            QToolTip.hideText()
-            return
-        self._apply_resize_cursor(False)
+        self._sync_hover_cursor(pos)
         if self._on_edge(x):
-            vp.setCursor(Qt.CursorShape.SplitHCursor)
             QToolTip.showText(event.globalPosition().toPoint(),
                               "Drag to resize the names; double-click to fit the longest",
                               self)
             return
-        if hint is not None:
-            vp.setCursor(hint)
-        else:
-            vp.unsetCursor()
+        if self.tracks_hover_cursor(pos) in (Qt.CursorShape.SplitVCursor,
+                                             Qt.CursorShape.SizeHorCursor,
+                                             Qt.CursorShape.SplitHCursor):
+            QToolTip.hideText()
+            return
         m = self.model
         if m is not None and m.browser:
             # the ruler and the sequence rows (reference, reverse complement,
