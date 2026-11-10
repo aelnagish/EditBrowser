@@ -1178,6 +1178,33 @@ def test_line_between_tracks_is_clear_across_names_and_data(qapp, genome):
     assert img.pixelColor(c.label_w + 200, y - 1).name() != want    # a single line
 
 
+def test_freeze_at_top_sticks_under_the_ruler(qapp, genome, monkeypatch):
+    session, panel = _browser(qapp, genome)
+    c = panel.canvas
+    # make the page tall enough to scroll past the second track
+    panel._set_track_height(0, 320)
+    panel._set_track_height(1, 320)
+    qapp.processEvents()
+    top1, h1 = c._extra_spans[1]
+    base = c._ruler_pin_h()
+    assert c.stuck_frozen_tracks(0) == []
+    panel._set_track_setting(1, "frozen", True)
+    assert c.tracks[1].settings.get("frozen")
+    # not stuck until scrolled so its top meets the ruler pin
+    assert c.stuck_frozen_tracks(0) == []
+    v_hit = max(0, top1 - base)
+    stuck = c.stuck_frozen_tracks(v_hit)
+    assert len(stuck) == 1 and stuck[0][0] == 1 and stuck[0][3] == base
+    assert stuck[0][2] == h1
+    monkeypatch.setattr(c.verticalScrollBar(), "value", lambda: v_hit)
+    assert c.browser_pinned_h() == base + h1
+    assert c.track_at_y(c._header_y(QPointF(20, base + 4))) == 1
+    # remembered in the session
+    assert gt.read_session(session)["tracks"][1].get("settings", {}).get("frozen") is True
+    panel._set_track_setting(1, "frozen", None)
+    assert c.stuck_frozen_tracks(v_hit) == []
+
+
 def test_no_position_box_on_hover_in_the_browser(qapp, genome, tmp_path, monkeypatch):
     shown = []
     monkeypatch.setattr(cv.QToolTip, "showText", lambda *a, **k: shown.append(a[1]))
@@ -2291,4 +2318,91 @@ def test_zoom_steps_stretch_the_tiles_until_the_zoom_stops(qapp, tmp_path):
     c._end_zoom_preview()
     c.viewport().repaint()
     assert not c._zoom_live and len(c._tile_cache) > drawn
+    panel.close()
+
+
+def test_bam_zoom_stretches_tiles_instead_of_flashing(qapp, genome, tmp_path):
+    """Mapping tracks used to flash: mid-zoom the layout key changed, preview missed,
+    and coverage-only LOD replaced the reads until settle."""
+    from PySide6.QtGui import QImage, QPainter
+
+    from genomeflow.widgets import genome_tracks_view as gtv
+
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    c = panel.canvas
+    c.show_range(100, 400)
+    import time
+
+    t0 = time.time()
+    while time.time() - t0 < 8:
+        c.viewport().repaint()
+        qapp.processEvents()
+        if any(k[0] == id(c.tracks[0]) for k in (c._tile_cache or {})):
+            break
+    assert any(k[0] == id(c.tracks[0]) for k in (c._tile_cache or {}))
+    drawn = len(c._tile_cache)
+    t = c.tracks[0]
+    top, h = c._extra_spans[0]
+    body_h = h - gtv.TRACK_GAP
+    c.zoom(1.3)
+    assert c._zoom_live
+    # pretend BAM layout / version / height changed (as they do when the region reloads)
+    base_key = (id(t), c.model.ref_id, c.ppb, c._mode(t), 99, body_h + 40,
+                repr(sorted(c.ann_style().items())), "layout-after-zoom", 999,
+                c.viewport().devicePixelRatioF(), 0, getattr(c, "_tiles_epoch", 0),
+                (1.0, "log"), None)
+    img = QImage(c.viewport().size(), QImage.Format.Format_ARGB32)
+    img.fill(0)
+    qp = QPainter(img)
+    ok = c._paint_zoom_preview(qp, c._tile_cache, base_key, top, body_h,
+                               c.horizontalScrollBar().value(), 0, 4)
+    qp.end()
+    assert ok, "mid-zoom must stretch prior BAM tiles even when layout_key changed"
+    c.viewport().repaint()
+    assert len(c._tile_cache) == drawn          # no new tiles baked while zooming
+    c._end_zoom_preview()
+    panel.close()
+
+
+def test_bam_zoom_keeps_snapshot_while_reads_reload(qapp, genome, tmp_path, monkeypatch):
+    """While BAM says Loading for the new span, paint the last mapping strip — not a
+    blank coverage / Loading flash."""
+    from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
+
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    c = panel.canvas
+    c.show_range(100, 400)
+    import time
+
+    t0 = time.time()
+    while time.time() - t0 < 8:
+        c.viewport().repaint()
+        qapp.processEvents()
+        if any(k[0] == id(c.tracks[0]) for k in (c._tile_cache or {})):
+            break
+    t = c.tracks[0]
+    top, h = c._extra_spans[0]
+    body_h = h - 2
+    mark = QColor(64, 96, 160)
+    pm = QPixmap(200, max(1, body_h))
+    pm.fill(mark)
+    c._zoom_snaps = {id(t): (c.ppb, c.horizontalScrollBar().value(),
+                             body_h, c.model.ref_id, pm)}
+    monkeypatch.setattr(c, "_reads_span",
+                        lambda *_a, **_k: "Loading reads…")
+    heads = []
+    monkeypatch.setattr(c, "_paint_alignment_head",
+                        lambda *a, **k: heads.append(k.get("note") or (a[7] if len(a) > 7 else "")))
+    c._zoom_live = True
+    img = QImage(c.viewport().size(), QImage.Format.Format_ARGB32)
+    img.fill(0xFFFFFFFF)
+    qp = QPainter(img)
+    mid = c.palette().color(c.palette().ColorRole.Mid)
+    c._paint_aln_track(qp, t, top, h, 100, 400, c.viewport().width(), mid)
+    qp.end()
+    assert not heads, "mid-zoom must not replace reads with Loading coverage"
+    # the snapshot colour should land in the data area (not left white)
+    sample = img.pixelColor(c.label_w + 20, top + min(20, max(1, body_h // 2)))
+    assert sample.red() == mark.red() and sample.blue() == mark.blue(), sample
+    c._zoom_live = False
     panel.close()

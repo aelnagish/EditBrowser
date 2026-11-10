@@ -73,12 +73,32 @@ DERIVED_TYPES = {"start_codon", "stop_codon", "intron"}
 STRUCTURE_TYPES = EXON_TYPES | UTR_TYPES | DERIVED_TYPES | {"cds"}
 
 STOPS = {"TAA", "TAG", "TGA"}
-CANONICAL_SITES = {("GT", "AG"), ("GC", "AG"), ("AT", "AC")}
+# GT–AG is always accepted; GC–AG and AT–AC are optional (Gene editor toggles).
+DEFAULT_CANONICAL_SITES = frozenset({("GT", "AG")})
+OPTIONAL_CANONICAL_SITES = (("GC", "AG"), ("AT", "AC"))
+CANONICAL_SITES = set(DEFAULT_CANONICAL_SITES)  # default: GT–AG only
+_SITE_ORDER = (("GT", "AG"), ("GC", "AG"), ("AT", "AC"))
 _CODONS = {a + b + c: "FFLLSSSSYY**CC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG"[
     16 * i + 4 * j + k]
     for i, a in enumerate("TCAG") for j, b in enumerate("TCAG")
     for k, c in enumerate("TCAG")}
 _COMPLEMENT = str.maketrans("ACGTNacgtn", "TGCANtgcan")
+
+
+def resolve_canonical_sites(*, accept_gc_ag: bool = False,
+                            accept_at_ac: bool = False) -> frozenset:
+    """Allowed splice dinucleotide pairs: GT–AG plus any optional ones ticked."""
+    sites = set(DEFAULT_CANONICAL_SITES)
+    if accept_gc_ag:
+        sites.add(("GC", "AG"))
+    if accept_at_ac:
+        sites.add(("AT", "AC"))
+    return frozenset(sites)
+
+
+def format_splice_pairs(sites) -> str:
+    """``GT…AG`` / ``GC…AG`` … for messages and the legend."""
+    return " / ".join(f"{d}…{a}" for d, a in _SITE_ORDER if (d, a) in sites)
 
 
 class EditError(ValueError):
@@ -730,7 +750,8 @@ class GeneDocument:
             return (t.exons[index - 1][1] + 1 if index > 0 else 0), e - 1
         return s + 1, (t.exons[index + 1][0] - 1 if index + 1 < len(t.exons) else 1 << 62)
 
-    def set_exon_edge(self, tid: str, index: int, side: str, pos: int) -> None:
+    def set_exon_edge(self, tid: str, index: int, side: str, pos: int,
+                      fetch=None) -> None:
         lo, hi = self.exon_limits(tid, index, side)
         if not lo <= pos <= hi:
             raise EditError("The exon would run into its neighbour. Merge the two exons "
@@ -739,32 +760,32 @@ class GeneDocument:
         def change(t: Transcript) -> None:
             s, e = t.exons[index]
             t.exons[index] = (pos, e) if side == "start" else (s, pos)
-            _recut(t)
+            _after_exons(t, fetch)
 
         self._in_transcript("Move exon edge", tid, change)
 
-    def add_exon(self, tid: str, start: int, end: int) -> None:
+    def add_exon(self, tid: str, start: int, end: int, fetch=None) -> None:
         if end <= start:
             raise EditError("An exon needs a start before its end.")
 
         def change(t: Transcript) -> None:
             t.exons = merge_intervals([*t.exons, (start, end)])
-            _recut(t)
+            _after_exons(t, fetch)
 
         self._in_transcript("Add exon", tid, change)
 
-    def delete_exon(self, tid: str, index: int) -> None:
+    def delete_exon(self, tid: str, index: int, fetch=None) -> None:
         _g, t0 = self.find(tid)
         if len(t0.exons) < 2:
             raise EditError("This is the only exon: delete the transcript instead.")
 
         def change(t: Transcript) -> None:
             del t.exons[index]
-            _recut(t)
+            _after_exons(t, fetch)
 
         self._in_transcript("Delete exon", tid, change)
 
-    def split_exon(self, tid: str, start: int, end: int) -> None:
+    def split_exon(self, tid: str, start: int, end: int, fetch=None) -> None:
         """Cut [start, end) out of an exon: one exon becomes two, with that intron."""
         _g, t0 = self.find(tid)
         if not any(s < start and end < e for s, e in t0.exons):
@@ -778,11 +799,11 @@ class GeneDocument:
                 else:
                     out.append((s, e))
             t.exons = out
-            _recut(t)
+            _after_exons(t, fetch)
 
         self._in_transcript("Split exon", tid, change)
 
-    def merge_exons(self, tid: str, index: int) -> None:
+    def merge_exons(self, tid: str, index: int, fetch=None) -> None:
         """Join exon ``index`` to the next one (the intron between them becomes exon)."""
         _g, t0 = self.find(tid)
         if not 0 <= index < len(t0.exons) - 1:
@@ -790,7 +811,7 @@ class GeneDocument:
 
         def change(t: Transcript) -> None:
             t.exons[index:index + 2] = [(t.exons[index][0], t.exons[index + 1][1])]
-            _recut(t)
+            _after_exons(t, fetch)
 
         self._in_transcript("Merge exons", tid, change)
 
@@ -978,11 +999,13 @@ class GeneDocument:
         self._edit("Delete gene" if len(gene_ids) == 1 else f"Delete {len(gene_ids)} genes",
                    gene_ids, change)
 
-    def flip_strand(self, tid: str) -> None:
-        """The other strand. The old CDS means nothing there, so it goes."""
+    def flip_strand(self, tid: str, fetch=None) -> None:
+        """The other strand. The old CDS means nothing there; with ``fetch`` a new
+        longest ORF is predicted on the new strand."""
         def change(t: Transcript) -> None:
             t.strand = "-" if t.strand == "+" else "+"
             t.cds, t.cds_phase = [], 0
+            _after_exons(t, fetch)
 
         self._in_transcript("Switch strand", tid, change)
 
@@ -1037,7 +1060,7 @@ class GeneDocument:
         self._in_transcript(f"Tag: {tag}" if tag else "Remove tag", tid, change)
 
     def set_exon(self, tid: str, index: int, start: int, end: int,
-                 label: str = "Set exon edges") -> None:
+                 label: str = "Set exon edges", fetch=None) -> None:
         """Both edges of an exon at once (say, from an evidence exon)."""
         _g, t0 = self.find(tid)
         lo = t0.exons[index - 1][1] + 1 if index > 0 else 0
@@ -1047,7 +1070,7 @@ class GeneDocument:
 
         def change(t: Transcript) -> None:
             t.exons[index] = (start, end)
-            _recut(t)
+            _after_exons(t, fetch)
 
         self._in_transcript(label, tid, change)
 
@@ -1114,7 +1137,7 @@ class GeneDocument:
             where = f" within {window:,} bp" if window and span is None else ""
             raise EditError(f"No {donor}…{acceptor} pair{where} around this position leaves "
                             "exon on both sides.")
-        self.split_exon(tid, *best)
+        self.split_exon(tid, *best, fetch=fetch)
         self.done[-1].label = "Make intron"
         return best
 
@@ -1166,7 +1189,7 @@ class GeneDocument:
         self._edit("Edit information", [g0.id], change)
 
     def set_intron(self, tid: str, k: int, start: int, end: int,
-                   label: str = "Move intron") -> None:
+                   label: str = "Move intron", fetch=None) -> None:
         """Intron ``k`` (after exon ``k``) becomes [start, end): the exons on both sides
         follow, in one edit."""
         _g, t0 = self.find(tid)
@@ -1179,11 +1202,63 @@ class GeneDocument:
         def change(t: Transcript) -> None:
             t.exons[k] = (left[0], start)
             t.exons[k + 1] = (end, right[1])
-            _recut(t)
+            _after_exons(t, fetch)
 
         self._in_transcript(label, tid, change)
 
-    def add_isoform_with_intron(self, tid: str, start: int, end: int) -> str:
+    def improve_intron(self, tid: str, k: int, fetch, *,
+                       reads: dict | None = None, edge_window: int = 50,
+                       min_intron: int = MIN_INTRON) -> tuple[int, int]:
+        """Move intron ``k`` to strong nearby evidence — same idea as Split exon
+        finding a boundary: a well-supported read junction first (ends within
+        ``edge_window`` of the current ones, leaving some of both exons), else the
+        best GT…AG (CT…AC on −) near those ends. Returns the new [start, end)."""
+        _g, t0 = self.find(tid)
+        if not 0 <= k < len(t0.exons) - 1:
+            raise EditError("There is no intron to improve (need at least two exons).")
+        left, right = t0.exons[k], t0.exons[k + 1]
+        cur_a, cur_b = left[1], right[0]
+        span = (cur_a, cur_b)
+        ew = edge_window
+        # search each end near the current splice, but stay inside the two exons
+        end_lo = (max(left[0] + 1, cur_a - ew), min(right[1] - 1, cur_a + ew))
+        end_hi = (max(left[0] + 1, cur_b - ew), min(right[1] - 1, cur_b + ew))
+        lo, hi = end_lo[0], end_hi[1]
+        best = None
+        if reads:
+            seen = []
+            for (a, b), n in reads.items():
+                if n <= 0 or b - a < min_intron:
+                    continue
+                if not (left[0] < a and b < right[1]):
+                    continue
+                if not (end_lo[0] <= a <= end_lo[1] and end_hi[0] <= b <= end_hi[1]):
+                    continue
+                near = abs(a - cur_a) + abs(b - cur_b)
+                seen.append((n, -near, a, b))
+            if seen:
+                top = max(x[0] for x in seen)
+                strong = [x for x in seen if x[0] >= max(2, 0.2 * top)] or seen
+                _n, _near, a, b = max(strong)
+                best = (a, b)
+        if best is None and fetch is not None:
+            coding = bool(clip_to(t0.cds, left[0], right[1]))
+            mid = (cur_a + cur_b) // 2
+            # score over the two exons' span on the genome
+            s0, s1 = left[0], right[1]
+            best = best_intron(fetch(s0, s1).upper(), s0, t0.strand, mid, lo, hi,
+                               min_intron, keep_frame=coding, left=end_lo, right=end_hi)
+        if best is None:
+            donor, acceptor = ("CT", "AC") if t0.strand == "-" else ("GT", "AG")
+            raise EditError(f"No stronger read junction or {donor}…{acceptor} pair "
+                            f"within {ew} bp of this intron's ends.")
+        if best == (cur_a, cur_b):
+            raise EditError("This intron is already on the strongest nearby evidence.")
+        self.set_intron(tid, k, best[0], best[1], label="Improve intron", fetch=fetch)
+        return best
+
+    def add_isoform_with_intron(self, tid: str, start: int, end: int,
+                               fetch=None) -> str:
         """A copy of the transcript with [start, end) spliced out: an alternative isoform
         that reads show. Both ends have to fall in exons. Returns the new ID."""
         g, t0 = self.find(tid)
@@ -1200,7 +1275,7 @@ class GeneDocument:
             t.id, t.extras = new, []
             t.attrs.pop("Name", None)
             t.exons = clip_to(t0.exons, t0.start, start) + clip_to(t0.exons, end, t0.end)
-            _recut(t)
+            _after_exons(t, fetch)
             work[g.id].transcripts.append(t)
 
         self._edit("Isoform from reads", [g.id], change)
@@ -1488,6 +1563,21 @@ def _recut(t: Transcript) -> None:
             t.cds_phase = 0
 
 
+def _after_exons(t: Transcript, fetch=None) -> None:
+    """After exons/introns changed: redo longest-ORF CDS when the reference is
+    available; otherwise only clip the old CDS to the new exons."""
+    if fetch is None:
+        _recut(t)
+        return
+    best = best_orf(t.exons, t.strand, fetch)
+    if best is None:
+        t.cds, t.cds_phase = [], 0
+        return
+    strand, cds = best
+    t.strand, t.cds, t.cds_phase = strand, cds, 0
+    t.kind = "mRNA"
+
+
 def longest_orf(seq: str) -> tuple[int, int] | None:
     """[a, b) of the longest ATG…stop in ``seq``, the stop included. An ORF running off
     the end (no stop) counts, cut to whole codons; a stopped one wins a tie."""
@@ -1634,39 +1724,45 @@ class Issue:
     pos: int | None = None    # where to look, when it is one place
 
 
-def splice_sites(t: Transcript, fetch) -> list[SpliceSite]:
+def splice_sites(t: Transcript, fetch, *, allowed=None) -> list[SpliceSite]:
     """The two bases at each end of the introns, read along the transcript. Without a
-    strand either direction is fine."""
+    strand either direction is fine. ``allowed`` is the set of (donor, acceptor) pairs
+    treated as right (default: GT–AG only)."""
+    want = frozenset(allowed) if allowed is not None else frozenset(CANONICAL_SITES)
     out = []
     for s, e in t.introns():
         left, right = fetch(s, s + 2).upper(), fetch(e - 2, e).upper()
         rc = (reverse_complement(right), reverse_complement(left))
         if t.strand == "-":
             donor, acceptor = rc
-            ok = (donor, acceptor) in CANONICAL_SITES
+            ok = (donor, acceptor) in want
         else:
             donor, acceptor = left, right
-            ok = (donor, acceptor) in CANONICAL_SITES
+            ok = (donor, acceptor) in want
             if t.strand == ".":
-                ok = ok or rc in CANONICAL_SITES
+                ok = ok or rc in want
         out.append(SpliceSite(s, e, donor, acceptor, ok))
     return out
 
 
-def check_transcript(t: Transcript, fetch, support: dict | None = None) -> list[Issue]:
+def check_transcript(t: Transcript, fetch, support: dict | None = None, *,
+                     allowed=None) -> list[Issue]:
     """What looks wrong with a gene model. ``fetch`` may be None: no sequence checks.
     ``support`` is ``{(intron start, end): read count}`` when RNA is loaded, or None
-    when no alignment track is present (then missing read support is not an issue)."""
+    when no alignment track is present (then missing read support is not an issue).
+    ``allowed`` is passed to ``splice_sites`` (default: GT–AG only)."""
     out: list[Issue] = []
+    want = frozenset(allowed) if allowed is not None else frozenset(CANONICAL_SITES)
+    label = format_splice_pairs(want) or "GT…AG"
     if t.cds and (t.cds[0][0] < t.start or t.cds[-1][1] > t.end
                   or sum(e - s for s, e in t.cds)
                   != sum(e - s for s, e in clip_to(t.exons, t.cds[0][0], t.cds[-1][1]))):
         out.append(Issue("CDS does not follow the exons", t.cds[0][0]))
     if fetch is not None:
-        for site in splice_sites(t, fetch):
+        for site in splice_sites(t, fetch, allowed=want):
             if not site.canonical:
                 out.append(Issue(f"Intron {site.start + 1:,}–{site.end:,} is "
-                                 f"{site.donor}…{site.acceptor}, not GT…AG", site.start))
+                                 f"{site.donor}…{site.acceptor}, not {label}", site.start))
     if support is not None:
         for s, e in t.introns():
             if not support.get((s, e), 0):
@@ -1896,6 +1992,9 @@ def predict_isoforms(gene: Gene, junctions: dict, depth=None, *,
 
 ASSEMBLY_MAX = 10            # read-based isoforms offered for a gene, the best first
 ASSEMBLY_COVERED = 0.1       # a stretch is expressed at this share of the best junction
+# Absolute floor so a stretch next to a strong junction is not dropped just because
+# another exon in the gene is much deeper (proportion alone is misleading).
+ASSEMBLY_JUNCTION_FLANK = 10
 
 
 def _against_annotation(gene: Gene, exons, introns) -> tuple[str, str]:
@@ -1962,6 +2061,14 @@ def assemble_isoforms(gene: Gene, junctions: dict, cov, cov_start: int, *,
     on = [depth(a, b) >= thr for a, b in segs]
     at_start = {a: i for i, (a, _b) in enumerate(segs)}
     at_end = {b: i for i, (_a, b) in enumerate(segs)}
+    # Strong junctions prove their flanking exons even when depth is far below the
+    # gene's deepest pileup (coverage proportion alone truncated isoforms to the
+    # hot spot and dropped well-supported exons upstream / downstream).
+    flank_thr = max(min_reads, ASSEMBLY_JUNCTION_FLANK)
+    for (a, b), _n in kept.items():
+        for idx in (at_end.get(a), at_start.get(b)):
+            if idx is not None and depth(*segs[idx]) >= flank_thr:
+                on[idx] = True
     out: dict[int, list] = {i: [] for i in range(len(segs))}
     into: set[int] = set()
     for i in range(len(segs) - 1):

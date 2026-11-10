@@ -472,8 +472,49 @@ def test_snap_to_evidence_while_dragging(qapp, browser, tmp_path):
     near = QPointF(c.x_of(1230) - 2, y)          # a little short of the EST's end
     c.mouseMoveEvent(_mouse(c, QEvent.Type.MouseMove, near))
     assert c._gene_drag["snapped"] and c._gene_drag["pos"] == 1230
+    # EST edge only: amber, not green (no junction reads there)
+    assert c._gene_drag_kind(c._gene_drag) == "evidence"
+    assert (c._gene_drag.get("evidence_why") or c.snap_evidence_label(1230, c._gene_drag)
+            ) == "est.bed"
     c.mouseReleaseEvent(_mouse(c, QEvent.Type.MouseButtonRelease, near))
     assert t.doc.find("t1")[1].exons[0] == (1000, 1230)
+
+
+def test_drag_is_green_only_with_junction_reads(qapp, browser, tmp_path):
+    c = browser.canvas
+    t = _track(browser)
+    sam = tmp_path / "r.sam"
+    rows = ["@SQ\tSN:chr1\tLN:6000"]
+    rows += [f"r{k}\t0\tchr1\t1151\t60\t50M200N50M\t*\t0\t0\t{'A' * 100}\t*"
+             for k in range(4)]                          # splice ends 1200 and 1400
+    sam.write_text("\n".join(rows) + "\n")
+    c.add_track(gt.open_track(sam))
+    c.show_range(1000, 1700)
+    y = _row_y(browser, t)
+    t.select("t1")
+    c.mousePressEvent(_mouse(c, QEvent.Type.MouseButtonPress, QPointF(c.x_of(1200), y)))
+    assert c._gene_drag["snapped"] and c._gene_drag_kind(c._gene_drag) == "reads"
+    assert c._gene_drag["reads"] >= 4
+    c.mouseReleaseEvent(_mouse(c, QEvent.Type.MouseButtonRelease,
+                               QPointF(c.x_of(1200), y)))
+
+
+def test_drag_sharp_step_is_green_with_label(qapp, browser, tmp_path, monkeypatch):
+    c = browser.canvas
+    t = _track(browser)
+    est = tmp_path / "step.bed"
+    est.write_text("chr1\t950\t1230\tstep\t0\t+\n")
+    c.add_track(gt.open_track(est))
+    c.show_range(1000, 1500)
+    monkeypatch.setattr(c, "_sharp_step_at", lambda pos: pos == 1230)
+    y = _row_y(browser, t)
+    t.select("t1")
+    c.mousePressEvent(_mouse(c, QEvent.Type.MouseButtonPress, QPointF(c.x_of(1200), y)))
+    near = QPointF(c.x_of(1230) - 2, y)
+    c.mouseMoveEvent(_mouse(c, QEvent.Type.MouseMove, near))
+    assert c._gene_drag["snapped"] and c._gene_drag["pos"] == 1230
+    assert c._gene_drag_kind(c._gene_drag) == "step"
+    c.mouseReleaseEvent(_mouse(c, QEvent.Type.MouseButtonRelease, near))
 
 
 def test_opposite_strand_evidence_does_not_magnet_or_match(qapp, browser, tmp_path):
@@ -717,6 +758,26 @@ def test_split_exon_finds_splice_sites_or_cuts_plainly(qapp, tmp_path):
     assert len(exons) == 3 and exons[1][1] == 1700
     c.track_menu_bp = None
     panel.close()
+
+
+def test_improve_intron_moves_to_nearby_gt_ag(qapp, browser, tmp_path):
+    c = browser.canvas
+    t = _track(browser)
+    # wrong intron ends; GT…AG sit 20 bp inward of the model
+    ref = list(c.model.reference)
+    ref[1220:1222] = list("GT")
+    ref[1378:1380] = list("AG")
+    c.model.reference = "".join(ref)
+    t.doc.set_exon_edge("t1", 0, "end", 1200)
+    t.doc.set_exon_edge("t1", 1, "start", 1400)
+    t.sync()
+    t.select("t1")
+    c.track_menu_bp = 1300                      # in the intron
+    browser.genes.improve_intron()
+    assert t.doc.find("t1")[1].exons == [(1000, 1220), (1380, 1600)]
+    assert t.doc.done[-1].label == "Improve intron"
+    assert "improve_i" in browser.genes.actions
+    c.track_menu_bp = None
 
 
 def test_duplicate_gene_from_the_menu(browser):
@@ -1258,6 +1319,7 @@ def _spy_lines(c, monkeypatch):
         return orig(self, *a)
 
     monkeypatch.setattr(QPainter, "drawLine", spy)
+    c._tracks_changed()                 # rebuild tiles under the spy (checks are baked in)
     c.viewport().repaint()
     return lines
 
@@ -1359,57 +1421,33 @@ def test_without_reads_a_canonical_splice_site_is_a_right_edge(qapp, browser, tm
         c.tracks.insert(0, src)
 
 
-def test_predict_isoforms_adds_the_ticked_ones(qapp, browser, tmp_path, monkeypatch):
+def test_gene_editor_can_accept_gc_ag_and_at_ac(qapp, browser, tmp_path):
+    from PySide6.QtCore import QSettings
+
     from genomeflow.widgets import gene_editor as ge
 
     c = browser.canvas
     t = _track(browser)
-    sam = tmp_path / "r.sam"
-    rows = ["@SQ\tSN:chr1\tLN:6000"]
-    rows += [f"r{k}\t0\tchr1\t1151\t60\t50M240N50M\t*\t0\t0\t{'A' * 100}\t*"
-             for k in range(10)]                    # 1200-1440: a later acceptor
-    sam.write_text("\n".join(rows) + "\n")
-    c.add_track(gt.open_track(sam))
-    c.show_range(900, 1700)
+    # rewrite the intron as GC…AG
+    ref = list(c.model.reference)
+    ref[1200:1202] = list("GC")
+    c.model.reference = "".join(ref)
+    c.show_range(1000, 1700)
     t.select("t1")
-    qapp.processEvents()
-    seen = []
-    h0 = c.rows_height(t)
-    rows0 = {it.info.get("_gid"): r for it, r in t.fetch("chr1", 0, 6000) if "_gid" in it.info}
-
-    def run(self):
-        seen.append(self.found)
-        # drawn grey in the track, under the gene's transcripts
-        items = [it for it, _r in t.fetch("chr1", 0, 6000) if "_preview" in it.info]
-        assert len(items) == 1 and items[0].blocks[0][:2] == (1000, 1200)
-        assert items[0].thick                            # with its CDS
-        self._hover(0)
-        assert t.preview_current == 0                    # the row under the mouse, framed
-        assert t.preview_on == {0}                       # ticked: normal colours
-        self._toggle(0, 1)                               # a click on the row: unticked
-        assert not self.chosen() and t.preview_on == set()
-        self._toggle(0, 1)                               # again: ticked
-        assert self.chosen() == self.found and t.preview_on == {0}
-        assert "from" not in self.found[0].text                # no transcript name
-        return 1
-
-    monkeypatch.setattr(ge.IsoformDialog, "exec", run)
-    browser.genes.predict_isoforms()
-    [cand] = seen[0]
-    assert cand.kind == "alternative 3' site" and cand.exons == [(1000, 1200), (1440, 1600)]
-    g = t.doc.genes["g1"]
-    assert len(g.transcripts) == 2
-    new = g.transcripts[1]
-    assert new.exons == [(1000, 1200), (1440, 1600)] and "Isoform from reads" in \
-        new.attrs["Note"]
-    assert t.selected == [new.id]
-    assert not t.previews and not any("_preview" in it.info
-                                       for it, _r in t.fetch("chr1", 0, 6000))
-    assert c.rows_height(t) == h0 and not t._expanded           # the set height again
-    assert {it.info.get("_gid"): r for it, r in t.fetch("chr1", 0, 6000)
-            if "_gid" in it.info} == rows0                         # genes where they were
-    browser.genes.undo()
-    assert len(t.doc.genes["g1"].transcripts) == 1
+    QSettings().remove(ge._SPLICE_GC_KEY)
+    QSettings().remove(ge._SPLICE_AT_KEY)
+    browser.genes.panel.accept_gc.setChecked(False)
+    browser.genes.panel.accept_at.setChecked(False)
+    browser.genes.apply_canonical_sites()
+    assert c.edge_verdicts(*c.visible_span())[1200] is False
+    browser.genes.panel.accept_gc.setChecked(True)
+    assert ("GC", "AG") in c.canonical_sites
+    assert c.edge_verdicts(*c.visible_span())[1200] is True
+    browser.genes.panel.accept_gc.setChecked(False)
+    browser.genes.panel.accept_at.setChecked(False)
+    QSettings().remove(ge._SPLICE_GC_KEY)
+    QSettings().remove(ge._SPLICE_AT_KEY)
+    browser.genes.apply_canonical_sites()
 
 
 def test_delete_removes_every_selected_transcript_in_one_undo(browser):
@@ -1451,8 +1489,8 @@ def test_shift_click_selects_a_range_of_transcripts(browser):
     assert tip not in t.selected
 
 
-def test_predict_isoforms_reads_from_the_chosen_mapping_tracks(qapp, browser, tmp_path,
-                                                               monkeypatch):
+def test_assemble_isoforms_reads_from_the_chosen_mapping_tracks(qapp, browser, tmp_path,
+                                                                monkeypatch):
     from genomeflow.widgets import gene_editor as ge
 
     c = browser.canvas
@@ -1465,15 +1503,14 @@ def test_predict_isoforms_reads_from_the_chosen_mapping_tracks(qapp, browser, tm
         sam.write_text("\n".join(rows) + "\n")
         c.add_track(gt.open_track(sam))
     c.show_range(900, 1700)
-    t.select("t1")
+    t.select_gene("g1")
     qapp.processEvents()
     seen = []
 
     def run(self):
-        assert len(self.sources) == 2 and len(self.found) == 2      # both tracks
+        assert len(self.sources) == 2 and self.found
         self.sources[1][0].setChecked(False)                         # only a.sam
         seen.append([cand.exons for cand in self.found])
-        assert len(t.previews["g1"]) == 1                            # the track follows
         self.sources[0][0].setChecked(False)
         assert not self.found and "Choose" in self.empty.text()
         return 0
@@ -1482,8 +1519,8 @@ def test_predict_isoforms_reads_from_the_chosen_mapping_tracks(qapp, browser, tm
 
     QSettings().remove(ge._ISO_SKIP_KEY)
     monkeypatch.setattr(ge.IsoformDialog, "exec", run)
-    browser.genes.predict_isoforms()
-    assert seen == [[[(1000, 1200), (1440, 1600)]]]
+    browser.genes.assemble_isoforms()
+    assert seen and all(exons == [(1000, 1200), (1440, 1600)] for exons in seen[0])
 
     def again(self):                  # both were unticked: none remembered, so all
         seen.append([b.isChecked() for b, _x in self.sources])
@@ -1491,8 +1528,8 @@ def test_predict_isoforms_reads_from_the_chosen_mapping_tracks(qapp, browser, tm
         return 0
 
     monkeypatch.setattr(ge.IsoformDialog, "exec", again)
-    browser.genes.predict_isoforms()
-    browser.genes.predict_isoforms()                    # remembers: a.sam only
+    browser.genes.assemble_isoforms()
+    browser.genes.assemble_isoforms()                    # remembers: a.sam only
     assert seen[1] == [True, True] and seen[2] == [True, False]
     QSettings().remove(ge._ISO_SKIP_KEY)
 

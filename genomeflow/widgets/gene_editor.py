@@ -350,17 +350,52 @@ class GenePanel(QWidget):
         self.status = QLabel("", self)
         self.status.setWordWrap(True)
         box.addWidget(self.status)
-        self.legend = QLabel(
-            "<span style='color:#d6452f'>▌</span> splice site not GT-AG / GC-AG / AT-AC"
-            "<br><span style='color:#c77700'>★</span> intron that no read spans"
-            " (shown when reads are loaded)"
-            "<br><span style='color:#1e9e5a'>▌</span> canonical splice edge"
-            " (GT-AG / GC-AG / AT-AC)"
-            "<br><span style='color:#d6452f'>name</span> turns red when any of these"
-            " (or CDS start/stop/frame) fails", self)
+        splice = QHBoxLayout()
+        splice.setSpacing(8)
+        splice_lbl = QLabel("Also accept:", self)
+        splice_lbl.setToolTip("GT–AG is always treated as a right splice site. Tick the "
+                              "rarer pairs to accept them too.")
+        splice.addWidget(splice_lbl)
+        self.accept_gc = QCheckBox("GC–AG", self)
+        self.accept_gc.setToolTip("U2-type GC–AG (~0.5–0.9% of human sites)")
+        self.accept_at = QCheckBox("AT–AC", self)
+        self.accept_at.setToolTip("U12-type AT–AC (~0.05–0.1% of human sites)")
+        s = QSettings()
+        self.accept_gc.setChecked(bool(s.value(_SPLICE_GC_KEY, False, type=bool)))
+        self.accept_at.setChecked(bool(s.value(_SPLICE_AT_KEY, False, type=bool)))
+        self.accept_gc.toggled.connect(lambda _on: self._splice_options_changed())
+        self.accept_at.toggled.connect(lambda _on: self._splice_options_changed())
+        splice.addWidget(self.accept_gc)
+        splice.addWidget(self.accept_at)
+        splice.addStretch(1)
+        box.addLayout(splice)
+        self.legend = QLabel("", self)
         self.legend.setWordWrap(True)
         self.legend.setStyleSheet("color: palette(mid); font-size: 11px;")
         box.addWidget(self.legend)
+        self._update_legend()
+
+    def _update_legend(self) -> None:
+        pairs = gm.format_splice_pairs(allowed_canonical_sites()).replace("…", "-")
+        self.legend.setText(
+            f"<span style='color:#d6452f'>▌</span> splice site not {pairs}"
+            "<br><span style='color:#d6452f'>─</span> intron that no read spans"
+            " (shown when reads are loaded)"
+            f"<br><span style='color:#1e9e5a'>▌</span> right splice edge ({pairs})"
+            "<br><span style='color:#1e9e5a'>─</span> intron supported by reads"
+            " (even if the splice site is wrong)"
+            "<br><span style='color:#1e9e5a'>▌</span> drag: green with junction reads or a"
+            " sharp coverage step; <span style='color:#c77700'>amber</span> = annotation /"
+            " isoform"
+            "<br><span style='color:#d6452f'>name</span> turns red when any of these"
+            " (or CDS start/stop/frame) fails")
+
+    def _splice_options_changed(self) -> None:
+        QSettings().setValue(_SPLICE_GC_KEY, self.accept_gc.isChecked())
+        QSettings().setValue(_SPLICE_AT_KEY, self.accept_at.isChecked())
+        self.editor.apply_canonical_sites()
+        self._update_legend()
+        self.editor.refresh()
 
     def _apply_fix(self, item: QListWidgetItem) -> None:
         fix = item.data(Qt.ItemDataRole.UserRole + 1)
@@ -368,12 +403,13 @@ class GenePanel(QWidget):
         if fix is None or track is None or track.primary() is None:
             return
         tid = track.primary()[1].id
+        fetch = self.editor._fetch()
         if fix.kind == "move":
-            self.editor.run(lambda: track.doc.set_intron(tid, fix.k, fix.start, fix.end,
-                                                          "Intron from reads"), track)
+            self.editor.run(lambda: track.doc.set_intron(
+                tid, fix.k, fix.start, fix.end, "Intron from reads", fetch=fetch), track)
         else:
             new = self.editor.run(lambda: track.doc.add_isoform_with_intron(
-                tid, fix.start, fix.end), track)
+                tid, fix.start, fix.end, fetch=fetch), track)
             self.editor._select(track, new)
 
     def show_state(self, track, fetch, support) -> None:
@@ -459,7 +495,8 @@ class GenePanel(QWidget):
             item.setData(Qt.ItemDataRole.UserRole + 1, fix)
             self.fixes.addItem(item)
         self.fixes.setVisible(bool(ev.suggestions))
-        found = gm.check_transcript(t, fetch, support)
+        want = allowed_canonical_sites()
+        found = gm.check_transcript(t, fetch, support, allowed=want)
         self.issues.setVisible(bool(found))
         for issue in found:
             item = QListWidgetItem(issue.text)
@@ -468,7 +505,8 @@ class GenePanel(QWidget):
         # track name is red on any failing check; mirror that in the panel title
         self.title.setText(
             f"<b style='color:#d6452f'>{t.name}</b>" if found else f"<b>{t.name}</b>")
-        sites = {(x.start, x.end): x for x in gm.splice_sites(t, fetch)} if fetch else {}
+        sites = ({(x.start, x.end): x for x in gm.splice_sites(t, fetch, allowed=want)}
+                 if fetch else {})
         parts = t.parts()
         self.exons.setRowCount(len(parts))
         for r, (s, e) in enumerate(parts):
@@ -533,8 +571,10 @@ class GenePanel(QWidget):
             self.editor.refresh()
             return
         side = "start" if col == 0 else "end"
+        fetch = self.editor._fetch()
         self.editor.run(lambda: track.doc.set_exon_edge(
-            t.id, index, side, value - 1 if side == "start" else value), track)
+            t.id, index, side, value - 1 if side == "start" else value,
+            fetch=fetch), track)
 
     def _exon_picked(self) -> None:
         if self._filling:
@@ -548,10 +588,20 @@ class GenePanel(QWidget):
 
 
 _ISO_SKIP_KEY = "genes/isoform_reads_left_out"   # mapping files unticked in "Reads from"
+_SPLICE_GC_KEY = "gene_editor/accept_gc_ag"
+_SPLICE_AT_KEY = "gene_editor/accept_at_ac"
+
+
+def allowed_canonical_sites() -> frozenset:
+    """GT–AG plus any optional pairs ticked in the Gene editor."""
+    s = QSettings()
+    return gm.resolve_canonical_sites(
+        accept_gc_ag=bool(s.value(_SPLICE_GC_KEY, False, type=bool)),
+        accept_at_ac=bool(s.value(_SPLICE_AT_KEY, False, type=bool)))
 
 
 class IsoformDialog(QDialog):
-    """Isoforms the reads point to, each one splicing event on an existing transcript.
+    """Whole isoforms assembled from the reads (no existing transcript to start from).
     The mapping tracks to read them from are chosen at the top (the list is worked out
     again on a change). Hovering a row lights its isoform up on the track; a click ticks
     it (again: unticks); the ticked ones are drawn in the normal colours and added."""
@@ -764,6 +814,7 @@ class GeneEditor(QObject):
         self.section = None
         self.actions: dict[str, QAction] = {}
         self._make_actions()
+        self.apply_canonical_sites()
         self.canvas.geneSelectionChanged.connect(self.refresh)
         from genomeflow.widgets.team_ui import TeamMenu
 
@@ -810,6 +861,16 @@ class GeneEditor(QObject):
 
     def _fetch(self):
         return self.owner._reference_fetcher()
+
+    def apply_canonical_sites(self) -> None:
+        """Push the Gene editor's allowed splice pairs onto the canvas and clear
+        cached site / flag checks so green / red marks update."""
+        want = allowed_canonical_sites()
+        self.canvas.canonical_sites = want
+        for t in self.tracks():
+            t.__dict__.pop("_site_cache", None)
+            t.__dict__.pop("_flag_cache", None)
+        self.canvas._tracks_changed()
 
     def _here(self) -> int | None:
         """Where a command acts: the right-click, the marked region, or the view's middle."""
@@ -864,7 +925,8 @@ class GeneEditor(QObject):
 
     def _edge_moved(self, i: int, tid: str, index: int, side: str, pos: int) -> None:
         t = self.canvas.tracks[i]
-        self.run(lambda: t.doc.set_exon_edge(tid, index, side, pos), t)
+        fetch = self._fetch()
+        self.run(lambda: t.doc.set_exon_edge(tid, index, side, pos, fetch=fetch), t)
 
     # starting and saving ------------------------------------------------------
 
@@ -1068,23 +1130,6 @@ class GeneEditor(QObject):
             t, g = got
             self._select(t, self.run(lambda: t.doc.duplicate_gene(g.id), t))
 
-    def predict_isoforms(self) -> None:
-        """Alternative isoforms of the selected transcript from the reads' splice
-        junctions (and depth through introns): each is that transcript with one change
-        the reads show; the curator ticks the ones to add to its gene."""
-        got = self._selected()
-        if got is None:
-            return
-        t, g, base = got
-        c = self.canvas
-
-        def make(chosen) -> list:
-            junctions = c.read_introns(g.start, g.end, only=chosen, strand=g.strand) or {}
-            return gm.predict_isoforms(
-                g, junctions, depth=lambda a, b: c.mean_depth(a, b, only=chosen), base=base)
-
-        self._isoform_window(t, g, base, make)
-
     def assemble_isoforms(self) -> None:
         """Whole isoforms of the gene from the reads alone (no transcript to start
         from): the paths of a splice graph of the expressed stretches and the well
@@ -1105,14 +1150,14 @@ class GeneEditor(QObject):
         self._isoform_window(t, g, g, make)
 
     def _isoform_window(self, t, g, named, make) -> None:
-        """The review window for predicted isoforms of gene ``g`` (``make(tracks)``
-        lists them from those mapping tracks), with the previews on the track."""
+        """The review window for isoforms assembled from reads for gene ``g``
+        (``make(tracks)`` lists them), with the previews on the track."""
         c = self.canvas
         sources = [x for x in c.tracks if x.kind == gt.KIND_ALIGNMENT
                    and not x.settings.get("hidden") and x.reads_visible(g.start, g.end)]
         if not sources:
             QMessageBox.information(
-                self.owner, "Predict isoforms",
+                self.owner, "Assemble isoforms",
                 "No reads are shown over this gene: load a BAM / CRAM track and zoom in "
                 "until its reads show, then try again.")
             return
@@ -1134,8 +1179,8 @@ class GeneEditor(QObject):
         chosen = [x for x in sources if str(x.path) not in left_out] or sources
         found = compute(chosen)
         if not found and len(sources) == 1:
-            QMessageBox.information(self.owner, "Predict isoforms",
-                                    f"The reads show no other isoform of {named.name}.")
+            QMessageBox.information(self.owner, "Assemble isoforms",
+                                    f"The reads show no isoform of {named.name}.")
             return
         dialog = IsoformDialog(named, found, self.owner, sources=sources, compute=compute,
                                chosen=chosen)
@@ -1152,7 +1197,7 @@ class GeneEditor(QObject):
             ok = dialog.exec() == QDialog.DialogCode.Accepted
         finally:
             c.set_isoform_preview(None)
-            if dialog.sources:                 # remembered for the next prediction
+            if dialog.sources:                 # remembered for the next assembly
                 kept = dialog.chosen_sources()
                 skip = (left_out - {str(x.path) for x in sources}) | {
                     str(x.path) for x in sources if x not in kept}
@@ -1264,7 +1309,9 @@ class GeneEditor(QObject):
             s = block[0]
         else:
             e = block[1]
-        self.run(lambda: t.doc.set_exon(tr.id, t.exon, s, e, "Match exon to evidence"), t)
+        fetch = self._fetch()
+        self.run(lambda: t.doc.set_exon(
+            tr.id, t.exon, s, e, "Match exon to evidence", fetch=fetch), t)
 
     def approve_and_next(self) -> None:
         """The quick review loop: mark Approved, move on to the next transcript."""
@@ -1353,7 +1400,8 @@ class GeneEditor(QObject):
         got = self._selected()
         if got is not None:
             t, _g, tr = got
-            self.run(lambda: t.doc.flip_strand(tr.id), t)
+            fetch = self._fetch()
+            self.run(lambda: t.doc.flip_strand(tr.id, fetch=fetch), t)
 
     def add_exon(self) -> None:
         got = self._selected()
@@ -1383,7 +1431,8 @@ class GeneEditor(QObject):
                 QMessageBox.information(self.owner, "Gene editor",
                                         "No room for an exon here.")
                 return
-        self.run(lambda: t.doc.add_exon(tr.id, *span), t)
+        fetch = self._fetch()
+        self.run(lambda: t.doc.add_exon(tr.id, *span, fetch=fetch), t)
         t.exon = next((k for k, (s, e) in enumerate(t.doc.find(tr.id)[1].exons)
                        if s <= span[0] < e), None)
         c.viewport().update()
@@ -1397,7 +1446,8 @@ class GeneEditor(QObject):
         if k is None:
             QMessageBox.information(self.owner, "Gene editor", "Click an exon first.")
             return
-        self.run(lambda: t.doc.delete_exon(tr.id, k), t)
+        fetch = self._fetch()
+        self.run(lambda: t.doc.delete_exon(tr.id, k, fetch=fetch), t)
 
     SPLIT_WINDOW = 300     # Split exon here looks this far for its splice sites
 
@@ -1434,7 +1484,8 @@ class GeneEditor(QObject):
                 pass                    # no splice sites near: a plain cut instead
         a, b = marked if marked is not None else (
             bp, bp + max(1, int(GAP_PX / max(c.ppb, 1e-9))))
-        self.run(lambda: t.doc.split_exon(tr.id, a, b), t)
+        fetch = self._fetch()
+        self.run(lambda: t.doc.split_exon(tr.id, a, b, fetch=fetch), t)
 
     def merge_exons(self) -> None:
         got = self._selected()
@@ -1445,7 +1496,49 @@ class GeneEditor(QObject):
         if k is None:
             QMessageBox.information(self.owner, "Gene editor", "Click an exon first.")
             return
-        self.run(lambda: t.doc.merge_exons(tr.id, k), t)
+        fetch = self._fetch()
+        self.run(lambda: t.doc.merge_exons(tr.id, k, fetch=fetch), t)
+
+    IMPROVE_WINDOW = 50     # Improve intron looks this far from each current end
+
+    def _intron_index(self, t, tr) -> int | None:
+        """Intron under the click, or the one after the selected exon (before it if
+        that exon is the last)."""
+        bp = getattr(self.canvas, "track_menu_bp", None)
+        if bp is not None:
+            for k, (s, e) in enumerate(tr.introns()):
+                if s <= bp < e:
+                    return k
+        k = self._exon_index(t, tr)
+        if k is None:
+            return None
+        if k < len(tr.exons) - 1:
+            return k
+        return k - 1 if k > 0 else None
+
+    def improve_intron(self) -> None:
+        """Move the intron under the click (or after the selected exon) to strong
+        nearby evidence — same idea as Split exon: reads first, else the best
+        GT…AG within 50 bp of each end."""
+        got = self._selected()
+        if got is None:
+            return
+        t, _g, tr = got
+        k = self._intron_index(t, tr)
+        if k is None:
+            QMessageBox.information(self.owner, "Gene editor",
+                                    "Click an intron or an exon next to one first.")
+            return
+        fetch = self._fetch()
+        if fetch is None:
+            QMessageBox.information(self.owner, "Gene editor",
+                                    "The reference sequence is not available.")
+            return
+        a, b = tr.introns()[k]
+        w = self.IMPROVE_WINDOW
+        reads = self.canvas.read_introns(max(0, a - w), b + w, strand=tr.strand)
+        self.run(lambda: t.doc.improve_intron(
+            tr.id, k, fetch, reads=reads, edge_window=w), t)
 
     def predict_cds(self) -> None:
         got = self._selected()
@@ -1533,7 +1626,8 @@ class GeneEditor(QObject):
             return
         at = self._anchor(t)
         for g in t.doc.genes_on(t.seqid_for(m.ref_id)):
-            if g.start > at and any(gm.check_transcript(x, fetch) for x in g.transcripts):
+            if g.start > at and any(gm.check_transcript(x, fetch, allowed=allowed_canonical_sites())
+                                    for x in g.transcripts):
                 self._go_to_gene(t, g)
                 return
         QMessageBox.information(self.owner, "Gene editor",
@@ -1661,8 +1755,7 @@ class GeneEditor(QObject):
         act("new", "New transcript in this gene", self.new_transcript, "Alt+N")
         act("copy", "Duplicate transcript", self.copy_transcript, "Alt+C")
         act("dup_gene", "Duplicate gene", self.duplicate_gene, "Alt+Shift+C")
-        act("isoforms", "Predict isoforms from reads…", self.predict_isoforms, "Alt+Shift+I")
-        act("assemble", "Assemble isoforms from reads…", self.assemble_isoforms)
+        act("assemble", "Assemble isoforms from reads…", self.assemble_isoforms, "Alt+Shift+I")
         act("rename", "Rename transcript…", self.rename_transcript, "Alt+R")
         act("rename_gene", "Rename gene…", self.rename_gene)
         act("attrs", "Information editor…", self.edit_attributes, "Alt+E")
@@ -1681,6 +1774,7 @@ class GeneEditor(QObject):
         act("del_exon", "Delete exon", self.delete_exon, "Alt+D")
         act("split_e", "Split exon here", self.split_exon, "Alt+I")
         act("merge_e", "Merge exon with the next", self.merge_exons)
+        act("improve_i", "Improve intron", self.improve_intron, "Alt+Shift+N")
         act("predict", "Predict CDS (longest ORF)", self.predict_cds, "Alt+P")
         act("cds_start", "CDS starts here", lambda: self.set_cds_bound("start"))
         act("cds_stop", "CDS ends here", lambda: self.set_cds_bound("stop"))
@@ -1714,9 +1808,10 @@ class GeneEditor(QObject):
             a[key].setEnabled(picked)
         for key in ("tx_next", "tx_prev"):
             a[key].setEnabled(doc is not None)
-        for key in ("copy", "isoforms", "rename", "flip", "delete", "split_t", "add_exon",
+        for key in ("copy", "rename", "flip", "delete", "split_t", "add_exon",
                     "del_exon",
-                    "split_e", "merge_e", "predict", "cds_start", "cds_stop", "cds_clear"):
+                    "split_e", "merge_e", "improve_i", "predict", "cds_start", "cds_stop",
+                    "cds_clear"):
             a[key].setEnabled(picked)
         for key in ("new", "dup_gene", "rename_gene", "attrs", "delete_gene", "assemble"):
             a[key].setEnabled(gene)
@@ -1753,11 +1848,11 @@ class GeneEditor(QObject):
     def _fill_commands(self, menu: QMenu) -> None:
         self._add(menu, "attrs", "copy", "dup_gene")
         exon = menu.addMenu("Exon")
-        self._add(exon, "add_exon", "del_exon", "split_e", "merge_e")
+        self._add(exon, "add_exon", "del_exon", "split_e", "merge_e", "improve_i")
         cds = menu.addMenu("CDS")
         self._add(cds, "predict", "", "cds_start", "cds_stop", "cds_clear")
         tr = menu.addMenu("Transcript")
-        self._add(tr, "new", "copy", "isoforms", "rename", "flip", "", "split_t", "merge_t",
+        self._add(tr, "new", "copy", "rename", "flip", "", "split_t", "merge_t",
                   "", "delete")
         gene = menu.addMenu("Gene")
         self._add(gene, "new_gene", "assemble", "dup_gene", "rename_gene", "merge_g", "", "delete_gene")
@@ -1822,10 +1917,10 @@ class GeneEditor(QObject):
 
     def _fill_transcript_menu(self, menu: QMenu) -> None:
         """Right-click on a transcript: what one does to a transcript."""
-        self._add(menu, "copy", "isoforms")
+        self._add(menu, "copy", "assemble")
         # Exon and CDS commands straight in the menu, under a heading each (no submenus)
         menu.addSection("Exon")
-        self._add(menu, "add_exon", "del_exon", "split_e", "merge_e")
+        self._add(menu, "add_exon", "del_exon", "split_e", "merge_e", "improve_i")
         menu.addSection("CDS")
         self._add(menu, "predict", "cds_start", "cds_stop", "cds_clear")
         menu.addSection("Transcript")

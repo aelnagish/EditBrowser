@@ -71,10 +71,33 @@ def test_exon_edge_cannot_cross_a_neighbour(doc):
 
 
 def test_cds_follows_the_exons(doc):
+    # without a reference: clip the old CDS to the new exons (legacy behaviour)
     doc.set_exon_edge("t1", 1, "start", 27)
     assert doc.find("t1")[1].cds == [(4, 13), (27, 34)]
     doc.set_exon_edge("t1", 0, "start", 1)      # a longer UTR leaves the CDS alone
     assert doc.find("t1")[1].cds == [(4, 13), (27, 34)]
+
+
+def test_moving_an_intron_redoes_cds_prediction(tmp_path):
+    # ATG AAC | CCG TAA over GT..AG; changing the intron re-runs longest ORF in the
+    # same undo step as the structure edit (not a separate "Predict CDS").
+    genome = "TTATGAAC" + "GTTTTTAG" + "CCGTAATT"
+    p = tmp_path / "a.gff3"
+    p.write_text("c\t.\tgene\t1\t24\t.\t+\t.\tID=g\n"
+                 "c\t.\tmRNA\t1\t24\t.\t+\t.\tID=t;Parent=g\n"
+                 "c\t.\texon\t1\t8\t.\t+\t.\tParent=t\n"
+                 "c\t.\texon\t17\t24\t.\t+\t.\tParent=t\n")
+    d = gm.GeneDocument(p)
+    f = lambda s, e: genome[s:e]                        # noqa: E731
+    d.predict_cds("t", f)
+    before = d.find("t")[1].cds
+    assert before == [(2, 8), (16, 22)]
+    d.set_intron("t", 0, 5, 17, fetch=f)
+    after = d.find("t")[1].cds
+    assert after != before and d.find("t")[1].exons == [(0, 5), (17, 24)]
+    assert d.done[-1].label == "Move intron"
+    d.undo()
+    assert d.find("t")[1].cds == before
 
 
 def test_undo_and_redo_restore_the_lines(doc):
@@ -188,6 +211,27 @@ def test_splice_sites_on_the_minus_strand():
     seq = "AAAACTGGGGACAAAA"       # the intron reads CT…AC here: GT…AG on the minus strand
     site = gm.splice_sites(t, lambda s, e: seq[s:e])[0]
     assert (site.donor, site.acceptor, site.canonical) == ("GT", "AG", True)
+
+
+def test_only_gt_ag_is_canonical_unless_extras_are_allowed():
+    t = gm.Transcript("x", "+", exons=[(0, 4), (12, 16)], kind="transcript")
+    # intron 4–12: GC…AG
+    seq = "AAAAGCXXXXAGAAAA"
+    fetch = lambda s, e: seq[s:e]
+    site = gm.splice_sites(t, fetch)[0]
+    assert (site.donor, site.acceptor) == ("GC", "AG") and not site.canonical
+    assert any("not GT…AG" in i.text for i in gm.check_transcript(t, fetch))
+    want = gm.resolve_canonical_sites(accept_gc_ag=True)
+    site = gm.splice_sites(t, fetch, allowed=want)[0]
+    assert site.canonical and gm.check_transcript(t, fetch, allowed=want) == []
+    # AT–AC stays wrong until that option is on
+    seq2 = list("AAAAGTXXXXAGAAAA")
+    seq2[4:6], seq2[10:12] = list("AT"), list("AC")
+    fetch2 = lambda s, e, s2="".join(seq2): s2[s:e]
+    assert not gm.splice_sites(t, fetch2, allowed=want)[0].canonical
+    both = gm.resolve_canonical_sites(accept_gc_ag=True, accept_at_ac=True)
+    assert gm.splice_sites(t, fetch2, allowed=both)[0].canonical
+    assert gm.format_splice_pairs(both) == "GT…AG / GC…AG / AT…AC"
 
 
 def test_internal_stop_and_frame_are_flagged():
@@ -570,6 +614,32 @@ def test_duplicate_gene(doc):
     assert "g1_copy" not in doc.genes
 
 
+def test_improve_intron_moves_to_reads_or_gt_ag(tmp_path):
+    # exons 101–200 and 301–400 → intron 200–300; GT…AG at 210–290
+    p = tmp_path / "i.gff3"
+    p.write_text("##gff-version 3\n"
+                 "chr1\t.\tgene\t101\t400\t.\t+\t.\tID=g\n"
+                 "chr1\t.\tmRNA\t101\t400\t.\t+\t.\tID=t;Parent=g\n"
+                 "chr1\t.\texon\t101\t200\t.\t+\t.\tParent=t\n"
+                 "chr1\t.\texon\t301\t400\t.\t+\t.\tParent=t\n")
+    doc = gm.GeneDocument(p)
+    seq = list("N" * 500)
+    seq[210:212] = list("GT")
+    seq[288:290] = list("AG")
+    fetch = lambda s, e: "".join(seq[s:e])
+    got = doc.improve_intron("t", 0, fetch, edge_window=40)
+    assert got == (210, 290)
+    assert doc.find("t")[1].exons == [(100, 210), (290, 400)]
+    # wrong intron again; reads win over the nearby GT…AG
+    doc.set_intron("t", 0, 200, 300, fetch=fetch)
+    reads = {(220, 280): 12, (210, 290): 2}
+    got = doc.improve_intron("t", 0, fetch, reads=reads, edge_window=40)
+    assert got == (220, 280)
+    assert doc.find("t")[1].exons == [(100, 220), (280, 400)]
+    with pytest.raises(gm.EditError, match="already"):
+        doc.improve_intron("t", 0, fetch, reads=reads, edge_window=40)
+
+
 def test_best_intron_prefers_consensus_splice_sites():
     # click at 60; a weak GT…AG pair (12-110) and a strong one (30 GTAAGT … CTTTTTTTTCAG 95)
     seq = list("A" * 150)
@@ -746,3 +816,25 @@ def test_assemble_isoforms_from_reads_alone():
     got = gm.assemble_isoforms(g, junctions, cov, 900)
     assert [c.exons for c in got] == [[(1050, 1200), (1400, 1600), (1800, 1950)],
                                       [(1050, 1200), (1800, 1950)]]
+
+
+def test_assemble_keeps_strong_junctions_outside_the_deepest_pileup():
+    """A hot 3' exon must not hide upstream exons that have clear splice evidence
+    but lower depth (coverage proportion alone used to drop them)."""
+    import numpy as np
+
+    # gene 1000..3000; left exons depth 40 (≥ flank floor 10), right hotspot 2000
+    # thr = 0.1 * 500 = 50 → left fails the proportion cut, but junctions are strong
+    cov = np.zeros(2200)
+    for a, b, d in ((1000, 1200, 40), (1400, 1600, 40), (2500, 2800, 2000)):
+        cov[a - 900:b - 900] = d
+    g = gm.Gene("g1", "chr1", transcripts=[gm.Transcript(
+        "t1", "+", exons=[(1000, 2800)])])
+    junctions = {(1200, 1400): 80, (1600, 2500): 500}
+    got = gm.assemble_isoforms(g, junctions, cov, 900)
+    assert got and got[0].exons == [(1000, 1200), (1400, 1600), (2500, 2800)]
+    assert got[0].reads == 80
+    # below the flank floor: left exons stay out
+    for a, b in ((1000, 1200), (1400, 1600)):
+        cov[a - 900:b - 900] = 5
+    assert gm.assemble_isoforms(g, junctions, cov, 900) == []

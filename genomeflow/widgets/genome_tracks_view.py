@@ -30,6 +30,7 @@ from genomeflow.backends import genome_tracks as gt
 ANN_ROW_H = 14
 ANN_SQUISH_H = 6
 ALN_COV_H = 26
+DEFAULT_COVERAGE_SCALE = "log"   # BAM coverage strip: log depth by default
 ALN_ROW_H = 10
 ALN_SQUISH_H = 4
 ALN_COLLAPSE_H = 2          # collapsed: 2 px lines, no gap, a density picture
@@ -88,7 +89,8 @@ ANN_STYLE_DEFAULT = {
     "arrows": True,           # strand chevrons along features
 }
 GENE_SNAP_PX = 8          # a dragged edge this near an evidence edge snaps to it
-GENE_MATCH = QColor("#1e9e5a")    # canonical splice edge (vertical) / RNA-supported intron
+GENE_MATCH = QColor("#1e9e5a")    # allowed splice edge / RNA-supported intron or drag
+GENE_EVIDENCE = QColor("#c77700")  # drag snapped to annotation / isoform (no reads, no step)
 PREVIEW_GREY = QColor("#a3a3a3")    # predicted isoforms, not added yet
 MATCH_SPAN = 100_000      # the green edge-match marks show in views up to this wide
 COVERAGE_EDGE_SPAN = 100_000    # coverage steps count as edges in views up to this wide
@@ -334,6 +336,7 @@ class GenomeTracksMixin:
             self._tile_cache.clear()
         if getattr(self, "_wide_map_cache", None):
             self._wide_map_cache.clear()
+        # keep _zoom_snaps: mid-zoom still needs the last good mapping strip
         self._update_scrollbars()
         self.viewport().update()
         self.viewChanged.emit()
@@ -742,6 +745,12 @@ class GenomeTracksMixin:
         if self.model is not None and self.model.browser:
             v = self.verticalScrollBar().value()
             if v > 0 and pos.y() < self.browser_pinned_h():
+                # frozen tracks stuck under the ruler: map viewport y → page y
+                stuck = self.stuck_frozen_tracks(v) if hasattr(self, "stuck_frozen_tracks") \
+                    else []
+                for _i, top, h, vy in stuck:
+                    if vy <= pos.y() < vy + h:
+                        return top + (pos.y() - vy)
                 return pos.y()              # the pinned ruler / sequence rows
             return pos.y() + v
         return pos.y()
@@ -761,25 +770,34 @@ class GenomeTracksMixin:
 
     def _paint_extra_tracks(self, p: QPainter, bp0: int, bp1: int, w: int) -> None:
         m = self.model
-        if m is None or getattr(self, "_pinned_pass", False):
+        only = getattr(self, "_frozen_pin_i", None)
+        if m is None or (getattr(self, "_pinned_pass", False) and only is None):
             return
         pal = self.palette()
         mid = pal.color(pal.ColorRole.Mid)
         last = len(self._extra_spans) - 1
         # read tracks whose pixels a sideways scroll may shift (see _on_hscroll)
-        self._blit_rects = []
-        # one frame budget shared by every track (game loop: never stall on all tiles)
-        self._tile_builds = 0
-        self._tiles_deferred = False
+        if only is None:
+            self._blit_rects = []
+            # one frame budget shared by every track (game loop: never stall on all tiles)
+            self._tile_builds = 0
+            self._tiles_deferred = False
         # browser: the page scrolls; tracks wholly above or below the view are skipped
         vis = None
         exporting = getattr(self, "_exporting", False)
-        if m.browser and self._wrap_origin is None and not exporting:
+        stuck: set[int] = set()
+        if m.browser and self._wrap_origin is None and not exporting and only is None:
             v = self.verticalScrollBar().value()
             vis = (v - 4, v + self.viewport().height() + 4)
+            if v > 0 and hasattr(self, "stuck_frozen_tracks"):
+                stuck = {i for i, *_rest in self.stuck_frozen_tracks(v)}
         for k, (t, (top, h)) in enumerate(zip(self.tracks, self._extra_spans)):
+            if only is not None and k != only:
+                continue
             if h <= 0 or (vis is not None and (top + h < vis[0] or top > vis[1])):
                 continue
+            if k in stuck:
+                continue                      # drawn in the pinned overlay instead
             if k < last:     # the last one sits on the header line: no second rule
                 p.setPen(QPen(self._track_rule_color(), 1))
                 p.drawLine(QPointF(self.label_w, top + h - 2), QPointF(w, top + h - 2))
@@ -1210,25 +1228,34 @@ class GenomeTracksMixin:
             self._paint_wide_mapping(p, t, top, bp0, bp1, w, mid, note)
             return
         span = self._reads_span(t, bp0, bp1, w)
+        body_h = h - TRACK_GAP
         if isinstance(span, tuple):
             # coverage and reads come from the tiles, coverage scaled to
             # the peak of the surrounding region so the tiles stay valid
             self._tile_peak = self._coverage_peak(t, *span)
             self._cov_max = getattr(self, "_cov_max", {})
-            if self._cov_max.get(id(t), self._tile_peak) != self._tile_peak:
+            if self._cov_max.get(id(t), self._tile_peak) != self._tile_peak \
+                    and not self._view_busy():
                 self.viewport().update()     # a new depth scale: shifted pixels are stale
             self._cov_max[id(t)] = self._tile_peak
             if not t.grouped and t.tile_complete(self.model.ref_id, *span):
                 # the "more rows" mark stays put: its strip is drawn, not shifted
                 cut = self.MORE_H if self._hidden_rows(t) else 0
-                self._blit_rects.append((top, h - TRACK_GAP - cut))
-            self._paint_body(p, t, top, h - TRACK_GAP, *span,
+                self._blit_rects.append((top, body_h - cut))
+            self._paint_body(p, t, top, body_h, *span,
                              extra_key=(self._tile_peak,
-                                        t.settings.get("coverage_scale", "linear")))
+                                        t.settings.get("coverage_scale",
+                                                       DEFAULT_COVERAGE_SCALE)))
+            self._paint_coverage_peak_label(p, t, top, self._tile_peak)
             if t.grouped:
                 self._paint_group_heads(p, t, top + ALN_COV_H + 2, h, w)
             return
-        # Loading / too-many: status note over whatever coverage is ready
+        # Loading / too-many: keep the last-good reads stretched (zoom flash was
+        # coverage + "Loading…" wiping the mapping strip until BAM caught up)
+        if self._keep_mapping_preview(p, t, top, body_h):
+            if not self._view_busy():
+                self._paint_alignment_head(p, t, top, bp0, bp1, w, mid, note=span)
+            return
         self._paint_alignment_head(p, t, top, bp0, bp1, w, mid, note=span)
 
     def _release_mapping_region(self, t) -> None:
@@ -1263,7 +1290,7 @@ class GenomeTracksMixin:
         qa, qb = a - (a % tw), b + (tw - (b % tw)) % tw
         cov_rev = id(getattr(t, "_cov_cache", None))
         key = (id(t), m.ref_id, qa, qb, dw, body_h, note, cov_rev, dpr,
-               t.settings.get("coverage_scale", "linear"))
+               t.settings.get("coverage_scale", DEFAULT_COVERAGE_SCALE))
         cache = getattr(self, "_wide_map_cache", None)
         if cache is None:
             cache = self._wide_map_cache = OrderedDict()
@@ -1379,18 +1406,42 @@ class GenomeTracksMixin:
                     hash(tuple(sorted(colors.items()))), getattr(self, "_tiles_epoch", 0),
                     extra_key, edit_key)
         clip = p.clipBoundingRect() if p.hasClipping() else None
-        # moving the camera: stretch last-good tiles (LOD0) instead of rebuilding
-        if self._view_busy() and not extra and any(
-                (*base_key, k) not in cache for k in range(k0, k1 + 1)) \
-                and self._paint_zoom_preview(p, cache, base_key, top, height, hval, k0, k1):
-            self._cx0, self._cx1 = float(self.label_w), float(w)
-            if t.kind == gt.KIND_ANNOTATION:
-                pal = self.palette()
-                self._paint_annotation_track(p, t, top, bp0, bp1,
-                                             pal.color(pal.ColorRole.Text), shapes=False)
-            return
+        missing = any((*base_key, k) not in cache for k in range(k0, k1 + 1))
+        mapping = t.kind != gt.KIND_ANNOTATION
+        stretched = False
+        # camera moving, or mapping tiles not ready yet: stretch the last good picture
+        # so the reads never blank to coverage-only (that was the zoom flash)
+        if missing and not extra and (self._view_busy() or mapping):
+            stretched = self._paint_zoom_preview(
+                p, cache, base_key, top, height, hval, k0, k1) \
+                or self._paint_zoom_snapshot(p, t, top, height, hval)
+            if self._view_busy():
+                if stretched:
+                    self._cx0, self._cx1 = float(self.label_w), float(w)
+                    if not mapping:
+                        pal = self.palette()
+                        self._paint_annotation_track(
+                            p, t, top, bp0, bp1, pal.color(pal.ColorRole.Text), shapes=False)
+                    return
+                # nothing to stretch: coverage / shapes only — never bake tiles mid-move
+                self._tiles_deferred = True
+                for k in range(k0, k1 + 1):
+                    x = self.label_w + k * tw - hval
+                    if (clip is not None
+                            and not clip.intersects(QRectF(x, top, tw, height))):
+                        continue
+                    a = max(0, int(k * tw / self.ppb) - 1)
+                    b = min(m.length, int((k + 1) * tw / self.ppb) + 2)
+                    self._cx0, self._cx1 = float(x), float(x + tw)
+                    self._paint_tile_lod(p, t, top, a, b)
+                self._cx0, self._cx1 = float(self.label_w), float(w)
+                return
+            if stretched and mapping:
+                # settled but new tiles still building: keep the stretch under them
+                self._tiles_deferred = True
         budget = self._tile_budget()
         builds = getattr(self, "_tile_builds", 0)
+        drew_tiles = False
         for k in range(k0, k1 + 1):
             x = self.label_w + k * tw - hval
             if (clip is not None and not extra
@@ -1402,10 +1453,19 @@ class GenomeTracksMixin:
                 a = max(0, int(k * tw / self.ppb) - 1)
                 b = min(m.length, int((k + 1) * tw / self.ppb) + 2)
                 if builds >= budget:
-                    # over budget: cheap LOD (coverage / shapes only), refine later
+                    # over budget: keep stretch if we have one; else cheap LOD
                     self._tiles_deferred = True
-                    self._cx0, self._cx1 = float(x), float(x + tw)
-                    self._paint_tile_lod(p, t, top, a, b)
+                    if not (mapping and stretched):
+                        self._cx0, self._cx1 = float(x), float(x + tw)
+                        self._paint_tile_lod(p, t, top, a, b)
+                    continue
+                # BAM still filling: do not paint a half-empty tile over the stretch
+                # (that was the settle flash — sparse reads, then a refill)
+                if mapping and not t.tile_complete(m.ref_id, a, b):
+                    self._tiles_deferred = True
+                    if not stretched:
+                        self._cx0, self._cx1 = float(x), float(x + tw)
+                        self._paint_tile_lod(p, t, top, a, b)
                     continue
                 pm = QPixmap(int(tw * dpr), int(height * dpr))
                 pm.setDevicePixelRatio(dpr)
@@ -1419,20 +1479,23 @@ class GenomeTracksMixin:
                 tp.end()
                 builds += 1
                 self._tile_builds = builds
-                if t.tile_complete(m.ref_id, a, b):
-                    cache[key] = pm
-                    used = sum(v.width() * v.height() * 4 for v in cache.values())
-                    while len(cache) > 8 and used > self.TILE_CACHE_BYTES:
-                        _k, old = cache.popitem(last=False)
-                        used -= old.width() * old.height() * 4
+                cache[key] = pm
+                used = sum(v.width() * v.height() * 4 for v in cache.values())
+                while len(cache) > 8 and used > self.TILE_CACHE_BYTES:
+                    _k, old = cache.popitem(last=False)
+                    used -= old.width() * old.height() * 4
             else:
                 cache.move_to_end(key)
             p.drawPixmap(QPointF(x, top), pm)
+            drew_tiles = True
         self._cx0, self._cx1 = float(self.label_w), float(w)
         if t.kind == gt.KIND_ANNOTATION:
             pal = self.palette()
             self._paint_annotation_track(p, t, top, bp0, bp1, pal.color(pal.ColorRole.Text),
                                          shapes=False)
+        elif drew_tiles and not self._view_busy() and not extra \
+                and not any((*base_key, k) not in cache for k in range(k0, k1 + 1)):
+            self._store_zoom_snapshot(t, cache, base_key, top, height, hval, k0, k1)
 
     def _paint_tile_lod(self, p, t, top: int, a: int, b: int) -> None:
         """Motion / over-budget fallback: coverage (or annotation shapes) without
@@ -1446,13 +1509,15 @@ class GenomeTracksMixin:
 
     # ---------------------------------------------------------------- zoom / pan previews
 
-    ZOOM_SETTLE_MS = 140    # a zoom step this long ago ends the zoom: draw it properly
+    ZOOM_SETTLE_MS = 180    # a zoom step this long ago ends the zoom: draw it properly
 
     def begin_zoom_preview(self) -> None:
         """A zoom step: until the zoom stops, the tracks show their tiles from before,
         stretched (drawing every tile anew at each step is what made zooming slow)."""
         from PySide6.QtCore import QTimer
 
+        # grab before _zoom_live so the capture paint still uses settled tiles
+        self._capture_zoom_snapshots_from_view()
         self._zoom_live = True
         timer = getattr(self, "_zoom_timer", None)
         if timer is None:
@@ -1460,6 +1525,19 @@ class GenomeTracksMixin:
             timer.setSingleShot(True)
             timer.timeout.connect(self._end_zoom_preview)
         timer.start(self.ZOOM_SETTLE_MS)
+
+    def _keep_mapping_preview(self, p, t, top: int, height: int) -> bool:
+        """Stretch last-good mapping pixels while BAM reloads for the new camera."""
+        hval = self.horizontalScrollBar().value()
+        if self._paint_zoom_snapshot(p, t, top, height, hval):
+            return True
+        cache = getattr(self, "_tile_cache", None)
+        if not cache or self.model is None:
+            return False
+        # loose key: _paint_zoom_preview only matches track / ref / mode / dpr / ppb
+        base_key = (id(t), self.model.ref_id, self.ppb, self._mode(t), 0, height,
+                    "", None, 0, self.viewport().devicePixelRatioF(), 0, 0, None, None)
+        return self._paint_zoom_preview(p, cache, base_key, top, height, hval, 0, 0)
 
     def _end_zoom_preview(self) -> None:
         self._zoom_live = False
@@ -1501,19 +1579,25 @@ class GenomeTracksMixin:
 
     def _paint_zoom_preview(self, p, cache, base_key, top, height, hval, k0, k1) -> bool:
         """Draw the cached tiles of another zoom level of this track, stretched to the
-        current one. False when there are none to show."""
+        current one. False when there are none to show.
+
+        Matching is deliberately loose: BAM ``layout_key`` / ``layout_version`` change
+        every zoom as reads reload, and requiring them made the preview miss — the
+        track then fell back to coverage-only LOD and flashed."""
         tw = self.TILE_PX
-        same = base_key[:2]
-        rest = base_key[3:9]
-        dpr = base_key[9]
+        tid, ref = base_key[0], base_key[1]
+        mode, dpr = base_key[3], base_key[9]
         by_ppb: dict = {}
         for key, pm in cache.items():
-            if key[:2] == same and key[3:9] == rest and key[9] == dpr and key[2] != self.ppb:
+            # ignore layout / row-count / pixel-height: those change every zoom for BAMs
+            # and were why the stretch missed (coverage-only flash)
+            if (key[0] == tid and key[1] == ref and key[3] == mode and key[9] == dpr
+                    and key[2] != self.ppb):
                 by_ppb.setdefault(key[2], []).append((key[-1], pm))
         if not by_ppb:
             return False
         # the zoom level nearest to this one
-        old = min(by_ppb, key=lambda v: abs(np.log(v / self.ppb)))
+        old = min(by_ppb, key=lambda v: abs(np.log(max(v, 1e-12) / max(self.ppb, 1e-12))))
         scale = self.ppb / old
         p.save()
         p.setClipRect(QRectF(self.label_w, top, self._data_w(), height),
@@ -1529,6 +1613,94 @@ class GenomeTracksMixin:
             drew = True
         p.restore()
         return drew
+
+    def _store_zoom_snapshot(self, t, cache, base_key, top, height, hval, k0, k1) -> None:
+        """Remember the visible mapping strip at this zoom for stretch-on-zoom."""
+        from PySide6.QtGui import QPixmap
+
+        tw = self.TILE_PX
+        dpr = self.viewport().devicePixelRatioF()
+        dw = max(1, int(self._data_w()))
+        pm = QPixmap(int(dw * dpr), int(max(1, height) * dpr))
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(Qt.GlobalColor.transparent)
+        tp = QPainter(pm)
+        for k in range(k0, k1 + 1):
+            tile = cache.get((*base_key, k))
+            if tile is None:
+                tp.end()
+                return
+            x = self.label_w + k * tw - hval
+            tp.drawPixmap(QPointF(x - self.label_w, 0), tile)
+        tp.end()
+        snaps = getattr(self, "_zoom_snaps", None)
+        if snaps is None:
+            snaps = self._zoom_snaps = {}
+        snaps[id(t)] = (self.ppb, hval, height, self.model.ref_id if self.model else "", pm)
+
+    def _capture_zoom_snapshots_from_view(self) -> None:
+        """Copy each mapping track's current pixels before a zoom step changes ppb."""
+        m = self.model
+        if m is None or not m.browser or self.wrap_active():
+            return
+        vp = self.viewport()
+        if not vp.isVisible() or not self._extra_spans:
+            return
+        # Prefer the last settled composite (exact tiles). Only grab when missing —
+        # grab during a prior stretch would soft-copy a soft-copy.
+        snaps = getattr(self, "_zoom_snaps", None)
+        if snaps is None:
+            snaps = self._zoom_snaps = {}
+        hval = self.horizontalScrollBar().value()
+        fresh = []
+        for t, (top, h) in zip(self.tracks, self._extra_spans):
+            if t.kind == gt.KIND_ANNOTATION or h <= 0:
+                continue
+            got = snaps.get(id(t))
+            if got and got[0] == self.ppb and got[1] == hval and got[3] == m.ref_id \
+                    and got[4] is not None and not got[4].isNull():
+                continue
+            fresh.append(t)
+        if not fresh:
+            return
+        v = self.verticalScrollBar().value()
+        grab = vp.grab()
+        if grab.isNull():
+            return
+        for t, (top, h) in zip(self.tracks, self._extra_spans):
+            if t not in fresh:
+                continue
+            body = h - TRACK_GAP
+            y0 = int(top - v)
+            if y0 + body <= 0 or y0 >= vp.height():
+                continue
+            piece = grab.copy(self.label_w, max(0, y0),
+                              max(1, vp.width() - self.label_w), max(1, body))
+            if piece.isNull():
+                continue
+            snaps[id(t)] = (self.ppb, hval, body, m.ref_id, piece)
+
+    def _paint_zoom_snapshot(self, p, t, top, height, hval) -> bool:
+        """Stretch the last full-view mapping strip to the new zoom. False if none."""
+        snap = getattr(self, "_zoom_snaps", None) or {}
+        got = snap.get(id(t))
+        if not got or self.model is None:
+            return False
+        old_ppb, old_hval, _old_h, ref, pm = got
+        if ref != self.model.ref_id or old_ppb <= 0 or pm is None or pm.isNull():
+            return False
+        scale = self.ppb / old_ppb
+        # snapshot covered [old_hval/old_ppb …] at the left of the data area
+        bp0 = old_hval / old_ppb
+        x = self.label_w + bp0 * self.ppb - hval
+        wpx = (pm.width() / max(pm.devicePixelRatioF(), 1e-9)) * scale
+        p.save()
+        p.setClipRect(QRectF(self.label_w, top, self._data_w(), height),
+                      Qt.ClipOperation.IntersectClip)
+        p.drawPixmap(QRectF(x, top, wpx, height), pm,
+                     QRectF(0, 0, pm.width(), pm.height()))
+        p.restore()
+        return True
 
     def _queue_prerender(self) -> None:
         """After the view has been still for a moment, draw the picture tiles just left
@@ -1578,6 +1750,9 @@ class GenomeTracksMixin:
             if self._aln_reads_here(t):
                 self._paint_alignment_rows(p, t, top + ALN_COV_H + 2, a, b)
 
+    def _coverage_scale_of(self, t) -> str:
+        return str(t.settings.get("coverage_scale", DEFAULT_COVERAGE_SCALE))
+
     def _coverage_bar_heights(self, cov: np.ndarray, peak: float, scale: str) -> np.ndarray:
         """Map depths to 0..1 for the coverage strip (linear or log)."""
         peak = max(float(peak), 1e-6)
@@ -1585,6 +1760,25 @@ class GenomeTracksMixin:
         if scale == "log":
             return np.log1p(clipped) / np.log1p(peak)
         return clipped / peak
+
+    def _paint_coverage_peak_label(self, p, t, top: float, peak: float) -> None:
+        """Highest depth for the coverage strip, drawn once over the plot (not per tile)."""
+        if peak is None or peak <= 0:
+            return
+        scale = self._coverage_scale_of(t)
+        text = f"{peak:,.0f}" + ("  log" if scale == "log" else "")
+        font = QFont(p.font())
+        font.setPointSize(8)
+        font.setBold(True)
+        p.setFont(font)
+        fm = QFontMetrics(font)
+        x = float(self.label_w) + 4
+        box = QRectF(x, top + 1, fm.horizontalAdvance(text) + 6, 12)
+        base = self.palette().color(self.palette().ColorRole.Base)
+        base.setAlpha(200)
+        p.fillRect(box, base)
+        p.setPen(QColor("#3a4450"))
+        p.drawText(box, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
 
     def _paint_coverage_bars(self, p, t, top, a, b, peak) -> None:
         x0, x1 = self.x_of(a), self.x_of(b)
@@ -1594,7 +1788,7 @@ class GenomeTracksMixin:
             return
         from PySide6.QtGui import QPolygonF
 
-        scale = str(t.settings.get("coverage_scale", "linear"))
+        scale = self._coverage_scale_of(t)
         frac = self._coverage_bar_heights(cov, peak, scale)
         base = top + ALN_COV_H - 1
         step = (x1 - x0) / len(cov)
@@ -1744,17 +1938,24 @@ class GenomeTracksMixin:
 
     # ---------------------------------------------------------------- curated gene models
 
+    def _canonical_sites(self):
+        """Allowed (donor, acceptor) pairs: Gene editor toggles, else GT–AG only."""
+        from genomeflow.backends import gene_models as gm
+
+        return getattr(self, "canonical_sites", None) or gm.DEFAULT_CANONICAL_SITES
+
     def _splice_sites_of(self, t, tr, fetch):
-        """Splice sites of a transcript, remembered until the next edit."""
+        """Splice sites of a transcript, remembered until the next edit / site option."""
         cache = t.__dict__.setdefault("_site_cache", {})
-        key = (tr.id, t.revision, id(self.model))
+        want = self._canonical_sites()
+        key = (tr.id, t.revision, id(self.model), frozenset(want))
         got = cache.get(key)
         if got is None:
             from genomeflow.backends import gene_models as gm
 
             if len(cache) > 20_000:
                 cache.clear()
-            got = cache[key] = gm.splice_sites(tr, fetch)
+            got = cache[key] = gm.splice_sites(tr, fetch, allowed=want)
         return got
 
     def _gene_flagged(self, t, it, support=...) -> bool:
@@ -1770,7 +1971,8 @@ class GenomeTracksMixin:
         if support is ...:
             support = self.read_introns(tr.start, tr.end, strand=tr.strand)
         cache = t.__dict__.setdefault("_flag_cache", {})
-        key = (tid, t.revision, id(self.model),
+        want = self._canonical_sites()
+        key = (tid, t.revision, id(self.model), frozenset(want),
                None if support is None else
                (getattr(self, "_tiles_epoch", 0), getattr(self, "_reads_epoch", 0),
                 id(support) if support is not None else 0))
@@ -1781,7 +1983,7 @@ class GenomeTracksMixin:
             if len(cache) > 20_000:
                 cache.clear()
             got = cache[key] = bool(gm.check_transcript(
-                tr, self._reference_bases(), support))
+                tr, self._reference_bases(), support, allowed=want))
         return got
 
     def _reference_bases(self):
@@ -2032,6 +2234,71 @@ class GenomeTracksMixin:
             edges.discard(drag["from"])
         return edges
 
+    def _sharp_step_at(self, pos: int) -> bool:
+        """True when read depth has a sharp step at ``pos`` (the coverage-edge
+        detector: high side ≥ 3× the low side and the sharpest nearby)."""
+        span = self.visible_span()
+        if span is None or span[1] - span[0] > COVERAGE_EDGE_SPAN:
+            return False
+        return pos in self._coverage_edges(*span, limit=False)
+
+    def snap_evidence_label(self, pos: int, drag: dict) -> str:
+        """What put an amber snap at ``pos``: annotation track name, other isoform,
+        or ``evidence``. Sharp coverage steps are green (``sharp step``), not amber."""
+        m = self.model
+        if m is None:
+            return "evidence"
+        t = drag["track"]
+        _g, tr = t.doc.find(drag["tid"])
+        want = _strand_want(tr.strand)
+        span = self.visible_span() or (pos, pos + 1)
+        a, b = span
+        from genomeflow.backends import gene_models as gm
+
+        copies = {x.path for x in self.tracks if _is_gene_edit(x)}
+        labels: list[str] = []
+
+        def add(label: str) -> None:
+            if label not in labels:
+                labels.append(label)
+
+        for x in self.tracks:
+            if x.kind == gt.KIND_ANNOTATION and not _is_gene_edit(x) \
+                    and gm.curated_path(x.path) not in copies:
+                for it, _r in x.fetch(m.ref_id, a, b):
+                    if not _same_strand(getattr(it, "strand", "."), want):
+                        continue
+                    if any(pos in (blk[0], blk[1]) for blk in it.ref_blocks):
+                        add(x.name)
+                        break
+            elif x is t:
+                for it, _r in x.fetch(m.ref_id, a, b):
+                    tid = it.info.get("_tid")
+                    if tid in (None, drag["tid"]):
+                        continue
+                    if tid in t.doc.tx_gene:
+                        _og, other = t.doc.find(tid)
+                        if not _same_strand(other.strand, want):
+                            continue
+                        if any(pos in (blk[0], blk[1]) for blk in it.blocks):
+                            add(f"isoform {other.name}")
+                    elif _same_strand(getattr(it, "strand", "."), want) \
+                            and any(pos in (blk[0], blk[1]) for blk in it.blocks):
+                        add("isoform")
+            elif x.kind == gt.KIND_ANNOTATION and not _is_gene_edit(x) \
+                    and gm.curated_path(x.path) == t.path:
+                for it, _r in x.fetch(m.ref_id, a, b):
+                    if not _same_strand(getattr(it, "strand", "."), want):
+                        continue
+                    if any(pos in (blk[0], blk[1]) for blk in it.ref_blocks):
+                        add(x.name)
+                        break
+        if not labels:
+            return "evidence"
+        if len(labels) > 1:
+            return f"{labels[0]} +"
+        return labels[0]
+
     def _coverage_edges(self, a: int, b: int, limit: bool = True) -> set:
         """Where the read depth clearly steps up or down: the mean depth over
         COVERAGE_EDGE_W bases on one side is at least COVERAGE_EDGE_MIN and at least
@@ -2107,7 +2374,6 @@ class GenomeTracksMixin:
         font.setPointSize(8)
         p.setFont(font)
         bad = QColor("#d6452f")
-        star = QColor("#c77700")
         support_by = {}
         for it, row in shown:
             if row >= max_rows or "_tid" not in it.info:
@@ -2135,12 +2401,9 @@ class GenomeTracksMixin:
                     p.setPen(QPen(GENE_MATCH, 2.5))
                     p.drawLine(QPointF(x0, mid), QPointF(x1, mid))
                     continue
+                # red dashed intron line is enough; no ★ (same meaning)
                 p.setPen(QPen(bad, 2, Qt.PenStyle.DashLine))
                 p.drawLine(QPointF(x0, mid), QPointF(x1, mid))
-                if x1 - x0 > 10:
-                    p.setPen(star)
-                    p.drawText(QRectF((x0 + x1) / 2 - 6, y - 1, 12, body_h + 3),
-                               Qt.AlignmentFlag.AlignCenter, "★")
 
     def _paint_gene_marks(self, p, t, top, bp0, bp1, rh, max_rows, body_h,
                           *, checks: bool = True) -> None:
@@ -2186,6 +2449,22 @@ class GenomeTracksMixin:
         if drag is not None and drag["track"] is t:
             self._paint_gene_drag(p, t, drag, top, rh, max_rows, body_h, shown)
 
+    def _gene_drag_kind(self, drag) -> str:
+        """``reads`` / ``step`` (green), ``evidence`` (amber: annotation / isoform),
+        or ``free`` (red). A sharp coverage step is green with a ``sharp step`` tip."""
+        if not drag.get("snapped"):
+            return "free"
+        n = drag.get("reads")
+        if n is None and drag.get("track") is not None:
+            _g, tr = drag["track"].doc.find(drag["tid"])
+            n = self._gene_edge_read_support(tr, drag["pos"])
+            drag["reads"] = n
+        if n:
+            return "reads"
+        if self._sharp_step_at(drag["pos"]):
+            return "step"
+        return "evidence"
+
     def _paint_gene_drag(self, p, t, drag, top, rh, max_rows, body_h, shown) -> None:
         row = next((r for it, r in shown if it.info.get("_tid") == drag["tid"]), None)
         if row is None or row >= max_rows:
@@ -2195,22 +2474,38 @@ class GenomeTracksMixin:
         s, e = tr.exons[drag["index"]]
         s, e = (drag["pos"], e) if drag["side"] == "start" else (s, drag["pos"])
         x0, x1 = self.x_of(s), self.x_of(e)
-        p.fillRect(QRectF(x0, y + 1, x1 - x0, body_h),
-                   QColor(30, 158, 90, 70) if drag.get("snapped") else QColor(214, 69, 47, 70))
+        kind = self._gene_drag_kind(drag)
+        fill = {"reads": QColor(30, 158, 90, 70), "step": QColor(30, 158, 90, 70),
+                "evidence": QColor(199, 119, 0, 70), "free": QColor(214, 69, 47, 70)}[kind]
+        pen = {"reads": GENE_MATCH, "step": GENE_MATCH,
+               "evidence": GENE_EVIDENCE, "free": GENE_SELECTED}[kind]
+        p.fillRect(QRectF(x0, y + 1, x1 - x0, body_h), fill)
         x = self.x_of(drag["pos"])
-        p.setPen(QPen(GENE_MATCH if drag.get("snapped") else GENE_SELECTED, 1))
+        p.setPen(QPen(pen, 1))
         text = f"{drag['pos'] + (1 if drag['side'] == 'start' else 0):,}"
-        if drag.get("snapped"):
-            p.setPen(QPen(GENE_MATCH, 1))
         site = self._gene_edge_bases(tr, drag)
         if site:
             text += f"  {site}"
-        if drag.get("snapped"):
-            text += "  ⇥ evidence"
+        if kind == "reads":
+            text += f"  ⇥ {drag['reads']:,} reads"
+        elif kind == "step":
+            text += "  ⇥ sharp step"
+        elif kind == "evidence":
+            why = drag.get("evidence_why") or self.snap_evidence_label(drag["pos"], drag)
+            drag["evidence_why"] = why
+            text += f"  ⇥ {why}"
         fm = QFontMetrics(p.font())
         box = QRectF(x + 4, y - 1, fm.horizontalAdvance(text) + 8, fm.height() + 2)
         p.fillRect(box, self.palette().color(self.palette().ColorRole.Base))
         p.drawText(box, Qt.AlignmentFlag.AlignCenter, text)
+
+    def _gene_edge_read_support(self, tr, pos: int) -> int:
+        """How many spliced reads use ``pos`` as a donor or acceptor end."""
+        span = self.visible_span()
+        if span is None:
+            return 0
+        support = self.read_introns(*span, strand=tr.strand) or {}
+        return int(sum(n for (s, e), n in support.items() if s == pos or e == pos))
 
     def _gene_edge_bases(self, tr, drag) -> str:
         """The two intron bases beside the dragged edge, along the transcript, or ""
@@ -2291,6 +2586,8 @@ class GenomeTracksMixin:
         from PySide6.QtWidgets import QApplication
 
         d["snapped"] = False
+        d["reads"] = None
+        d["evidence_why"] = None
         if not QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier:
             # snap to an evidence edge nearby (hold Shift for a free drag)
             reach = GENE_SNAP_PX / max(self.ppb, 1e-9)
@@ -2301,8 +2598,18 @@ class GenomeTracksMixin:
                 edge = min(near, key=lambda x: abs(x - edge))
                 d["snapped"] = True
         new = max(lo, min(edge, hi, self.model.length))
-        if new != d["pos"] or d.get("shown_snap") != d["snapped"]:
-            d["pos"], d["shown_snap"] = new, d["snapped"]
+        if d["snapped"]:
+            _g, tr = d["track"].doc.find(d["tid"])
+            d["reads"] = self._gene_edge_read_support(tr, new)
+            kind_now = "reads" if d["reads"] else (
+                "step" if self._sharp_step_at(new) else "evidence")
+            if kind_now == "evidence":
+                d["evidence_why"] = self.snap_evidence_label(new, d)
+        kind = self._gene_drag_kind(d)
+        if new != d["pos"] or d.get("shown_kind") != kind \
+                or d.get("shown_why") != d.get("evidence_why"):
+            d["pos"], d["shown_kind"] = new, kind
+            d["shown_why"] = d.get("evidence_why")
             self._update_gene_track(d["track"])
 
     def _gene_click(self, i: int, t, hits, event) -> None:
@@ -2459,9 +2766,11 @@ class GenomeTracksMixin:
             self._cov_max[id(t)] = peak
             from PySide6.QtGui import QPolygonF
 
+            scale = self._coverage_scale_of(t)
+            frac = self._coverage_bar_heights(cov, peak, scale)
             base = top + ALN_COV_H - 1
             step = (x_end - x_start) / len(cov)
-            ys = (base - cov * ((ALN_COV_H - 4) / peak)).tolist()
+            ys = (base - frac * (ALN_COV_H - 4)).tolist()
             xs = (x_start + np.arange(len(cov) + 1) * step).tolist()
             pts = [QPointF(x_start, base)]
             for i, y in enumerate(ys):
@@ -2471,6 +2780,7 @@ class GenomeTracksMixin:
             p.setBrush(_COV_FILL)
             p.drawPolygon(QPolygonF(pts))
             p.setBrush(Qt.BrushStyle.NoBrush)
+            self._paint_coverage_peak_label(p, t, top, peak)
         else:
             self._cov_max[id(t)] = 0.0
         if note:
@@ -2806,16 +3116,26 @@ class GenomeTracksMixin:
         small.setPointSize(7)
         fm_small = QFontMetrics(small)
         last = len(self._extra_spans) - 1
-        if getattr(self, "_pinned_pass", False):
+        only = getattr(self, "_frozen_pin_i", None)
+        if getattr(self, "_pinned_pass", False) and only is None:
             return
+        stuck: set[int] = set()
+        if only is None and self.model is not None and self.model.browser \
+                and hasattr(self, "stuck_frozen_tracks"):
+            v = self.verticalScrollBar().value()
+            if v > 0:
+                stuck = {i for i, *_rest in self.stuck_frozen_tracks(v)}
         for k, (t, (top, h)) in enumerate(zip(self.tracks, self._extra_spans)):
-            if h <= 0:
-                continue                 # hidden
+            if only is not None and k != only:
+                continue
+            if h <= 0 or k in stuck:
+                continue                 # hidden, or drawn in the pinned overlay
             p.setFont(font)
             p.setPen(fg)
+            name = f"Pinned · {t.name}" if t.settings.get("frozen") else t.name
             p.drawText(QRectF(6, top, self.label_w - 10, 16),
                        Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                       fm.elidedText(t.name, Qt.TextElideMode.ElideMiddle, self.label_w - 12))
+                       fm.elidedText(name, Qt.TextElideMode.ElideMiddle, self.label_w - 12))
             note = ""
             if _is_junction(t):
                 peak = getattr(self, "_junction_peak", {}).get(id(t))
@@ -2836,7 +3156,7 @@ class GenomeTracksMixin:
                 peak = getattr(self, "_cov_max", {}).get(id(t))
                 if peak:
                     note = f"depth max {peak:,.0f}"
-                    if t.settings.get("coverage_scale") == "log":
+                    if self._coverage_scale_of(t) == "log":
                         note += " · log"
                 if self.model is not None and \
                         not t.grouped and t.row_count(self.model.ref_id) > self._shown_rows(t):
@@ -3016,11 +3336,21 @@ class GenomeTracksMixin:
                                "side": side, "pos": tr.exons[index][side == "end"],
                                "from": tr.exons[index][side == "end"]}
             span = self.visible_span()
-            # an edge already on a boundary the evidence shows starts out snapped (green);
-            # only same-strand evidence counts
+            # an edge already on a boundary the evidence shows starts out snapped;
+            # green for junction reads or a sharp coverage step; amber for models
             self._gene_drag["snapped"] = bool(
                 span and self._gene_drag["from"] in self.evidence_edges(
                     *span, strand=tr.strand))
+            self._gene_drag["reads"] = (
+                self._gene_edge_read_support(tr, self._gene_drag["from"])
+                if self._gene_drag["snapped"] else None)
+            self._gene_drag["evidence_why"] = None
+            if self._gene_drag["snapped"] and not self._gene_drag["reads"] \
+                    and not self._sharp_step_at(self._gene_drag["from"]):
+                self._gene_drag["evidence_why"] = self.snap_evidence_label(
+                    self._gene_drag["from"], self._gene_drag)
+            self._gene_drag["shown_kind"] = self._gene_drag_kind(self._gene_drag)
+            self._gene_drag["shown_why"] = self._gene_drag.get("evidence_why")
             self.viewport().setCursor(Qt.CursorShape.SizeHorCursor)
             self.viewport().update()
             return True
@@ -3397,10 +3727,11 @@ class GenomeTracksMixin:
         """The selected track(s) and the one whose menu is open: only the name column is
         tinted, the reads and features stay as they are. While the tracks scroll under
         the pinned ruler and sequence rows, a track's tint stays below them (the pinned
-        pass draws only the sequence rows' own tint)."""
+        pass draws sequence rows and stuck frozen tracks)."""
         spans = getattr(self, "_extra_spans", [])
         accent = QColor("#3d7be0")
         pinned = getattr(self, "_pinned_pass", False)
+        only = getattr(self, "_frozen_pin_i", None)
         m = self.model
         floor = 0.0
         if not pinned and m is not None and m.browser and not self.wrap_active():
@@ -3423,6 +3754,10 @@ class GenomeTracksMixin:
                 if got is None or (floor and not pinned):
                     continue                # scrolled: the pinned pass draws it
                 top, hh = got
+            elif only is not None:
+                if k != only or not 0 <= k < len(spans):
+                    continue
+                top, hh = spans[k]
             elif not 0 <= k < len(spans) or pinned:
                 continue
             else:
@@ -3538,11 +3873,12 @@ class GenomeTracksMixin:
 
     def edge_verdicts(self, a: int, b: int) -> dict[int, bool | None]:
         """For every exon edge of the selected transcript: True (green vertical bar /
-        guide) only when that edge is a canonical splice boundary (GT..AG, GC..AG,
-        AT..AC on the reference). False (red) for other internal edges; None (grey) for
-        the transcript's outer ends. RNA support does not affect this — it colours the
-        intron line in ``_paint_gene_marks`` instead (and leaves that line uncoloured
-        when no alignment track is loaded)."""
+        guide) only when that edge is an allowed splice boundary (GT–AG by default;
+        GC–AG / AT–AC if ticked in the Gene editor). False (red) for other internal
+        edges; None (grey) for the transcript's outer ends. RNA support does not
+        affect this — it colours the intron connection line green when reads splice
+        there (even for a wrong site), and leaves that line uncoloured when no
+        alignment track is loaded."""
         tr = track = None
         for t in self.tracks:
             if _is_gene_edit(t) and t.selected and t.selected[0] in t.doc.tx_gene:
@@ -3574,7 +3910,7 @@ class GenomeTracksMixin:
 
     def _paint_match_lines(self, p: QPainter, h: float) -> None:
         """Every exon edge of the selected transcript gets a faint line down through
-        every track: green on a canonical splice boundary, red on other internal
+        every track: green on an allowed splice boundary, red on other internal
         edges, grey on the outer ends."""
         m = self.model
         span = self.visible_span() if m is not None else None
@@ -3602,15 +3938,21 @@ class GenomeTracksMixin:
 
     def _paint_gene_guide(self, p: QPainter, h: float) -> None:
         """While an exon edge is dragged: a line through every track (ruler, reads,
-        other annotations) at the new edge, to line it up with the evidence."""
+        other annotations) at the new edge, to line it up with the evidence.
+        Green when spliced reads or a sharp coverage step use that edge; amber when
+        snapped to an annotation / isoform; red when free."""
         x = self._gene_guide_x()
         if x is None or x < self.label_w:
             return
         p.save()
         p.setClipping(False)
-        snapped = bool(self._gene_drag and self._gene_drag.get("snapped"))
-        # green and a little thicker while the edge sits on an evidence edge (snapped)
-        p.setPen(QPen(GENE_MATCH, 2) if snapped else QPen(GENE_SELECTED, 1))
+        kind = self._gene_drag_kind(self._gene_drag) if self._gene_drag else "free"
+        if kind in ("reads", "step"):
+            p.setPen(QPen(GENE_MATCH, 2))
+        elif kind == "evidence":
+            p.setPen(QPen(GENE_EVIDENCE, 2))
+        else:
+            p.setPen(QPen(GENE_SELECTED, 1))
         p.drawLine(QPointF(x, 0), QPointF(x, h))
         p.restore()
 

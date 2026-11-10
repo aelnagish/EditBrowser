@@ -1913,27 +1913,74 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             self._place_sel_chip()
         self._paint_info(p, h)
 
-    def browser_pinned_h(self) -> int:
-        """Genome browser: height of the ruler and sequence rows kept at the top of
-        the view while the tracks under them scroll."""
+    def _ruler_pin_h(self) -> int:
+        """Height of the ruler and sequence rows (no frozen tracks)."""
         ys = self._track_y()
         if self._extra_spans:
             return int(self._extra_spans[0][0]) - 2
         return int(ys["reads"])
 
+    def stuck_frozen_tracks(self, v: int | None = None) -> list[tuple[int, int, int, int]]:
+        """Frozen tracks that have scrolled up to the pin: each
+        ``(index, page_top, height, viewport_y)``. Stacked under the ruler in
+        track order; tracks below keep scrolling and pass beneath them."""
+        if v is None:
+            v = self.verticalScrollBar().value()
+        if v <= 0 or not self._extra_spans:
+            return []
+        y = self._ruler_pin_h()
+        out: list[tuple[int, int, int, int]] = []
+        for i, (top, h) in enumerate(self._extra_spans):
+            if h <= 0 or not self.tracks[i].settings.get("frozen"):
+                continue
+            # stick once its top would go under (or at) the current pin floor
+            if top <= v + y:
+                out.append((i, int(top), int(h), int(y)))
+                y += int(h)
+        return out
+
+    def browser_pinned_h(self) -> int:
+        """Genome browser: height kept at the top of the view while the rest
+        scrolls — ruler / sequence rows, plus any frozen tracks that have hit
+        the top."""
+        base = self._ruler_pin_h()
+        stuck = self.stuck_frozen_tracks()
+        if not stuck:
+            return base
+        _i, _top, h, vy = stuck[-1]
+        return int(vy + h)
+
     def _paint_pinned(self, p: QPainter, w: int, pin: int, bp0: int, bp1: int,
                       bg: QColor) -> None:
-        """The pinned rows, drawn over the scrolled page (tracks are skipped)."""
+        """The pinned rows, drawn over the scrolled page: ruler / sequence, then
+        any frozen tracks stuck at the top (scrolled tracks pass beneath)."""
         from PySide6.QtCore import QRect
 
-        p.setClipRect(QRect(0, 0, w, pin))
-        p.fillRect(QRect(0, 0, w, pin), bg)
+        base = self._ruler_pin_h()
+        p.setClipRect(QRect(0, 0, w, base))
+        p.fillRect(QRect(0, 0, w, base), bg)
         self._pinned_pass = True
         try:
-            self._paint_page(p, w, pin, bp0, bp1, 0)
+            self._paint_page(p, w, max(base, pin), bp0, bp1, 0)
             self._paint_drag_overlay(p)
         finally:
             self._pinned_pass = False
+        # frozen tracks: paint each in viewport space at its sticky y
+        for i, top, h, vy in self.stuck_frozen_tracks():
+            p.setClipRect(QRect(0, vy, w, h))
+            p.fillRect(QRect(0, vy, w, h), bg)
+            p.save()
+            p.translate(0, vy - top)
+            self._frozen_pin_i = i
+            try:
+                self._paint_extra_tracks(p, bp0, bp1, w)
+                fg = self.palette().color(self.palette().ColorRole.Text)
+                mid = self.palette().color(self.palette().ColorRole.Mid)
+                self._paint_extra_labels(p, fg, mid)
+                self._paint_menu_track(p)
+            finally:
+                self._frozen_pin_i = None
+            p.restore()
         p.setClipping(False)
         # a rule under the pinned rows, so scrolled tracks clearly pass beneath it
         p.setPen(QPen(self._track_rule_color(), 1))
@@ -4931,7 +4978,9 @@ class ContigViewPanel(QWidget):
                 act.setChecked(t.genome_side == value)
         if t.kind not in (gt.KIND_ANNOTATION, gt.KIND_VARIANT) and not signal:
             cov_scale = menu.addMenu("Coverage scale")
-            cur_scale = t.settings.get("coverage_scale", "linear")
+            from genomeflow.widgets.genome_tracks_view import DEFAULT_COVERAGE_SCALE
+
+            cur_scale = t.settings.get("coverage_scale", DEFAULT_COVERAGE_SCALE)
             for label, value in (("Linear (real depth)", "linear"),
                                  ("Log", "log")):
                 act = cov_scale.addAction(
@@ -4975,6 +5024,12 @@ class ContigViewPanel(QWidget):
                                ("Move to top", 0, i > 0), ("Move to bottom", n - 1, i < n - 1)):
             act = menu.addAction(label, lambda d=dst: self.canvas.move_track(i, d))
             act.setEnabled(ok)
+        frozen = bool(t.settings.get("frozen"))
+        act = menu.addAction("Unfreeze track" if frozen else "Freeze at top")
+        act.setToolTip("Keep this track under the ruler when you scroll; tracks below "
+                       "pass beneath it")
+        act.triggered.connect(lambda: self._set_track_setting(
+            i, "frozen", None if frozen else True))
         menu.addSeparator()
         menu.addAction("Open the file", lambda: self.openRequested.emit(t.path))
         selected = self._menu_targets(i)
