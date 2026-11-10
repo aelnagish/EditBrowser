@@ -23,7 +23,7 @@ from pathlib import Path
 
 import numpy as np
 from PySide6.QtCore import QAbstractTableModel, QEvent, QModelIndex, QPoint, QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QAction, QColor, QFont, QFontMetrics, QPainter, QPen, QPolygonF
+from PySide6.QtGui import QAction, QColor, QCursor, QFont, QFontMetrics, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QAbstractScrollArea,
@@ -1191,6 +1191,11 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         super().showEvent(event)
         self._frame_if_ready()
 
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._apply_resize_cursor(False)
+        self._resize_hover = None
+        super().hideEvent(event)
+
     def x_of(self, bp: float) -> float:
         if self._wrap_origin is not None:
             return self.label_w + (bp - self._wrap_origin) * self.ppb
@@ -1482,7 +1487,13 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         super().mouseReleaseEvent(event)
 
     def leaveEvent(self, event) -> None:  # noqa: N802
-        if not self._edge_drag:
+        # A tooltip (or the viewport, which is a child) sends Leave while the pointer
+        # is still over the tracks. The height cursor is an app override so a tooltip
+        # Leave cannot steal it; only drop it once the pointer has actually left.
+        if not self._edge_drag and not self.viewport().rect().contains(
+                self.viewport().mapFromGlobal(QCursor.pos())):
+            self._apply_resize_cursor(False)
+            self._resize_hover = None
             self.viewport().unsetCursor()
         self.set_ruler_hover(None)
         super().leaveEvent(event)
@@ -1688,20 +1699,30 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
         x = event.position().x()
+        pos = event.position()
         if self._edge_drag:
             self.set_label_width(int(x))
             return
         if self.tracks_mouse_move(event):
+            if self._track_resize is not None:
+                self._apply_resize_cursor(True)
             QToolTip.hideText()
             return
         vp = self.viewport()
+        hint = self.tracks_hover_cursor(pos)
+        if hint == Qt.CursorShape.SplitVCursor or self._track_resize is not None:
+            # App override: a QToolTip Leave used to put the arrow back on the line,
+            # and ContigCanvas.setCursor left SplitV stuck in empty track space.
+            self._apply_resize_cursor(True)
+            QToolTip.hideText()
+            return
+        self._apply_resize_cursor(False)
         if self._on_edge(x):
             vp.setCursor(Qt.CursorShape.SplitHCursor)
             QToolTip.showText(event.globalPosition().toPoint(),
                               "Drag to resize the names; double-click to fit the longest",
                               self)
             return
-        hint = self.tracks_hover_cursor(event.position())
         if hint is not None:
             vp.setCursor(hint)
         else:
@@ -1710,21 +1731,21 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         if m is not None and m.browser:
             # the ruler and the sequence rows (reference, reverse complement,
             # translation): the position under the mouse as a line and a tag, no popup
-            on_ruler = x >= self.label_w and (self._in_ruler(event.position())
-                                              or self._in_sequence_rows(event.position())
+            on_ruler = x >= self.label_w and (self._in_ruler(pos)
+                                              or self._in_sequence_rows(pos)
                                               or getattr(self, "select_mode", False))
             self.set_ruler_hover(x if on_ruler else None)
             if on_ruler:
                 QToolTip.hideText()
                 return
         if m is not None and x < self.label_w and self.tracks:
-            tip = self.track_tooltip(event.position())
+            tip = self.track_tooltip(pos)
             if tip:
                 QToolTip.showText(event.globalPosition().toPoint(), tip, self)
                 return
         if m is not None and x < self.label_w:
             # the name column: the full name of the sequence under the mouse
-            i = self.read_at(event.position())
+            i = self.read_at(pos)
             if i >= 0:
                 QToolTip.showText(event.globalPosition().toPoint(), m.reads[i].label, self)
             else:
@@ -1733,11 +1754,11 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         if m is None:
             QToolTip.hideText()
             return
-        tip = self.track_tooltip(event.position()) if self.tracks else None
+        tip = self.track_tooltip(pos) if self.tracks else None
         if tip:
             QToolTip.showText(event.globalPosition().toPoint(), tip, self)
             return
-        bp = self.bp_at_pos(event.position())
+        bp = self.bp_at_pos(pos)
         if m.browser or not 0 <= bp < m.length:
             # genome browser: only the track items have hover text, never the
             # "Position … · No coverage" box
@@ -1774,7 +1795,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
                                (mr.STATUS_INTACT, mr.STATUS_CHANGED, mr.STATUS_PARTIAL,
                                 mr.STATUS_LOST) if int(s_.get(st, 0) or 0))
             lines.append(f"{f.name} ({f.start:,}–{f.end:,})" + (f": {counts}" if counts else ""))
-        i = self.read_at(event.position())
+        i = self.read_at(pos)
         if i >= 0:
             r = m.reads[i]
             d = r.data
@@ -1843,6 +1864,11 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         m = self.model
         rects = getattr(self, "_blit_rects", [])
         w = vp.width()
+        # Zoom recenters the scrollbar: pixel-shifting the old frame is wrong at the
+        # new ppb and left ghosted labels / broken selection bars on the screen.
+        if getattr(self, "_zoom_live", False):
+            vp.update()
+            return
         if m is not None and m.browser and rects:
             self._track_y()
             if tuple(self._extra_spans) != getattr(self, "_spans_sig", None):
@@ -1900,8 +1926,13 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
                 # scroll-area paintEvent has no system clip — fillRect(viewport) was
                 # wiping BAM pixels that _on_hscroll had just shifted, so mapping
                 # tracks went white while genes/junctions (redrawn in `rest`) stayed.
-                dirty = QRegion(event.region()).intersected(
-                    QRect(0, pin, w, max(0, h - pin)))
+                # Mid-zoom: always clear the whole page — partial dirty regions left a
+                # prior-zoom rectangle sitting beside the new stretch (Retina ghosts).
+                page = QRect(0, pin, w, max(0, h - pin))
+                if getattr(self, "_zoom_live", False):
+                    dirty = QRegion(page)
+                else:
+                    dirty = QRegion(event.region()).intersected(page)
                 p.setClipRegion(dirty)
                 for r in dirty:
                     p.fillRect(r, bg)
@@ -5367,15 +5398,193 @@ class ContigViewPanel(QWidget):
 
         ``offer_coverage``: after a fresh BAM appears, ask whether to build the
         coverage/junction cache (defaults to ``remember`` — skip on session restore).
+
+        BAM/SAM without an index: ask to sort·index (with a progress dialog), then
+        open the track and offer coverage / junction prediction.
         """
         if not paths:
             return
+        settings = settings or [{} for _ in paths]
+        ask_cov = remember if offer_coverage is None else offer_coverage
+        paths = [Path(p) for p in paths]
+        from genomeflow.backends import samtools_cli as st
+
+        can_prep = bool(gt.pysam_available() or st.windows_samtools())
+        need_i = [i for i, p in enumerate(paths)
+                  if can_prep and st.needs_index_prep(p)]
+        if need_i:
+            if ask_cov:
+                # user added files: confirm before writing .sorted.bam / .bai
+                if not self._ask_index_alignments([paths[i] for i in need_i]):
+                    from PySide6.QtWidgets import QMessageBox
+
+                    QMessageBox.information(
+                        self, "Add tracks",
+                        "Those alignments were not added. Sort and index them "
+                        "(Tools → samtools), then try again.")
+                    # still load any files that do not need prep
+                    keep = [i for i in range(len(paths)) if i not in set(need_i)]
+                    if not keep:
+                        return
+                    paths = [paths[i] for i in keep]
+                    settings = [settings[i] for i in keep]
+                else:
+                    self._index_then_load(paths, settings, need_i,
+                                         remember=remember, offer_coverage=ask_cov)
+                    return
+            else:
+                # session restore: prepare quietly with the same progress UI
+                self._index_then_load(paths, settings, need_i,
+                                     remember=remember, offer_coverage=False)
+                return
+        self._open_track_files(paths, settings, remember=remember, offer_coverage=ask_cov)
+
+    def _ask_index_alignments(self, paths: list[Path]) -> bool:
+        """Ask whether to convert / sort / index BAMs or SAMs that lack an index."""
+        from PySide6.QtWidgets import QMessageBox
+
+        if len(paths) == 1:
+            listed = paths[0].name
+            who = "this alignment"
+        else:
+            listed = "\n".join(p.name for p in paths[:8])
+            if len(paths) > 8:
+                listed += f"\nand {len(paths) - 8} more"
+            who = f"{len(paths)} alignments"
+        sams = any(p.suffix.lower() == ".sam" or p.name.lower().endswith(".sam.gz")
+                   for p in paths)
+        box = QMessageBox(self)
+        box.setWindowTitle("Sort and index")
+        box.setText(f"Sort and index {who} before opening?")
+        extra = (
+            "GenomeFlow needs a coordinate-sorted, indexed BAM (.bai / .csi).\n\n"
+            f"{listed}\n\n"
+            "Unsorted files are written as *.sorted.bam beside the original; "
+            "already-sorted BAMs are indexed in place.")
+        if sams:
+            extra = (
+                "SAM files are converted to BAM, then sorted if needed and indexed.\n\n"
+                + extra)
+        box.setInformativeText(extra)
+        yes = box.addButton("Sort and index", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        return box.clickedButton() is yes
+
+    def _index_progress_dialog(self) -> QDialog:
+        """Same look as coverage indexing: fixed width, file + status + bar."""
+        from PySide6.QtWidgets import QLabel
+
+        dlg = self._coverage_progress_dialog()
+        dlg.setWindowTitle("Sort and index")
+        for child in dlg.findChildren(QLabel):
+            if child.text().startswith("Computing coverage"):
+                child.setText("Sorting and indexing alignments")
+                break
+        return dlg
+
+    def _index_then_load(self, paths: list[Path], settings: list[dict],
+                        need_i: list[int], *, remember: bool,
+                        offer_coverage: bool) -> None:
+        """Run convert/sort/index with progress, then open the tracks."""
+        from PySide6.QtCore import QThread
+
+        from genomeflow.backends import samtools_cli as st
+
+        paths = list(paths)
+        settings = list(settings)
+        jobs = [(i, paths[i]) for i in need_i]
+        n_jobs = len(jobs)
+        dlg = self._index_progress_dialog()
+        dlg.show()
+
+        class _Idx(QThread):
+            done = Signal(object, object)   # list[Path|None] aligned to jobs, errors
+            tick = Signal(str, str, float)  # file, status, overall 0..1
+
+            def __init__(self_inner) -> None:
+                super().__init__()
+                self_inner._cancel = False
+
+            def cancel(self_inner) -> None:
+                self_inner._cancel = True
+
+            def run(self_inner) -> None:
+                out: list = []
+                errors: list[str] = []
+                for k, (_i, src) in enumerate(jobs):
+                    if self_inner._cancel:
+                        out.append(None)
+                        errors.append("Cancelled.")
+                        break
+                    base = k / max(1, n_jobs)
+                    span = 1.0 / max(1, n_jobs)
+                    name = Path(src).name
+                    self_inner.tick.emit(name, "Starting…", base)
+
+                    def on_prog(msg: str, b=base, s=span, fname=name) -> None:
+                        step = 0.35
+                        if msg.lower().startswith("sort"):
+                            step = 0.7
+                        elif msg.lower().startswith("index"):
+                            step = 0.95
+                        self_inner.tick.emit(fname, msg, b + s * step)
+
+                    try:
+                        out.append(st.ensure_indexed_bam(src, progress=on_prog))
+                        self_inner.tick.emit(name, "Done", base + span)
+                    except (gt.TrackError, OSError, ValueError) as exc:
+                        out.append(None)
+                        errors.append(f"{name}: {exc}")
+                        if self_inner._cancel:
+                            break
+                self_inner.done.emit(out, errors)
+
+        job = _Idx()
+        self._index_job = job
+
+        def on_tick(fname: str, status: str, frac: float) -> None:
+            if dlg._canceled:  # noqa: SLF001
+                job.cancel()
+                return
+            if fname:
+                dlg._file_lbl.setText(fname)  # noqa: SLF001
+            dlg._chrom_lbl.setText(status)  # noqa: SLF001
+            pct = max(0, min(100, int(round(frac * 100))))
+            dlg._pct_lbl.setText(f"{pct}%")  # noqa: SLF001
+            dlg._bar.setValue(max(0, min(1000, int(round(frac * 1000)))))  # noqa: SLF001
+
+        def finished(results: list, errors: list) -> None:
+            dlg.close()
+            dlg.deleteLater()
+            for (i, _src), got in zip(jobs, results):
+                if got is not None:
+                    paths[i] = Path(got)
+            failed = {i for (i, _), r in zip(jobs, results) if r is None}
+            keep = [i for i in range(len(paths)) if i not in failed]
+            if errors:
+                from PySide6.QtWidgets import QMessageBox
+
+                QMessageBox.warning(self, "Sort and index", "\n\n".join(errors))
+            if not keep:
+                return
+            self._open_track_files([paths[i] for i in keep],
+                                  [settings[i] for i in keep],
+                                  remember=remember, offer_coverage=offer_coverage)
+
+        job.tick.connect(on_tick)
+        job.done.connect(finished)
+        dlg._cancel_btn.clicked.connect(job.cancel)  # noqa: SLF001
+        job.finished.connect(job.deleteLater)
+        job.start()
+
+    def _open_track_files(self, paths: list[Path], settings: list[dict], *,
+                          remember: bool, offer_coverage: bool) -> None:
+        """Background ``open_track`` for paths that are ready to display."""
         from PySide6.QtCore import QThread
 
         names = self._reference_names()
         ref = self._reference_fasta()
-        settings = settings or [{} for _ in paths]
-        ask_cov = remember if offer_coverage is None else offer_coverage
 
         class _Loader(QThread):
             done = Signal(list, list)
@@ -5387,7 +5596,7 @@ class ContigViewPanel(QWidget):
                         ok.append(gt.open_track(pth, reference_names=names, reference_fasta=ref,
                                                 settings=st))
                     except (gt.TrackError, OSError, ValueError) as exc:
-                        errors.append(f"{pth.name}: {exc}")
+                        errors.append(f"{Path(pth).name}: {exc}")
                 self_inner.done.emit(ok, errors)
 
         loader = _Loader(self)
@@ -5413,7 +5622,7 @@ class ContigViewPanel(QWidget):
                 from PySide6.QtWidgets import QMessageBox
 
                 QMessageBox.warning(self, "Add tracks", "\n\n".join(errors))
-            if ask_cov:
+            if offer_coverage:
                 self._offer_coverage_build(ok)
 
         loader.done.connect(finished)

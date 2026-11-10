@@ -78,10 +78,12 @@ class GenomeBrowserWindow(QMainWindow):
         # sequence: its name is the drop-down (the old Genome ▾ button stays hidden)
         self.genome_btn.setVisible(False)
         self.panel._crumbs.set_genome(self.reference.name, self.genome_menu)
-        # the menu bar: File (genomes, the files) and Tracks; the toolbar has neither
+        # the menu bar: File (genomes, the files), Tools, Tracks; the toolbar has neither
         self.file_menu = self.menuBar().addMenu("&File")
         self.file_menu.aboutToShow.connect(self._fill_file_menu)
         self._fill_file_menu()
+        self.tools_menu = self.menuBar().addMenu("&Tools")
+        self._fill_tools_menu()
         self.tracks_menu = self.menuBar().addMenu("&Tracks")
         self.tracks_menu.aboutToShow.connect(
             lambda: self.panel.fill_tracks_menu(self.tracks_menu))
@@ -128,6 +130,82 @@ class GenomeBrowserWindow(QMainWindow):
             menu.addMenu(files)
         menu.addSeparator()
         menu.addAction("Close window", self.close, QKeySequence.StandardKey.Close)
+
+    def _fill_tools_menu(self) -> None:
+        """Tools > samtools: index, sort, convert to BAM (pysam / bundled Windows binary)."""
+        from genomeflow.backends import samtools_cli as st
+
+        menu = self.tools_menu
+        menu.clear()
+        self.samtools_menu = menu.addMenu("samtools")
+        self.samtools_menu.setToolTip(f"Backend: {st.backend_name()}")
+        self.samtools_menu.addAction("Index…", lambda: self._samtools_action("index"))
+        self.samtools_menu.addAction("Sort…", lambda: self._samtools_action("sort"))
+        self.samtools_menu.addAction(
+            "Convert to BAM…", lambda: self._samtools_action("convert"))
+
+    def _samtools_action(self, op: str) -> None:
+        """Run index / sort / convert on a file chosen by the user."""
+        from genomeflow.backends import samtools_cli as st
+
+        filters = {
+            "index": "BAM / CRAM (*.bam *.cram);;All files (*)",
+            "sort": "Alignments (*.bam *.sam *.sam.gz *.cram);;All files (*)",
+            "convert": "SAM (*.sam *.sam.gz);;All files (*)",
+        }
+        titles = {"index": "Index BAM", "sort": "Sort alignments",
+                  "convert": "Convert SAM to BAM"}
+        start = str(self.session.parent) if self.session else ""
+        path, _ = QFileDialog.getOpenFileName(self, titles[op], start, filters[op])
+        if not path:
+            return
+        src = Path(path)
+
+        def work() -> Path:
+            if op == "index":
+                return st.index_bam(src)
+            if op == "sort":
+                return st.sort_bam(src)
+            return st.convert_to_bam(src)
+
+        self._run_samtools_job(titles[op], work)
+
+    def _run_samtools_job(self, title: str, work) -> None:
+        """Run a long sort/index/convert off the UI thread with a simple wait dialog."""
+        from PySide6.QtCore import Qt, QThread, Signal
+        from PySide6.QtWidgets import QProgressDialog
+
+        from genomeflow.backends import genome_tracks as gt
+
+        dlg = QProgressDialog(f"{title}…", None, 0, 0, self)
+        dlg.setWindowTitle(title)
+        dlg.setWindowModality(Qt.WindowModality.WindowModal)
+        dlg.setMinimumDuration(0)
+        dlg.setCancelButton(None)
+        dlg.show()
+
+        class _Job(QThread):
+            done = Signal(object, object)   # result Path | None, error str | None
+
+            def run(self_inner) -> None:
+                try:
+                    self_inner.done.emit(work(), None)
+                except (gt.TrackError, OSError, ValueError) as exc:
+                    self_inner.done.emit(None, str(exc))
+
+        job = _Job(self)
+
+        def finished(result, err) -> None:
+            dlg.close()
+            if err:
+                QMessageBox.warning(self, title, err)
+                return
+            QMessageBox.information(self, title, f"Done:\n{result}")
+
+        job.done.connect(finished)
+        job.finished.connect(job.deleteLater)
+        self._samtools_job = job
+        job.start()
 
     # ---------------------------------------------------------------- sessions
 

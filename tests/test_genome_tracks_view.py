@@ -1133,6 +1133,41 @@ def test_browser_window_menu_bar_has_file_and_tracks(qapp, genome):
     win.close()
 
 
+def test_live_height_drag_draws_rows_without_wiping_tiles(qapp, genome, tmp_path):
+    """Height drag used to stretch the picture, then wipe every tile on release."""
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+
+    from genomeflow.widgets import genome_tracks_view as gtv
+
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    c = panel.canvas
+    c.show_range(100, 400)
+    c.viewport().repaint()
+    qapp.processEvents()
+    assert c._tile_cache
+    before = set(c._tile_cache)
+    epoch = c._tiles_epoch
+    top, h = c._extra_spans[0]
+    edge = int(top + h - gtv.TRACK_GAP / 2)
+    vp = c.viewport()
+    QTest.mousePress(vp, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                     QPoint(c.label_w + 80, edge))
+    assert c._track_resize is not None
+    QTest.mouseMove(vp, QPoint(c.label_w + 80, edge + 48))
+    qapp.processEvents()
+    c.viewport().repaint()
+    # the gesture does not clear the cache (that was the shake / reload)
+    assert c._tiles_epoch == epoch
+    assert before.issubset(c._tile_cache)
+    QTest.mouseRelease(vp, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                       QPoint(c.label_w + 80, edge + 48))
+    assert c._track_resize is None
+    assert c._tiles_epoch == epoch
+    assert c.tracks[0].settings.get("height")
+    panel.close()
+
+
 def test_track_height_is_dragged_from_its_bottom_line_and_saved(qapp, genome):
     from PySide6.QtCore import QPoint, Qt
     from PySide6.QtTest import QTest
@@ -1143,9 +1178,11 @@ def test_track_height_is_dragged_from_its_bottom_line_and_saved(qapp, genome):
     c = panel.canvas
     vp = c.viewport()
     top, h = c._extra_spans[0]
-    edge = int(top + h - gtv.TRACK_GAP / 2)
-    assert c.tracks_hover_cursor(QPointF(300, edge)) == Qt.CursorShape.SizeVerCursor
+    edge = int(top + h - 2)
     assert c.tracks_hover_cursor(QPointF(300, top + 3)) is None
+    assert c.tracks_hover_cursor(QPointF(300, edge)) == Qt.CursorShape.SplitVCursor
+    # once the line is touched, the arrow stays while the pointer is still nearby
+    assert c.tracks_hover_cursor(QPointF(300, edge + 20)) == Qt.CursorShape.SplitVCursor
     QTest.mousePress(vp, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
                      QPoint(300, edge))
     QTest.mouseMove(vp, QPoint(300, edge + 40))
@@ -1163,6 +1200,69 @@ def test_track_height_is_dragged_from_its_bottom_line_and_saved(qapp, genome):
     panel._set_track_height(0, None)
     assert "height" not in c.tracks[0].settings
     assert c._extra_spans[0][1] == h
+
+
+def test_height_cursor_matches_painted_rule_when_scrolled(qapp, genome):
+    """SplitV must sit on the on-screen rule, not page Y (scroll used to miss)."""
+    from PySide6.QtCore import Qt
+
+    _session, panel = _browser(qapp, genome)
+    c = panel.canvas
+    panel._set_track_height(0, 280)
+    panel._set_track_height(1, 280)
+    qapp.processEvents()
+    c.viewport().repaint()
+    qapp.processEvents()
+    assert c.verticalScrollBar().maximum() > 0
+    c.verticalScrollBar().setValue(min(140, c.verticalScrollBar().maximum()))
+    qapp.processEvents()
+    c.viewport().repaint()
+    qapp.processEvents()
+    v = c.verticalScrollBar().value()
+    c._resize_hover = None
+    # mid-track body: never the height cursor
+    top1, h1 = c._extra_spans[1]
+    mid_vp = top1 + h1 / 2 - v
+    assert c.tracks_hover_cursor(QPointF(300, mid_vp)) is None
+    # the painted rule for track 0 (if still on screen) or track 1
+    for i, (top, h) in enumerate(c._extra_spans[:-1]):
+        vp_y = c._resize_rule_viewport_y(i)
+        assert vp_y is not None
+        if not 0 <= vp_y < c.viewport().height():
+            continue
+        c._resize_hover = None
+        assert c.tracks_hover_cursor(QPointF(300, vp_y)) == Qt.CursorShape.SplitVCursor
+        assert c.resize_edge_at(QPointF(300, vp_y)) == i
+    panel.close()
+
+
+def test_height_cursor_override_survives_tooltip_leave(qapp, genome):
+    """QToolTip Leave must not drop SplitV while the pointer is still on the line."""
+    from PySide6.QtCore import QEvent, QPoint, Qt
+    from PySide6.QtGui import QCursor
+    from PySide6.QtWidgets import QApplication, QToolTip
+
+    _session, panel = _browser(qapp, genome)
+    c = panel.canvas
+    vp = c.viewport()
+    top, h = c._extra_spans[0]
+    edge = QPoint(300, int(top + h - 2))
+    assert c.tracks_hover_cursor(QPointF(edge)) == Qt.CursorShape.SplitVCursor
+    c._apply_resize_cursor(True)
+    assert c._split_v_override
+    # Put the cursor over the viewport so leaveEvent's geometry check keeps SplitV
+    QCursor.setPos(vp.mapToGlobal(edge))
+    qapp.processEvents()
+    QToolTip.showText(vp.mapToGlobal(edge), "depth tip", c)
+    qapp.processEvents()
+    c.leaveEvent(QEvent(QEvent.Type.Leave))
+    qapp.processEvents()
+    # still over the viewport geometrically → override stays
+    assert c._split_v_override
+    assert QApplication.overrideCursor() is not None
+    QToolTip.hideText()
+    c._apply_resize_cursor(False)
+    panel.close()
 
 
 def test_line_between_tracks_is_clear_across_names_and_data(qapp, genome):
@@ -2128,6 +2228,69 @@ def test_more_rows_mark_expands_here_until_the_view_moves(qapp, tmp_path):
     panel.close()
 
 
+def test_more_rows_on_genes_does_not_smear_bam_tiles(qapp, genome, tmp_path):
+    """Clicking "⋯ N more rows" on a gene track must not vertically stretch BAM tiles
+    below it (that left long pink/blue drips down the page)."""
+    from PySide6.QtCore import QEvent, QPointF
+    from PySide6.QtGui import QPainter, QPixmap
+
+    from genomeflow.widgets import genome_tracks_view as gtv
+
+    bed = tmp_path / "genes.bed"
+    bed.write_text("\n".join(f"chr1\t{100 + 40 * k}\t{500 + 40 * k}\tg{k}" for k in range(12)))
+    sam = tmp_path / "r.sam"
+    rows = ["@SQ\tSN:chr1\tLN:10000"]
+    rows += [f"r{k}\t0\tchr1\t{200 + k}\t60\t40M\t*\t0\t0\t{'A' * 40}\t*" for k in range(30)]
+    sam.write_text("\n".join(rows) + "\n")
+    session = gt.session_path_for(genome)
+    gt.write_session(session, genome, [
+        {"path": str(bed), "settings": {"height": 48}},
+        {"path": str(sam)},
+    ])
+    panel = cv.ContigViewPanel(session)
+    panel.resize(1000, 700)
+    panel.show()
+    _wait_tracks(qapp, panel, 2)
+    c = panel.canvas
+    genes, bam = c.tracks[0], c.tracks[1]
+    c.show_range(50, 800)
+    qapp.processEvents()
+    panel.grab()
+    assert c._hidden_rows(genes) > 0
+    top, h = c._extra_spans[1]
+    body = h - gtv.TRACK_GAP
+    pm = QPixmap(200, max(1, body))
+    pm.fill()
+    c._zoom_snaps = {id(bam): (c.ppb, c.horizontalScrollBar().value(), body,
+                               c.model.ref_id, pm)}
+    # a snap built for a short track must not paint into a taller strip
+    probe = QPixmap(400, 800)
+    probe.fill()
+    qp = QPainter(probe)
+    assert not c._paint_zoom_snapshot(qp, bam, top, body + 400,
+                                      c.horizontalScrollBar().value())
+    qp.end()
+    before_bam = {k for k in (c._tile_cache or {}) if k[0] == id(bam)}
+    r = c._more_marks[id(genes)]
+    v = c.verticalScrollBar().value()
+    pos = QPointF(r.center().x(), r.center().y() - v)
+    c.mousePressEvent(_mouse_at(c, QEvent.Type.MouseButtonPress, pos))
+    # right after the click, before paint rebuilds snaps: the poison snap is gone
+    assert id(bam) not in (c._zoom_snaps or {})
+    qapp.processEvents()
+    panel.grab()
+    assert c._expansion_holds(genes)
+    assert c._hidden_rows(genes) == 0
+    after_bam = {k for k in (c._tile_cache or {}) if k[0] == id(bam)}
+    assert before_bam.issubset(after_bam)          # BAM tiles not wiped
+    assert abs(c._extra_spans[1][1] - h) < 2       # BAM height unchanged
+    # any new snap matches the BAM's real body height (no tall smear target)
+    snap = (c._zoom_snaps or {}).get(id(bam))
+    if snap is not None:
+        assert abs(snap[2] - (c._extra_spans[1][1] - gtv.TRACK_GAP)) <= 1
+    panel.close()
+
+
 def test_grouped_more_rows_expands_each_strand_then_resets(qapp, tmp_path):
     """First-of-pair reverse kept most of the hidden rows: expand must show that
     group's rows in view (not an equal split), then the set height returns after a
@@ -2392,6 +2555,71 @@ def test_bam_zoom_stretches_tiles_instead_of_flashing(qapp, genome, tmp_path):
     assert ok, "mid-zoom must stretch prior BAM tiles even when layout_key changed"
     c.viewport().repaint()
     assert len(c._tile_cache) == drawn          # no new tiles baked while zooming
+    c._end_zoom_preview()
+    panel.close()
+
+
+def test_continuous_zoom_does_not_regrab_stretched_frame(qapp, genome, tmp_path):
+    """Wheel-zoom must keep the first-step tile snapshot; never viewport.grab()."""
+    from PySide6.QtGui import QColor, QPixmap
+
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    c = panel.canvas
+    c.show_range(100, 400)
+    c.viewport().repaint()
+    qapp.processEvents()
+    t = c.tracks[0]
+    body_h = max(1, c._extra_spans[0][1] - 2)
+    first = QPixmap(120, body_h)
+    first.fill(QColor(10, 20, 30))
+    c._zoom_snaps = {id(t): (c.ppb, c.horizontalScrollBar().value(),
+                             body_h, c.model.ref_id, first)}
+    c._zoom_live = True
+    grabs = []
+    real_grab = c.viewport().grab
+    c.viewport().grab = lambda *a, **k: grabs.append(1) or real_grab(*a, **k)
+    c.begin_zoom_preview()
+    c.zoom(1.25)
+    c.begin_zoom_preview()
+    assert grabs == [], "must not grab the viewport for zoom previews"
+    got = c._zoom_snaps[id(t)]
+    assert got[4] is first, "first-step snapshot must be kept for the whole gesture"
+    c._end_zoom_preview()
+    panel.close()
+
+
+def test_zoom_capture_never_grabs_viewport(qapp, genome, tmp_path):
+    """Retina grab.copy used device pixels with logical geometry → floating ghosts."""
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    c = panel.canvas
+    c.show_range(100, 400)
+    c.viewport().repaint()
+    qapp.processEvents()
+    grabs = []
+    real_grab = c.viewport().grab
+    c.viewport().grab = lambda *a, **k: grabs.append(1) or real_grab(*a, **k)
+    c._zoom_live = False
+    c._capture_zoom_snapshots_from_tiles()
+    c.begin_zoom_preview()
+    assert grabs == [], "zoom snapshots must come from tiles, not viewport.grab()"
+    c._end_zoom_preview()
+    panel.close()
+
+
+def test_zoom_scrollbar_does_not_pan_blit(qapp, genome, tmp_path):
+    """Zoom recenters hscroll; pan-blit of the old ppb frame caused ghost labels."""
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    c = panel.canvas
+    c.show_range(100, 400)
+    c.viewport().repaint()
+    qapp.processEvents()
+    assert c._blit_rects
+    scrolls = []
+    real_scroll = c.viewport().scroll
+    c.viewport().scroll = lambda *a: scrolls.append(a) or real_scroll(*a)
+    c.zoom(1.4)
+    assert c._zoom_live
+    assert scrolls == [], "mid-zoom must not pixel-shift mapping strips"
     c._end_zoom_preview()
     panel.close()
 

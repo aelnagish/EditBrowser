@@ -29,4 +29,8 @@ where = ["."]
 include = ["genomeflow*", "genome_vcs*"]
 
 [tool.setuptools.package-data]
-genomeflow = ["assets/icons/*", "ui/shaders/*"]
+genomeflow = [
+  "assets/icons/*",
+  "assets/samtools/**",
+  "ui/shaders/*",
+]

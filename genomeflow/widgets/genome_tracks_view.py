@@ -49,7 +49,7 @@ JUNCTION_COLORS = ("#c8453a", "#3a6bc8", "#8a6aa8")    # + strand, - strand, unk
 DEFAULT_ALN_TRACK_H = 320   # a BAM / SAM track is at most this tall unless resized
 SHOW_ALL_MAX_H = 12_000     # Track height > Show all: as tall as the rows need, up to this
 MIN_ROWS_H = 12           # a track dragged shorter still keeps one row
-RESIZE_GRAB = 4           # px either side of a track's bottom line that resize it
+RESIZE_GRAB = 12          # px either side of a track's bottom line that resize it
 MAX_DRAWN = 30_000        # alignments in view above this: coverage only
 MISMATCH_MIN_PPB = 0.5    # draw mismatches from 2 bp per pixel
 # past BAM_READ_WINDOW: coverage graph + note (no empty read-row stack)
@@ -261,6 +261,8 @@ class GenomeTracksMixin:
         self._track_drag: int | None = None                   # track being moved
         self._track_drag_mods = Qt.KeyboardModifier.NoModifier
         self._track_resize: tuple[int, float, int] | None = None  # (track, y0, rows_h0)
+        self._resize_hover: int | None = None                 # latched height-line track
+        self._split_v_override = False                       # app override cursor for height
         self._track_drop: int | None = None                   # where it would land
         self._gene_drag: dict | None = None                   # exon edge being moved
         self._gene_support: tuple | None = None               # (key, introns with reads)
@@ -336,7 +338,10 @@ class GenomeTracksMixin:
             self._tile_cache.clear()
         if getattr(self, "_wide_map_cache", None):
             self._wide_map_cache.clear()
-        # keep _zoom_snaps: mid-zoom still needs the last good mapping strip
+        # Vertical layout changed: old strips must not be stretched to a new height
+        # (that was the "more rows" drip — coverage / reads smeared down the page).
+        if getattr(self, "_zoom_snaps", None):
+            self._zoom_snaps.clear()
         self._update_scrollbars()
         self.viewport().update()
         self.viewChanged.emit()
@@ -417,7 +422,29 @@ class GenomeTracksMixin:
         else:
             t._expanded_rows = self._rows_in_view(t)
         t._expanded = (self.model.ref_id, int(span[0]), int(span[1]))
-        self._tracks_changed()
+        self._expand_layout_changed(i)
+
+    def _expand_layout_changed(self, i: int) -> None:
+        """Grow one track for "more rows" without wiping every BAM tile.
+
+        ``_tracks_changed`` cleared the whole tile cache and then stretched old
+        zoom snapshots into the new page height — mapping tracks below the
+        expanded one looked like long drips of pink/blue until tiles rebuilt.
+        Other tracks' tiles are still valid; only this track's row count / height
+        changed, and stretch snaps are unsafe after any vertical layout shift.
+        """
+        if getattr(self, "_zoom_snaps", None):
+            self._zoom_snaps.clear()
+        cache = getattr(self, "_tile_cache", None)
+        if cache and 0 <= i < len(self.tracks):
+            tid = id(self.tracks[i])
+            for key in [k for k in cache if k[0] == tid]:
+                del cache[key]
+        if getattr(self, "_wide_map_cache", None):
+            self._wide_map_cache.clear()
+        self._update_scrollbars()
+        self.viewport().update()
+        self.viewChanged.emit()
 
     def _defined_rows_height(self, t) -> int:
         h = t.settings.get("height")
@@ -472,9 +499,15 @@ class GenomeTracksMixin:
             t._view_rows = n
         return n
 
-    def set_track_height(self, i: int, rows_h: int | str | None) -> None:
+    def set_track_height(self, i: int, rows_h: int | str | None, *,
+                         live: bool = False) -> None:
         """The height of track ``i``'s rows in pixels (None: back to the default;
-        "all": as tall as every row needs)."""
+        "all": as tall as every row needs).
+
+        ``live=True`` (bottom-edge drag): keep existing tiles and repaint. The
+        resized track is drawn at real row size; other tracks are copied. The
+        cache is not cleared when the drag ends.
+        """
         if not 0 <= i < len(self.tracks):
             return
         t = self.tracks[i]
@@ -487,6 +520,11 @@ class GenomeTracksMixin:
         else:
             t.settings["height"] = max(MIN_ROWS_H, int(rows_h))
         t.settings.pop("max_rows", None)
+        if live:
+            if hasattr(self, "_update_scrollbars"):
+                self._update_scrollbars()
+            self.viewport().update()
+            return
         self._tracks_changed()
 
     def _rows_area_h(self, t) -> int:
@@ -497,17 +535,85 @@ class GenomeTracksMixin:
         return max(MIN_ROWS_H, h)
 
     def resize_edge_at(self, pos: QPointF) -> int:
-        """Index of the track whose bottom line is under ``pos`` (it can be dragged
-        to set the track's height), or -1."""
+        """Index of the track whose bottom line is under ``pos``, or -1.
+
+        The hit is wider than the painted rule, and it stays latched for a few
+        pixels after you touch it. Otherwise the cursor only flashes as the
+        pointer crosses the 1 px line and the drag never starts.
+
+        ``pos`` is viewport-local (same space as mouse events). The test uses the
+        Y where the rule is drawn on screen, including vertical scroll and frozen
+        tracks stuck under the ruler.
+        """
         if not self.tracks or self.wrap_active() or not self.in_header(pos):
             return -1
-        y = self._header_y(pos)
-        if y is None:
-            return -1
-        for i, (top, h) in enumerate(self._extra_spans):
-            if h > 0 and abs(y - (top + h - TRACK_GAP / 2)) <= RESIZE_GRAB:
-                return i
+        # spans are filled by _track_y(); keep them current even if no paint ran yet
+        if hasattr(self, "_track_y"):
+            self._track_y()
+        y = float(pos.y())
+        hit = self._resize_line_at_viewport(y, RESIZE_GRAB)
+        if hit >= 0:
+            self._resize_hover = hit
+            return hit
+        held = self._resize_hover
+        if held is not None and self._resize_line_at_viewport(y, RESIZE_GRAB + 28) == held:
+            return held
+        self._resize_hover = None
         return -1
+
+    def _resize_rule_viewport_y(self, i: int) -> float | None:
+        """Viewport Y of track ``i``'s bottom rule, or None if that track has no rule."""
+        if not 0 <= i < len(self._extra_spans):
+            return None
+        top, h = self._extra_spans[i]
+        if h <= 0:
+            return None
+        # last track: still resizable at its bottom (no painted neighbour rule)
+        rule_page = top + h - 2
+        m = self.model
+        if m is not None and m.browser and self._wrap_origin is None:
+            v = self.verticalScrollBar().value()
+            if v > 0:
+                for si, _top, sh, vy in self.stuck_frozen_tracks(v):
+                    if si == i:
+                        return float(vy + sh - 2)
+                return float(rule_page - v)
+        return float(rule_page)
+
+    def _resize_line_at_viewport(self, viewport_y: float, grab: float) -> int:
+        """Track index whose on-screen bottom rule is within ``grab`` px, or -1."""
+        best_i, best_d = -1, grab + 1.0
+        for i in range(len(self._extra_spans)):
+            ry = self._resize_rule_viewport_y(i)
+            if ry is None:
+                continue
+            d = abs(viewport_y - ry)
+            if d <= grab and d < best_d:
+                best_i, best_d = i, d
+        return best_i
+
+    def _apply_resize_cursor(self, on: bool) -> None:
+        """Height-resize cursor via the app override so a tooltip cannot steal it.
+
+        Setting SplitV only on the viewport flashed: Leave from QToolTip put the
+        arrow back while the pointer was still on the line. ContigCanvas.setCursor
+        then stuck SplitV in empty track space after the pointer had moved on.
+        """
+        from PySide6.QtWidgets import QApplication
+
+        app = QApplication.instance()
+        if app is None:
+            return
+        if on:
+            if not self._split_v_override:
+                app.setOverrideCursor(Qt.CursorShape.SplitVCursor)
+                self._split_v_override = True
+            else:
+                app.changeOverrideCursor(Qt.CursorShape.SplitVCursor)
+            return
+        if self._split_v_override:
+            app.restoreOverrideCursor()
+            self._split_v_override = False
 
     def _rows_in_view(self, t) -> int:
         """Rows the features in view use (their rows are fixed per sequence, so
@@ -1354,14 +1460,36 @@ class GenomeTracksMixin:
         return float(raw)
 
     def _view_busy(self) -> bool:
-        """Camera moving: pan / zoom in progress (prefer last-good / LOD)."""
+        """Camera moving: prefer last-good tiles (stretch) over a full bake.
+
+        A track-height drag is not camera motion. That track is drawn again at the
+        real row size (new rows appear as they fit); the others keep their tiles.
+        """
         return bool(getattr(self, "_zoom_live", False)
                     or getattr(self, "_view_live", False))
+
+    def _content_tile_h(self, t, height: int) -> int:
+        """Pixel height of a track tile: whole rows, not the slack under the last row.
+
+        Dragging the bottom edge changes the track every couple of pixels. The
+        picture only changes when another row fits, so tiles stay valid in between
+        (copied, like a sideways scroll) and are rebuilt when the content changes.
+        """
+        rh = max(1, self._row_h(t))
+        height = max(1, int(height))
+        if t.kind == gt.KIND_ANNOTATION or _is_custom(t):
+            return max(rh, (height // rh) * rh)
+        chrome = ALN_COV_H + 2
+        rows_px = max(0, height - chrome)
+        rows = max(1, rows_px // rh)
+        return min(height, chrome + rows * rh)
 
     def _tile_budget(self) -> int:
         """How many full-quality tiles this paint may rasterize (shared across tracks)."""
         if getattr(self, "_exporting", False) or getattr(self, "_extra_tiles", 0):
             return 10_000                    # export / idle prerender: finish the job
+        if getattr(self, "_track_resize", None) is not None:
+            return 48                        # the one track being resized, this frame
         if self._view_busy():
             return 1                         # keep the frame light while moving
         return self.TILES_PER_FRAME
@@ -1403,7 +1531,8 @@ class GenomeTracksMixin:
             rna = self._rna_support_ready()
             edit_key = (getattr(t, "revision", 0),
                         getattr(self, "_reads_epoch", 0) if rna else "loading")
-        base_key = (id(t), m.ref_id, self.ppb, self._mode(t), self._shown_rows(t), height,
+        tile_h = self._content_tile_h(t, height)
+        base_key = (id(t), m.ref_id, self.ppb, self._mode(t), self._shown_rows(t), tile_h,
                     repr(sorted(self.ann_style().items())),
                     layout_key,
                     t.layout_version(m.ref_id, bp0, bp1 + 1), dpr,
@@ -1414,8 +1543,32 @@ class GenomeTracksMixin:
         mapping = t.kind != gt.KIND_ANNOTATION
         stretched = False
         # camera moving, or mapping tiles not ready yet: stretch the last good picture
-        # so the reads never blank to coverage-only (that was the zoom flash)
-        if missing and not extra and (self._view_busy() or mapping):
+        # so the reads never blank to coverage-only (that was the zoom flash).
+        # The track whose height is being dragged is not stretched: its rows are
+        # drawn at real size, and a new row is calculated when it fits.
+        resizing_this = False
+        rz = getattr(self, "_track_resize", None)
+        if rz is not None and 0 <= rz[0] < len(self.tracks) and self.tracks[rz[0]] is t:
+            resizing_this = True
+        if missing and not extra and not resizing_this and (self._view_busy() or mapping):
+            # Annotations: redraw cheap shapes at the *current* scale while zooming.
+            # Stretching old tiles + new labels left a second scale ghosted on screen.
+            if not mapping and self._view_busy():
+                self._tiles_deferred = True
+                for k in range(k0, k1 + 1):
+                    x = self.label_w + k * tw - hval
+                    if (clip is not None
+                            and not clip.intersects(QRectF(x, top, tw, height))):
+                        continue
+                    a = max(0, int(k * tw / self.ppb) - 1)
+                    b = min(m.length, int((k + 1) * tw / self.ppb) + 2)
+                    self._cx0, self._cx1 = float(x), float(x + tw)
+                    self._paint_tile_lod(p, t, top, a, b)
+                self._cx0, self._cx1 = float(self.label_w), float(w)
+                pal = self.palette()
+                self._paint_annotation_track(
+                    p, t, top, bp0, bp1, pal.color(pal.ColorRole.Text), shapes=False)
+                return
             stretched = self._paint_zoom_preview(
                 p, cache, base_key, top, height, hval, k0, k1) \
                 or self._paint_zoom_snapshot(p, t, top, height, hval)
@@ -1425,27 +1578,10 @@ class GenomeTracksMixin:
             if self._view_busy():
                 self._cx0, self._cx1 = float(self.label_w), float(w)
                 if stretched:
-                    if not mapping:
-                        pal = self.palette()
-                        self._paint_annotation_track(
-                            p, t, top, bp0, bp1, pal.color(pal.ColorRole.Text), shapes=False)
                     self._tiles_deferred = True
                     return
                 # mapping: never coverage-LOD (that was the white flash). Fall through
                 # and blit any exact cached tiles; skip baking while the camera moves.
-                if not mapping:
-                    self._tiles_deferred = True
-                    for k in range(k0, k1 + 1):
-                        x = self.label_w + k * tw - hval
-                        if (clip is not None
-                                and not clip.intersects(QRectF(x, top, tw, height))):
-                            continue
-                        a = max(0, int(k * tw / self.ppb) - 1)
-                        b = min(m.length, int((k + 1) * tw / self.ppb) + 2)
-                        self._cx0, self._cx1 = float(x), float(x + tw)
-                        self._paint_tile_lod(p, t, top, a, b)
-                    self._cx0, self._cx1 = float(self.label_w), float(w)
-                    return
                 self._tiles_deferred = True
             elif stretched and mapping:
                 # settled but new tiles still building: keep the stretch under them
@@ -1478,7 +1614,7 @@ class GenomeTracksMixin:
                 if mapping and not t.tile_complete(m.ref_id, a, b):
                     self._tiles_deferred = True
                     continue
-                pm = QPixmap(int(tw * dpr), int(height * dpr))
+                pm = QPixmap(int(tw * dpr), int(tile_h * dpr))
                 pm.setDevicePixelRatio(dpr)
                 pm.fill(Qt.GlobalColor.transparent)
                 tp = QPainter(pm)
@@ -1527,8 +1663,12 @@ class GenomeTracksMixin:
         stretched (drawing every tile anew at each step is what made zooming slow)."""
         from PySide6.QtCore import QTimer
 
-        # grab before _zoom_live so the capture paint still uses settled tiles
-        self._capture_zoom_snapshots_from_view()
+        # Capture only on the first step of a zoom gesture. Re-capturing mid-gesture
+        # compounded stretched frames into ghosted tracks.
+        if not getattr(self, "_zoom_live", False):
+            self._capture_zoom_snapshots_from_tiles()
+            # pan blit is for same-ppb sideways moves only — drop it for the zoom
+            self._blit_rects = []
         self._zoom_live = True
         timer = getattr(self, "_zoom_timer", None)
         if timer is None:
@@ -1612,8 +1752,10 @@ class GenomeTracksMixin:
         old = min(by_ppb, key=lambda v: abs(np.log(max(v, 1e-12) / max(self.ppb, 1e-12))))
         scale = self.ppb / old
         p.save()
-        p.setClipRect(QRectF(self.label_w, top, self._data_w(), height),
-                      Qt.ClipOperation.IntersectClip)
+        strip = QRectF(self.label_w, top, self._data_w(), height)
+        p.setClipRect(strip, Qt.ClipOperation.IntersectClip)
+        # Opaque wipe: WA_OpaquePaintEvent leaves prior-frame pixels otherwise.
+        p.fillRect(strip, self.palette().color(self.palette().ColorRole.Base))
         drew = False
         for k, pm in by_ppb[old]:
             bp0 = k * tw / old
@@ -1630,19 +1772,21 @@ class GenomeTracksMixin:
         """Same zoom, stale layout key: place old BAM tiles so pan is not coverage-only."""
         tw = self.TILE_PX
         tid, ref, ppb = base_key[0], base_key[1], base_key[2]
-        mode, dpr = base_key[3], base_key[9]
+        mode, tile_h, dpr = base_key[3], base_key[5], base_key[9]
         by_prefix: dict = {}
         for key, pm in cache.items():
+            # same pixel height only — a shorter tile stretched to a taller track
+            # was the "more rows" drip
             if (key[0] == tid and key[1] == ref and key[2] == ppb and key[3] == mode
-                    and key[9] == dpr):
+                    and key[5] == tile_h and key[9] == dpr):
                 by_prefix.setdefault(key[:-1], []).append((key[-1], pm))
         if not by_prefix:
             return False
         prefix = base_key if base_key in by_prefix else next(reversed(list(by_prefix)))
         tiles = {k: pm for k, pm in by_prefix[prefix]}
         p.save()
-        p.setClipRect(QRectF(self.label_w, top, self._data_w(), height),
-                      Qt.ClipOperation.IntersectClip)
+        strip = QRectF(self.label_w, top, self._data_w(), height)
+        p.setClipRect(strip, Qt.ClipOperation.IntersectClip)
         drew = False
         for k in range(k0, k1 + 1):
             pm = tiles.get(k)
@@ -1681,47 +1825,62 @@ class GenomeTracksMixin:
             snaps = self._zoom_snaps = {}
         snaps[id(t)] = (self.ppb, hval, height, self.model.ref_id if self.model else "", pm)
 
-    def _capture_zoom_snapshots_from_view(self) -> None:
-        """Copy each mapping track's current pixels before a zoom step changes ppb."""
+    def _capture_zoom_snapshots_from_tiles(self) -> None:
+        """Build mapping-track zoom snapshots from the tile cache only.
+
+        Never ``viewport.grab()``: on Retina, ``QPixmap.copy`` uses device pixels while
+        track geometry is logical, so a wrong rectangle was stretched back onto the
+        view (ghosted genes / coverage floating mid-screen). Grabs also baked labels
+        and selection overlays into the stretch.
+        """
         m = self.model
         if m is None or not m.browser or self.wrap_active():
             return
-        vp = self.viewport()
-        if not vp.isVisible() or not self._extra_spans:
+        if getattr(self, "_zoom_live", False):
             return
-        # Prefer the last settled composite (exact tiles). Only grab when missing —
-        # grab during a prior stretch would soft-copy a soft-copy.
+        cache = getattr(self, "_tile_cache", None)
+        if not cache or not self._extra_spans:
+            return
         snaps = getattr(self, "_zoom_snaps", None)
         if snaps is None:
             snaps = self._zoom_snaps = {}
         hval = self.horizontalScrollBar().value()
-        fresh = []
-        for t, (top, h) in zip(self.tracks, self._extra_spans):
+        tw = self.TILE_PX
+        dpr = self.viewport().devicePixelRatioF()
+        k0 = max(0, int(hval // tw))
+        k1 = int((hval + self._data_w()) // tw)
+        for t, (_top, h) in zip(self.tracks, self._extra_spans):
             if t.kind == gt.KIND_ANNOTATION or h <= 0:
                 continue
             got = snaps.get(id(t))
             if got and got[0] == self.ppb and got[1] == hval and got[3] == m.ref_id \
                     and got[4] is not None and not got[4].isNull():
                 continue
-            fresh.append(t)
-        if not fresh:
-            return
-        v = self.verticalScrollBar().value()
-        grab = vp.grab()
-        if grab.isNull():
-            return
-        for t, (top, h) in zip(self.tracks, self._extra_spans):
-            if t not in fresh:
-                continue
             body = h - TRACK_GAP
-            y0 = int(top - v)
-            if y0 + body <= 0 or y0 >= vp.height():
+            # Any tiles for this track at the current ppb (layout key may vary).
+            by_k: dict = {}
+            for key, pm in cache.items():
+                if (key[0] == id(t) and key[1] == m.ref_id and key[2] == self.ppb
+                        and key[9] == dpr and key[5] == body):
+                    by_k[key[-1]] = pm
+            if not by_k or any(k not in by_k for k in range(k0, k1 + 1)):
+                # incomplete: keep a prior good snap if we have one, else skip
                 continue
-            piece = grab.copy(self.label_w, max(0, y0),
-                              max(1, vp.width() - self.label_w), max(1, body))
-            if piece.isNull():
-                continue
-            snaps[id(t)] = (self.ppb, hval, body, m.ref_id, piece)
+            from PySide6.QtGui import QPixmap
+
+            dw = max(1, int(self._data_w()))
+            out = QPixmap(int(dw * dpr), int(max(1, body) * dpr))
+            out.setDevicePixelRatio(dpr)
+            out.fill(Qt.GlobalColor.transparent)
+            tp = QPainter(out)
+            for k in range(k0, k1 + 1):
+                x = self.label_w + k * tw - hval
+                tp.drawPixmap(QPointF(x - self.label_w, 0), by_k[k])
+            tp.end()
+            snaps[id(t)] = (self.ppb, hval, body, m.ref_id, out)
+
+    # Back-compat name used by older tests / call sites
+    _capture_zoom_snapshots_from_view = _capture_zoom_snapshots_from_tiles
 
     def _paint_zoom_snapshot(self, p, t, top, height, hval) -> bool:
         """Stretch the last full-view mapping strip to the new zoom. False if none."""
@@ -1729,17 +1888,23 @@ class GenomeTracksMixin:
         got = snap.get(id(t))
         if not got or self.model is None:
             return False
-        old_ppb, old_hval, _old_h, ref, pm = got
+        old_ppb, old_hval, old_h, ref, pm = got
         if ref != self.model.ref_id or old_ppb <= 0 or pm is None or pm.isNull():
+            return False
+        # Zoom only: a different track height must not vertically smear the strip
+        # (expand "more rows" used to stretch a short BAM picture down the page).
+        if abs(int(old_h) - int(height)) > 1:
             return False
         scale = self.ppb / old_ppb
         # snapshot covered [old_hval/old_ppb …] at the left of the data area
         bp0 = old_hval / old_ppb
         x = self.label_w + bp0 * self.ppb - hval
-        wpx = (pm.width() / max(pm.devicePixelRatioF(), 1e-9)) * scale
+        dpr = max(pm.devicePixelRatioF(), 1e-9)
+        wpx = (pm.width() / dpr) * scale
         p.save()
-        p.setClipRect(QRectF(self.label_w, top, self._data_w(), height),
-                      Qt.ClipOperation.IntersectClip)
+        strip = QRectF(self.label_w, top, self._data_w(), height)
+        p.setClipRect(strip, Qt.ClipOperation.IntersectClip)
+        p.fillRect(strip, self.palette().color(self.palette().ColorRole.Base))
         p.drawPixmap(QRectF(x, top, wpx, height), pm,
                      QRectF(0, 0, pm.width(), pm.height()))
         p.restore()
@@ -2946,21 +3111,18 @@ class GenomeTracksMixin:
         if mate_lines:
             p.setPen(QPen(_MATE_LINE, 1))
             p.drawLines(mate_lines)
-        if intron_rects:
-            # stacked, the gaps read as blue columns: where reads splice, and how many
-            from genomeflow.ui.gpu_rects import paint_solid_rects
-
-            if not paint_solid_rects(p, intron_rects, _INTRON_FILL):
-                p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(_INTRON_FILL)
-                p.drawRects([QRectF(*r) for r in intron_rects])
-                p.setBrush(Qt.BrushStyle.NoBrush)
         if intron_lines:
             # whatever the reads' colour, so a splice reads as one grey band
             p.setPen(QPen(_INTRON_LINE, 1))
             p.drawLines(intron_lines)
         p.setPen(Qt.PenStyle.NoPen)
+        # One instanced draw for splice gaps and read bars (a game batches by
+        # pipeline, not by colour). Two GPU passes here used to stall twice per tile.
         bar_batch: list[tuple] = []
+        if intron_rects:
+            ir, ig, ib, ia = (_INTRON_FILL.redF(), _INTRON_FILL.greenF(),
+                              _INTRON_FILL.blueF(), _INTRON_FILL.alphaF())
+            bar_batch.extend((x, y, w, h, ir, ig, ib, ia) for x, y, w, h in intron_rects)
         for key, (fill, _pen) in fills.items():
             if rects[key]:
                 cr, cg, cb, ca = fill.redF(), fill.greenF(), fill.blueF(), fill.alphaF()
@@ -2968,6 +3130,9 @@ class GenomeTracksMixin:
         from genomeflow.ui.gpu_rects import paint_colored_rects
 
         if not paint_colored_rects(p, bar_batch):
+            if intron_rects:
+                p.setBrush(_INTRON_FILL)
+                p.drawRects([QRectF(*r) for r in intron_rects])
             for key, (fill, _pen) in fills.items():
                 if not rects[key]:
                     continue
@@ -3363,7 +3528,7 @@ class GenomeTracksMixin:
         if k >= 0:
             # drag a track's bottom line to set its height
             self._track_resize = (k, pos.y(), self._rows_area_h(self.tracks[k]))
-            self.viewport().setCursor(Qt.CursorShape.SizeVerCursor)
+            self._apply_resize_cursor(True)
             return True
         edge = self.gene_edge_at(pos) if event.button() == Qt.MouseButton.LeftButton else None
         if edge is not None and not _edit_modifier(event.modifiers()) and \
@@ -3427,9 +3592,11 @@ class GenomeTracksMixin:
             return True
         if self._track_resize is not None:
             i, y0, h0 = self._track_resize
+            # 2 px steps while dragging: fewer layout passes, still feels smooth
             new_h = max(MIN_ROWS_H, int(h0 + pos.y() - y0))
+            new_h = max(MIN_ROWS_H, (new_h // 2) * 2)
             if self.tracks[i].settings.get("height") != new_h:
-                self.set_track_height(i, new_h)
+                self.set_track_height(i, new_h, live=True)
             return True
         press = getattr(self, "_body_press", None)
         if press is not None:
@@ -3518,10 +3685,11 @@ class GenomeTracksMixin:
     def tracks_hover_cursor(self, pos: QPointF):
         """Cursor hint: a resize arrow on a track's bottom line; None elsewhere, so the
         arrow stays (the ruler is still dragged to zoom and names to reorder)."""
+        # the height line wins over select-mode's cross, so the up-down arrow shows
+        if self.resize_edge_at(pos) >= 0:
+            return Qt.CursorShape.SplitVCursor
         if getattr(self, "select_mode", False) and pos.x() >= self.label_w:
             return Qt.CursorShape.CrossCursor
-        if self.resize_edge_at(pos) >= 0:
-            return Qt.CursorShape.SizeVerCursor
         from PySide6.QtWidgets import QApplication
 
         edge = self.gene_edge_at(pos)
@@ -3542,7 +3710,10 @@ class GenomeTracksMixin:
             return True
         if self._track_resize is not None:
             self._track_resize = None
-            self.viewport().unsetCursor()
+            # keep SplitV if the pointer is still on the line; otherwise drop it
+            self._apply_resize_cursor(self.resize_edge_at(event.position()) >= 0)
+            # rows were drawn during the drag; do not wipe the tile cache
+            self.viewport().update()
             self.tracksReordered.emit()     # the panel remembers the tracks' settings
             return True
         press = getattr(self, "_body_press", None)

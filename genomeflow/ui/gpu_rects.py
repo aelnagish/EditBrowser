@@ -35,8 +35,8 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QApplication, QRhiWidget
 
 # Below this, building a QImage on the GPU costs more than QPainter.drawRects.
-# Kept low so dense BAM tiles (many tracks) hit the instanced path more often.
-MIN_RECTS = 400
+# Kept low so dense BAM tiles (and height-settle rebuilds) hit the instanced path.
+MIN_RECTS = 200
 _MAX_PIXELS = 16_000_000
 _MAX_RECTS = 2_000_000
 
@@ -155,12 +155,20 @@ class _RectWidget(QRhiWidget):
         return ps
 
     def _ensure_vbuf(self, n: int) -> bool:
+        """Grow the instance buffer by doubling, like a game's dynamic VB.
+
+        Exact-fit reallocations stall the next frame; a larger buffer is reused
+        across tiles until the view needs more rectangles than it holds.
+        """
         if self.vbuf is not None and n <= self.vcap:
             return True
         rhi = self.rhi()
         if rhi is None:
             return False
-        self.vcap = max(n, 4096)
+        cap = max(self.vcap, 4096)
+        while cap < n:
+            cap *= 2
+        self.vcap = cap
         self.vbuf = rhi.newBuffer(QRhiBuffer.Type.Dynamic,
                                   QRhiBuffer.UsageFlag.VertexBuffer, self.vcap * 32)
         return bool(self.vbuf.create())
@@ -210,13 +218,16 @@ class _RectWidget(QRhiWidget):
             self.setFixedColorBufferSize(size)
             self._size = size
             self.pipe = None          # the render-pass changed with the texture
+        # Never parent this widget onto the browser. Reparenting during a tile
+        # paint destroyed the window's paint device ("Cannot destroy paint device
+        # that is being painted") and quit the app. Show only for the grab, then
+        # hide so a parentless window cannot block quit.
         was = self.isVisible()
         if not was:
             self.show()
         try:
             image = self.grabFramebuffer()
         finally:
-            # must not stay "visible": a parentless shown widget blocks app quit
             if not was:
                 self.hide()
         if image.isNull() or self.rhi() is None:

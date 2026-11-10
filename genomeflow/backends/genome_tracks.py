@@ -3110,6 +3110,29 @@ def track_kind_for(path: Path) -> str | None:
     return None
 
 
+def _open_alignment_track(path: Path, *, kind: str,
+                          reference_fasta: Path | None = None) -> Track:
+    """SAM / BAM / CRAM. Indexing is done by the UI before open (ask + progress).
+
+    Without an index: SAM stays a ``SamTrack``; BAM without pysam uses the
+    in-memory reader. Prefer ``samtools_cli.ensure_indexed_bam`` first.
+    """
+    path = Path(path)
+    if kind == "sam":
+        return SamTrack(path)
+    if pysam_available() and bam_index_path(path) is not None:
+        return IndexedBamTrack(path, reference_fasta=reference_fasta)
+    if path.suffix.lower() == ".cram":
+        raise TrackError(
+            f"{path.name} has no index (.crai). Sort and index it first "
+            "(Tools → samtools), or open a BAM.")
+    if pysam_available():
+        raise TrackError(
+            f"{path.name} has no index (.bai / .csi). Sort and index it first "
+            "(Tools → samtools), then add the track again.")
+    return MemoryBamTrack(path)
+
+
 def open_track(path: Path, *, reference_names: Iterable[str] = (),
                reference_fasta: Path | None = None, settings: dict | None = None) -> Track:
     path = Path(path)
@@ -3128,15 +3151,8 @@ def open_track(path: Path, *, reference_names: Iterable[str] = (),
         track = AnnotationTrack(path)
     elif kind == "paf":
         track = PafTrack(path)
-    elif kind == "sam":
-        track = SamTrack(path)
-    elif kind == "bam":
-        if pysam_available():
-            track = IndexedBamTrack(path, reference_fasta=reference_fasta)
-        elif path.suffix.lower() == ".cram":
-            raise TrackError("CRAM files need pysam (macOS / Linux: pip install pysam).")
-        else:
-            track = MemoryBamTrack(path)
+    elif kind in ("sam", "bam"):
+        track = _open_alignment_track(path, kind=kind, reference_fasta=reference_fasta)
     elif kind == "vcf":
         track = VariantTrack(path)
     elif kind == "bigwig":
