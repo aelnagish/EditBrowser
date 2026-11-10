@@ -1567,6 +1567,38 @@ def test_sideways_scroll_redraws_only_the_new_strip_of_read_tracks(qapp, genome,
     assert any(a and isinstance(a[0], QRegion) for a in areas)   # the rest, not everything
 
 
+def test_pan_paint_does_not_wipe_scrolled_mapping_pixels(qapp, genome, tmp_path):
+    """fillRect(whole viewport) before clip erased BAM pixels shifted by scroll —
+    mapping went white while genes stayed (see screen recording 2026-11-10)."""
+    from PySide6.QtCore import QRect, Qt
+    from PySide6.QtGui import QColor, QPaintEvent, QPainter, QRegion
+
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    c = panel.canvas
+    c.show_range(100, 220)
+    c.viewport().repaint()
+    qapp.processEvents()
+    assert c._blit_rects
+    assert not c.viewport().autoFillBackground()
+    assert c.viewport().testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+    top, hh = c._blit_rects[0]
+    v = c.verticalScrollBar().value()
+    vp = c.viewport()
+    mark = QColor(20, 180, 90)
+    qp = QPainter(vp)
+    y = int(top - v) + 8
+    x = c.label_w + 40
+    qp.fillRect(QRect(x, y, 30, 12), mark)
+    qp.end()
+    before = QColor(vp.grab().toImage().pixel(x + 5, y + 5))
+    assert before.green() > 100, before
+    # paint only the label column (as after a blit that left the mapping strip alone)
+    c.paintEvent(QPaintEvent(QRegion(QRect(0, 0, c.label_w, vp.height()))))
+    after = QColor(vp.grab().toImage().pixel(x + 5, y + 5))
+    assert after.green() > 100, f"mapping pixels must survive partial paint, got {after.name()}"
+    panel.close()
+
+
 def test_bigwig_and_bedgraph_tracks_draw_bars_with_a_range(qapp, genome, tmp_path):
     from PySide6.QtCore import QPointF
     from PySide6.QtWidgets import QMenu

@@ -1238,8 +1238,9 @@ class GenomeTracksMixin:
                     and not self._view_busy():
                 self.viewport().update()     # a new depth scale: shifted pixels are stale
             self._cov_max[id(t)] = self._tile_peak
-            if not t.grouped and t.tile_complete(self.model.ref_id, *span):
-                # the "more rows" mark stays put: its strip is drawn, not shifted
+            if not t.grouped:
+                # always pixel-shift on pan (do not wait for tile_complete — otherwise
+                # every scroll is a full wipe + coverage LOD and the track goes white)
                 cut = self.MORE_H if self._hidden_rows(t) else 0
                 self._blit_rects.append((top, body_h - cut))
             self._paint_body(p, t, top, body_h, *span,
@@ -1252,6 +1253,9 @@ class GenomeTracksMixin:
             return
         # Loading / too-many: keep the last-good reads stretched (zoom flash was
         # coverage + "Loading…" wiping the mapping strip until BAM caught up)
+        if not t.grouped:
+            cut = self.MORE_H if self._hidden_rows(t) else 0
+            self._blit_rects.append((top, body_h - cut))
         if self._keep_mapping_preview(p, t, top, body_h):
             if not self._view_busy():
                 self._paint_alignment_head(p, t, top, bp0, bp1, w, mid, note=span)
@@ -1415,28 +1419,35 @@ class GenomeTracksMixin:
             stretched = self._paint_zoom_preview(
                 p, cache, base_key, top, height, hval, k0, k1) \
                 or self._paint_zoom_snapshot(p, t, top, height, hval)
+            if mapping:
+                stretched = self._paint_loose_ppb_tiles(
+                    p, cache, base_key, top, height, hval, k0, k1) or stretched
             if self._view_busy():
+                self._cx0, self._cx1 = float(self.label_w), float(w)
                 if stretched:
-                    self._cx0, self._cx1 = float(self.label_w), float(w)
                     if not mapping:
                         pal = self.palette()
                         self._paint_annotation_track(
                             p, t, top, bp0, bp1, pal.color(pal.ColorRole.Text), shapes=False)
+                    self._tiles_deferred = True
                     return
-                # nothing to stretch: coverage / shapes only — never bake tiles mid-move
+                # mapping: never coverage-LOD (that was the white flash). Fall through
+                # and blit any exact cached tiles; skip baking while the camera moves.
+                if not mapping:
+                    self._tiles_deferred = True
+                    for k in range(k0, k1 + 1):
+                        x = self.label_w + k * tw - hval
+                        if (clip is not None
+                                and not clip.intersects(QRectF(x, top, tw, height))):
+                            continue
+                        a = max(0, int(k * tw / self.ppb) - 1)
+                        b = min(m.length, int((k + 1) * tw / self.ppb) + 2)
+                        self._cx0, self._cx1 = float(x), float(x + tw)
+                        self._paint_tile_lod(p, t, top, a, b)
+                    self._cx0, self._cx1 = float(self.label_w), float(w)
+                    return
                 self._tiles_deferred = True
-                for k in range(k0, k1 + 1):
-                    x = self.label_w + k * tw - hval
-                    if (clip is not None
-                            and not clip.intersects(QRectF(x, top, tw, height))):
-                        continue
-                    a = max(0, int(k * tw / self.ppb) - 1)
-                    b = min(m.length, int((k + 1) * tw / self.ppb) + 2)
-                    self._cx0, self._cx1 = float(x), float(x + tw)
-                    self._paint_tile_lod(p, t, top, a, b)
-                self._cx0, self._cx1 = float(self.label_w), float(w)
-                return
-            if stretched and mapping:
+            elif stretched and mapping:
                 # settled but new tiles still building: keep the stretch under them
                 self._tiles_deferred = True
         budget = self._tile_budget()
@@ -1452,6 +1463,10 @@ class GenomeTracksMixin:
             if pm is None:
                 a = max(0, int(k * tw / self.ppb) - 1)
                 b = min(m.length, int((k + 1) * tw / self.ppb) + 2)
+                if self._view_busy() and mapping:
+                    # mid-move: only blit cache hits, never bake or coverage-LOD
+                    self._tiles_deferred = True
+                    continue
                 if builds >= budget:
                     # over budget: keep stretch if we have one; else cheap LOD
                     self._tiles_deferred = True
@@ -1459,13 +1474,9 @@ class GenomeTracksMixin:
                         self._cx0, self._cx1 = float(x), float(x + tw)
                         self._paint_tile_lod(p, t, top, a, b)
                     continue
-                # BAM still filling: do not paint a half-empty tile over the stretch
-                # (that was the settle flash — sparse reads, then a refill)
+                # BAM still filling: keep stretch / skip — never coverage-only for mapping
                 if mapping and not t.tile_complete(m.ref_id, a, b):
                     self._tiles_deferred = True
-                    if not stretched:
-                        self._cx0, self._cx1 = float(x), float(x + tw)
-                        self._paint_tile_lod(p, t, top, a, b)
                     continue
                 pm = QPixmap(int(tw * dpr), int(height * dpr))
                 pm.setDevicePixelRatio(dpr)
@@ -1534,10 +1545,11 @@ class GenomeTracksMixin:
         cache = getattr(self, "_tile_cache", None)
         if not cache or self.model is None:
             return False
-        # loose key: _paint_zoom_preview only matches track / ref / mode / dpr / ppb
         base_key = (id(t), self.model.ref_id, self.ppb, self._mode(t), 0, height,
                     "", None, 0, self.viewport().devicePixelRatioF(), 0, 0, None, None)
-        return self._paint_zoom_preview(p, cache, base_key, top, height, hval, 0, 0)
+        k1 = int((hval + self._data_w()) // self.TILE_PX) + 1
+        return (self._paint_loose_ppb_tiles(p, cache, base_key, top, height, hval, 0, k1)
+                or self._paint_zoom_preview(p, cache, base_key, top, height, hval, 0, k1))
 
     def _end_zoom_preview(self) -> None:
         self._zoom_live = False
@@ -1610,6 +1622,37 @@ class GenomeTracksMixin:
             if x + wpx < self.label_w or x > self.label_w + self._data_w():
                 continue
             p.drawPixmap(QRectF(x, top, wpx, height), pm, QRectF(0, 0, pm.width(), pm.height()))
+            drew = True
+        p.restore()
+        return drew
+
+    def _paint_loose_ppb_tiles(self, p, cache, base_key, top, height, hval, k0, k1) -> bool:
+        """Same zoom, stale layout key: place old BAM tiles so pan is not coverage-only."""
+        tw = self.TILE_PX
+        tid, ref, ppb = base_key[0], base_key[1], base_key[2]
+        mode, dpr = base_key[3], base_key[9]
+        by_prefix: dict = {}
+        for key, pm in cache.items():
+            if (key[0] == tid and key[1] == ref and key[2] == ppb and key[3] == mode
+                    and key[9] == dpr):
+                by_prefix.setdefault(key[:-1], []).append((key[-1], pm))
+        if not by_prefix:
+            return False
+        prefix = base_key if base_key in by_prefix else next(reversed(list(by_prefix)))
+        tiles = {k: pm for k, pm in by_prefix[prefix]}
+        p.save()
+        p.setClipRect(QRectF(self.label_w, top, self._data_w(), height),
+                      Qt.ClipOperation.IntersectClip)
+        drew = False
+        for k in range(k0, k1 + 1):
+            pm = tiles.get(k)
+            if pm is None:
+                continue
+            x = self.label_w + k * tw - hval
+            if x + tw < self.label_w or x > self.label_w + self._data_w():
+                continue
+            p.drawPixmap(QRectF(x, top, tw, height), pm,
+                         QRectF(0, 0, pm.width(), pm.height()))
             drew = True
         p.restore()
         return drew

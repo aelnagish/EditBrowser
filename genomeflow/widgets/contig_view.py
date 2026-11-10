@@ -687,6 +687,10 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         self.viewport().setMouseTracking(True)
         self.viewport().grabGesture(Qt.GestureType.PinchGesture)
         self.viewport().setAttribute(Qt.WidgetAttribute.WA_AcceptTouchEvents, True)
+        # We paint every pixel. Auto-fill erases BAM pixels that sideways scroll just
+        # shifted, so mapping tracks go white until the pan settles.
+        self.viewport().setAutoFillBackground(False)
+        self.viewport().setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
         self.horizontalScrollBar().valueChanged.connect(self._on_hscroll)
         self.horizontalScrollBar().valueChanged.connect(lambda _v: self.viewChanged.emit())
@@ -1361,7 +1365,6 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         import time
 
         self._interactive_at = time.monotonic()   # scrolling: see _nav_sync_soon
-        self._mark_view_interaction()
         mods = event.modifiers()
         d = event.angleDelta()
         step = d.y() or d.x()           # macOS turns Shift + wheel into a sideways delta
@@ -1369,7 +1372,9 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         zoom_key = mods & (Qt.KeyboardModifier.ShiftModifier | Qt.KeyboardModifier.ControlModifier
                            | Qt.KeyboardModifier.MetaModifier)
         if zoom_key or (not trackpad and not mods and d.x() == 0):
-            # one notch = 25 %; small trackpad steps zoom smoothly
+            # zoom only: mark busy. Do NOT mark on pan — that forced coverage-LOD and
+            # blanked the mapping tracks on every trackpad swipe.
+            self._mark_view_interaction()
             delta = step or (event.pixelDelta().y() or event.pixelDelta().x()) * 2
             if delta:
                 self._zoom_at(1.25 ** (delta / 120.0), event.position().x())
@@ -1382,6 +1387,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             dy = px.y() if not px.isNull() else d.y() / 4
             dx = px.x() if not px.isNull() else d.x() / 4
             if abs(dy) >= abs(dx) and dy:
+                self._mark_view_interaction()   # vertical: page is tall, keep builds light
                 v = self.verticalScrollBar()
                 v.setValue(v.value() - int(round(dy * TRACKPAD_V_GAIN)))
                 event.accept()
@@ -1843,7 +1849,8 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
                 rects = []             # a track's height changed with the view: redraw all
         if (not dx or m is None or not m.browser or self.wrap_active() or not rects
                 or abs(dx) >= (w - self.label_w) // 2 or self._ruler_drag is not None):
-            self._mark_view_interaction()
+            # full redraw with real BAM tiles (no view_live) — coverage-LOD while
+            # busy was why mapping went white on every sideways move
             vp.update()
             return
         v = self.verticalScrollBar().value()
@@ -1860,8 +1867,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
                 continue
             vp.scroll(dx, 0, r)              # shifts the pixels, asks for the new strip
             rest = rest.subtracted(QRegion(r))
-        # new edge strip may need tiles: keep the frame light while scrolling
-        self._mark_view_interaction()
+        # redraw ruler / labels / new edge with real tiles (not coverage-LOD)
         vp.update(rest)
 
     def paintEvent(self, event) -> None:  # noqa: N802
@@ -1869,14 +1875,15 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         pal = self.palette()
         bg = pal.color(pal.ColorRole.Base)
         mid = pal.color(pal.ColorRole.Mid)
-        p.fillRect(self.viewport().rect(), bg)
         m = self.model
         if m is None:
+            p.fillRect(self.viewport().rect(), bg)
             p.setPen(mid)
             p.drawText(self.viewport().rect(), Qt.AlignmentFlag.AlignCenter, "No mapping loaded")
             return
         w, h = self.viewport().width(), self.viewport().height()
         if self.wrap_active():
+            p.fillRect(self.viewport().rect(), bg)
             self._paint_wrapped(p, w, h)
         else:
             bp0 = max(0, self.bp_at(self.label_w) - 1)
@@ -1889,9 +1896,15 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
                 from PySide6.QtCore import QRect
                 from PySide6.QtGui import QRegion
 
-                # only the part being redrawn (after a sideways shift, a strip)
-                p.setClipRegion(QRegion(event.region()).intersected(
-                    QRect(0, pin, w, max(0, h - pin))))
+                # Clip + fill ONLY the dirty region. Painting the viewport from this
+                # scroll-area paintEvent has no system clip — fillRect(viewport) was
+                # wiping BAM pixels that _on_hscroll had just shifted, so mapping
+                # tracks went white while genes/junctions (redrawn in `rest`) stayed.
+                dirty = QRegion(event.region()).intersected(
+                    QRect(0, pin, w, max(0, h - pin)))
+                p.setClipRegion(dirty)
+                for r in dirty:
+                    p.fillRect(r, bg)
                 p.translate(0, -v)
                 self._paint_page(p, w, h + v, bp0, bp1, 0)
                 self._paint_drag_overlay(p)
@@ -1908,6 +1921,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
                     QTimer.singleShot(0, self._update_scrollbars)
                 self._page_h_seen = page
                 return
+            p.fillRect(self.viewport().rect(), bg)
             self._paint_page(p, w, h, bp0, bp1, self.verticalScrollBar().value())
             self._paint_drag_overlay(p)
             self._place_sel_chip()
