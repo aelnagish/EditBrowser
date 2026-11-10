@@ -4,9 +4,40 @@ A desktop genome browser. Open a reference FASTA, add annotation, alignment and 
 tracks, and move around with the navigator, bookmarks and sashimi plots. GenomeFlow began
 as the Genome Browser of [RepeatViewer](https://github.com/qjiangzhao/RepeatViewer).
 
+This is a fork of [qjiangzhao/genomebrowser](https://github.com/qjiangzhao/genomebrowser).
+
+## Install
+
+GenomeFlow needs Python ≥ 3.10, PySide6 ≥ 6.6, numpy and pysam. Install it in its own
+environment, not in conda `base`:
+
+```bash
+git clone https://github.com/aelnagish/GenomeFlow.git
+cd GenomeFlow
+conda create -y -n genomeflow python=3.12
+conda activate genomeflow
+pip install -e ".[dev]"
+python GenomeFlow.py
+```
+
+Without conda, `python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"` does the same.
+
+> **macOS: conda `base` crash.** Started from a conda `base` with Python 3.14 and
+> PySide6 6.11, GenomeFlow quit at once with `zsh: trace trap` and no other message
+> (it mutes Qt's own messages). The Python 3.12 environment above runs normally. To see
+> Qt's messages when debugging a start-up problem:
+>
+> ```bash
+> GENOMEFLOW_PLAIN=1 GENOMEFLOW_QUIET_QT=0 python -X faulthandler GenomeFlow.py
+> ```
+>
+> `GENOMEFLOW_PLAIN=1` starts it in the terminal instead of through the macOS app
+> bundle, so errors print there.
+
 ## Run
 
-From this folder, in any terminal (the first run sets everything up):
+From this folder, with the environment active (or in any terminal: if this Python lacks
+the libraries, the first run sets up a `.venv` here):
 
 ```bash
 ./GenomeFlow.py                # the genome used last, or asks for a FASTA
@@ -112,7 +143,12 @@ drive, Dropbox, even a USB stick). The **Team** menu (also in the sidebar's Team
 
 ## Test
 
+In the environment from **Install**:
+
 ```bash
-.venv/bin/pip install -e ".[dev]"
-.venv/bin/pytest
+pytest
 ```
+
+With a plain venv: `.venv/bin/pip install -e ".[dev]"` then `.venv/bin/pytest`. The GUI
+tests need a display or Qt's offscreen platform (`QT_QPA_PLATFORM=offscreen pytest`); on a
+headless Linux server Qt also needs the system EGL/OpenGL libraries (e.g. `libegl1`).
