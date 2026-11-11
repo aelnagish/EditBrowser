@@ -675,10 +675,10 @@ def application_stylesheet(
         color: white;
     }}
     QToolTip {{
-        background: palette(tool-tip-base);
-        color: palette(tool-tip-text);
-        border: 1px solid palette(midlight);
-        border-radius: {radius_sm}px;
-        padding: 4px 6px;
+        background: palette(base);
+        color: palette(text);
+        border: 1px solid #d5d9e0;
+        border-radius: 8px;
+        padding: 8px 12px;
     }}
     """

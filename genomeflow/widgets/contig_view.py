@@ -1195,6 +1195,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
     def hideEvent(self, event) -> None:  # noqa: N802
         self._apply_resize_cursor(False)
         self._resize_hover = None
+        self._hide_track_hover()
         super().hideEvent(event)
 
     def x_of(self, bp: float) -> float:
@@ -1348,7 +1349,8 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             self._apply_resize_cursor(True)
             return
         # SizeHor = exon edge; SplitH kept for older paths / label-edge style
-        if hint in (Qt.CursorShape.SizeHorCursor, Qt.CursorShape.SplitHCursor):
+        if hint in (Qt.CursorShape.SizeHorCursor, Qt.CursorShape.SplitHCursor,
+                    Qt.CursorShape.PointingHandCursor):
             self._apply_resize_cursor(hint)
             vp.setCursor(hint)
             return
@@ -1524,8 +1526,38 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             self._apply_resize_cursor(False)
             self._resize_hover = None
             self.viewport().unsetCursor()
+            self._hide_track_hover()
         self.set_ruler_hover(None)
         super().leaveEvent(event)
+
+    def _hide_track_hover(self) -> None:
+        tip = getattr(self, "_hover_card", None)
+        self._hover_card = None
+        if tip is not None:
+            tip.hide()          # drop any platform shadow immediately
+            tip.close()
+            tip.deleteLater()
+
+    def _show_track_hover(self, global_pos, card: dict) -> None:
+        """Figure-1 style card inside the viewport (not a system tooltip over other apps)."""
+        from genomeflow.widgets.track_item_popup import HoverCard
+
+        # Camera moving: never pin a hover card over a shifting view
+        if self._view_busy():
+            self._hide_track_hover()
+            return
+        rows = list(card.get("rows") or ())
+        key = (tuple(rows), card.get("track_name") or "", card.get("footer"))
+        tip = getattr(self, "_hover_card", None)
+        pos = global_pos.toPoint() if hasattr(global_pos, "toPoint") else global_pos
+        if tip is not None and getattr(tip, "_key", None) == key:
+            tip.show_at(pos)
+            return
+        self._hide_track_hover()
+        tip = HoverCard(rows, track_name=card.get("track_name") or "",
+                        footer=card.get("footer"), parent=self.viewport())
+        self._hover_card = tip
+        tip.show_at(pos)
 
     # ---------------------------------------------------------------- selection
 
@@ -1738,17 +1770,21 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             elif self._gene_drag is not None:
                 self._apply_resize_cursor(Qt.CursorShape.SizeHorCursor)
                 self.viewport().setCursor(Qt.CursorShape.SizeHorCursor)
+            self._hide_track_hover()
             QToolTip.hideText()
             return
         self._sync_hover_cursor(pos)
         if self._on_edge(x):
+            self._hide_track_hover()
             QToolTip.showText(event.globalPosition().toPoint(),
                               "Drag to resize the names; double-click to fit the longest",
                               self)
             return
         if self.tracks_hover_cursor(pos) in (Qt.CursorShape.SplitVCursor,
                                              Qt.CursorShape.SizeHorCursor,
-                                             Qt.CursorShape.SplitHCursor):
+                                             Qt.CursorShape.SplitHCursor,
+                                             Qt.CursorShape.PointingHandCursor):
+            self._hide_track_hover()
             QToolTip.hideText()
             return
         m = self.model
@@ -1760,15 +1796,18 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
                                               or getattr(self, "select_mode", False))
             self.set_ruler_hover(x if on_ruler else None)
             if on_ruler:
+                self._hide_track_hover()
                 QToolTip.hideText()
                 return
-        if m is not None and x < self.label_w and self.tracks:
-            tip = self.track_tooltip(pos)
-            if tip:
-                QToolTip.showText(event.globalPosition().toPoint(), tip, self)
+        if m is not None and self.tracks:
+            card = self.track_hover_card(pos) if hasattr(self, "track_hover_card") else None
+            if card:
+                QToolTip.hideText()
+                self._show_track_hover(event.globalPosition(), card)
                 return
         if m is not None and x < self.label_w:
             # the name column: the full name of the sequence under the mouse
+            self._hide_track_hover()
             i = self.read_at(pos)
             if i >= 0:
                 QToolTip.showText(event.globalPosition().toPoint(), m.reads[i].label, self)
@@ -1776,16 +1815,14 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
                 QToolTip.hideText()
             return
         if m is None:
+            self._hide_track_hover()
             QToolTip.hideText()
-            return
-        tip = self.track_tooltip(pos) if self.tracks else None
-        if tip:
-            QToolTip.showText(event.globalPosition().toPoint(), tip, self)
             return
         bp = self.bp_at_pos(pos)
         if m.browser or not 0 <= bp < m.length:
             # genome browser: only the track items have hover text, never the
             # "Position … · No coverage" box
+            self._hide_track_hover()
             QToolTip.hideText()
             return
         lines = [f"Position {bp + 1:,}"]
@@ -1836,6 +1873,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
                     if f.start <= bp + 1 <= f.end and status != mr.STATUS_NOT_COVERED:
                         extra = f", {ndiff} differences" if status == mr.STATUS_CHANGED else ""
                         lines.append(f"{f.name} here: {status}{extra}, identity {ident:.1%}")
+        self._hide_track_hover()
         QToolTip.showText(event.globalPosition().toPoint(), "\n".join(lines), self)
 
     def _base_counts(self, bp: int, limit: int = 5000) -> list[tuple[str, int]]:
@@ -1871,6 +1909,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
 
     def _on_vscroll(self, _value: int = 0) -> None:
         """Vertical scroll: mark the camera as moving so tile builds stay in budget."""
+        self._hide_track_hover()
         self._mark_view_interaction()
         self.viewport().update()
 
@@ -1881,6 +1920,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         from PySide6.QtCore import QRect
         from PySide6.QtGui import QRegion
 
+        self._hide_track_hover()
         vp = self.viewport()
         old = getattr(self, "_hscroll_last", value)
         self._hscroll_last = value
@@ -5286,6 +5326,8 @@ class ContigViewPanel(QWidget):
     def _show_track_item(self, i: int, item, global_pos) -> None:
         from genomeflow.widgets.track_item_popup import TrackItemPopup
 
+        # click details replace the hover card (both used the same figure-1 layout)
+        self.canvas._hide_track_hover()
         t = self.canvas.tracks[i]
         m = self.canvas.model
         popup = TrackItemPopup(item, track_name=t.name, chrom=m.ref_id if m else "",

@@ -2,7 +2,7 @@
 
 A small floating card (closes when clicking elsewhere or pressing Esc) with the
 record's fields in two columns and buttons to copy the name, the sequence or all
-the details.
+the details. Hover tips use the same rounded white card (``HoverCard``).
 """
 
 from __future__ import annotations
@@ -24,6 +24,139 @@ from genomeflow.backends import alignment_style as style
 
 MAX_ROWS_H = 360
 MAX_W = 460
+HOVER_MAX_W = 420
+
+
+def _card_chrome(widget: QWidget) -> tuple[QColor, QColor, str]:
+    """Fill, border, and muted text colour for the rounded white card."""
+    pal = widget.palette()
+    base = pal.color(pal.ColorRole.Base)
+    dark = base.lightness() < 128
+    border = "#3a3f47" if dark else "#d5d9e0"
+    muted = "#9aa3ad" if dark else "#6b7480"
+    return QColor(base), QColor(border), muted
+
+
+def _paint_rounded_card(widget: QWidget, fill: QColor, edge: QColor) -> None:
+    p = QPainter(widget)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setPen(QPen(edge, 1))
+    p.setBrush(fill)
+    p.drawRoundedRect(QRectF(widget.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 8, 8)
+    p.end()
+
+
+def _place_card(widget: QWidget, global_pos: QPoint) -> None:
+    widget.adjustSize()
+    screen = QGuiApplication.screenAt(global_pos) or QGuiApplication.primaryScreen()
+    area = screen.availableGeometry()
+    x = min(global_pos.x() + 12, area.right() - widget.width() - 4)
+    y = global_pos.y() + 12
+    if y + widget.height() > area.bottom():
+        y = max(area.top(), global_pos.y() - widget.height() - 12)
+    widget.move(max(area.left(), x), y)
+    widget.show()
+
+
+class HoverCard(QFrame):
+    """Hover tip with the same title / subtitle / key–value layout as TrackItemPopup.
+
+    Drawn as a child of the viewport (not a ToolTip window), so it stays inside
+    the app and never floats above other applications.
+    """
+
+    MAX_BODY_ROWS = 10
+
+    def __init__(self, rows: list[tuple[str, str]], *, track_name: str = "",
+                 footer: str | None = None, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setObjectName("trackHoverCard")
+        fill, edge, muted = _card_chrome(self)
+        self._card = (fill, edge)
+        self.rows = list(rows)
+        self._key = (tuple(self.rows), track_name, footer)
+        self.setStyleSheet(f"""
+            QLabel#title {{ font-weight: 600; font-size: 13px; }}
+            QLabel#sub {{ color: {muted}; font-size: 11px; }}
+            QLabel.key {{ color: {muted}; }}
+            QLabel#footer {{ color: {muted}; font-size: 11px; }}
+        """)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(14, 12, 14, 10)
+        outer.setSpacing(6)
+
+        title_text = self.rows[0][1] if self.rows else "Item"
+        # Junction tips: keep the field name in the title ("Junction 1–100 (50 bp)")
+        if self.rows and self.rows[0][0] == "Junction":
+            if not str(title_text).startswith("Junction"):
+                title_text = f"Junction {title_text}"
+        title = QLabel(title_text, self)
+        title.setObjectName("title")
+        title.setWordWrap(True)
+        title.setMaximumWidth(HOVER_MAX_W)
+        outer.addWidget(title)
+
+        # With a track name (read hover), row 1 is the muted subtitle. Otherwise every
+        # following row is a key–value line (junction: Strand under Junction).
+        body_start = 1
+        if track_name:
+            sub_parts = [r[1] for r in self.rows[1:2]]
+            sub_parts.append(track_name)
+            sub_text = " · ".join(p for p in sub_parts if p)
+            if sub_text:
+                sub = QLabel(self)
+                sub.setObjectName("sub")
+                sub.setText(sub.fontMetrics().elidedText(
+                    sub_text, Qt.TextElideMode.ElideMiddle, HOVER_MAX_W))
+                if sub.text() != sub_text:
+                    sub.setToolTip(sub_text)
+                outer.addWidget(sub)
+            body_start = 2
+
+        body = QWidget()
+        grid = QGridLayout(body)
+        grid.setContentsMargins(0, 4, 0, 0)
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(3)
+        for r, (k, v) in enumerate(self.rows[body_start:body_start + self.MAX_BODY_ROWS]):
+            key = QLabel(k, body)
+            key.setProperty("class", "key")
+            key.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
+            val = QLabel(v, body)
+            val.setWordWrap(True)
+            val.setMaximumWidth(320)
+            grid.addWidget(key, r, 0)
+            grid.addWidget(val, r, 1)
+        grid.setColumnStretch(1, 1)
+        outer.addWidget(body)
+        if footer:
+            foot = QLabel(footer, self)
+            foot.setObjectName("footer")
+            outer.addWidget(foot)
+
+    def show_at(self, global_pos: QPoint) -> None:
+        """Place near ``global_pos``, clipped to the parent (viewport) if any."""
+        self.adjustSize()
+        parent = self.parentWidget()
+        if parent is None:
+            _place_card(self, global_pos)
+            return
+        local = parent.mapFromGlobal(global_pos)
+        x = local.x() + 12
+        y = local.y() + 12
+        if x + self.width() > parent.width() - 4:
+            x = max(0, parent.width() - self.width() - 4)
+        if y + self.height() > parent.height() - 4:
+            y = max(0, local.y() - self.height() - 12)
+        self.move(max(0, x), max(0, y))
+        self.show()
+        self.raise_()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        fill, edge = self._card
+        _paint_rounded_card(self, fill, edge)
 
 
 class TrackItemPopup(QFrame):
@@ -39,12 +172,8 @@ class TrackItemPopup(QFrame):
         self.item = item
         self.rows = style.details(item, chrom=chrom)
         self.chrom = chrom
-        pal = self.palette()
-        base = pal.color(pal.ColorRole.Base)
-        dark = base.lightness() < 128
-        border = "#3a3f47" if dark else "#d5d9e0"
-        self._card = (QColor(base), QColor(border))
-        muted = "#9aa3ad" if dark else "#6b7480"
+        fill, edge, muted = _card_chrome(self)
+        self._card = (fill, edge)
         self.setStyleSheet(f"""
             QLabel#title {{ font-weight: 600; font-size: 13px; }}
             QLabel#sub {{ color: {muted}; font-size: 11px; }}
@@ -164,25 +293,12 @@ class TrackItemPopup(QFrame):
         self.close()
 
     def show_at(self, global_pos: QPoint) -> None:
-        self.adjustSize()
-        screen = QGuiApplication.screenAt(global_pos) or QGuiApplication.primaryScreen()
-        area = screen.availableGeometry()
-        x = min(global_pos.x() + 12, area.right() - self.width() - 4)
-        y = global_pos.y() + 12
-        if y + self.height() > area.bottom():
-            y = max(area.top(), global_pos.y() - self.height() - 12)
-        self.move(max(area.left(), x), y)
-        self.show()
+        _place_card(self, global_pos)
 
-    def paintEvent(self, event) -> None:
+    def paintEvent(self, event) -> None:  # noqa: N802
         # the card itself: rounded, the window around its corners stays transparent
         fill, edge = self._card
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.setPen(QPen(edge, 1))
-        p.setBrush(fill)
-        p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 8, 8)
-        p.end()
+        _paint_rounded_card(self, fill, edge)
 
     def keyPressEvent(self, event) -> None:
         if event.key() == Qt.Key.Key_Escape:

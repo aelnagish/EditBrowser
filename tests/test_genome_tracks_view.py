@@ -1181,8 +1181,9 @@ def test_track_height_is_dragged_from_its_bottom_line_and_saved(qapp, genome):
     edge = int(top + h - 2)
     assert c.tracks_hover_cursor(QPointF(300, top + 3)) is None
     assert c.tracks_hover_cursor(QPointF(300, edge)) == Qt.CursorShape.SplitVCursor
-    # once the line is touched, the arrow stays while the pointer is still nearby
-    assert c.tracks_hover_cursor(QPointF(300, edge + 20)) == Qt.CursorShape.SplitVCursor
+    # only a few pixels off the rule — not the empty band between tracks
+    assert c.tracks_hover_cursor(QPointF(300, edge + 3)) == Qt.CursorShape.SplitVCursor
+    assert c.tracks_hover_cursor(QPointF(300, edge + 20)) is None
     QTest.mousePress(vp, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
                      QPoint(300, edge))
     QTest.mouseMove(vp, QPoint(300, edge + 40))
@@ -1829,8 +1830,14 @@ def test_junction_track_sashimi_and_saving_images(qapp, genome, tmp_path):
     top, h = c._extra_spans[0]
     v = c.verticalScrollBar().value()
     tip = c.track_tooltip(QPointF(c.x_of(300), top + 10 - v))
-    assert tip and "Junction 151–550" in tip and "5 reads" in tip
-    assert "spliced" in tip and "unspliced through intron" in tip
+    assert tip and "Junction" in tip and "151–550" in tip and "5 reads" in tip
+    assert "(400 bp)" in tip and "spliced" in tip and "unspliced" in tip
+    assert "Strand\t" in tip
+    assert "through intron" not in tip
+    card = c.track_hover_card(QPointF(c.x_of(300), top + 10 - v))
+    keys = [k for k, _v in card["rows"]]
+    assert keys[0] == "Junction" and "Track" not in keys
+    assert keys.index("Strand") == keys.index("Junction") + 1
     # labels: supporting reads and the splice share (no unspliced through that intron → 100%)
     assert c._junction_support_pct(5, 0) == 100
     assert c._junction_support_pct(5, 5) == 50
@@ -2252,7 +2259,7 @@ def test_s_selects_anywhere_then_zooms(qapp, genome):
     panel.close()
 
 def test_more_rows_mark_expands_here_until_the_view_moves(qapp, tmp_path):
-    from PySide6.QtCore import QEvent, QPointF
+    from PySide6.QtCore import QEvent, QPointF, Qt
 
     fa = tmp_path / "g.fa"
     fa.write_text(">chr1\n" + "ACGT" * 2000 + "\n")
@@ -2275,6 +2282,8 @@ def test_more_rows_mark_expands_here_until_the_view_moves(qapp, tmp_path):
     r = c._more_marks[id(t)]
     v = c.verticalScrollBar().value()
     pos = QPointF(r.center().x(), r.center().y() - v)
+    # the pill sits on the height line; hover is a hand, not the up-down resize cursor
+    assert c.tracks_hover_cursor(pos) == Qt.CursorShape.PointingHandCursor
     c.mousePressEvent(_mouse_at(c, QEvent.Type.MouseButtonPress, pos))
     c.mouseReleaseEvent(_mouse_at(c, QEvent.Type.MouseButtonRelease, pos))
     assert c._hidden_rows(t) == 0 and c.rows_height(t) > 60

@@ -51,7 +51,7 @@ JUNCTION_LABEL_GAP = 2      # px between stacked label layers
 DEFAULT_ALN_TRACK_H = 320   # a BAM / SAM track is at most this tall unless resized
 SHOW_ALL_MAX_H = 12_000     # Track height > Show all: as tall as the rows need, up to this
 MIN_ROWS_H = 12           # a track dragged shorter still keeps one row
-RESIZE_GRAB = 12          # px either side of a track's bottom line that resize it
+RESIZE_GRAB = 4           # px either side of a track's bottom line that resize it
 MAX_DRAWN = 30_000        # alignments in view above this: coverage only
 MISMATCH_MIN_PPB = 0.5    # draw mismatches from 2 bp per pixel
 # past BAM_READ_WINDOW: coverage graph + note (no empty read-row stack)
@@ -543,9 +543,8 @@ class GenomeTracksMixin:
     def resize_edge_at(self, pos: QPointF) -> int:
         """Index of the track whose bottom line is under ``pos``, or -1.
 
-        The hit is wider than the painted rule, and it stays latched for a few
-        pixels after you touch it. Otherwise the cursor only flashes as the
-        pointer crosses the 1 px line and the drag never starts.
+        The hit is only a few pixels either side of the painted rule. A wide
+        latch used to leave the up-down cursor on in the empty band between tracks.
 
         ``pos`` is viewport-local (same space as mouse events). The test uses the
         Y where the rule is drawn on screen, including vertical scroll and frozen
@@ -561,9 +560,6 @@ class GenomeTracksMixin:
         if hit >= 0:
             self._resize_hover = hit
             return hit
-        held = self._resize_hover
-        if held is not None and self._resize_line_at_viewport(y, RESIZE_GRAB + 28) == held:
-            return held
         self._resize_hover = None
         return -1
 
@@ -1173,7 +1169,8 @@ class GenomeTracksMixin:
         out.sort(key=lambda pair: pair[1]["d"])
         return out
 
-    def _junction_hover(self, t, pos: QPointF, dy: float, h: float) -> str | None:
+    def _junction_hover(self, t, pos: QPointF, dy: float, h: float):
+        """Key–value rows for the junction under the pointer, or a note string / None."""
         w = self.viewport().width()
         got = self._junction_arcs(t, self.bp_at(self.label_w), self.bp_at(w) + 1, w)
         if not isinstance(got, tuple):
@@ -1199,11 +1196,13 @@ class GenomeTracksMixin:
         unspliced = self._junction_unspliced(t, s0, e0)
         pct = self._junction_support_pct(support, unspliced)
         strand = "+" if plus >= minus and plus else "-" if minus else "unknown"
-        return (f"Junction {s0 + 1:,}–{e0:,} ({e0 - s0:,} bp intron)\n"
-                f"{support:,} reads · {pct}% spliced"
-                f" ({unspliced:,} unspliced through intron) · strand {strand}"
-                + (f" (+ {plus}, - {minus}, ? {unk})" if (plus and minus) or unk and
-                   (plus or minus) else ""))
+        strand_detail = strand
+        if (plus and minus) or (unk and (plus or minus)):
+            strand_detail = f"{strand}  (+ {plus}, - {minus}, ? {unk})"
+        # Strand sits on its own row under the junction span (not inlined / elided).
+        return [("Junction", f"{s0 + 1:,}–{e0:,} ({e0 - s0:,} bp)"),
+                ("Strand", strand_detail),
+                ("Support", f"{support:,} reads · {pct}% spliced · {unspliced:,} unspliced")]
 
     def _variant_columns(self, t, bp0, bp1, w):
         """(x0, columns, a, b, items, genotypes, first column, end column) of the
@@ -3741,9 +3740,6 @@ class GenomeTracksMixin:
                     note = f"depth max {peak:,.0f}"
                     if self._coverage_scale_of(t) == "log":
                         note += " · log"
-                if self.model is not None and \
-                        not t.grouped and t.row_count(self.model.ref_id) > self._shown_rows(t):
-                    note += " · more rows hidden" if note else "more rows hidden"
             elif self.model is not None:
                 n = t.count(self.model.ref_id)
                 note = f"{n:,} features" if n else "none on this sequence"
@@ -3823,7 +3819,8 @@ class GenomeTracksMixin:
         hits.sort(key=lambda it: 0 if it.start <= bp < it.end else 1)
         return i, hits, None
 
-    def track_tooltip(self, pos: QPointF) -> str | None:
+    def track_hover_card(self, pos: QPointF) -> dict | None:
+        """Figure-1 style card data: ``rows`` like the click popup, or None."""
         y = self._header_y(pos)
         if self.model is None or y is None or not self.in_header(pos):
             return None
@@ -3832,7 +3829,8 @@ class GenomeTracksMixin:
             return None
         t = self.tracks[i]
         if pos.x() < self.label_w:
-            return f"{t.name}\n{t.path}\nRight-click for options"
+            return {"rows": [("Track", t.name), ("Path", str(t.path))],
+                    "track_name": "", "footer": None}
         if _is_gene_edit(t):
             return None            # the editing track: no hover card (the rail shows it)
         found = self.track_items_at(pos)
@@ -3840,29 +3838,27 @@ class GenomeTracksMixin:
             return None
         _i, hits, depth = found
         if depth:
-            return f"{t.name}\n{depth}"
+            # Junction hover is already key–value rows: show only that (no track name).
+            if isinstance(depth, list):
+                return {"rows": list(depth), "track_name": "", "footer": None}
+            return {"rows": [("Coverage", depth)],
+                    "track_name": "", "footer": None}
         if not hits:
             return None
-        lines = []
-        for it in hits[:4]:
-            head = f"{it.name or it.kind}  {it.start + 1:,}–{it.end:,} ({it.strand})"
-            extra = []
-            if it.kind and it.kind != "alignment":
-                extra.append(it.kind)
-            if it.score is not None:
-                extra.append(f"identity {it.score:.1%}")
-            if it.mapq is not None:
-                extra.append(f"MAPQ {it.mapq}")
-            if it.secondary:
-                extra.append("secondary")
-            info = ", ".join(f"{k} {_short(str(v), TIP_VALUE_CHARS)}"
-                             for k, v in list(it.info.items())[:6]
-                             if k not in ("ID", "Parent", "Name"))
-            lines.append(_short(head, TIP_LINE_CHARS)
-                         + ("\n  " + " · ".join(extra) if extra else "")
-                         + "".join("\n  " + ln for ln in _wrap(info)))
-        return "\n".join(lines) + "\nClick for details"
+        chrom = self.model.ref_id if self.model is not None else ""
+        rows = style.details(hits[0], chrom=chrom)
+        if len(hits) > 1:
+            rows = list(rows) + [("Also here", f"{len(hits) - 1} more · click for details")]
+        return {"rows": rows, "track_name": t.name, "footer": "Click for details"}
 
+    def track_tooltip(self, pos: QPointF) -> str | None:
+        card = self.track_hover_card(pos)
+        if card is None:
+            return None
+        parts = [f"{k}\t{v}" for k, v in card.get("rows") or ()]
+        if card.get("footer"):
+            parts.append(card["footer"])
+        return "\n".join(parts)
     # ---------------------------------------------------------------- mouse: ruler, track order
 
     def _in_ruler(self, pos: QPointF) -> bool:
@@ -3878,6 +3874,9 @@ class GenomeTracksMixin:
         Genome browser: right-click or Shift+click on the ruler zooms out there."""
         if self.model is None:
             return False
+        # click (details popup, drag, …) replaces the hover card
+        if hasattr(self, "_hide_track_hover"):
+            self._hide_track_hover()
         pos = event.position()
         if self.ruler_zoom_out_click(event):
             return True
@@ -4063,14 +4062,33 @@ class GenomeTracksMixin:
         self.show_base(bp, zoom_to_letters=True)
         return True
 
+    def _more_mark_at(self, pos: QPointF) -> bool:
+        """Whether ``pos`` (viewport) is on a "⋯ N more rows" pill."""
+        marks = getattr(self, "_more_marks", None)
+        if not marks or not self.tracks or not self.in_header(pos):
+            return False
+        y = self._header_y(pos)
+        if y is None:
+            return False
+        hit = QPointF(float(pos.x()), float(y))
+        for t in self.tracks:
+            r = marks.get(id(t))
+            if r is not None and r.contains(hit) and self._hidden_rows(t) > 0:
+                return True
+        return False
+
     def tracks_hover_cursor(self, pos: QPointF):
-        """Cursor hint: up-down on a track's bottom line, left-right on an exon edge.
-        None elsewhere, so the arrow stays (the ruler is still dragged to zoom and
-        names to reorder)."""
+        """Cursor hint: hand on "more rows", up-down on a track's bottom line,
+        left-right on an exon edge. None elsewhere, so the arrow stays (the ruler
+        is still dragged to zoom and names to reorder)."""
         from PySide6.QtWidgets import QApplication
 
-        # exon edges first: a short gene track's height latch (bottom ±40 px) used to
-        # cover the whole model, so the pointer never became the left-right arrow
+        # The pill sits on the height line; the resize cursor used to cover the click.
+        if self._more_mark_at(pos):
+            self._resize_hover = None
+            return Qt.CursorShape.PointingHandCursor
+        # exon edges before the height line: a short gene track's bottom grab used to
+        # cover the model, so the pointer never became the left-right arrow
         edge = self.gene_edge_at(pos)
         if edge is not None and (edge[1] in self.tracks[edge[0]].selected
                                  or _edit_modifier(QApplication.keyboardModifiers())):
