@@ -1301,10 +1301,16 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             self._update_scrollbars()
         if self.wrap_active():
             self._wrap_scroll_to(bp)
+            kick = getattr(self, "_kick_bam_reads", None)
+            if kick is not None:
+                kick()
             self.viewport().update()
             self.viewChanged.emit()
             return
         self._scroll_to(int(bp * self.ppb - self._data_w() / 2))
+        kick = getattr(self, "_kick_bam_reads", None)
+        if kick is not None:
+            kick()
         self.viewport().update()
         self.viewChanged.emit()
 
@@ -1824,6 +1830,10 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         # centred: a short range shown at the maximum zoom sits in the middle
         mid = (start0 + end0) / 2 * self.ppb
         self._scroll_to(int(mid - self._data_w() / 2))
+        # Coverage-only → reads: start BAM workers before the first paint.
+        kick = getattr(self, "_kick_bam_reads", None)
+        if kick is not None:
+            kick()
         self.viewport().update()
         self.viewChanged.emit()
 
@@ -3761,6 +3771,16 @@ class ContigViewPanel(QWidget):
         layout_sec.toggled.connect(lambda on: _write("rail_layout", bool(on)))
         self.layout_panel.styleChanged.connect(self._set_ann_style)
         self.genes.attach(self._rail.add_section("Gene editor"))
+        from genomeflow.widgets.sessions_panel import SessionsPanel
+
+        sessions_sec = self._rail.add_section("Sessions")
+        self.sessions_panel = SessionsPanel(sessions_sec.body)
+        sessions_sec.content.addWidget(self.sessions_panel)
+        sessions_sec.holder.show()
+        sessions_sec.set_open(_read_bool("rail_sessions", False))
+        sessions_sec.toggled.connect(lambda on: _write("rail_sessions", bool(on)))
+        self.sessions_panel.loadRequested.connect(self._sessions_load)
+        self.sessions_panel.storeRequested.connect(self._sessions_store)
         team_sec = self._rail.add_section("Team")
         self.genes.attach_team(team_sec)
         team_sec.toggled.connect(lambda on: self.genes.refresh() if on else None)
@@ -4125,6 +4145,7 @@ class ContigViewPanel(QWidget):
 
                 total = sum(sizes) or self.width()
                 self._view_split.setSizes([max(0, total - RAIL_W), 0, RAIL_W])
+            self._refresh_sessions_panel()
         else:
             goto.setMinimumWidth(80)
             goto.setMaximumWidth(16777215)
@@ -5075,6 +5096,7 @@ class ContigViewPanel(QWidget):
                 self._go_to()
         else:
             self.canvas.set_model(None)
+        self._refresh_sessions_panel(path)
 
     # one chromosome is held in memory; longer ones are drawn without bases
     BROWSER_SEQ_LIMIT = 400_000_000
@@ -6283,6 +6305,50 @@ class ContigViewPanel(QWidget):
             target += gt.SESSION_SUFFIX
         gt.write_session(Path(target), ref, self.canvas.tracks, self._current_locus())
         self.fileWritten.emit(Path(target))
+        self._refresh_sessions_panel(Path(target))
+
+    def _sessions_load(self, path=None) -> None:
+        """Sessions rail: Load… or a recent .rvgb row."""
+        win = self.window()
+        if hasattr(win, "open_session_file"):
+            win.open_session_file(str(path) if path else None)
+            self._refresh_sessions_panel()
+            return
+        from PySide6.QtWidgets import QFileDialog, QMessageBox
+
+        if path is None:
+            start = str(Path(self._path).parent) if self._path else ""
+            chosen, _f = QFileDialog.getOpenFileName(
+                self, "Open Session", start,
+                "Genome browser session (*.rvgb);;All files (*)")
+            if not chosen:
+                return
+            path = Path(chosen)
+        else:
+            path = Path(path)
+        if not path.is_file():
+            QMessageBox.warning(self, "Open Session", f"{path.name} was not found.")
+            return
+        self._path = path
+        self._load_session(path)
+        self._refresh_sessions_panel(path)
+
+    def _sessions_store(self, path=None) -> None:
+        """Sessions rail: Store current…"""
+        win = self.window()
+        if hasattr(win, "save_session_as"):
+            out = win.save_session_as(str(path) if path else None)
+            if out is not None:
+                self._refresh_sessions_panel(Path(out))
+            return
+        self._save_session_as()
+
+    def _refresh_sessions_panel(self, current: Path | None = None) -> None:
+        panel = getattr(self, "sessions_panel", None)
+        if panel is None:
+            return
+        cur = current or (Path(self._path) if self._session is not None and self._path else None)
+        panel.refresh(cur)
 
     def _go_to_feature(self, text: str) -> bool:
         """Jump to the first track feature whose name contains ``text``."""
@@ -6347,6 +6413,7 @@ class ContigViewPanel(QWidget):
         r.tracks_section.set_open(_read_bool("rail_tracks", True))
         r.tracksShown.connect(self._show_tracks)
         r.trackMoved.connect(self._move_track)
+        r.trackMenuRequested.connect(self._track_menu)
         r.bm_section.set_open(_read_bool("rail_bookmarks", True))
         r.find_section.set_open(_read_bool("rail_find", True))
         r.set_sort(_read_text("rail_sort", "file"))

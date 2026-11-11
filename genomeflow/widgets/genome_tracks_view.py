@@ -82,14 +82,14 @@ GENE_EDGE_GRAB = 12       # px either side of an exon edge that drag it
 GENE_MARKS_SPAN = 2_000_000     # wider views: splice sites are not checked
 # the Display section: how annotation tracks are drawn (one setting for all of them)
 ANN_STYLE_DEFAULT = {
-    "label": "on",            # on the model, "below" it, or "off"
-    "model_h": 11,            # px: a gene model's height
+    "label": "below",         # on the gene, below it (default), or off
+    "model_h": 11,            # px: gene / feature bar height
     "gap": 3,                 # px between rows
-    "label_pt": 7,            # the names' font size
+    "label_pt": 7,            # label font size
     "forward": "#d9a21b",     # the editing track's + and - strand colours
     "reverse": "#3f7fbf",
     "arrows": True,           # strand chevrons along features
-    "hover_info": True,       # feature hover card on annotation tracks
+    "hover_info": True,       # details hover card on annotation tracks
 }
 GENE_SNAP_PX = 8          # a dragged edge this near an evidence edge snaps to it
 GENE_MATCH = QColor("#1e9e5a")    # allowed splice edge / RNA-supported intron or drag
@@ -634,6 +634,10 @@ class GenomeTracksMixin:
         memo = t.__dict__.get("_view_rows_memo")
         if memo is not None and memo[0] == key:
             return memo[1]
+        known = getattr(t, "rows_known", None)
+        if known is not None and not known(m.ref_id):
+            # BAM not loaded for this chrom yet: do not sync-fetch just for height.
+            return max(1, getattr(t, "_view_rows", None) or 1)
         if hasattr(t, "max_row_in"):
             n = t.max_row_in(m.ref_id, a, b) + 1     # reads: counted in numpy
         elif t.count_in(m.ref_id, a, b) > 20_000:
@@ -904,6 +908,12 @@ class GenomeTracksMixin:
             vis = (v - 4, v + self.viewport().height() + 4)
             if v > 0 and hasattr(self, "stuck_frozen_tracks"):
                 stuck = {i for i, *_rest in self.stuck_frozen_tracks(v)}
+        # One short BAM wait for the whole frame (not PAINT_WAIT × every track).
+        # Jumping from a coverage-only view into reads used to stack those waits
+        # and freeze the UI until each track's first tile arrived.
+        import time as _time
+        bam_deadline = None if exporting else (
+            _time.monotonic() + float(getattr(gt.IndexedBamTrack, "PAINT_WAIT", 0.015)))
         for k, (t, (top, h)) in enumerate(zip(self.tracks, self._extra_spans)):
             if only is not None and k != only:
                 continue
@@ -924,7 +934,8 @@ class GenomeTracksMixin:
                     if self._aln_reads_here(t):
                         self._link_junctions(t)
                         t.source.on_tile_ready = self._tile_ready_soon
-                        with t.drawing() if not exporting else _no_ctx():
+                        draw = t.drawing(deadline=bam_deadline) if not exporting else _no_ctx()
+                        with draw:
                             self._paint_junction_track(p, t, top, h - TRACK_GAP, bp0, bp1, w)
                     else:
                         self._paint_junction_track(p, t, top, h - TRACK_GAP, bp0, bp1, w)
@@ -939,7 +950,10 @@ class GenomeTracksMixin:
                         drawing = getattr(t, "drawing", None) if not exporting else None
                         if drawing is not None:
                             t.on_tile_ready = self._tile_ready_soon
-                        with drawing() if drawing is not None else _no_ctx():
+                            draw_ctx = drawing(deadline=bam_deadline)
+                        else:
+                            draw_ctx = _no_ctx()
+                        with draw_ctx:
                             self._paint_aln_track(p, t, top, h, bp0, bp1, w, mid)
                 self._paint_more_mark(p, t, top, h, w)
             except Exception as exc:  # noqa: BLE001 - a bad file must not break the view
@@ -1556,13 +1570,35 @@ class GenomeTracksMixin:
         b = max(a + 1, self.bp_at(min(w, self.x_of(bp1))))
         if not t.reads_visible(a, b):
             return f"Zoom in below {gt.BAM_READ_WINDOW // 1000:,} kb to see the reads"
-        n_here = t.count_in(m.ref_id, a, b + 1)
+        # Ask whether tiles are ready before count_in (that starts a fetch). A jump
+        # from a coverage-only place used to block on the first decode per track.
         loaded = getattr(t, "loaded_near", None)
         if loaded is not None and not loaded(m.ref_id, a, b + 1):
+            req = getattr(t, "request_reads", None)
+            if req is not None:
+                req(m.ref_id, a, b + 1)
             return "Loading reads…"
+        n_here = t.count_in(m.ref_id, a, b + 1)
         if n_here > MAX_DRAWN:
             return f"{n_here:,} alignments here: zoom in to see them"
         return a, b
+
+    def _kick_bam_reads(self) -> None:
+        """Start decoding BAM tiles for the place in view (no wait). Call after a
+        jump into the read window so the first paint already has workers busy."""
+        m = self.model
+        span = self.visible_span() if m is not None else None
+        if m is None or span is None:
+            return
+        a, b = int(span[0]), int(span[1])
+        for t in self.tracks:
+            if getattr(t, "kind", None) != gt.KIND_ALIGNMENT:
+                continue
+            if not t.reads_visible(a, b):
+                continue
+            req = getattr(t, "request_reads", None)
+            if req is not None:
+                req(m.ref_id, a, b)
 
     def _coverage_peak(self, t, a: int, b: int) -> float:
         """Depth scale for the coverage: the highest depth within a view on either

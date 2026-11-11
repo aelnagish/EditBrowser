@@ -24,6 +24,41 @@ def test_hover_card_uses_key_value_layout(qapp):
     tip.close()
 
 
+def test_hover_flags_wrap_with_line_cap(qapp):
+    """Long Flags wrap onto a few lines; the rest is cut with … (no overlap onto Mate)."""
+    from PySide6.QtGui import QFont
+
+    from genomeflow.widgets.track_item_popup import (
+        HOVER_VALUE_MAX_LINES,
+        HoverCard,
+        limit_hover_value,
+    )
+
+    flags = ("163 (paired, proper pair, mate reverse, second in pair, "
+             "secondary, QC fail, duplicate, supplementary)")
+    limited = limit_hover_value(flags, max_width=200, font=QFont())
+    assert limited.count("\n") + 1 <= HOVER_VALUE_MAX_LINES
+    assert limited.endswith("…")
+    assert "supplementary" not in limited  # truncated before the last bits
+
+    tip = HoverCard(
+        [("Read", "r1"),
+         ("Position", "scaffold_9:1–150 (+)"),
+         ("Flags", flags),
+         ("Mate", "scaffold_9:100 (-)")],
+        footer="Click for details")
+    tip.show_at(QPoint(40, 40))
+    qapp.processEvents()
+    vals = tip.findChildren(QLabel, "hoverValue")
+    flag_lab = next(v for v in vals if "163" in v.text())
+    mate_lab = next(v for v in vals if "Mate" not in v.text() and "scaffold_9:100" in v.text())
+    assert "\n" in flag_lab.text() or "…" in flag_lab.text()
+    assert flag_lab.height() >= int(flag_lab.fontMetrics().lineSpacing() * 1.5)
+    # Flags box ends above Mate — no paint-through.
+    assert flag_lab.geometry().bottom() <= mate_lab.geometry().top()
+    tip.close()
+
+
 def test_track_menu_copy_file_path(qapp, tmp_path):
     import platform
 
@@ -59,6 +94,63 @@ def test_plain_hover_wraps_full_path(qapp):
     assert "…" not in plains[1].text() and "..." not in plains[1].text()
     assert tip.height() > 40          # wrapped onto more than one line
     tip.close()
+
+
+def test_compact_hover_card_sizes_to_short_hint(qapp):
+    tip = HoverCard(lines=["Import from BED file…", "Export as BED file…"],
+                    compact=True)
+    tip.show_at(QPoint(20, 20))
+    qapp.processEvents()
+    assert tip.objectName() == "trackHoverCard"
+    assert tip.width() < 420
+    tip.close()
+
+
+def test_compact_bookmark_tip_width_follows_locus_not_name(qapp):
+    """Width is the longest line capped at figure-2 locus; chrom/position stay one line."""
+    from PySide6.QtWidgets import QLabel
+
+    from genomeflow.widgets.track_item_popup import HOVER_LOCUS_SAMPLE, HoverCard
+
+    tip = HoverCard(lines=["bgh", "scaffold_6", "1,358,014-1,359,823"], compact=True)
+    tip.show_at(QPoint(20, 20))
+    qapp.processEvents()
+    plains = tip.findChildren(QLabel, "plain")
+    assert [p.text() for p in plains] == ["bgh", "scaffold_6", "1,358,014-1,359,823"]
+    # Not squeezed to the short name — position fits on one line.
+    assert plains[2].height() <= plains[2].fontMetrics().lineSpacing() + 6
+    fig2 = tip.fontMetrics().horizontalAdvance(HOVER_LOCUS_SAMPLE) + 40
+    assert tip.width() <= fig2 + 8
+    assert plains[0].width() == plains[2].width()
+    tip.close()
+
+
+def test_hover_tip_binder_replaces_qt_tooltip(qapp, monkeypatch):
+    from PySide6.QtCore import QEvent
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication, QLabel, QToolButton, QWidget
+
+    from genomeflow.widgets.track_item_popup import HOVER_HINT_DELAY_MS, HoverTipBinder
+
+    host = QWidget()
+    host.resize(400, 200)
+    host.show()
+    btn = QToolButton(host)
+    btn.setText("⋯")
+    btn.move(20, 20)
+    btn.show()
+    binder = HoverTipBinder(host, delay_ms=HOVER_HINT_DELAY_MS)
+    binder.bind(btn, "Import from BED file…", "Export as BED file…")
+    assert btn.toolTip() == ""
+    monkeypatch.setattr(QApplication, "widgetAt", staticmethod(lambda _p: btn))
+    QApplication.sendEvent(btn, QEvent(QEvent.Type.Enter))
+    QTest.qWait(HOVER_HINT_DELAY_MS + 80)
+    tip = binder._tip
+    assert tip is not None and tip.objectName() == "trackHoverCard"
+    plains = [p.text().replace("\u200b", "") for p in tip.findChildren(QLabel, "plain")]
+    assert plains == ["Import from BED file…", "Export as BED file…"]
+    binder.hide()
+    host.close()
 
 
 def test_track_hover_card_for_label(qapp, tmp_path):

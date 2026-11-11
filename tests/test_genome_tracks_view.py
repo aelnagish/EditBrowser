@@ -1493,6 +1493,40 @@ def test_mapping_track_has_a_fixed_height_and_marks_hidden_rows(
     top, h = c._extra_spans[0]
     assert c._blit_rects == [(top, h - gtv.TRACK_GAP - gtv.GenomeTracksMixin.MORE_H)]
 
+def test_rail_sessions_under_gene_editor(qapp, genome, tmp_path, monkeypatch):
+    """Sessions sits under Gene editor: Store current / Load / recent list."""
+    from pathlib import Path
+
+    from genomeflow.widgets import genome_browser_window as gbw
+
+    session, panel = _browser(qapp, genome)
+    gbw.remember_session(session)
+    sp = panel.sessions_panel
+    assert sp.store.text() == "Store current…"
+    assert sp.load.text() == "Load…"
+    # Order in the rail extras: … Gene editor, Sessions, Team
+    gene_h = panel.genes.section.holder
+    sess_h = next(
+        w for w in panel._rail._extra_body.findChildren(type(gene_h))
+        if w is not gene_h and w.isAncestorOf(sp))
+    team_h = panel.genes.team_section.holder
+    extras = panel._rail._extra
+    assert extras.indexOf(gene_h) < extras.indexOf(sess_h) < extras.indexOf(team_h)
+    sp.refresh(session)
+    assert "Current:" in sp.current.text()
+    assert sp._list.count() >= 1
+    loaded = []
+    monkeypatch.setattr(panel, "_load_session", lambda p: loaded.append(Path(p)))
+    other = tmp_path / "other.rvgb"
+    gt.write_session(other, genome, [])
+    sp.loadRequested.emit(other)
+    assert loaded == [other]
+    monkeypatch.setattr(panel, "_save_session_as", lambda: loaded.append("store"))
+    sp.storeRequested.emit(None)
+    assert loaded[-1] == "store"
+    panel.close()
+
+
 def test_browser_saves_and_opens_sessions_and_has_a_bookmarks_menu(
         qapp, genome, tmp_path, monkeypatch):
     from PySide6.QtWidgets import QDialog
@@ -1564,6 +1598,18 @@ def test_track_height_show_all_fits_every_row(qapp, genome, tmp_path, monkeypatc
     # dragging (or a set height) leaves Show all
     c.set_track_height(0, 90)
     assert "show_all" not in t.settings
+
+
+def test_show_range_kicks_bam_reads_before_paint(qapp, genome, tmp_path):
+    """Coverage → reads jump starts workers in show_range, not only mid-paint."""
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    c = panel.canvas
+    t = c.tracks[0]
+    kicked = []
+    t.request_reads = lambda ref, a, b: kicked.append((ref, a, b))
+    c.show_range(100, 220)
+    assert kicked and kicked[0][0] == c.model.ref_id
+    panel.close()
 
 
 def test_bam_loads_in_the_background_and_neighbour_tiles_are_drawn_ahead(
@@ -1647,15 +1693,19 @@ def test_rail_sorts_sequences_and_finds_features(qapp, genome):
     r.set_density({"chr1": [0.1, 0.9], "chr2": [0.2], "chr10": [0.0]})
     order = lambda: [c for c, _n in r.map.chroms]          # noqa: E731
     assert order() == ["chr10", "chr2", "chr1"]             # file order
+    assert r.sort.text() == "Order"
+    assert r._sort_actions["file"].isChecked()
     seen = []
     r.sortChanged.connect(seen.append)
     for key, want in (("name", ["chr1", "chr2", "chr10"]),
                       ("length", ["chr2", "chr1", "chr10"]),
                       ("density", ["chr1", "chr2", "chr10"])):
-        r.sort.setCurrentIndex(r.sort.findData(key))
+        r._sort_actions[key].trigger()
         assert order() == want, key
+        assert r._sort_actions[key].isChecked()
     assert seen[-1] == "density"
-    r.sort.setCurrentIndex(0)                   # back to file order (it is remembered)
+    r.set_sort("file")                   # back to file order (it is remembered)
+    assert r._sort_actions["file"].isChecked()
     r.set_chroms(panel._nav_chroms())
     # Find: only the annotation track is offered; mapped reads are not searched
     names = [r.find_track.itemText(i) for i in range(r.find_track.count())]
@@ -1999,8 +2049,178 @@ def test_side_panel_is_narrow_and_long_names_give_way(qapp):
     r.close()
 
 
+def test_rail_bookmark_tip_uses_hover_card(qapp, monkeypatch):
+    """Bookmarks: HoverCard only when name/place is truncated; none when all fits."""
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication, QLabel
+
+    from genomeflow.widgets import genome_navigator as gn
+    from genomeflow.widgets.genome_navigator import Bookmark
+
+    r = gn.NavigatorRail()
+    r.resize(320, 600)
+    r.show()
+    r.set_bookmarks([Bookmark(name="TE", chrom="scaffold_9", start=10, end=50,
+                              note="check ends")])
+    qapp.processEvents()
+    row = r.bm_box.itemAt(0).widget()
+    assert row.toolTip() == ""
+    assert row.tip_lines[0] == "TE"
+    assert row.note is None  # notes are not listed on bookmark rows
+    assert row.tip_delay_ms == 0
+    assert not row.tip_needed()  # short name + locus fit → no info window
+    monkeypatch.setattr(QApplication, "widgetAt", staticmethod(lambda _p: row))
+    r._arm_track_tip(row)
+    QTest.qWait(20)
+    assert r._track_tip is None
+
+    # When the locus line is clipped, HoverCard shows name / chrom / position.
+    r.set_bookmarks([Bookmark(name="similarity", chrom="scaffold_23",
+                              start=1_534_251, end=1_534_252)])
+    qapp.processEvents()
+    row = r.bm_box.itemAt(0).widget()
+    row.where.setFixedWidth(40)   # force "…" on the place line
+    qapp.processEvents()
+    assert row.where.is_elided() and row.tip_needed()
+    monkeypatch.setattr(QApplication, "widgetAt", staticmethod(lambda _p: row))
+    r._arm_track_tip(row)
+    QTest.qWait(20)
+    tip = r._track_tip
+    assert tip is not None and tip.objectName() == "trackHoverCard"
+    plains = [p.text().replace("\u200b", "") for p in tip.findChildren(QLabel, "plain")]
+    assert plains[0] == "similarity" and plains[1] == "scaffold_23"
+    assert plains[2] == row.tip_lines[2]
+    from genomeflow.widgets.track_item_popup import HOVER_LOCUS_SAMPLE
+
+    fig2 = tip.fontMetrics().horizontalAdvance(HOVER_LOCUS_SAMPLE) + 40
+    assert tip.width() <= fig2 + 8
+    r._hide_track_tip()
+    r.close()
+
+
+def test_rail_bookmark_order_and_filter(qapp):
+    """Bookmarks Order button ticks a sort; filter keeps edit indices."""
+    from genomeflow.widgets import genome_navigator as gn
+    from genomeflow.widgets.genome_navigator import (
+        BOOKMARK_COLORS,
+        BM_SORT_ADDED,
+        BM_SORT_COLOR,
+        BM_SORT_NAME,
+        BM_SORT_POSITION,
+        Bookmark,
+    )
+
+    r = gn.NavigatorRail()
+    r.show()
+    r.set_bookmarks([
+        Bookmark(name="zeta", chrom="scaffold_2", start=100, end=200, note="hidden",
+                 color=BOOKMARK_COLORS[2]),
+        Bookmark(name="alpha", chrom="scaffold_10", start=50, end=60,
+                 color=BOOKMARK_COLORS[0]),
+        Bookmark(name="beta", chrom="scaffold_2", start=10, end=20,
+                 color=BOOKMARK_COLORS[1]),
+    ])
+    assert r.bm_sort.isVisible() and r.bm_filter.isVisible()
+    assert r.bm_sort.text() == "Order"
+    assert "Colour" in [a.text() for a in r._bm_sort_actions.values()]
+    assert r._bm_sort_actions[BM_SORT_ADDED].isChecked()
+    assert r.bm_box.count() == 3
+    assert r.bm_box.itemAt(0).widget().title.full_text() == "zeta"
+    r._set_bm_sort(BM_SORT_NAME)
+    assert r._bm_sort_actions[BM_SORT_NAME].isChecked()
+    assert [r.bm_box.itemAt(i).widget().title.full_text() for i in range(3)] == [
+        "alpha", "beta", "zeta"]
+    r._set_bm_sort(BM_SORT_POSITION)
+    assert r._bm_sort_actions[BM_SORT_POSITION].isChecked()
+    assert [r.bm_box.itemAt(i).widget().title.full_text() for i in range(3)] == [
+        "beta", "zeta", "alpha"]
+    r._set_bm_sort(BM_SORT_COLOR)
+    assert r._bm_sort_actions[BM_SORT_COLOR].isChecked()
+    # Palette order: red, purple, teal → alpha, beta, zeta
+    assert [r.bm_box.itemAt(i).widget().title.full_text() for i in range(3)] == [
+        "alpha", "beta", "zeta"]
+    r.bm_filter.setText("alpha")
+    assert r.bm_box.count() == 1
+    assert r.bm_box.itemAt(0).widget().title.full_text() == "alpha"
+    # Filtered row still maps to original index 1 for Edit/Delete.
+    assert r._bookmark_rows()[0][0] == 1
+    r.close()
+
+
+def test_rail_control_hints_use_hover_card(qapp, monkeypatch):
+    """Bookmarks ⋯ / + Add use HoverCard hints, not the system QToolTip."""
+    from PySide6.QtCore import QEvent
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication, QLabel
+
+    from genomeflow.widgets import genome_navigator as gn
+    from genomeflow.widgets.track_item_popup import HOVER_HINT_DELAY_MS
+
+    r = gn.NavigatorRail()
+    r.show()
+    assert r.bm_more.toolTip() == ""
+    assert r.add_btn.toolTip() == ""
+    monkeypatch.setattr(QApplication, "widgetAt", staticmethod(lambda _p: r.bm_more))
+    QApplication.sendEvent(r.bm_more, QEvent(QEvent.Type.Enter))
+    QTest.qWait(HOVER_HINT_DELAY_MS + 80)
+    tip = r._hints._tip
+    assert tip is not None and tip.objectName() == "trackHoverCard"
+    plains = [p.text().replace("\u200b", "") for p in tip.findChildren(QLabel, "plain")]
+    assert plains == ["Import from BED file…", "Export as BED file…"]
+    r._hints.hide()
+    r.close()
+
+
+def test_bookmark_dialog_note_position_custom_color(qapp, monkeypatch):
+    """Note is a single-line field; Position is editable; custom colours can be added."""
+    from PySide6.QtGui import QColor
+    from PySide6.QtWidgets import QColorDialog, QDialog, QLineEdit
+
+    from genomeflow.widgets.genome_navigator import BOOKMARK_COLORS, Bookmark, BookmarkDialog
+
+    bm = Bookmark(name="bgh01137", chrom="scaffold_9", start=3_356_713, end=3_356_714,
+                  note="", color=BOOKMARK_COLORS[-1])
+    dlg = BookmarkDialog(bm, None, "Add bookmark")
+    assert isinstance(dlg.note, QLineEdit)
+    assert dlg.note.objectName() == "bmField"
+    assert isinstance(dlg.place, QLineEdit)
+    assert "scaffold_9" in dlg.place.text()
+    dlg.place.setText("scaffold_9:1,000-2,000")
+    dlg.note.setText("check junction")
+    monkeypatch.setattr(
+        QColorDialog, "getColor",
+        staticmethod(lambda *_a, **_k: QColor("#112233")))
+    dlg._add_custom_color()
+    assert dlg.color.lower() == "#112233"
+    assert any(c.lower() == "#112233" for c, _b in dlg._swatches)
+    dlg.accept()
+    assert dlg.result() == QDialog.DialogCode.Accepted
+    out = dlg.result_bookmark()
+    assert out.chrom == "scaffold_9" and out.start == 999 and out.end == 2000
+    assert out.note == "check junction" and out.color.lower() == "#112233"
+    dlg.close()
+
+
+def test_rail_track_right_click_opens_track_menu(qapp, genome):
+    """Right-click a Tracks-list name uses the same track menu as the view."""
+    from PySide6.QtCore import QPoint
+
+    _session, panel = _browser(qapp, genome)
+    r = panel._rail
+    r.show()
+    qapp.processEvents()
+    assert r.track_boxes
+    # Don't run menu.exec — only check the rail emits the index.
+    r.trackMenuRequested.disconnect(panel._track_menu)
+    got = []
+    r.trackMenuRequested.connect(lambda i, pos: got.append((i, pos)))
+    r.track_boxes[0].menuRequested.emit(QPoint(40, 80))
+    assert got and got[0][0] == 0
+    panel.close()
+
+
 def test_rail_tracks_bookmarks_find_show_all_rows(qapp):
-    """Tracks / Bookmarks / Find expand to list every row (rail scrolls, not a nested bar)."""
+    """Tracks / Bookmarks / Find list every row in a capped nested scroll (like Genome)."""
     from genomeflow.widgets import genome_navigator as gn
     from genomeflow.widgets.genome_navigator import Bookmark
 
@@ -2008,13 +2228,19 @@ def test_rail_tracks_bookmarks_find_show_all_rows(qapp):
     r.show()
     r.set_tracks([(f"t{i}.bam", True, f"/tmp/t{i}.bam") for i in range(12)])
     assert len(r.track_boxes) == 12
-    assert not hasattr(r, "tracks_scroll")
+    assert r.tracks_scroll.isVisible()
+    assert r.tracks_scroll.height() == gn.RAIL_LIST_ROWS * gn.TRACK_ROW_H + 6
     r.set_bookmarks([Bookmark(name=f"b{i}", chrom="chr1", start=i, end=i + 10)
                      for i in range(12)])
-    assert r.bm_box.count() == 12 and not hasattr(r, "bm_scroll")
+    assert r.bm_box.count() == 12 and r.bm_scroll.isVisible()
+    assert r.bm_scroll.height() == gn.RAIL_LIST_ROWS * gn.BOOKMARK_ROW_H + 6
     r.set_find_results(
         [(f"g{i}", "chr1", i, i + 5, "") for i in range(12)], 12)
-    assert r.find_results.count() == 12 and not hasattr(r, "find_scroll")
+    assert r.find_results.count() == 12 and r.find_scroll.isVisible()
+    assert r.find_scroll.height() == gn.RAIL_LIST_ROWS * gn.FIND_ROW_H + 6
+    # Short lists shrink the viewport (no empty scroll chrome).
+    r.set_tracks([("only.bam", True, "/tmp/only.bam")])
+    assert r.tracks_scroll.height() == 1 * gn.TRACK_ROW_H + 6
     r.close()
 
 
@@ -2553,11 +2779,13 @@ def test_layout_section_changes_annotation_drawing(qapp, genome):
     t = c.tracks[0]
     assert t.kind == gt.KIND_ANNOTATION
     before = c._row_h(t)
+    lp.label.setCurrentIndex(lp.label.findData("on"))
     lp.model_h.setValue(16)
     lp.gap.setValue(6)
     assert c._row_h(t) == 22 and c.ann_style()["model_h"] == 16
     lp.label.setCurrentIndex(lp.label.findData("below"))
     assert c._row_h(t) == 22 + c.ann_style()["label_pt"] + 5
+    assert lp.label.currentText() == "Below the gene"
     lp.label_pt.setValue(9)
     lp.arrows.setChecked(False)
     lp.hover_info.setChecked(False)
@@ -2581,7 +2809,7 @@ def test_layout_section_changes_annotation_drawing(qapp, genome):
     lp.findChild(type(lp.label.parent()), None)
     from PySide6.QtWidgets import QPushButton
 
-    next(b for b in lp.findChildren(QPushButton) if b.text() == "Reset to defaults").click()
+    next(b for b in lp.findChildren(QPushButton) if b.text() == "Restore").click()
     assert c._row_h(t) == before
     assert c.ann_style()["hover_info"] is True
     assert panel._rail.findChild(type(lp)) is lp

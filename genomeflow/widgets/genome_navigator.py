@@ -10,10 +10,11 @@ import time
 from dataclasses import asdict, dataclass, field
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QCursor, QFont, QFontMetrics, QPainter, QPen
+from PySide6.QtGui import QActionGroup, QColor, QCursor, QFont, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
+    QColorDialog,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -23,7 +24,6 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMenu,
-    QPlainTextEdit,
     QScrollArea,
     QSizePolicy,
     QStyle,
@@ -41,6 +41,10 @@ MAX_HISTORY = 100
 SORT_FILE, SORT_NAME, SORT_LENGTH, SORT_DENSITY = "file", "name", "length", "density"
 SORT_CHOICES = (("File order", SORT_FILE), ("Name", SORT_NAME),
                 ("Longest", SORT_LENGTH), ("Most features", SORT_DENSITY))
+BM_SORT_ADDED, BM_SORT_NAME, BM_SORT_POSITION, BM_SORT_COLOR = (
+    "added", "name", "position", "color")
+BM_SORT_CHOICES = (("Added order", BM_SORT_ADDED), ("Name", BM_SORT_NAME),
+                   ("Position", BM_SORT_POSITION), ("Colour", BM_SORT_COLOR))
 FIND_LIMIT = 200          # results listed in the Find section
 FIND_MIN_CHARS = 2        # don't search while the first letter is still being typed
 FIND_DEBOUNCE_MS = 450    # wait after typing before searching
@@ -58,6 +62,13 @@ DEFAULT_JUMP_BP = 20_000      # width shown after a click when the view was a wh
 RAIL_W = 290            # the rail's default width
 RAIL_MIN_W = 200        # and never narrower than this
 RAIL_FIELD_H = 22       # combo / filter height (match Display spin boxes)
+# Nested list viewports (Genome / Tracks / Bookmarks / Find): same idea as the
+# chromosome map — a short inner scroll stays smooth; the outer rail only moves
+# section chrome, not hundreds of rows.
+RAIL_LIST_ROWS = 10
+TRACK_ROW_H = 24
+BOOKMARK_ROW_H = 40
+FIND_ROW_H = 40
 # Slim pill scrollbars (rail sets its own sheet, so repeat the app look here).
 _SCROLLBAR_QSS = """
 QScrollBar:vertical {
@@ -98,10 +109,14 @@ class Bookmark:
     note: str = ""
     color: str = BOOKMARK_COLORS[0]
 
-    def locus(self) -> str:
+    def position(self) -> str:
+        """1-based place only (no chromosome), for tip / list lines."""
         if self.end - self.start <= 1:
-            return f"{self.chrom}:{self.start + 1:,}"
-        return f"{self.chrom}:{self.start + 1:,}-{self.end:,}"
+            return f"{self.start + 1:,}"
+        return f"{self.start + 1:,}-{self.end:,}"
+
+    def locus(self) -> str:
+        return f"{self.chrom}:{self.position()}"
 
     def to_json(self) -> dict:
         return asdict(self)
@@ -439,17 +454,29 @@ class ChromosomeMap(QWidget):
     def mouseMoveEvent(self, event) -> None:
         i, bp = self._hit(event.position())
         if i < 0:
-            self.setToolTip("")
+            if getattr(self, "_hints", None) is not None:
+                self._hints.hide()
             return
         chrom, n = self.chroms[i]
-        tip = f"{chrom} · {n:,} bp"
+        lines = [f"{chrom} · {n:,} bp"]
         if bp is not None:
-            tip += f"\nClick to go to {bp + 1:,}"
+            lines.append(f"Click to go to {bp + 1:,}")
         else:
-            tip += "\nClick to go to its start"
-        self.setToolTip(tip)
+            lines.append("Click to go to its start")
+        if getattr(self, "_hints", None) is None:
+            from genomeflow.widgets.track_item_popup import HoverTipBinder
+
+            self._hints = HoverTipBinder(self, delay_ms=200)
+        self._hints.refresh(self, *lines)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        if getattr(self, "_hints", None) is not None:
+            self._hints.hide()
+        super().leaveEvent(event)
 
     def mousePressEvent(self, event) -> None:
+        if getattr(self, "_hints", None) is not None:
+            self._hints.hide()
         if event.button() != Qt.MouseButton.LeftButton:
             return
         i, bp = self._hit(event.position())
@@ -476,28 +503,36 @@ class ChromosomeMap(QWidget):
 
 
 class _ListRow(QFrame):
-    """One row of the Bookmarks / Recent lists: a dot, a title, a place and a note."""
+    """One row of the Bookmarks / Find lists: a dot, a title, a place and a note.
+    Hover uses the same name+detail card as the Tracks list (no QToolTip)."""
 
     clicked = Signal()
     menuRequested = Signal(object)
+    hoverText = Signal(object)
+    hoverLeft = Signal(object)
 
     def __init__(self, title: str, where: str, note: str = "", color: str | None = None,
-                 mono_title: bool = False, parent: QWidget | None = None) -> None:
+                 mono_title: bool = False, parent: QWidget | None = None,
+                 tip_lines: list[str] | None = None, *,
+                 name_first: bool = False, show_note: bool = True,
+                 tip_delay_ms: int | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("navRow")
         self.setCursor(Qt.CursorShape.ArrowCursor)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setToolTip("")
+        # Figure-2 HoverCard lines: title first, then locus (compact = size to text).
+        self.tip_lines = list(tip_lines) if tip_lines is not None else (
+            [title, where] + ([note] if note and show_note else []))
+        self.tip_compact = True
+        # Bookmarks: show tip immediately (like read hover); tracks keep the dwell.
+        self.tip_delay_ms = (0 if tip_delay_ms is None and name_first
+                             else (TRACK_HOVER_DELAY_MS if tip_delay_ms is None
+                                   else int(tip_delay_ms)))
         _base, text, muted, _line = _palette_colors(self)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(8, 5, 8, 5)
         lay.setSpacing(1)
-        head = QHBoxLayout()
-        head.setSpacing(8)
-        if color:
-            dot = QLabel(self)
-            dot.setFixedSize(10, 10)
-            dot.setStyleSheet(f"background: {color}; border-radius: 5px;")
-            head.addWidget(dot, 0, Qt.AlignmentFlag.AlignVCenter)
         self.title = _ElidedLabel(title, self)
         tf = QFont(self.font())
         if mono_title:
@@ -506,8 +541,7 @@ class _ListRow(QFrame):
         else:
             tf.setWeight(QFont.Weight.DemiBold)
         self.title.setFont(tf)
-        head.addWidget(self.title, 1)
-        self.where = QLabel(where, self)
+        self.where = _ElidedLabel(where, self) if name_first else QLabel(where, self)
         wf = QFont(self.font())
         wf.setPointSize(max(8, wf.pointSize() - 2))
         if not mono_title:
@@ -515,10 +549,33 @@ class _ListRow(QFrame):
             wf.setStyleHint(QFont.StyleHint.Monospace)
         self.where.setFont(wf)
         self.where.setStyleSheet(f"color: {muted.name()};")
-        head.addWidget(self.where, 0, Qt.AlignmentFlag.AlignRight)
-        lay.addLayout(head)
+        if name_first:
+            # Name on its own line (full width); locus under it — name never loses to coords.
+            head = QHBoxLayout()
+            head.setSpacing(8)
+            if color:
+                dot = QLabel(self)
+                dot.setFixedSize(10, 10)
+                dot.setStyleSheet(f"background: {color}; border-radius: 5px;")
+                head.addWidget(dot, 0, Qt.AlignmentFlag.AlignVCenter)
+            head.addWidget(self.title, 1)
+            lay.addLayout(head)
+            if color:
+                self.where.setContentsMargins(18, 0, 0, 0)
+            lay.addWidget(self.where)
+        else:
+            head = QHBoxLayout()
+            head.setSpacing(8)
+            if color:
+                dot = QLabel(self)
+                dot.setFixedSize(10, 10)
+                dot.setStyleSheet(f"background: {color}; border-radius: 5px;")
+                head.addWidget(dot, 0, Qt.AlignmentFlag.AlignVCenter)
+            head.addWidget(self.title, 1)
+            head.addWidget(self.where, 0, Qt.AlignmentFlag.AlignRight)
+            lay.addLayout(head)
         self.note = None
-        if note:
+        if note and show_note:
             self.note = QLabel(note, self)
             self.note.setWordWrap(True)
             self.note.setStyleSheet(f"color: {muted.name()};")
@@ -529,7 +586,26 @@ class _ListRow(QFrame):
                            "QFrame#navRow:hover { background: palette(alternate-base); }")
         del text
 
+    def tip_needed(self) -> bool:
+        """Hover card only when the row truncates name or place (full text already shown)."""
+        title = self.title
+        if isinstance(title, _ElidedLabel) and title.is_elided():
+            return True
+        where = self.where
+        if isinstance(where, _ElidedLabel) and where.is_elided():
+            return True
+        return False
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self.hoverText.emit(self)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self.hoverLeft.emit(self)
+        super().leaveEvent(event)
+
     def mousePressEvent(self, event) -> None:
+        self.hoverLeft.emit(self)
         if event.button() == Qt.MouseButton.LeftButton:
             self.clicked.emit()
         elif event.button() == Qt.MouseButton.RightButton:
@@ -573,6 +649,14 @@ class _ElidedLabel(QLabel):
     def full_text(self) -> str:
         return self._full
 
+    def is_elided(self) -> bool:
+        """True when the visible text is shorter than the full string (a "…" was cut in)."""
+        if not self._full:
+            return False
+        room = max(10, self.width())
+        shown = self.fontMetrics().elidedText(self._full, Qt.TextElideMode.ElideMiddle, room)
+        return shown != self._full
+
     def minimumSizeHint(self) -> QSize:
         return QSize(20, super().minimumSizeHint().height())
 
@@ -600,6 +684,7 @@ class _ElidedCheck(QCheckBox):
     dragDone = Signal(float)
     hoverText = Signal(object)   # this widget — dwell before tip
     hoverLeft = Signal(object)
+    menuRequested = Signal(object)  # global QPoint — same track menu as the view
     DRAG_PX = 5
 
     def __init__(self, text: str, parent: QWidget | None = None, *,
@@ -657,6 +742,11 @@ class _ElidedCheck(QCheckBox):
             return
         super().mouseReleaseEvent(event)
 
+    def contextMenuEvent(self, event) -> None:  # noqa: N802
+        self.hoverLeft.emit(self)
+        self.menuRequested.emit(event.globalPos())
+        event.accept()
+
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         # the text gets what is left beside the tick box
@@ -665,6 +755,42 @@ class _ElidedCheck(QCheckBox):
         shown = self.fontMetrics().elidedText(self._full, Qt.TextElideMode.ElideMiddle, room)
         if shown != self.text():
             self.setText(shown)
+
+
+class _PixelScrollArea(QScrollArea):
+    """Trackpad-smooth vertical scroll; at the top/bottom edge, let a parent scroll."""
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        pixel = event.pixelDelta()
+        angle = event.angleDelta()
+        if not pixel.isNull():
+            dy, dx = pixel.y(), pixel.x()
+        else:
+            # Mouse wheel: angle is 1/8°, typically 120 per notch → ~30 px steps.
+            dy, dx = angle.y() // 4, angle.x() // 4
+        if event.modifiers() & Qt.KeyboardModifier.ShiftModifier and abs(dx) > abs(dy):
+            dy = dx
+        bar = self.verticalScrollBar()
+        if dy == 0 or bar.maximum() <= bar.minimum():
+            event.ignore()
+            return
+        old = bar.value()
+        bar.setValue(old - dy)
+        if bar.value() == old:
+            event.ignore()          # already at the edge → outer rail can move
+        else:
+            event.accept()
+
+
+def _fit_list_scroll(area: QScrollArea, n: int, row_h: int,
+                     max_rows: int = RAIL_LIST_ROWS) -> None:
+    """Cap a nested list viewport so the outer rail stays light to scroll."""
+    if n <= 0:
+        area.setFixedHeight(0)
+        area.hide()
+        return
+    area.show()
+    area.setFixedHeight(min(n, max_rows) * row_h + 6)
 
 
 class _ChevronCombo(QComboBox):
@@ -738,7 +864,8 @@ class _Section(QWidget):
         self.head.setChecked(True)
         self.head.setAutoRaise(True)
         self.head.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
-        self.head.setToolTip(f"Show or hide {title}")
+        self.head.setToolTip("")  # HoverCard via NavigatorRail._hints
+        self.hint = f"Show or hide {title}"
         self.head.setCursor(Qt.CursorShape.PointingHandCursor)
         self.head.setFont(title_font)
         self.head.setFixedHeight(self.HEAD_H)
@@ -787,6 +914,7 @@ class NavigatorRail(QWidget):
     trackShown = Signal(int, bool)                 # track index, shown (one at a time)
     tracksShown = Signal(list)                     # [(index, shown), ...] Shift range
     trackMoved = Signal(int, int)                  # track index, its new index
+    trackMenuRequested = Signal(int, object)       # track index, global QPoint
 
     def sizeHint(self) -> QSize:
         # not the width of the longest track name: that only gives way to "…"
@@ -802,17 +930,26 @@ class NavigatorRail(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
 
-
         self.setObjectName("navigatorRail")
         self.bookmarks: list[Bookmark] = []
         self.recent: list[Place] = []
+        self._track_tip = None
+        self._track_tip_for = None
+        self._track_tip_timer = QTimer(self)
+        self._track_tip_timer.setSingleShot(True)
+        self._track_tip_timer.timeout.connect(self._show_track_tip)
+        from genomeflow.widgets.track_item_popup import HoverTipBinder
+
+        self._hints = HoverTipBinder(self, on_arm=self._hide_track_tip)
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
-        scroll = QScrollArea(self)
+        scroll = _PixelScrollArea(self)
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.verticalScrollBar().valueChanged.connect(self._on_rail_scrolled)
         outer.addWidget(scroll)
+        self._scroll = scroll
         body = QWidget()
         body.setObjectName("navigatorBody")
         scroll.setWidget(body)
@@ -841,7 +978,8 @@ class NavigatorRail(QWidget):
         sf = QFont(self.density_track.font())
         sf.setPointSizeF(max(8.0, sf.pointSizeF() - 1.5))
         self.density_track.setFont(sf)
-        self.density_track.setToolTip(
+        self._hints.bind(
+            self.density_track,
             "Which track shades the sequence bars. Features (GFF / BED): darker where "
             "more start; signal (bigWig): darker where higher. Both are scaled to the "
             "top 1% so one outlier does not pale the rest")
@@ -853,24 +991,46 @@ class NavigatorRail(QWidget):
         self.map = ChromosomeMap(body)
         self.map.goRequested.connect(
             lambda c, a, b: self.goRequested.emit(c, a, b, ""))
-        self.map_scroll = QScrollArea(body)
+        self.map_scroll = _PixelScrollArea(body)
         self.map_scroll.setWidget(self.map)
         self.map_scroll.setWidgetResizable(True)
         self.map_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.map_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.genome.content.addWidget(self.map_scroll)
-        # the order of the list, then a filter on the names
-        self.sort = _ChevronCombo(body)
-        self.sort.setObjectName("densityCombo")
-        self.sort.setFixedHeight(RAIL_FIELD_H)
+        # Order button (menu with a tick) + filter on the names
+        self.sort = QToolButton(body)
+        self.sort.setObjectName("orderBtn")
+        self.sort.setText("Order")
         self.sort.setFont(sf)
+        self.sort.setFixedHeight(RAIL_FIELD_H)
+        self.sort.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.sort.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.sort.setStyleSheet(
+            "QToolButton#orderBtn {"
+            " border: 1px solid palette(midlight); border-radius: 6px;"
+            " padding: 0px 18px 0px 8px; background: palette(base);"
+            " text-align: left; }"
+            "QToolButton#orderBtn:hover { border-color: #3d7be0; }"
+            "QToolButton#orderBtn:pressed { border-color: #3d7be0; }"
+            "QToolButton#orderBtn::menu-indicator {"
+            " subcontrol-origin: padding; subcontrol-position: center right;"
+            " width: 12px; right: 4px; }")
+        self.sort.setFixedWidth(QFontMetrics(sf).horizontalAdvance("Order") + 36)
+        sort_menu = QMenu(self.sort)
+        self._sort_group = QActionGroup(sort_menu)
+        self._sort_group.setExclusive(True)
+        self._sort_actions: dict[str, object] = {}
+        self._sort_key = SORT_FILE
         for label, key in SORT_CHOICES:
-            self.sort.addItem(label, key)
-        self.sort.setToolTip("Order of the sequences: as in the genome file, by name "
-                             "(scaffold_2 before scaffold_10), longest first, or most "
-                             "features of the density track first")
-        self.sort.setFixedWidth(QFontMetrics(sf).horizontalAdvance("Most features") + 34)
-        self.sort.currentIndexChanged.connect(self._sort_picked)
+            act = sort_menu.addAction(label)
+            act.setCheckable(True)
+            act.setData(key)
+            self._sort_group.addAction(act)
+            self._sort_actions[key] = act
+            if key == SORT_FILE:
+                act.setChecked(True)
+        self._sort_group.triggered.connect(self._sort_picked)
+        self.sort.setMenu(sort_menu)
         self.filter = QLineEdit(body)
         self.filter.setPlaceholderText("Filter sequences…")
         self.filter.setFixedHeight(RAIL_FIELD_H)
@@ -894,9 +1054,17 @@ class NavigatorRail(QWidget):
         self.tracks_count.setStyleSheet(f"color: {muted};")
         self.tracks_count.setFixedHeight(_Section.HEAD_H)
         self.tracks_section.right.addWidget(self.tracks_count)
-        self.tracks_box = QVBoxLayout()
+        tracks_body = QWidget(body)
+        self.tracks_box = QVBoxLayout(tracks_body)
+        self.tracks_box.setContentsMargins(0, 0, 0, 0)
         self.tracks_box.setSpacing(2)          # the track names close together
-        self.tracks_section.content.addLayout(self.tracks_box)
+        self.tracks_scroll = _PixelScrollArea(body)
+        self.tracks_scroll.setWidget(tracks_body)
+        self.tracks_scroll.setWidgetResizable(True)
+        self.tracks_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.tracks_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.tracks_section.content.addWidget(self.tracks_scroll)
+        _fit_list_scroll(self.tracks_scroll, 0, TRACK_ROW_H)
         self.tracks_empty = QLabel("Add tracks from the Tracks menu or by dropping files "
                                    "on the view.", body)
         self.tracks_empty.setWordWrap(True)
@@ -905,11 +1073,6 @@ class NavigatorRail(QWidget):
         self.track_boxes: list[QCheckBox] = []
         self._tracks_sig = None
         self._track_anchor: int | None = None   # last plain click for Shift-range ticks
-        self._track_tip = None
-        self._track_tip_for: _ElidedCheck | None = None
-        self._track_tip_timer = QTimer(self)
-        self._track_tip_timer.setSingleShot(True)
-        self._track_tip_timer.timeout.connect(self._show_track_tip)
         lay.addWidget(self.tracks_section)
         lay.addWidget(self._rule(body))
 
@@ -924,14 +1087,18 @@ class NavigatorRail(QWidget):
         self.add_btn.setStyleSheet(
             "QToolButton { color: #3d7be0; border: none; padding: 0px; margin: 0px; }")
         self.add_btn.clicked.connect(self.addBookmarkRequested)
-        self.add_btn.setToolTip("Bookmark the selected region or the middle of the view "
-                                "(B)")
+        self._hints.bind(
+            self.add_btn,
+            "Bookmark the selected region or the middle of the view (B)")
         self.bm_section.right.addWidget(self.add_btn)
         self.bm_more = QToolButton(body)
         self.bm_more.setText("⋯")
         self.bm_more.setAutoRaise(True)
         self.bm_more.setFixedHeight(_Section.HEAD_H)
-        self.bm_more.setToolTip("Import bookmarks from a BED file, or export them as BED")
+        self._hints.bind(
+            self.bm_more,
+            "Import from BED file…",
+            "Export as BED file…")
         self.bm_more.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.bm_more.setStyleSheet(
             "QToolButton { border: none; padding: 0px 4px; margin: 0px; }"
@@ -943,9 +1110,64 @@ class NavigatorRail(QWidget):
         self.export_action.triggered.connect(self.exportBookmarksRequested)
         self.bm_more.setMenu(more)
         self.bm_section.right.addWidget(self.bm_more)
-        self.bm_box = QVBoxLayout()
+        # Order button (menu with a tick) + filter field.
+        self.bm_sort = QToolButton(body)
+        self.bm_sort.setObjectName("bmOrderBtn")
+        self.bm_sort.setText("Order")
+        self.bm_sort.setFont(sf)
+        self.bm_sort.setFixedHeight(RAIL_FIELD_H)
+        self.bm_sort.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.bm_sort.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.bm_sort.setStyleSheet(
+            "QToolButton#bmOrderBtn {"
+            " border: 1px solid palette(midlight); border-radius: 6px;"
+            " padding: 0px 18px 0px 8px; background: palette(base);"
+            " text-align: left; }"
+            "QToolButton#bmOrderBtn:hover { border-color: #3d7be0; }"
+            "QToolButton#bmOrderBtn:pressed { border-color: #3d7be0; }"
+            "QToolButton#bmOrderBtn::menu-indicator {"
+            " subcontrol-origin: padding; subcontrol-position: center right;"
+            " width: 12px; right: 4px; }")
+        self.bm_sort.setFixedWidth(QFontMetrics(sf).horizontalAdvance("Order") + 36)
+        bm_menu = QMenu(self.bm_sort)
+        self._bm_sort_group = QActionGroup(bm_menu)
+        self._bm_sort_group.setExclusive(True)
+        self._bm_sort_actions: dict[str, object] = {}
+        self._bm_sort_key = BM_SORT_ADDED
+        for label, key in BM_SORT_CHOICES:
+            act = bm_menu.addAction(label)
+            act.setCheckable(True)
+            act.setData(key)
+            self._bm_sort_group.addAction(act)
+            self._bm_sort_actions[key] = act
+            if key == BM_SORT_ADDED:
+                act.setChecked(True)
+        self._bm_sort_group.triggered.connect(self._bm_sort_picked)
+        self.bm_sort.setMenu(bm_menu)
+        self.bm_filter = QLineEdit(body)
+        self.bm_filter.setPlaceholderText("Filter bookmarks…")
+        self.bm_filter.setFixedHeight(RAIL_FIELD_H)
+        self.bm_filter.setFont(sf)
+        self.bm_filter.setClearButtonEnabled(True)
+        self.bm_filter.textChanged.connect(lambda _t: self._rebuild_bookmarks())
+        bm_tools = QHBoxLayout()
+        bm_tools.setSpacing(6)
+        bm_tools.addWidget(self.bm_sort)
+        bm_tools.addWidget(self.bm_filter, 1)
+        self.bm_section.content.addLayout(bm_tools)
+        self.bm_sort.hide()
+        self.bm_filter.hide()
+        bm_body = QWidget(body)
+        self.bm_box = QVBoxLayout(bm_body)
+        self.bm_box.setContentsMargins(0, 0, 0, 0)
         self.bm_box.setSpacing(2)
-        self.bm_section.content.addLayout(self.bm_box)
+        self.bm_scroll = _PixelScrollArea(body)
+        self.bm_scroll.setWidget(bm_body)
+        self.bm_scroll.setWidgetResizable(True)
+        self.bm_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.bm_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.bm_section.content.addWidget(self.bm_scroll)
+        _fit_list_scroll(self.bm_scroll, 0, BOOKMARK_ROW_H)
         self.bm_empty = QLabel("Press B to bookmark the place in view, with a note, or import a BED file from ⋯.", body)
         self.bm_empty.setWordWrap(True)
         self.bm_empty.setStyleSheet(f"color: {muted};")
@@ -963,8 +1185,10 @@ class NavigatorRail(QWidget):
         self.find_track.setObjectName("densityCombo")
         self.find_track.setFixedHeight(RAIL_FIELD_H)
         self.find_track.setFont(sf)
-        self.find_track.setToolTip("Which annotation track to search (GFF, GTF, BED…); "
-                                   "mapped reads are not searched")
+        self._hints.bind(
+            self.find_track,
+            "Which annotation track to search (GFF, GTF, BED…); "
+            "mapped reads are not searched")
         self.find_track.currentIndexChanged.connect(lambda _i: self._find_now())
         self.find_box = QLineEdit(body)
         self.find_box.setPlaceholderText("Find a gene, ID or note…")
@@ -990,9 +1214,17 @@ class NavigatorRail(QWidget):
         find_form.addRow(fl, self.find_track)
         find_form.addRow("", self.find_box)
         self.find_section.content.addLayout(find_form)
-        self.find_results = QVBoxLayout()
+        find_body = QWidget(body)
+        self.find_results = QVBoxLayout(find_body)
+        self.find_results.setContentsMargins(0, 0, 0, 0)
         self.find_results.setSpacing(2)
-        self.find_section.content.addLayout(self.find_results)
+        self.find_scroll = _PixelScrollArea(body)
+        self.find_scroll.setWidget(find_body)
+        self.find_scroll.setWidgetResizable(True)
+        self.find_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.find_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.find_section.content.addWidget(self.find_scroll)
+        _fit_list_scroll(self.find_scroll, 0, FIND_ROW_H)
         self.find_note = QLabel("Add a GFF, GTF or BED track to search its features.", body)
         self.find_note.setWordWrap(True)
         self.find_note.setStyleSheet(f"color: {muted};")
@@ -1007,11 +1239,17 @@ class NavigatorRail(QWidget):
         lay.addLayout(self._extra)
         self._extra_body = body
         lay.addStretch(1)
+        for sec in (self.genome, self.tracks_section, self.bm_section, self.find_section):
+            self._hints.bind(sec.head, sec.hint)
         # one flat panel background, like the main window's side panels: the
         # sequence list sits on it with no box of its own
         self.map_scroll.viewport().setAutoFillBackground(False)
         self.map.setAutoFillBackground(False)
         scroll.viewport().setAutoFillBackground(False)
+        for area in (self.tracks_scroll, self.bm_scroll, self.find_scroll,
+                     self.map_scroll):
+            area.viewport().setAutoFillBackground(False)
+            area.verticalScrollBar().valueChanged.connect(self._on_rail_scrolled)
         self.setStyleSheet(
             "QWidget#navigatorRail, QWidget#navigatorBody { background: palette(window); }"
             "QScrollArea { background: transparent; border: none; }"
@@ -1020,6 +1258,11 @@ class NavigatorRail(QWidget):
             "QLineEdit:focus { border-color: #3d7be0; }"
             + _COMBO_QSS + _SCROLLBAR_QSS)
 
+    def _on_rail_scrolled(self, _value: int = 0) -> None:
+        """Drop hover cards while the outer rail moves (they would lag the scroll)."""
+        self._hints.hide()
+        self._hide_track_tip()
+
     def add_section(self, title: str) -> "_Section":
         """A section of the rail's own style below Find, hidden until shown."""
         holder = QWidget(self._extra_body)
@@ -1027,6 +1270,7 @@ class NavigatorRail(QWidget):
         box.setContentsMargins(0, 0, 0, 0)
         box.setSpacing(self._extra.spacing())
         sec = _Section(title, holder)
+        self._hints.bind(sec.head, sec.hint)
         box.addWidget(sec)
         box.addWidget(self._rule(holder))
         self._extra.addWidget(holder)
@@ -1053,18 +1297,20 @@ class NavigatorRail(QWidget):
         self._apply_filter()
 
     def set_sort(self, key: str) -> None:
-        k = self.sort.findData(key)
-        self.sort.blockSignals(True)
-        self.sort.setCurrentIndex(max(0, k))
-        self.sort.blockSignals(False)
+        act = self._sort_actions.get(key) or self._sort_actions.get(SORT_FILE)
+        if act is not None:
+            act.setChecked(True)
+        self._sort_key = key if key in self._sort_actions else SORT_FILE
         self._apply_filter()
 
-    def _sort_picked(self, _i: int) -> None:
+    def _sort_picked(self, action) -> None:
+        key = str(action.data() or SORT_FILE)
+        self._sort_key = key
         self._apply_filter()
-        self.sortChanged.emit(str(self.sort.currentData() or SORT_FILE))
+        self.sortChanged.emit(key)
 
     def _sorted(self, chroms: list[tuple[str, int]]) -> list[tuple[str, int]]:
-        key = self.sort.currentData() or SORT_FILE
+        key = self._sort_key or SORT_FILE
         if key == SORT_NAME:
             return sorted(chroms, key=lambda c: natural_key(c[0]))
         if key == SORT_LENGTH:
@@ -1106,7 +1352,7 @@ class NavigatorRail(QWidget):
     def set_density(self, density: dict[str, list[float]]) -> None:
         """Values 0–1 along each sequence: darker is more."""
         self.map.density = density
-        if self.sort.currentData() == SORT_DENSITY:
+        if self._sort_key == SORT_DENSITY:
             self._apply_filter()
         self.map.update()
 
@@ -1163,11 +1409,16 @@ class NavigatorRail(QWidget):
         self._clear(self.find_results)
         self.find_hits = list(hits)
         for name, chrom, a, b, detail in hits:
-            row = _ListRow(name, f"{chrom}:{a + 1:,}", detail, parent=self._body)
-            row.setToolTip(f"{name}\n{chrom}:{a + 1:,}-{b:,}\nClick to go there")
+            where = f"{chrom}:{a + 1:,}-{b:,}"
+            tip = [name, where] + ([detail] if detail else [])
+            row = _ListRow(name, f"{chrom}:{a + 1:,}", detail,
+                           parent=self.find_scroll.widget(), tip_lines=tip)
             row.clicked.connect(lambda c=chrom, a_=a, b_=b, n=name:
                                 self.goRequested.emit(c, a_, b_, n))
+            row.hoverText.connect(self._arm_track_tip)
+            row.hoverLeft.connect(self._hide_track_tip)
             self.find_results.addWidget(row)
+        _fit_list_scroll(self.find_scroll, len(hits), FIND_ROW_H)
         text = self.find_box.text().strip()
         if not text:
             self.find_count.setText("")
@@ -1214,20 +1465,36 @@ class NavigatorRail(QWidget):
             box.dragDone.connect(lambda y, i=i: self._track_drop_at(i, y))
             box.hoverText.connect(self._arm_track_tip)
             box.hoverLeft.connect(self._hide_track_tip)
+            box.menuRequested.connect(
+                lambda pos, i=i: self.trackMenuRequested.emit(i, pos))
             self.tracks_box.addWidget(box)
             self.track_boxes.append(box)
+        _fit_list_scroll(self.tracks_scroll, len(tracks), TRACK_ROW_H)
         n_on = sum(1 for _n, on, _t in tracks if on)
         self.tracks_count.setText(f"{n_on} of {len(tracks)} shown" if n_on < len(tracks)
                                   else (f"{len(tracks)}" if tracks else ""))
         self.tracks_empty.setVisible(not tracks)
 
-    def _arm_track_tip(self, box: _ElidedCheck) -> None:
-        """Dwell on a track name before showing the figure-3 name+path card."""
-        if box is self._track_tip_for and self._track_tip is not None:
+    def _arm_track_tip(self, widget) -> None:
+        """Show the figure-2 name + detail card (tracks dwell; bookmarks like reads)."""
+        needed = getattr(widget, "tip_needed", None)
+        if callable(needed) and not needed():
+            # Bookmarks / Find: name and place already fit — no duplicate info window.
+            if widget is self._track_tip_for:
+                self._hide_track_tip()
             return
+        if widget is self._track_tip_for and self._track_tip is not None:
+            return
+        self._hints.hide()
         self._hide_track_tip()
-        self._track_tip_for = box
-        self._track_tip_timer.start(TRACK_HOVER_DELAY_MS)
+        self._track_tip_for = widget
+        delay = getattr(widget, "tip_delay_ms", TRACK_HOVER_DELAY_MS)
+        if delay is None:
+            delay = TRACK_HOVER_DELAY_MS
+        if int(delay) <= 0:
+            self._show_track_tip()
+        else:
+            self._track_tip_timer.start(int(delay))
 
     def _hide_track_tip(self, _box=None) -> None:
         self._track_tip_timer.stop()
@@ -1239,24 +1506,37 @@ class NavigatorRail(QWidget):
             tip.close()
             tip.deleteLater()
 
+    def _tip_lines_for(self, widget) -> list[str]:
+        if isinstance(widget, _ElidedCheck):
+            name, path = widget.full_text(), widget.path
+            return [name] + ([path] if path and path != name else [])
+        return list(getattr(widget, "tip_lines", ()) or ())
+
     def _show_track_tip(self) -> None:
-        """Same rounded card as the track-label hover in the view (name + path)."""
+        """Rounded HoverCard (same style as track-label tips in the view)."""
         from genomeflow.widgets.track_item_popup import HoverCard
 
-        box = self._track_tip_for
-        if box is None or not box.isVisible():
+        widget = self._track_tip_for
+        if widget is None or not widget.isVisible():
             return
-        # Still under this row? Crossing quickly to another name should not tip.
+        # Still under this row (or a child label / colour dot)? Crossing away cancels.
         under = QApplication.widgetAt(QCursor.pos())
-        if under is not box and (under is None or under.parent() is not box):
+        over = under is widget
+        w = under
+        while w is not None and not over:
+            if w is widget:
+                over = True
+                break
+            w = w.parentWidget()
+        if not over:
             self._hide_track_tip()
             return
-        name, path = box.full_text(), box.path
-        lines = [name] + ([path] if path and path != name else [])
+        lines = [ln for ln in self._tip_lines_for(widget) if ln]
         if not lines:
             return
         host = self.window() or self
-        tip = HoverCard(lines=lines, parent=host)
+        tip = HoverCard(lines=lines, parent=host,
+                        compact=bool(getattr(widget, "tip_compact", False)))
         self._track_tip = tip
         tip.show_at(QCursor.pos())
 
@@ -1333,18 +1613,83 @@ class NavigatorRail(QWidget):
     def set_bookmarks(self, bookmarks: list[Bookmark]) -> None:
         self.bookmarks = list(bookmarks)
         self.export_action.setEnabled(bool(self.bookmarks))
-        self._clear(self.bm_box)
+        has = bool(self.bookmarks)
+        self.bm_sort.setVisible(has)
+        self.bm_filter.setVisible(has)
+        self.map.marks = [(b.chrom, (b.start + b.end) // 2, b.color) for b in self.bookmarks]
+        self.map.update()
+        self._rebuild_bookmarks()
+
+    def _bm_sort_picked(self, action) -> None:
+        key = str(action.data() or BM_SORT_ADDED)
+        if key == self._bm_sort_key:
+            return
+        self._bm_sort_key = key
+        self._rebuild_bookmarks()
+
+    def _set_bm_sort(self, key: str) -> None:
+        """Select an Order-menu option (and tick it)."""
+        act = self._bm_sort_actions.get(key)
+        if act is None:
+            return
+        act.setChecked(True)
+        self._bm_sort_key = key
+        self._rebuild_bookmarks()
+
+    def _bookmark_rows(self) -> list[tuple[int, Bookmark]]:
+        """(original index, bookmark) after filter + sort — indices stay valid for Edit/Delete."""
+        q = self.bm_filter.text().strip().lower()
+        rows: list[tuple[int, Bookmark]] = []
         for i, bm in enumerate(self.bookmarks):
-            row = _ListRow(bm.name or bm.locus(), bm.locus(), bm.note, bm.color,
-                           parent=self._body)
-            row.setToolTip("Click to go there · right-click to edit or delete")
+            if q:
+                hay = " ".join((bm.name, bm.locus(), bm.note, bm.chrom)).lower()
+                if q not in hay:
+                    continue
+            rows.append((i, bm))
+        key = self._bm_sort_key or BM_SORT_ADDED
+        if key == BM_SORT_NAME:
+            rows.sort(key=lambda p: natural_key(p[1].name or p[1].locus()))
+        elif key == BM_SORT_POSITION:
+            rows.sort(key=lambda p: (natural_key(p[1].chrom), p[1].start, p[1].end))
+        elif key == BM_SORT_COLOR:
+            palette = {c.lower(): i for i, c in enumerate(BOOKMARK_COLORS)}
+
+            def _color_key(p: tuple[int, Bookmark]) -> tuple:
+                c = (p[1].color or "").lower()
+                return (palette.get(c, len(palette)), c,
+                        natural_key(p[1].name or p[1].locus()))
+
+            rows.sort(key=_color_key)
+        return rows
+
+    def _rebuild_bookmarks(self) -> None:
+        self._hide_track_tip()
+        self._clear(self.bm_box)
+        shown = self._bookmark_rows() if self.bookmarks else []
+        for i, bm in shown:
+            title = bm.name or bm.locus()
+            # Tip: name, then chromosome, then position (each on its own line).
+            tip = [title, bm.chrom, bm.position()]
+            row = _ListRow(title, bm.locus(), "", bm.color,
+                           parent=self.bm_scroll.widget(),
+                           tip_lines=tip, name_first=True, show_note=False,
+                           tip_delay_ms=0)
             row.clicked.connect(lambda b=bm: self.goRequested.emit(
                 b.chrom, b.start, b.end, b.name or b.locus()))
             row.menuRequested.connect(lambda pos, k=i: self._bookmark_menu(k, pos))
+            row.hoverText.connect(self._arm_track_tip)
+            row.hoverLeft.connect(self._hide_track_tip)
             self.bm_box.addWidget(row)
-        self.bm_empty.setVisible(not self.bookmarks)
-        self.map.marks = [(b.chrom, (b.start + b.end) // 2, b.color) for b in self.bookmarks]
-        self.map.update()
+        _fit_list_scroll(self.bm_scroll, len(shown), BOOKMARK_ROW_H)
+        if not self.bookmarks:
+            self.bm_empty.setText(
+                "Press B to bookmark the place in view, with a note, or import a BED file from ⋯.")
+            self.bm_empty.setVisible(True)
+        elif not shown:
+            self.bm_empty.setText("No bookmarks match the filter.")
+            self.bm_empty.setVisible(True)
+        else:
+            self.bm_empty.setVisible(False)
 
     def _bookmark_menu(self, k: int, pos) -> None:
         menu = QMenu(self)
@@ -1530,6 +1875,9 @@ class BreadcrumbBar(QWidget):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        from genomeflow.widgets.track_item_popup import HoverTipBinder
+
+        self._hints = HoverTipBinder(self)
         lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(6)
@@ -1560,9 +1908,11 @@ class BreadcrumbBar(QWidget):
         self.range = QLineEdit(self)
         self.range.setObjectName("navPos")
         self.range.setFixedWidth(self.POS_W)
-        self.range.setToolTip("The region in view on this sequence. Type a position, a "
-                              "region (1,710,785-1,710,959, or scaffold_9:… for another "
-                              "sequence) or a gene and press Enter.")
+        self._hints.bind(
+            self.range,
+            "The region in view on this sequence. Type a position, a "
+            "region (1,710,785-1,710,959, or scaffold_9:… for another "
+            "sequence) or a gene and press Enter.")
         self.range.returnPressed.connect(
             lambda: self.positionEntered.emit(self.range.text().strip()))
         self.range.editingFinished.connect(self._show_where)
@@ -1588,17 +1938,16 @@ class BreadcrumbBar(QWidget):
     def _round(self, text: str, tip: str, signal) -> QToolButton:
         b = _ArrowButton(-1 if text == "‹" else 1, self)
         b.setObjectName("navRound")
-        b.setToolTip(tip)
+        self._hints.bind(b, tip)
         b.clicked.connect(signal)
         return b
 
     def _chip(self, tip: str, left: bool = False) -> QToolButton:
         b = _LeftChip(self) if left else QToolButton(self)
         b.setObjectName("navChip")
-        b.setToolTip(tip)
+        self._hints.bind(b, tip)
         b.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
         return b
-
     def _sep(self) -> QLabel:
         s = QLabel("›", self)
         s.setObjectName("navSep")
@@ -1620,8 +1969,10 @@ class BreadcrumbBar(QWidget):
         if menu is not None:
             self.genome.setMenu(menu)
         self._fit(self.genome, name, self.GENOME_W)
-        self.genome.setToolTip(f"Genome: {name}\nClick to open another one, or one used "
-                               "before")
+        self._hints.set_lines(
+            self.genome,
+            f"Genome: {name}",
+            "Click to open another one, or one used before")
         self.genome.setVisible(bool(name))
 
     def _open_picker(self) -> None:
@@ -1652,8 +2003,10 @@ class BreadcrumbBar(QWidget):
     def set_where(self, chrom: str, a: int, b: int, gene: str) -> None:
         self._chrom_name = chrom
         self._fit(self.chrom, chrom or "—", self.CHROM_W)
-        self.chrom.setToolTip(f"{chrom}\nClick to pick another sequence" if chrom
-                              else "Sequence: pick another one")
+        if chrom:
+            self._hints.set_lines(self.chrom, chrom, "Click to pick another sequence")
+        else:
+            self._hints.set_lines(self.chrom, "Sequence: pick another one")
         self.chrom.setVisible(bool(chrom))
         has_range = bool(chrom) and b > a
         self._where = f"{a + 1:,}-{b:,}" if has_range else ""
@@ -1680,53 +2033,180 @@ class BreadcrumbBar(QWidget):
 
 # ---------------------------------------------------------------- bookmark dialog
 
+# Same rounded field look as Find (figure 2).
+_BM_DIALOG_QSS = f"""
+QDialog#bookmarkDialog {{ background: palette(window); }}
+QLabel#bmFieldLabel {{ color: palette(text); }}
+QLineEdit#bmField {{
+    border: 1px solid palette(midlight); border-radius: 6px;
+    padding: 0px 8px; background: palette(base);
+    min-height: {RAIL_FIELD_H}px; max-height: {RAIL_FIELD_H}px;
+}}
+QLineEdit#bmField:focus {{ border-color: #3d7be0; }}
+QPushButton {{
+    border: 1px solid palette(mid); border-radius: 4px;
+    background: palette(base); padding: 0px 12px; margin: 0px;
+    min-height: {RAIL_FIELD_H}px; max-height: {RAIL_FIELD_H}px;
+}}
+QPushButton:hover {{ background: palette(midlight); }}
+QPushButton:pressed {{ background: palette(mid); }}
+QPushButton:default {{
+    border-color: #3d7be0; background: rgba(61, 123, 224, 0.10);
+}}
+QToolButton#bmAddColor {{
+    border: 1px dashed palette(mid); border-radius: 10px;
+    background: palette(base); color: palette(mid);
+    padding: 0px; margin: 0px;
+    font-size: 14px;
+}}
+QToolButton#bmAddColor:hover {{
+    border-color: #3d7be0; color: #3d7be0; background: rgba(61, 123, 224, 0.08);
+}}
+"""
+
 
 class BookmarkDialog(QDialog):
     def __init__(self, bm: Bookmark, parent: QWidget | None = None, title: str = "Bookmark"
                  ) -> None:
         super().__init__(parent)
+        self.setObjectName("bookmarkDialog")
         self.setWindowTitle(title)
+        self.setModal(True)
+        self.setMinimumWidth(380)
         self.color = bm.color
-        form = QFormLayout(self)
-        self.name = QLineEdit(bm.name, self)
+        self._parsed: tuple[str, int, int] | None = None
+        self.setStyleSheet(_BM_DIALOG_QSS)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(12)
+
+        form = QFormLayout()
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setHorizontalSpacing(12)
+        form.setVerticalSpacing(8)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+        self.name = self._field(bm.name)
         self.name.selectAll()
-        form.addRow("Name", self.name)
-        where = QLabel(bm.locus(), self)
-        where.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        form.addRow("Place", where)
-        self.note = QPlainTextEdit(bm.note, self)
+        form.addRow(self._label("Name"), self.name)
+
+        self.place = self._field(bm.locus())
+        self.place.setPlaceholderText("e.g. scaffold_9:1,000-2,000")
+        form.addRow(self._label("Position"), self.place)
+
+        self.note = self._field(bm.note)
         self.note.setPlaceholderText("A note, e.g. exon 3 junction looks short")
-        self.note.setFixedHeight(64)
-        form.addRow("Note", self.note)
-        swatches = QHBoxLayout()
-        self._swatches = []
-        for c in BOOKMARK_COLORS:
-            b = QToolButton(self)
-            b.setCheckable(True)
-            b.setChecked(c == bm.color)
-            b.setFixedSize(22, 22)
-            b.setStyleSheet(
-                f"QToolButton {{ background: {c}; border-radius: 11px; border: 2px solid "
-                f"transparent; }} QToolButton:checked {{ border: 2px solid palette(text); }}")
-            b.clicked.connect(lambda _c=False, c_=c: self._pick(c_))
-            swatches.addWidget(b)
-            self._swatches.append((c, b))
-        swatches.addStretch(1)
-        form.addRow("Colour", swatches)
+        form.addRow(self._label("Note"), self.note)
+
+        self._swatch_row = QHBoxLayout()
+        self._swatch_row.setContentsMargins(0, 0, 0, 0)
+        self._swatch_row.setSpacing(8)
+        self._swatches: list[tuple[str, QToolButton]] = []
+        colors = list(BOOKMARK_COLORS)
+        if bm.color and bm.color not in colors:
+            colors.append(bm.color)
+        for c in colors:
+            self._add_swatch(c, c == bm.color)
+        self._add_color_btn = QToolButton(self)
+        self._add_color_btn.setObjectName("bmAddColor")
+        self._add_color_btn.setText("+")
+        self._add_color_btn.setFixedSize(20, 20)
+        self._add_color_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._add_color_btn.setToolTip("Pick another colour")
+        self._add_color_btn.clicked.connect(self._add_custom_color)
+        self._swatch_row.addWidget(self._add_color_btn)
+        self._swatch_row.addStretch(1)
+        form.addRow(self._label("Colour"), self._swatch_row)
+        root.addLayout(form)
+
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
                                    | QDialogButtonBox.StandardButton.Cancel, self)
+        ok = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        if ok is not None:
+            ok.setDefault(True)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
-        form.addRow(buttons)
+        root.addWidget(buttons)
         self._bm = bm
+
+    def _label(self, text: str) -> QLabel:
+        lab = QLabel(text, self)
+        lab.setObjectName("bmFieldLabel")
+        return lab
+
+    def _field(self, text: str) -> QLineEdit:
+        w = QLineEdit(text, self)
+        w.setObjectName("bmField")
+        w.setFixedHeight(RAIL_FIELD_H)
+        return w
+
+    def _add_swatch(self, color: str, selected: bool = False) -> QToolButton:
+        b = QToolButton(self)
+        b.setCheckable(True)
+        b.setChecked(selected)
+        b.setFixedSize(20, 20)
+        b.setCursor(Qt.CursorShape.PointingHandCursor)
+        b.setToolTip(color)
+        self._style_swatch(b, color, selected)
+        b.clicked.connect(lambda _c=False, c_=color: self._pick(c_))
+        # Insert before the "+" button (and stretch).
+        idx = self._swatch_row.indexOf(self._add_color_btn) if hasattr(self, "_add_color_btn") \
+            else self._swatch_row.count()
+        if idx < 0:
+            idx = self._swatch_row.count()
+        self._swatch_row.insertWidget(idx, b)
+        self._swatches.append((color, b))
+        return b
+
+    @staticmethod
+    def _style_swatch(btn: QToolButton, color: str, on: bool) -> None:
+        ring = "#3d7be0" if on else "transparent"
+        btn.setStyleSheet(
+            f"QToolButton {{ background: {color}; border-radius: 10px;"
+            f" border: 2px solid {ring}; padding: 0px; margin: 0px; }}")
 
     def _pick(self, color: str) -> None:
         self.color = color
         for c, b in self._swatches:
-            b.setChecked(c == color)
+            on = c == color
+            b.setChecked(on)
+            self._style_swatch(b, c, on)
+
+    def _add_custom_color(self) -> None:
+        got = QColorDialog.getColor(QColor(self.color), self, "Colour")
+        if not got.isValid():
+            return
+        color = got.name()
+        for c, _b in self._swatches:
+            if c.lower() == color.lower():
+                self._pick(c)
+                return
+        self._add_swatch(color, selected=True)
+        self._pick(color)
+
+    def accept(self) -> None:
+        from genomeflow.backends.genome_tracks import parse_locus
+
+        locus = parse_locus(self.place.text())
+        if locus is None:
+            self.place.setFocus()
+            self.place.selectAll()
+            return
+        chrom, start1, end1 = locus
+        if start1 < 1:
+            self.place.setFocus()
+            self.place.selectAll()
+            return
+        self._parsed = (chrom, start1 - 1, end1 if end1 > start1 else start1)
+        super().accept()
 
     def result_bookmark(self) -> Bookmark:
         bm = self._bm
-        return Bookmark(name=self.name.text().strip() or bm.locus(), chrom=bm.chrom,
-                        start=bm.start, end=bm.end,
-                        note=self.note.toPlainText().strip(), color=self.color)
+        chrom, start, end = self._parsed if self._parsed is not None else (
+            bm.chrom, bm.start, bm.end)
+        name = self.name.text().strip()
+        return Bookmark(name=name or f"{chrom}:{start + 1:,}", chrom=chrom,
+                        start=start, end=end,
+                        note=self.note.text().strip(), color=self.color)

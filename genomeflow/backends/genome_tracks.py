@@ -1644,13 +1644,21 @@ class JunctionTrack(Track):
     def junctions(self, ref_id: str, start: int, end: int) -> np.ndarray:
         return self._src().junctions(ref_id, start, end)
 
-    def drawing(self):
+    def drawing(self, deadline: float | None = None):
         d = getattr(self._src(), "drawing", None)
         if d is None:
             from contextlib import nullcontext
 
             return nullcontext()
-        return d()
+        try:
+            return d(deadline=deadline)
+        except TypeError:
+            return d()
+
+    def request_reads(self, ref_id: str, start: int, end: int) -> None:
+        req = getattr(self._src(), "request_reads", None)
+        if req is not None:
+            req(ref_id, start, end)
 
 
 class _TileItems(list):
@@ -1816,8 +1824,13 @@ class IndexedBamTrack(Track):
             self._cache.put((key, t), res)
         return res
 
-    def drawing(self):
-        """``with track.drawing():`` the view's paint never blocks on the BAM."""
+    def drawing(self, deadline: float | None = None):
+        """``with track.drawing():`` the view's paint never blocks long on the BAM.
+
+        Pass a shared ``deadline`` (``time.monotonic()`` seconds) so every BAM
+        track in one frame shares one short wait budget instead of stacking
+        ``PAINT_WAIT`` per track when jumping into the read window.
+        """
         from contextlib import contextmanager
 
         @contextmanager
@@ -1825,14 +1838,30 @@ class IndexedBamTrack(Track):
             import time
 
             if not self._nonblocking:
-                # one wait for the whole frame, however many times it asks for reads
-                self._deadline = time.monotonic() + self.PAINT_WAIT
+                self._deadline = (deadline if deadline is not None
+                                  else time.monotonic() + self.PAINT_WAIT)
             self._nonblocking += 1
             try:
                 yield
             finally:
                 self._nonblocking -= 1
         return _ctx()
+
+    def request_reads(self, ref_id: str, start: int, end: int) -> None:
+        """Queue BAM tiles for ``[start, end)`` without waiting (for a jump into view)."""
+        key = self.resolve(ref_id)
+        if key is None or not self.reads_visible(start, end):
+            return
+        length = self._lengths.get(key, end)
+        span = max(1, end - start)
+        T = self.TILE
+        lo = max(0, (start - span // 2) // T)
+        hi = min(length, end + span // 2) // T + 1
+        # Drop work for another chromosome so the new place gets the workers.
+        keep = {(key, t) for t in range(lo, hi)}
+        self._cancel_far(key, keep)
+        for t in range(lo, hi):
+            self._prefetch(key, t)
 
     def _cancel_far(self, key: str, keep: set) -> None:
         """Drop queued (not started) decodes of tiles the view no longer needs."""

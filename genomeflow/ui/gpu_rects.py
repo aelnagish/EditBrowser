@@ -218,18 +218,12 @@ class _RectWidget(QRhiWidget):
             self.setFixedColorBufferSize(size)
             self._size = size
             self.pipe = None          # the render-pass changed with the texture
-        # Never parent this widget onto the browser. Reparenting during a tile
-        # paint destroyed the window's paint device ("Cannot destroy paint device
-        # that is being painted") and quit the app. Show only for the grab, then
-        # hide so a parentless window cannot block quit.
-        was = self.isVisible()
-        if not was:
+        # Never parent this onto the browser (reparenting mid-paint quit the app).
+        # Keep it shown with WA_DontShowOnScreen so Metal stays warm — show/hide
+        # on every dense BAM tile (coverage → reads jumps) crashed on macOS.
+        if not self.isVisible():
             self.show()
-        try:
-            image = self.grabFramebuffer()
-        finally:
-            if not was:
-                self.hide()
+        image = self.grabFramebuffer()
         if image.isNull() or self.rhi() is None:
             self.works = False
             return None

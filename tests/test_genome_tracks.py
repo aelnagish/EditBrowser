@@ -376,6 +376,30 @@ def test_bam_never_blocks_while_drawing_and_says_when_a_tile_is_ready(tmp_path, 
     assert t.fetch("c1", 1000, 3000)
 
 
+def test_request_reads_queues_tiles_without_waiting(tmp_path, monkeypatch):
+    """Jump into the read window: queue tiles now, do not decode on this thread."""
+    import threading
+    import time
+
+    t = gt.IndexedBamTrack(_many_reads_bam(tmp_path))
+    real = t._decode_tile
+    gate = threading.Event()
+    monkeypatch.setattr(t, "_decode_tile",
+                        lambda bam, key, tile: gate.wait(5) and real(bam, key, tile))
+    t0 = time.monotonic()
+    t.request_reads("c1", 30000, 32000)
+    assert time.monotonic() - t0 < 0.2
+    assert not t.loaded_near("c1", 30000, 32000)
+    assert any(k[0] == t.resolve("c1") for k in t._pending)
+    gate.set()
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and not t.loaded_near("c1", 30000, 32000):
+        time.sleep(0.02)
+        with t.drawing():
+            t.fetch("c1", 30000, 32000)
+    assert t.loaded_near("c1", 30000, 32000)
+
+
 def test_coverage_peak_is_remembered_per_region(tmp_path):
     t = gt.IndexedBamTrack(_many_reads_bam(tmp_path))
     t.fetch("c1", 10000, 12000)

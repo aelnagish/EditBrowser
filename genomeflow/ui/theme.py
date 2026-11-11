@@ -681,11 +681,13 @@ def application_stylesheet(
         background: {accent};
         color: white;
     }}
+    /* Match HoverCard (figure-2) for any tip that still uses the system QToolTip. */
     QToolTip {{
         background: palette(base);
         color: palette(text);
-        border: 1px solid #d5d9e0;
+        border: 1px solid palette(midlight);
         border-radius: 8px;
-        padding: 8px 12px;
+        padding: 10px 14px;
+        font-size: 12px;
     }}
     """
