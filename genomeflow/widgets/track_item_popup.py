@@ -24,7 +24,8 @@ from genomeflow.backends import alignment_style as style
 
 MAX_ROWS_H = 360
 MAX_W = 460
-HOVER_MAX_W = 420
+HOVER_MAX_W = 640          # track name + path tip (wraps long paths)
+HOVER_DETAIL_W = 520       # read / junction tip — keep strand counts on one line
 
 
 def _card_chrome(widget: QWidget) -> tuple[QColor, QColor, str]:
@@ -67,7 +68,8 @@ class HoverCard(QFrame):
 
     MAX_BODY_ROWS = 10
 
-    def __init__(self, rows: list[tuple[str, str]], *, track_name: str = "",
+    def __init__(self, rows: list[tuple[str, str]] | None = None, *,
+                 lines: list[str] | None = None, track_name: str = "",
                  footer: str | None = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
@@ -75,58 +77,91 @@ class HoverCard(QFrame):
         self.setObjectName("trackHoverCard")
         fill, edge, muted = _card_chrome(self)
         self._card = (fill, edge)
-        self.rows = list(rows)
-        self._key = (tuple(self.rows), track_name, footer)
+        self.rows = list(rows or ())
+        self.lines = list(lines or ())
+        self._key = (tuple(self.rows), tuple(self.lines), track_name, footer)
         self.setStyleSheet(f"""
             QLabel#title {{ font-weight: 600; font-size: 13px; }}
+            QLabel#plain {{ font-weight: 400; font-size: 12px; }}
             QLabel#sub {{ color: {muted}; font-size: 11px; }}
             QLabel.key {{ color: {muted}; }}
             QLabel#footer {{ color: {muted}; font-size: 11px; }}
         """)
         outer = QVBoxLayout(self)
         outer.setContentsMargins(14, 12, 14, 10)
-        outer.setSpacing(6)
+        outer.setSpacing(4)
 
+        # Track-name hover: plain left-aligned lines; wrap to multiple lines at max width
+        # (never elide — long names / paths stay fully readable). Soft breaks after
+        # / and _ so Qt can wrap paths that have no spaces.
+        if self.lines:
+            for i, text in enumerate(self.lines):
+                wrapable = (str(text).replace("/", "/\u200b").replace("\\", "\\\u200b")
+                            .replace("_", "_\u200b"))
+                lab = QLabel(wrapable, self)
+                lab.setObjectName("plain")
+                lab.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+                lab.setWordWrap(True)
+                lab.setMaximumWidth(HOVER_MAX_W)
+                lab.setMinimumWidth(min(HOVER_MAX_W, 420))
+                if i > 0:
+                    lab.setStyleSheet(f"color: {muted}; font-size: 11px; font-weight: 400;")
+                outer.addWidget(lab)
+            if footer:
+                foot = QLabel(footer, self)
+                foot.setObjectName("footer")
+                outer.addWidget(foot)
+            return
+
+        detail_w = HOVER_DETAIL_W
+        # Word-wrapped QLabels shrink under adjustSize; pin the card so strand
+        # counts (and similar) stay on one line instead of wrapping early.
+        self.setMinimumWidth(detail_w)
+        self.setMaximumWidth(detail_w)
         title_text = self.rows[0][1] if self.rows else "Item"
-        # Junction tips: keep the field name in the title ("Junction 1–100 (50 bp)")
-        if self.rows and self.rows[0][0] == "Junction":
-            if not str(title_text).startswith("Junction"):
-                title_text = f"Junction {title_text}"
         title = QLabel(title_text, self)
-        title.setObjectName("title")
+        # Junction / position-only tips: plain weight (not a bold name).
+        first_key = self.rows[0][0] if self.rows else ""
+        title.setObjectName("plain" if first_key == "Position" else "title")
         title.setWordWrap(True)
-        title.setMaximumWidth(HOVER_MAX_W)
+        title.setMaximumWidth(detail_w)
         outer.addWidget(title)
 
-        # With a track name (read hover), row 1 is the muted subtitle. Otherwise every
-        # following row is a key–value line (junction: Strand under Junction).
+        # Read hover: row 1 is muted subtitle (position). Junction: Position is the
+        # title already — Strand / Support stay in the grid.
         body_start = 1
-        if track_name:
-            sub_parts = [r[1] for r in self.rows[1:2]]
-            sub_parts.append(track_name)
-            sub_text = " · ".join(p for p in sub_parts if p)
+        if len(self.rows) > 1 and self.rows[1][0] in ("Position", "Track", ""):
+            sub_text = self.rows[1][1]
+            if track_name and self.rows[1][0] != "Position":
+                sub_text = " · ".join(p for p in (sub_text, track_name) if p)
             if sub_text:
-                sub = QLabel(self)
+                sub = QLabel(sub_text, self)
                 sub.setObjectName("sub")
-                sub.setText(sub.fontMetrics().elidedText(
-                    sub_text, Qt.TextElideMode.ElideMiddle, HOVER_MAX_W))
-                if sub.text() != sub_text:
-                    sub.setToolTip(sub_text)
+                sub.setWordWrap(True)
+                sub.setMaximumWidth(detail_w)
                 outer.addWidget(sub)
             body_start = 2
+        elif track_name:
+            body_start = 1
 
         body = QWidget()
         grid = QGridLayout(body)
         grid.setContentsMargins(0, 4, 0, 0)
         grid.setHorizontalSpacing(14)
         grid.setVerticalSpacing(3)
+        val_w = detail_w - 120
         for r, (k, v) in enumerate(self.rows[body_start:body_start + self.MAX_BODY_ROWS]):
             key = QLabel(k, body)
             key.setProperty("class", "key")
             key.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
             val = QLabel(v, body)
-            val.setWordWrap(True)
-            val.setMaximumWidth(320)
+            # Wrap only intentional multi-line values (Support); single-line
+            # Strand / Flags stay unbroken.
+            multiline = "\n" in str(v)
+            val.setWordWrap(multiline)
+            val.setMaximumWidth(val_w)
+            if multiline:
+                val.setMinimumWidth(val_w)
             grid.addWidget(key, r, 0)
             grid.addWidget(val, r, 1)
         grid.setColumnStretch(1, 1)

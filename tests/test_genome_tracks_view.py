@@ -1830,14 +1830,15 @@ def test_junction_track_sashimi_and_saving_images(qapp, genome, tmp_path):
     top, h = c._extra_spans[0]
     v = c.verticalScrollBar().value()
     tip = c.track_tooltip(QPointF(c.x_of(300), top + 10 - v))
-    assert tip and "Junction" in tip and "151–550" in tip and "5 reads" in tip
-    assert "(400 bp)" in tip and "spliced" in tip and "unspliced" in tip
+    assert tip and "151–550" in tip and "Junction" not in tip
+    assert "(400 bp)" in tip
+    assert "5 involved\n5 support\n0 don't support" in tip
     assert "Strand\t" in tip
     assert "through intron" not in tip
     card = c.track_hover_card(QPointF(c.x_of(300), top + 10 - v))
     keys = [k for k, _v in card["rows"]]
-    assert keys[0] == "Junction" and "Track" not in keys
-    assert keys.index("Strand") == keys.index("Junction") + 1
+    assert keys[0] == "Position" and "Track" not in keys
+    assert keys.index("Strand") == keys.index("Position") + 1
     # labels: supporting reads and the splice share (no unspliced through that intron → 100%)
     assert c._junction_support_pct(5, 0) == 100
     assert c._junction_support_pct(5, 5) == 50

@@ -1194,15 +1194,16 @@ class GenomeTracksMixin:
         s0, e0, plus, minus, unk = (int(v) for v in j[best].tolist())
         support = int(depth[best])
         unspliced = self._junction_unspliced(t, s0, e0)
-        pct = self._junction_support_pct(support, unspliced)
+        total = support + unspliced
         strand = "+" if plus >= minus and plus else "-" if minus else "unknown"
         strand_detail = strand
         if (plus and minus) or (unk and (plus or minus)):
             strand_detail = f"{strand}  (+ {plus}, - {minus}, ? {unk})"
-        # Strand sits on its own row under the junction span (not inlined / elided).
-        return [("Junction", f"{s0 + 1:,}–{e0:,} ({e0 - s0:,} bp)"),
+        # Position only (no "Junction"); Reads = involved / support / don't support.
+        return [("Position", f"{s0 + 1:,}–{e0:,} ({e0 - s0:,} bp)"),
                 ("Strand", strand_detail),
-                ("Support", f"{support:,} reads · {pct}% spliced · {unspliced:,} unspliced")]
+                ("Reads",
+                 f"{total:,} involved\n{support:,} support\n{unspliced:,} don't support")]
 
     def _variant_columns(self, t, bp0, bp1, w):
         """(x0, columns, a, b, items, genotypes, first column, end column) of the
@@ -3829,7 +3830,8 @@ class GenomeTracksMixin:
             return None
         t = self.tracks[i]
         if pos.x() < self.label_w:
-            return {"rows": [("Track", t.name), ("Path", str(t.path))],
+            # Name + path only: plain left-aligned lines (no "Path" label, not bold).
+            return {"lines": [t.name, str(t.path)], "rows": [],
                     "track_name": "", "footer": None}
         if _is_gene_edit(t):
             return None            # the editing track: no hover card (the rail shows it)
@@ -3849,13 +3851,15 @@ class GenomeTracksMixin:
         rows = style.details(hits[0], chrom=chrom)
         if len(hits) > 1:
             rows = list(rows) + [("Also here", f"{len(hits) - 1} more · click for details")]
-        return {"rows": rows, "track_name": t.name, "footer": "Click for details"}
+        # Read details only — the BAM name made the hover card needlessly wide.
+        return {"rows": rows, "track_name": "", "footer": "Click for details"}
 
     def track_tooltip(self, pos: QPointF) -> str | None:
         card = self.track_hover_card(pos)
         if card is None:
             return None
-        parts = [f"{k}\t{v}" for k, v in card.get("rows") or ()]
+        parts = list(card.get("lines") or ())
+        parts.extend(f"{k}\t{v}" for k, v in card.get("rows") or ())
         if card.get("footer"):
             parts.append(card["footer"])
         return "\n".join(parts)

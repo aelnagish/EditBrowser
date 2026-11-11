@@ -1547,14 +1547,15 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             self._hide_track_hover()
             return
         rows = list(card.get("rows") or ())
-        key = (tuple(rows), card.get("track_name") or "", card.get("footer"))
+        lines = list(card.get("lines") or ())
+        key = (tuple(rows), tuple(lines), card.get("track_name") or "", card.get("footer"))
         tip = getattr(self, "_hover_card", None)
         pos = global_pos.toPoint() if hasattr(global_pos, "toPoint") else global_pos
         if tip is not None and getattr(tip, "_key", None) == key:
             tip.show_at(pos)
             return
         self._hide_track_hover()
-        tip = HoverCard(rows, track_name=card.get("track_name") or "",
+        tip = HoverCard(rows, lines=lines, track_name=card.get("track_name") or "",
                         footer=card.get("footer"), parent=self.viewport())
         self._hover_card = tip
         tip.show_at(pos)
@@ -5140,7 +5141,15 @@ class ContigViewPanel(QWidget):
         act.triggered.connect(lambda: self._set_track_setting(
             i, "frozen", None if frozen else True))
         menu.addSeparator()
-        menu.addAction("Open the file", lambda: self.openRequested.emit(t.path))
+        from genomeflow.ui.platform import reveal_in_file_manager
+        import platform as _platform
+
+        reveal = ("Reveal in Finder" if _platform.system() == "Darwin"
+                  else "Show in Explorer" if _platform.system() == "Windows"
+                  else "Show in File Manager")
+        menu.addAction(reveal, lambda p=Path(t.path): reveal_in_file_manager(p))
+        menu.addAction("Copy file path",
+                       lambda p=str(t.path): QApplication.clipboard().setText(p))
         selected = self._menu_targets(i)
         if len(selected) > 1:
             menu.addAction(f"Remove {len(selected)} tracks",
