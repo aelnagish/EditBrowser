@@ -32,10 +32,12 @@ from __future__ import annotations
 
 import gzip
 import json
+import os
 import re
 import shutil
 import struct
 import zlib
+from bisect import bisect_left
 from collections import OrderedDict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -1050,6 +1052,8 @@ def mismatches_against(item: TrackItem, reference: str, start: int, end: int, *,
     if item.mism is not None and not item.seq:
         hits = [m for m in item.mism if start <= m[0] < end]
         return [(m[0], m[1], -1) for m in hits] if offsets else hits
+    if isinstance(item, BamItem):
+        return _bam_mismatches(item, reference, start, end, offsets)
     if not item.seq or not reference:
         return []
     refb = _reference_codes(reference)
@@ -1070,6 +1074,46 @@ def mismatches_against(item: TrackItem, reference: str, start: int, end: int, *,
         for j in hit.tolist():
             base = chr(qa[j])
             out.append((lo + j, base, k0 + j) if offsets else (lo + j, base))
+    return out
+
+
+def _bam_mismatches(item, reference: str, start: int, end: int, offsets: bool) -> list:
+    """A BAM read's differences, worked out once for the whole read (per reference)
+    and then cut to [start, end). Tiles and frames ask for them again and again."""
+    cached = item._mm
+    if cached is None or cached[0] is not reference:
+        full = _scan_mismatches(item, reference) if reference else []
+        cached = item._mm = (reference, full, [m[0] for m in full])
+    _ref, full, pos = cached
+    if not full:
+        return []
+    i, j = bisect_left(pos, start), bisect_left(pos, end)
+    hits = full[i:j]
+    return hits if offsets else [(m[0], m[1]) for m in hits]
+
+
+def _scan_mismatches(item, reference: str) -> list[tuple]:
+    seq = item.seq
+    if not seq:
+        return []
+    refb = _reference_codes(reference)
+    seqb = np.frombuffer(seq.upper().encode("ascii", "replace"), dtype=np.uint8)
+    n_ref = len(refb)
+    out = []
+    for s, e, q in item.blocks or [(item.start, item.end, 0)]:
+        lo, hi = s, min(e, n_ref)
+        if hi <= lo:
+            continue
+        k0 = q
+        k1 = min(k0 + hi - lo, len(seqb))
+        if k1 <= k0:
+            continue
+        qa = seqb[k0:k1]
+        ra = refb[lo:lo + (k1 - k0)]
+        hit = np.nonzero((qa != ra) & (qa != 78) & (ra != 78))[0]
+        for j in hit.tolist():
+            out.append((lo + j, chr(qa[j]), k0 + j))
+    out.sort()
     return out
 
 
@@ -1692,7 +1736,7 @@ class IndexedBamTrack(Track):
     read_window = BAM_READ_WINDOW
     TILE = 25_000               # smaller tiles: the first reads of a new place come sooner
     PAINT_WAIT = 0.015          # while drawing, wait at most this long for a tile (s)
-    HTS_THREADS = 2             # htslib threads decompressing the BAM
+    HTS_THREADS = max(2, min(4, (os.cpu_count() or 2) // 2))   # htslib decompression threads
 
     def __init__(self, path: Path, name: str | None = None, *,
                  reference_fasta: Path | None = None) -> None:
@@ -2129,7 +2173,8 @@ class BamItem:
     when the tile is decoded; blocks, identity, bases and tags come from the record
     when first needed, so a tile of 10,000 reads decodes in a few milliseconds."""
 
-    __slots__ = ("_layout", "end", "mapq", "secondary", "seg", "start", "strand")
+    __slots__ = ("_layout", "_mm", "_rb", "end", "mapq", "secondary", "seg", "start",
+                 "strand")
     kind = "alignment"
     cs = ""
     mism = None
@@ -2144,6 +2189,8 @@ class BamItem:
         self.mapq = a.mapping_quality
         self.secondary = bool(flag & 0x900)
         self._layout = None
+        self._rb = None
+        self._mm = None
 
     def _lay(self):
         if self._layout is None:
@@ -2163,8 +2210,13 @@ class BamItem:
 
     @property
     def ref_blocks(self):
-        blocks = self.seg.get_blocks()
-        return [(s, e, 0) for s, e in blocks] if blocks else ((self.start, self.end, 0),)
+        # read once: every tile and every frame walks these
+        rb = self._rb
+        if rb is None:
+            blocks = self.seg.get_blocks()
+            rb = self._rb = (tuple((s, e, 0) for s, e in blocks) if blocks
+                             else ((self.start, self.end, 0),))
+        return rb
 
     @property
     def blocks(self):

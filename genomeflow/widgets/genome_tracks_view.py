@@ -7,6 +7,7 @@ Data come from ``backends/genome_tracks.py``; nothing here reads files.
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -251,8 +252,36 @@ def _wrap(text: str) -> list[str]:
         rows[-1] = rows[-1][:TIP_LINE_CHARS - 2].rstrip(" ,;") + " …"
     return rows
 
+_DRAW_STATE = threading.local()
+
+
+def _per_thread(name: str):
+    """A drawing field (visible x span, coverage peak) kept per thread, so tile
+    workers and the window can draw at the same time without sharing a lock."""
+
+    def get(self):
+        try:
+            return getattr(_DRAW_STATE, name)[id(self)]
+        except (AttributeError, KeyError):
+            raise AttributeError(name) from None
+
+    def set_(self, value):
+        d = getattr(_DRAW_STATE, name, None)
+        if d is None:
+            d = {}
+            setattr(_DRAW_STATE, name, d)
+        d[id(self)] = value
+
+    return property(get, set_)
+
+
 class GenomeTracksMixin:
     """Extra tracks stacked under the reference, above the placed sequences."""
+
+    # set while a tile or the view is drawn; each thread has its own
+    _cx0 = _per_thread("cx0")
+    _cx1 = _per_thread("cx1")
+    _tile_peak = _per_thread("tile_peak")
 
     def _init_tracks(self) -> None:
         self.tracks: list[gt.Track] = []
@@ -1833,7 +1862,6 @@ class GenomeTracksMixin:
         """Background pool + GUI-thread bridge for QImage tile bakes."""
         if getattr(self, "_bake_bridge", None) is not None:
             return
-        import threading
         from concurrent.futures import ThreadPoolExecutor
 
         from PySide6.QtCore import QObject, Signal
@@ -1847,7 +1875,6 @@ class GenomeTracksMixin:
         self._tile_bake_pool = ThreadPoolExecutor(
             max_workers=2, thread_name_prefix="tile-bake")
         self._tile_bake_pending: set = set()
-        self._tile_bake_lock = threading.RLock()
 
     def _shutdown_tile_bake(self) -> None:
         pool = getattr(self, "_tile_bake_pool", None)
@@ -1902,20 +1929,19 @@ class GenomeTracksMixin:
         pm = QPixmap(int(tw * dpr), int(tile_h * dpr))
         pm.setDevicePixelRatio(dpr)
         pm.fill(Qt.GlobalColor.transparent)
-        with self._tile_bake_lock:
-            old_peak = getattr(self, "_tile_peak", 1.0)
-            old_cx = (getattr(self, "_cx0", 0.0), getattr(self, "_cx1", 0.0))
-            self._tile_peak = peak
-            tp = QPainter(pm)
-            tp.setFont(font)
-            tp.translate(-x, -top)
-            self._cx0, self._cx1 = float(x), float(x + tw)
-            try:
-                self._draw_body(tp, t, top, a, b, labels=False)
-            finally:
-                tp.end()
-                self._tile_peak = old_peak
-                self._cx0, self._cx1 = old_cx
+        old_peak = getattr(self, "_tile_peak", 1.0)
+        old_cx = (getattr(self, "_cx0", 0.0), getattr(self, "_cx1", 0.0))
+        self._tile_peak = peak
+        tp = QPainter(pm)
+        tp.setFont(font)
+        tp.translate(-x, -top)
+        self._cx0, self._cx1 = float(x), float(x + tw)
+        try:
+            self._draw_body(tp, t, top, a, b, labels=False)
+        finally:
+            tp.end()
+            self._tile_peak = old_peak
+            self._cx0, self._cx1 = old_cx
         return pm
 
     def _enqueue_tile_range(self, t, base_key, top, tile_h, tw, dpr, hval,
@@ -1977,22 +2003,19 @@ class GenomeTracksMixin:
                 return
             img.setDevicePixelRatio(dpr)
             img.fill(Qt.GlobalColor.transparent)
-            with self._tile_bake_lock:
-                if epoch != getattr(self, "_tiles_epoch", 0):
-                    return
-                old_peak = getattr(self, "_tile_peak", 1.0)
-                old_cx = (getattr(self, "_cx0", 0.0), getattr(self, "_cx1", 0.0))
-                self._tile_peak = peak
-                tp = QPainter(img)
-                tp.setFont(font)
-                tp.translate(-x, -top)
-                self._cx0, self._cx1 = float(x), float(x + tw)
-                try:
-                    self._draw_body(tp, t, top, a, b, labels=False)
-                finally:
-                    tp.end()
-                    self._tile_peak = old_peak
-                    self._cx0, self._cx1 = old_cx
+            # no lock: the drawing fields are per thread (see _per_thread), so the
+            # window never waits for a worker's tile and two workers bake together
+            if epoch != getattr(self, "_tiles_epoch", 0):
+                return
+            self._tile_peak = peak
+            self._cx0, self._cx1 = float(x), float(x + tw)
+            tp = QPainter(img)
+            tp.setFont(font)
+            tp.translate(-x, -top)
+            try:
+                self._draw_body(tp, t, top, a, b, labels=False)
+            finally:
+                tp.end()
             if bridge is not None:
                 bridge.ready.emit(key, img, epoch)
                 delivered = True

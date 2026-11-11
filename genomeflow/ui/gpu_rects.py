@@ -14,6 +14,7 @@ Rebuild the shaders after editing them (from the repo root):
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import numpy as np
@@ -269,6 +270,12 @@ def warmup() -> bool:
     False when this process has no GPU (offscreen tests, software GL). A failure
     never raises: the browser keeps the QPainter path."""
     global _unavailable
+    # Off unless asked for: on a Mac (Metal, Retina) each GPU batch waits for the GPU
+    # and copies the picture back, which made a tile slower than plain QPainter
+    # (timed Nov 2026). GENOMEFLOW_GPU_RECTS=1 turns it back on.
+    if os.environ.get("GENOMEFLOW_GPU_RECTS", "0") != "1":
+        _unavailable = True
+        return False
     app = QApplication.instance()
     # A failed QRhi on the offscreen platform breaks later QPainter draws.
     if app is None or app.platformName() == "offscreen":
