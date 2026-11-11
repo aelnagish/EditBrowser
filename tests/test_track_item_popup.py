@@ -62,6 +62,10 @@ def test_plain_hover_wraps_full_path(qapp):
 
 
 def test_track_hover_card_for_label(qapp, tmp_path):
+    from PySide6.QtTest import QTest
+
+    from genomeflow.widgets.genome_navigator import TRACK_HOVER_DELAY_MS
+
     fa = tmp_path / "g.fa"
     fa.write_text(">chr1\n" + "ACGT" * 2500 + "\n")
     _session, panel = _open_bam(qapp, fa, _snp_bam(tmp_path))
@@ -74,8 +78,11 @@ def test_track_hover_card_for_label(qapp, tmp_path):
     assert label["lines"][0] == c.tracks[0].name
     assert str(c.tracks[0].path) in label["lines"][1]
     assert label.get("rows") == []
-    c._show_track_hover(c.viewport().mapToGlobal(QPoint(80, 80)), label)
-    qapp.processEvents()
+    # name+path tip dwells like the rail Tracks list (not instant)
+    pos = c.viewport().mapToGlobal(QPoint(80, 80))
+    c._request_track_hover(pos, label)
+    assert c._hover_card is None
+    QTest.qWait(TRACK_HOVER_DELAY_MS + 100)
     assert c._hover_card is not None
     assert c._hover_card.parent() is c.viewport()
     plains = c._hover_card.findChildren(QLabel, "plain")

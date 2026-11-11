@@ -1,12 +1,12 @@
-"""The Layout section of the navigator rail: how annotation tracks are drawn.
+"""The Display section of the navigator rail: how annotation tracks are drawn.
 
 Where the names go (on the model, below it, or not at all), the model height, the space
-between rows, the name size, the strand colours and arrows. One setting for every
-annotation track, kept between sessions."""
+between rows, the name size, the strand colours and arrows, and whether feature hover
+info is shown. One setting for every annotation track, kept between sessions."""
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -16,13 +16,13 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QPushButton,
     QSizePolicy,
-    QSpinBox,
     QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
 from genomeflow.widgets.genome_tracks_view import ANN_STYLE_DEFAULT
+from genomeflow.widgets.spin_boxes import NoWheelSpinBox
 
 LABELS = (("On the model", "on"), ("Below the model", "below"), ("Hidden", "off"))
 
@@ -86,6 +86,9 @@ class LayoutPanel(QWidget):
         self.arrows = QCheckBox("Strand arrows", self)
         self.arrows.toggled.connect(lambda _on: self._emit())
         box.addWidget(self.arrows)
+        self.hover_info = QCheckBox("Show feature info on hover", self)
+        self.hover_info.toggled.connect(lambda _on: self._emit())
+        box.addWidget(self.hover_info)
         reset = QPushButton("Reset to defaults", self)
         reset.clicked.connect(lambda: (self.set_style(ANN_STYLE_DEFAULT), self._emit()))
         box.addWidget(reset)
@@ -94,8 +97,8 @@ class LayoutPanel(QWidget):
             w.setSizePolicy(QSizePolicy.Policy.Ignored, w.sizePolicy().verticalPolicy())
         self.set_style(style or ANN_STYLE_DEFAULT)
 
-    def _spin(self, lo: int, hi: int, suffix: str) -> QSpinBox:
-        s = QSpinBox(self)
+    def _spin(self, lo: int, hi: int, suffix: str) -> NoWheelSpinBox:
+        s = NoWheelSpinBox(self)
         s.setRange(lo, hi)
         s.setSuffix(suffix)
         s.valueChanged.connect(lambda _v: self._emit())
@@ -112,6 +115,7 @@ class LayoutPanel(QWidget):
             self.forward.set_color(st["forward"])
             self.reverse.set_color(st["reverse"])
             self.arrows.setChecked(bool(st["arrows"]))
+            self.hover_info.setChecked(bool(st["hover_info"]))
         finally:
             self._filling = False
 
@@ -119,7 +123,8 @@ class LayoutPanel(QWidget):
         return {"label": self.label.currentData(), "model_h": self.model_h.value(),
                 "gap": self.gap.value(), "label_pt": self.label_pt.value(),
                 "forward": self.forward.color, "reverse": self.reverse.color,
-                "arrows": self.arrows.isChecked()}
+                "arrows": self.arrows.isChecked(),
+                "hover_info": self.hover_info.isChecked()}
 
     def _emit(self) -> None:
         if not self._filling:

@@ -471,7 +471,7 @@ def application_stylesheet(
     QStatusBar {{
         border-top: 1px solid palette(mid);
     }}
-    /* Scrollbars: thin rounded thumb, no visible arrows/buttons. */
+    /* Scrollbars: slim pill thumb (same 8px size), soft track, no arrow buttons. */
     QScrollBar:vertical {{
         border: none;
         background: transparent;
@@ -484,43 +484,50 @@ def application_stylesheet(
         margin: 0px;
         height: 8px;
     }}
-    QScrollBar::sub-page:horizontal, QScrollBar::add-page:horizontal {{
-        background: transparent;
-    }}
+    QScrollBar::sub-page:horizontal, QScrollBar::add-page:horizontal,
     QScrollBar::sub-page:vertical, QScrollBar::add-page:vertical {{
         background: transparent;
     }}
     QScrollBar::handle:horizontal {{
-        background: palette(mid);
+        background: rgba(100, 110, 125, 0.35);
+        border: none;
         border-radius: 4px;
-        min-width: 16px;
+        min-width: 20px;
         height: 6px;
-        margin: 1px 2px;
+        margin: 1px 1px;
+    }}
+    QScrollBar::handle:horizontal:hover {{
+        background: rgba(100, 110, 125, 0.55);
+    }}
+    QScrollBar::handle:horizontal:pressed {{
+        background: rgba(100, 110, 125, 0.75);
     }}
     QScrollBar::handle:vertical {{
-        background: palette(mid);
-        border-radius: 4px;
-        min-height: 16px;
-        width: 6px;
-        margin: 2px 1px;
-    }}
-    QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{
-        width: 0px;
-        height: 0px;
+        background: rgba(100, 110, 125, 0.35);
         border: none;
+        border-radius: 4px;
+        min-height: 20px;
+        width: 6px;
+        margin: 1px 1px;
     }}
+    QScrollBar::handle:vertical:hover {{
+        background: rgba(100, 110, 125, 0.55);
+    }}
+    QScrollBar::handle:vertical:pressed {{
+        background: rgba(100, 110, 125, 0.75);
+    }}
+    QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal,
     QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
         width: 0px;
         height: 0px;
         border: none;
+        background: transparent;
     }}
-    QScrollBar::up-arrow:horizontal, QScrollBar::down-arrow:horizontal {{
-        width: 0px;
-        height: 0px;
-    }}
+    QScrollBar::up-arrow:horizontal, QScrollBar::down-arrow:horizontal,
     QScrollBar::left-arrow:vertical, QScrollBar::right-arrow:vertical {{
         width: 0px;
         height: 0px;
+        background: transparent;
     }}
     QSpinBox#previewZoomSpin {{
         min-width: 52px;

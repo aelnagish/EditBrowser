@@ -80,7 +80,7 @@ GENE_REVERSE = QColor("#3f7fbf")
 GENE_SELECTED = QColor("#d6452f")
 GENE_EDGE_GRAB = 12       # px either side of an exon edge that drag it
 GENE_MARKS_SPAN = 2_000_000     # wider views: splice sites are not checked
-# the Layout section: how annotation tracks are drawn (one setting for all of them)
+# the Display section: how annotation tracks are drawn (one setting for all of them)
 ANN_STYLE_DEFAULT = {
     "label": "on",            # on the model, "below" it, or "off"
     "model_h": 11,            # px: a gene model's height
@@ -89,6 +89,7 @@ ANN_STYLE_DEFAULT = {
     "forward": "#d9a21b",     # the editing track's + and - strand colours
     "reverse": "#3f7fbf",
     "arrows": True,           # strand chevrons along features
+    "hover_info": True,       # feature hover card on annotation tracks
 }
 GENE_SNAP_PX = 8          # a dragged edge this near an evidence edge snaps to it
 GENE_MATCH = QColor("#1e9e5a")    # allowed splice edge / RNA-supported intron or drag
@@ -373,7 +374,7 @@ class GenomeTracksMixin:
         return ALN_SQUISH_H if squished else ALN_ROW_H
 
     def ann_style(self) -> dict:
-        """The Layout settings, with the defaults for anything not set."""
+        """The Display settings, with the defaults for anything not set."""
         return {**ANN_STYLE_DEFAULT, **(getattr(self, "_ann_style", None) or {})}
 
     OLD_STYLE_DEFAULTS = {"reverse": ("#d4708e",)}   # earlier defaults, not choices
@@ -3835,6 +3836,9 @@ class GenomeTracksMixin:
                     "track_name": "", "footer": None}
         if _is_gene_edit(t):
             return None            # the editing track: no hover card (the rail shows it)
+        # Display → "Show feature info on hover" covers reads, junctions, and genes.
+        if not bool(self.ann_style().get("hover_info", True)):
+            return None
         found = self.track_items_at(pos)
         if found is None:
             return None

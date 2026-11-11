@@ -25,7 +25,8 @@ from genomeflow.backends import alignment_style as style
 MAX_ROWS_H = 360
 MAX_W = 460
 HOVER_MAX_W = 640          # track name + path tip (wraps long paths)
-HOVER_DETAIL_W = 520       # read / junction tip — keep strand counts on one line
+HOVER_DETAIL_W = 320       # read tip — wrap Flags / Mate; stay compact
+HOVER_JUNCTION_W = 400     # junction tip — strand counts + multi-line reads
 
 
 def _card_chrome(widget: QWidget) -> tuple[QColor, QColor, str]:
@@ -113,22 +114,22 @@ class HoverCard(QFrame):
                 outer.addWidget(foot)
             return
 
-        detail_w = HOVER_DETAIL_W
-        # Word-wrapped QLabels shrink under adjustSize; pin the card so strand
-        # counts (and similar) stay on one line instead of wrapping early.
+        # Junction tips start with Position; read tips start with the read name.
+        first_key = self.rows[0][0] if self.rows else ""
+        detail_w = HOVER_JUNCTION_W if first_key == "Position" else HOVER_DETAIL_W
+        # Pin width so wrap happens inside the card instead of stretching it.
         self.setMinimumWidth(detail_w)
         self.setMaximumWidth(detail_w)
         title_text = self.rows[0][1] if self.rows else "Item"
         title = QLabel(title_text, self)
         # Junction / position-only tips: plain weight (not a bold name).
-        first_key = self.rows[0][0] if self.rows else ""
         title.setObjectName("plain" if first_key == "Position" else "title")
         title.setWordWrap(True)
         title.setMaximumWidth(detail_w)
         outer.addWidget(title)
 
         # Read hover: row 1 is muted subtitle (position). Junction: Position is the
-        # title already — Strand / Support stay in the grid.
+        # title already — Strand / Reads stay in the grid.
         body_start = 1
         if len(self.rows) > 1 and self.rows[1][0] in ("Position", "Track", ""):
             sub_text = self.rows[1][1]
@@ -155,13 +156,9 @@ class HoverCard(QFrame):
             key.setProperty("class", "key")
             key.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
             val = QLabel(v, body)
-            # Wrap only intentional multi-line values (Support); single-line
-            # Strand / Flags stay unbroken.
-            multiline = "\n" in str(v)
-            val.setWordWrap(multiline)
+            val.setWordWrap(True)
+            val.setMinimumWidth(val_w)
             val.setMaximumWidth(val_w)
-            if multiline:
-                val.setMinimumWidth(val_w)
             grid.addWidget(key, r, 0)
             grid.addWidget(val, r, 1)
         grid.setColumnStretch(1, 1)

@@ -22,7 +22,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QAbstractTableModel, QEvent, QModelIndex, QPoint, QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import (
+    QAbstractTableModel,
+    QEvent,
+    QModelIndex,
+    QPoint,
+    QPointF,
+    QRectF,
+    Qt,
+    QTimer,
+    Signal,
+)
 from PySide6.QtGui import QAction, QColor, QCursor, QFont, QFontMetrics, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -45,6 +55,7 @@ from PySide6.QtWidgets import (
 
 from genomeflow.backends import genome_tracks as gt
 from genomeflow.backends import rvmap as mr
+from genomeflow.widgets.genome_navigator import TRACK_HOVER_DELAY_MS
 from genomeflow.widgets.genome_tracks_view import GenomeTracksMixin
 
 LABEL_W = 150             # default width of the name column (draggable)
@@ -1530,13 +1541,64 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         self.set_ruler_hover(None)
         super().leaveEvent(event)
 
+    def _hover_timer(self) -> QTimer:
+        t = getattr(self, "_track_hover_timer", None)
+        if t is None:
+            t = QTimer(self)
+            t.setSingleShot(True)
+            t.timeout.connect(self._fire_track_hover)
+            self._track_hover_timer = t
+        return t
+
     def _hide_track_hover(self) -> None:
+        timer = getattr(self, "_track_hover_timer", None)
+        if timer is not None:
+            timer.stop()
+        self._hover_pending = None
         tip = getattr(self, "_hover_card", None)
         self._hover_card = None
         if tip is not None:
             tip.hide()          # drop any platform shadow immediately
             tip.close()
             tip.deleteLater()
+
+    def _hover_card_key(self, card: dict) -> tuple:
+        rows = list(card.get("rows") or ())
+        lines = list(card.get("lines") or ())
+        return (tuple(rows), tuple(lines), card.get("track_name") or "", card.get("footer"))
+
+    def _request_track_hover(self, global_pos, card: dict) -> None:
+        """Show tip now for reads/features; dwell first for name+path (like Tracks list)."""
+        if self._view_busy():
+            self._hide_track_hover()
+            return
+        pos = global_pos.toPoint() if hasattr(global_pos, "toPoint") else global_pos
+        key = self._hover_card_key(card)
+        tip = getattr(self, "_hover_card", None)
+        if tip is not None and getattr(tip, "_key", None) == key:
+            tip.show_at(pos)
+            return
+        lines = list(card.get("lines") or ())
+        rows = list(card.get("rows") or ())
+        # Track label tip: same delay as the rail Tracks list (less twitchy).
+        if lines and not rows:
+            pending = getattr(self, "_hover_pending", None)
+            self._hover_pending = (pos, card, key)
+            timer = self._hover_timer()
+            if pending is None or pending[2] != key or not timer.isActive():
+                timer.start(TRACK_HOVER_DELAY_MS)
+            return
+        self._hover_pending = None
+        self._hover_timer().stop()
+        self._show_track_hover(pos, card)
+
+    def _fire_track_hover(self) -> None:
+        pending = getattr(self, "_hover_pending", None)
+        self._hover_pending = None
+        if pending is None:
+            return
+        pos, card, _key = pending
+        self._show_track_hover(pos, card)
 
     def _show_track_hover(self, global_pos, card: dict) -> None:
         """Figure-1 style card inside the viewport (not a system tooltip over other apps)."""
@@ -1554,7 +1616,13 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         if tip is not None and getattr(tip, "_key", None) == key:
             tip.show_at(pos)
             return
-        self._hide_track_hover()
+        # Drop the visible tip only — keep any armed dwell for a different card.
+        old = getattr(self, "_hover_card", None)
+        self._hover_card = None
+        if old is not None:
+            old.hide()
+            old.close()
+            old.deleteLater()
         tip = HoverCard(rows, lines=lines, track_name=card.get("track_name") or "",
                         footer=card.get("footer"), parent=self.viewport())
         self._hover_card = tip
@@ -1777,9 +1845,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         self._sync_hover_cursor(pos)
         if self._on_edge(x):
             self._hide_track_hover()
-            QToolTip.showText(event.globalPosition().toPoint(),
-                              "Drag to resize the names; double-click to fit the longest",
-                              self)
+            QToolTip.hideText()
             return
         if self.tracks_hover_cursor(pos) in (Qt.CursorShape.SplitVCursor,
                                              Qt.CursorShape.SizeHorCursor,
@@ -1804,8 +1870,10 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             card = self.track_hover_card(pos) if hasattr(self, "track_hover_card") else None
             if card:
                 QToolTip.hideText()
-                self._show_track_hover(event.globalPosition(), card)
+                self._request_track_hover(event.globalPosition(), card)
                 return
+            # Off the feature (or hover disabled): drop any tip still pinned.
+            self._hide_track_hover()
         if m is not None and x < self.label_w:
             # the name column: the full name of the sequence under the mouse
             self._hide_track_hover()
@@ -3681,11 +3749,11 @@ class ContigViewPanel(QWidget):
         # genome browser: chromosomes, bookmarks and recent places instead of options
         self._rail = NavigatorRail(self)
         self._rail.hide()
-        # Layout (how annotation tracks are drawn), then the gene editor, below Find
+        # Display (how annotation tracks are drawn), then the gene editor, below Find
         from genomeflow.widgets.layout_panel import LayoutPanel
 
         self.canvas.set_ann_style(_read_json("ann_style", {}) or {})
-        layout_sec = self._rail.add_section("Layout")
+        layout_sec = self._rail.add_section("Display")
         self.layout_panel = LayoutPanel(self.canvas.ann_style(), layout_sec.body)
         layout_sec.content.addWidget(self.layout_panel)
         layout_sec.holder.show()
@@ -3900,7 +3968,6 @@ class ContigViewPanel(QWidget):
             ANNOTATION_FIT_BUTTON_RENDERED_WIDTH,
             ANNOTATION_SELECT_BUTTON_RENDERED_WIDTH,
             ANNOTATION_ZOOM_SLIDER_WIDTH,
-            OVERVIEW_SELECT_FIT_HEIGHT,
             ZOOM_SLIDER_HEIGHT,
             apply_annotation_zoom_slider_style,
             make_overview_zoom_button,
@@ -3928,7 +3995,6 @@ class ContigViewPanel(QWidget):
         sl.valueChanged.connect(self._nav_zoom_slid)
         sel = QPushButton("Select", host)
         sel.setFixedWidth(ANNOTATION_SELECT_BUTTON_RENDERED_WIDTH)
-        sel.setFixedHeight(OVERVIEW_SELECT_FIT_HEIGHT)
         style_compact_button(sel)
         sel.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         sel.setToolTip("Zoom to the region dragged on the ruler (S)\n"
@@ -3937,7 +4003,6 @@ class ContigViewPanel(QWidget):
         sel.clicked.connect(self.canvas.go_to_selection)
         fit = QPushButton("Fit", host)
         fit.setFixedWidth(ANNOTATION_FIT_BUTTON_RENDERED_WIDTH)
-        fit.setFixedHeight(OVERVIEW_SELECT_FIT_HEIGHT)
         style_compact_button(fit)
         fit.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         fit.setToolTip("Show the whole sequence")
@@ -3946,7 +4011,6 @@ class ContigViewPanel(QWidget):
         # wide enough for its text and the compact style's 8 px side padding
         mark.setFixedWidth(max(ANNOTATION_FIT_BUTTON_RENDERED_WIDTH,
                                mark.fontMetrics().horizontalAdvance("Mark") + 20))
-        mark.setFixedHeight(OVERVIEW_SELECT_FIT_HEIGHT)
         style_compact_button(mark)
         mark.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         mark.setToolTip("Add a bookmark for the view (or the region marked on the "
@@ -3955,12 +4019,34 @@ class ContigViewPanel(QWidget):
         for w in (out_, in_, sl, sel, fit, mark):
             w.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
             lay.addWidget(w)
+        self._zoom_out_btn = out_
+        self._zoom_in_btn = in_
         self._zoom_slider = sl
         self._select_btn = sel
         self._nav_fit_btn = fit
         self._mark_btn = mark
         self.canvas.viewChanged.connect(self._nav_zoom_sync)
         return host
+
+    def _sync_nav_control_heights(self) -> None:
+        """Select / Fit / Mark / − / + follow the scaffold / range chips (a touch shorter)."""
+        from genomeflow.widgets.common import OVERVIEW_SELECT_FIT_HEIGHT, style_compact_button
+
+        crumbs = getattr(self, "_crumbs", None)
+        if crumbs is None or not getattr(self, "_nav_mode", False):
+            return
+        crumbs._match_chip_font()
+        # Use the painted chip height (sizeHint can run taller than the box).
+        chip = max(int(crumbs.range.height() or 0), int(crumbs.chrom.height() or 0))
+        if chip <= 0:
+            chip = OVERVIEW_SELECT_FIT_HEIGHT
+        h = max(18, chip - 2)          # a little under the left boxes
+        style_compact_button(self._select_btn, h)
+        style_compact_button(self._nav_fit_btn, h)
+        style_compact_button(self._mark_btn, h)
+        for btn in (self._zoom_out_btn, self._zoom_in_btn):
+            btn.setFixedSize(h, h)
+        self._zoom_slider.setFixedHeight(h)
 
     def _zoom_range(self) -> tuple[float, float] | None:
         c, m = self.canvas, self.canvas.model
@@ -4015,6 +4101,10 @@ class ContigViewPanel(QWidget):
         # a region dragged on the ruler stays marked; Select zooms there
         self.canvas.sel_chip_off = browser
         self._span_label.hide()
+        if browser:
+            from PySide6.QtCore import QTimer
+
+            QTimer.singleShot(0, self._sync_nav_control_heights)
         # the panel icon shows / hides the navigator rail in the browser
         self._side_btn.blockSignals(True)
         self._side_btn.setChecked(_read_bool("rail_panel", True) if browser
@@ -6164,6 +6254,8 @@ class ContigViewPanel(QWidget):
     def _set_ann_style(self, style: dict) -> None:
         self.canvas.set_ann_style(style)
         _write_json("ann_style", style)
+        if not bool(style.get("hover_info", True)):
+            self.canvas._hide_track_hover()
 
     def _current_locus(self) -> str:
         m = self.canvas.model
@@ -6253,7 +6345,7 @@ class ContigViewPanel(QWidget):
         r.sectionToggled.connect(lambda key, on: _write(f"rail_{key}", bool(on)))
         r.genome.set_open(_read_bool("rail_genome", True))
         r.tracks_section.set_open(_read_bool("rail_tracks", True))
-        r.trackShown.connect(self._show_track)
+        r.tracksShown.connect(self._show_tracks)
         r.trackMoved.connect(self._move_track)
         r.bm_section.set_open(_read_bool("rail_bookmarks", True))
         r.find_section.set_open(_read_bool("rail_find", True))
@@ -6499,6 +6591,7 @@ class ContigViewPanel(QWidget):
         a, b = span[0], min(span[1], m.length)
         gene = self._gene_at_centre()
         self._crumbs.set_where(m.ref_id, a, b, gene[0] if gene else "")
+        self._sync_nav_control_heights()
         self._rail.set_view(m.ref_id, a, b)
         self._nav_flags()
         self._nav_density()
@@ -6545,23 +6638,33 @@ class ContigViewPanel(QWidget):
     def _nav_tracks(self) -> None:
         """The side panel's Tracks list: every track in drawing order, ticked when
         shown."""
-        what = {gt.KIND_ANNOTATION: "features", gt.KIND_ALIGNMENT: "alignments",
-                gt.KIND_SIGNAL: "signal", gt.KIND_VARIANT: "variants",
-                gt.KIND_JUNCTION: "splice junctions"}
-        self._rail.set_tracks([(t.name, not t.settings.get("hidden"),
-                                f"{what.get(t.kind, t.kind)} · {t.path}")
+        # name + file path for the delayed figure-3 hover card (no "drag" tip text)
+        self._rail.set_tracks([(t.name, not t.settings.get("hidden"), str(t.path))
                                for t in self.canvas.tracks])
 
     def _show_track(self, i: int, shown: bool) -> None:
-        """Tick / untick a track in the side panel: it is drawn or left out (kept
-        loaded, and saved with the session)."""
-        if not 0 <= i < len(self.canvas.tracks):
+        """Tick / untick one track in the side panel."""
+        self._show_tracks([(i, shown)])
+
+    def _show_tracks(self, changes: list) -> None:
+        """Tick / untick tracks (one click, or a Shift-click range): drawn or left
+        out (kept loaded, and saved with the session)."""
+        n = len(self.canvas.tracks)
+        changed = False
+        for i, shown in changes:
+            if not 0 <= i < n:
+                continue
+            t = self.canvas.tracks[i]
+            was_hidden = bool(t.settings.get("hidden"))
+            if shown:
+                if was_hidden:
+                    t.settings.pop("hidden", None)
+                    changed = True
+            elif not was_hidden:
+                t.settings["hidden"] = True
+                changed = True
+        if not changed:
             return
-        t = self.canvas.tracks[i]
-        if shown:
-            t.settings.pop("hidden", None)
-        else:
-            t.settings["hidden"] = True
         self.canvas._tracks_changed()
         self._remember_tracks()
         self._nav_tracks()

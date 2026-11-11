@@ -24,10 +24,10 @@ from genomeflow.backends.features import SequenceFeature, pack_feature_display_r
 
 ANNOTATION_SELECT_BUTTON_RENDERED_WIDTH = 64
 ANNOTATION_FIT_BUTTON_RENDERED_WIDTH = 37
-ZOOM_CONTROL_HEIGHT = 18
+ZOOM_CONTROL_HEIGHT = 22          # − / + (synced to chips when the bar is shown)
 ZOOM_SLIDER_HEIGHT = 22
 ANNOTATION_ZOOM_SLIDER_WIDTH = 120
-OVERVIEW_SELECT_FIT_HEIGHT = 18
+OVERVIEW_SELECT_FIT_HEIGHT = 22   # Select / Fit / Mark fallback before chip sync
 _ZOOM_BTN_SIDE = ZOOM_CONTROL_HEIGHT
 
 # background of each base in the sequence rows
@@ -73,19 +73,18 @@ class ReportView(QTextBrowser):
         self.setHtml(Path(path).read_text(encoding="utf-8", errors="replace"))
 
 
-COMPACT_BUTTON_QSS = (
-    "QPushButton { border: 1px solid palette(mid); border-radius: 4px;"
-    " background: palette(base); padding: 0px 8px; margin: 0px;"
-    " min-height: 16px; max-height: 16px; }"
-    "QPushButton:hover { background: palette(midlight); }"
-    "QPushButton:pressed { background: palette(mid); }"
-    "QPushButton:disabled { color: palette(mid); }"
-)
-
-
-def style_compact_button(btn: QPushButton) -> None:
-    """Toolbar push button (Select, Fit, Clean, …) exactly as tall as the −/+."""
-    btn.setStyleSheet(COMPACT_BUTTON_QSS)
+def style_compact_button(btn: QPushButton, height: int | None = None) -> None:
+    """Toolbar push button (Select, Fit, Mark, …); ``height`` matches the left chips."""
+    h = max(16, int(height or OVERVIEW_SELECT_FIT_HEIGHT))
+    btn.setFixedHeight(h)
+    btn.setStyleSheet(
+        "QPushButton { border: 1px solid palette(mid); border-radius: 4px;"
+        " background: palette(base); padding: 0px 8px; margin: 0px;"
+        f" min-height: {h}px; max-height: {h}px; }}"
+        "QPushButton:hover { background: palette(midlight); }"
+        "QPushButton:pressed { background: palette(mid); }"
+        "QPushButton:disabled { color: palette(mid); }"
+    )
 
 
 def make_overview_zoom_button(text: str, parent: QWidget) -> QToolButton:

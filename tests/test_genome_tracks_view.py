@@ -1999,6 +1999,76 @@ def test_side_panel_is_narrow_and_long_names_give_way(qapp):
     r.close()
 
 
+def test_rail_tracks_bookmarks_find_show_all_rows(qapp):
+    """Tracks / Bookmarks / Find expand to list every row (rail scrolls, not a nested bar)."""
+    from genomeflow.widgets import genome_navigator as gn
+    from genomeflow.widgets.genome_navigator import Bookmark
+
+    r = gn.NavigatorRail()
+    r.show()
+    r.set_tracks([(f"t{i}.bam", True, f"/tmp/t{i}.bam") for i in range(12)])
+    assert len(r.track_boxes) == 12
+    assert not hasattr(r, "tracks_scroll")
+    r.set_bookmarks([Bookmark(name=f"b{i}", chrom="chr1", start=i, end=i + 10)
+                     for i in range(12)])
+    assert r.bm_box.count() == 12 and not hasattr(r, "bm_scroll")
+    r.set_find_results(
+        [(f"g{i}", "chr1", i, i + 5, "") for i in range(12)], 12)
+    assert r.find_results.count() == 12 and not hasattr(r, "find_scroll")
+    r.close()
+
+
+def test_rail_track_tip_is_figure3_card_after_dwell(qapp, monkeypatch):
+    """Tracks list: delayed name+path HoverCard, no drag-instruction tooltip."""
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication, QLabel
+
+    from genomeflow.widgets import genome_navigator as gn
+
+    r = gn.NavigatorRail()
+    r.show()
+    path = "/Users/me/data/mapped.bam"
+    r.set_tracks([("mapped.bam", True, path), ("other.gff", True, "/tmp/other.gff")])
+    box = r.track_boxes[0]
+    assert box.toolTip() == ""
+    monkeypatch.setattr(QApplication, "widgetAt", staticmethod(lambda _p: box))
+    r._arm_track_tip(box)
+    assert r._track_tip is None                    # dwell first
+    QTest.qWait(gn.TRACK_HOVER_DELAY_MS + 100)
+    tip = r._track_tip
+    assert tip is not None and tip.objectName() == "trackHoverCard"
+    plains = tip.findChildren(QLabel, "plain")
+    assert [p.text().replace("\u200b", "") for p in plains] == ["mapped.bam", path]
+    r._hide_track_tip()
+    r.close()
+
+
+def test_rail_shift_click_shows_or_hides_a_track_range(qapp, monkeypatch):
+    """Shift-click on a Tracks tick applies that shown state from the last click
+    through the clicked row."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication
+
+    from genomeflow.widgets import genome_navigator as gn
+
+    r = gn.NavigatorRail()
+    r.set_tracks([(f"t{i}.bam", True, "") for i in range(5)])
+    got = []
+    r.tracksShown.connect(lambda changes: got.append(list(changes)))
+    # plain click sets the anchor and unticks t1
+    r._on_track_toggled(1, False)
+    assert got == [[(1, False)]] and r._track_anchor == 1
+    got.clear()
+    monkeypatch.setattr(QApplication, "keyboardModifiers",
+                        staticmethod(lambda: Qt.KeyboardModifier.ShiftModifier))
+    # Shift-click t4 off → hide 1..4 (anchor was 1; clicked state False)
+    r._on_track_toggled(4, False)
+    assert got == [[(1, False), (2, False), (3, False), (4, False)]]
+    assert not any(b.isChecked() for b in r.track_boxes[1:5])
+    assert r.track_boxes[0].isChecked()
+    r.close()
+
+
 def test_double_click_in_the_tracks_zooms_in_there_not_fit(qapp, genome):
     from PySide6.QtCore import QPointF, Qt
     from PySide6.QtGui import QMouseEvent
@@ -2490,8 +2560,22 @@ def test_layout_section_changes_annotation_drawing(qapp, genome):
     assert c._row_h(t) == 22 + c.ann_style()["label_pt"] + 5
     lp.label_pt.setValue(9)
     lp.arrows.setChecked(False)
+    lp.hover_info.setChecked(False)
+    assert c.ann_style()["hover_info"] is False
     c.show_range(0, 4000)
     panel.grab()                                  # draws with every setting
+    from PySide6.QtCore import QPointF
+
+    top, _h = c._extra_spans[0]
+    it, row = next(iter(t.fetch(c.model.ref_id, 0, 4000)))
+    v = c.verticalScrollBar().value()
+    rh = c._row_h(t)
+    feat_pos = QPointF(c.x_of((it.start + it.end) // 2),
+                       top + row * rh + 2 - v)
+    assert c.track_hover_card(feat_pos) is None
+    lp.hover_info.setChecked(True)
+    tip = c.track_hover_card(feat_pos)
+    assert tip is not None and tip.get("rows")
     lp.label.setCurrentIndex(lp.label.findData("off"))
     panel.grab()
     lp.findChild(type(lp.label.parent()), None)
@@ -2499,6 +2583,7 @@ def test_layout_section_changes_annotation_drawing(qapp, genome):
 
     next(b for b in lp.findChildren(QPushButton) if b.text() == "Reset to defaults").click()
     assert c._row_h(t) == before
+    assert c.ann_style()["hover_info"] is True
     assert panel._rail.findChild(type(lp)) is lp
     panel.close()
 

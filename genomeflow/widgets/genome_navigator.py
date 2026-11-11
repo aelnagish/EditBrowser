@@ -9,9 +9,10 @@ from __future__ import annotations
 import time
 from dataclasses import asdict, dataclass, field
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QCursor, QFont, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -41,6 +42,9 @@ SORT_FILE, SORT_NAME, SORT_LENGTH, SORT_DENSITY = "file", "name", "length", "den
 SORT_CHOICES = (("File order", SORT_FILE), ("Name", SORT_NAME),
                 ("Longest", SORT_LENGTH), ("Most features", SORT_DENSITY))
 FIND_LIMIT = 200          # results listed in the Find section
+FIND_MIN_CHARS = 2        # don't search while the first letter is still being typed
+FIND_DEBOUNCE_MS = 450    # wait after typing before searching
+TRACK_HOVER_DELAY_MS = 550  # Tracks list tip: wait before showing (less twitchy)
 
 
 def natural_key(name: str) -> list:
@@ -53,6 +57,36 @@ def natural_key(name: str) -> list:
 DEFAULT_JUMP_BP = 20_000      # width shown after a click when the view was a whole sequence
 RAIL_W = 290            # the rail's default width
 RAIL_MIN_W = 200        # and never narrower than this
+RAIL_FIELD_H = 22       # combo / filter height (match Display spin boxes)
+# Slim pill scrollbars (rail sets its own sheet, so repeat the app look here).
+_SCROLLBAR_QSS = """
+QScrollBar:vertical {
+    border: none; background: transparent; margin: 0px; width: 8px;
+}
+QScrollBar:horizontal {
+    border: none; background: transparent; margin: 0px; height: 8px;
+}
+QScrollBar::sub-page, QScrollBar::add-page { background: transparent; }
+QScrollBar::handle:vertical {
+    background: rgba(100, 110, 125, 0.35); border: none; border-radius: 4px;
+    min-height: 20px; width: 6px; margin: 1px 1px;
+}
+QScrollBar::handle:vertical:hover { background: rgba(100, 110, 125, 0.55); }
+QScrollBar::handle:vertical:pressed { background: rgba(100, 110, 125, 0.75); }
+QScrollBar::handle:horizontal {
+    background: rgba(100, 110, 125, 0.35); border: none; border-radius: 4px;
+    min-width: 20px; height: 6px; margin: 1px 1px;
+}
+QScrollBar::handle:horizontal:hover { background: rgba(100, 110, 125, 0.55); }
+QScrollBar::handle:horizontal:pressed { background: rgba(100, 110, 125, 0.75); }
+QScrollBar::add-line, QScrollBar::sub-line {
+    width: 0px; height: 0px; border: none; background: transparent;
+}
+QScrollBar::up-arrow, QScrollBar::down-arrow,
+QScrollBar::left-arrow, QScrollBar::right-arrow {
+    width: 0px; height: 0px; background: transparent;
+}
+"""
 
 
 @dataclass
@@ -559,19 +593,25 @@ class _ElidedLabel(QLabel):
 class _ElidedCheck(QCheckBox):
     """A tick box whose label gives way to "…" in the middle when the rail is narrow.
     It can be dragged up or down: ``dragMoved(global y)`` while it moves and
-    ``dragDone(global y)`` where it is let go (a drag never ticks the box)."""
+    ``dragDone(global y)`` where it is let go (a drag never ticks the box).
+    ``hoverText`` / ``hoverLeft`` drive the delayed name+path tip (no QToolTip)."""
 
     dragMoved = Signal(float)
     dragDone = Signal(float)
+    hoverText = Signal(object)   # this widget — dwell before tip
+    hoverLeft = Signal(object)
     DRAG_PX = 5
 
-    def __init__(self, text: str, parent: QWidget | None = None) -> None:
+    def __init__(self, text: str, parent: QWidget | None = None, *,
+                 path: str = "") -> None:
         super().__init__(parent)
         self._press_y: float | None = None
         self._dragging = False
         self._full = text
+        self.path = path
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.setText(text)
+        self.setToolTip("")          # figure-3 card instead of the system tip
 
     def full_text(self) -> str:
         return self._full
@@ -579,10 +619,19 @@ class _ElidedCheck(QCheckBox):
     def minimumSizeHint(self) -> QSize:
         return QSize(40, super().minimumSizeHint().height())
 
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self.hoverText.emit(self)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self.hoverLeft.emit(self)
+        super().leaveEvent(event)
+
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
             self._press_y = event.globalPosition().y()
             self._dragging = False
+            self.hoverLeft.emit(self)   # tip off while clicking / dragging
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event) -> None:
@@ -592,6 +641,7 @@ class _ElidedCheck(QCheckBox):
             self._dragging = True
             self.setDown(False)                 # a drag does not tick or untick
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            self.hoverLeft.emit(self)
         if self._dragging:
             self.dragMoved.emit(y)
             return
@@ -620,13 +670,17 @@ class _ElidedCheck(QCheckBox):
 class _ChevronCombo(QComboBox):
     """A combo box whose arrow is a thin painted chevron (the style sheet hides the
     platform arrow). It may be narrower than its longest entry: the shown entry then
-    gives way to "…" in the middle, and the chevron stays in sight."""
+    gives way to "…" in the middle, and the chevron stays in sight.
+    Wheel events are ignored so scrolling the rail does not change the selection."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.setMinimumContentsLength(4)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        event.ignore()
 
     def paintEvent(self, event) -> None:
         sp = QStylePainter(self)
@@ -730,7 +784,8 @@ class NavigatorRail(QWidget):
     sortChanged = Signal(str)                      # how the sequence list is ordered
     findRequested = Signal(str, str)               # track path ("" = all), text
     sectionToggled = Signal(str, bool)             # "genome" / "bookmarks", open
-    trackShown = Signal(int, bool)                 # track index, shown
+    trackShown = Signal(int, bool)                 # track index, shown (one at a time)
+    tracksShown = Signal(list)                     # [(index, shown), ...] Shift range
     trackMoved = Signal(int, int)                  # track index, its new index
 
     def sizeHint(self) -> QSize:
@@ -782,7 +837,7 @@ class NavigatorRail(QWidget):
         dens.addWidget(dl)
         self.density_track = _ChevronCombo(body)
         self.density_track.setObjectName("densityCombo")
-        self.density_track.setFixedHeight(18)
+        self.density_track.setFixedHeight(RAIL_FIELD_H)
         sf = QFont(self.density_track.font())
         sf.setPointSizeF(max(8.0, sf.pointSizeF() - 1.5))
         self.density_track.setFont(sf)
@@ -807,7 +862,7 @@ class NavigatorRail(QWidget):
         # the order of the list, then a filter on the names
         self.sort = _ChevronCombo(body)
         self.sort.setObjectName("densityCombo")
-        self.sort.setFixedHeight(18)
+        self.sort.setFixedHeight(RAIL_FIELD_H)
         self.sort.setFont(sf)
         for label, key in SORT_CHOICES:
             self.sort.addItem(label, key)
@@ -818,7 +873,7 @@ class NavigatorRail(QWidget):
         self.sort.currentIndexChanged.connect(self._sort_picked)
         self.filter = QLineEdit(body)
         self.filter.setPlaceholderText("Filter sequences…")
-        self.filter.setFixedHeight(18)
+        self.filter.setFixedHeight(RAIL_FIELD_H)
         self.filter.setFont(sf)
         self.filter.setClearButtonEnabled(True)
         self.filter.textChanged.connect(self._apply_filter)
@@ -849,6 +904,12 @@ class NavigatorRail(QWidget):
         self.tracks_section.content.addWidget(self.tracks_empty)
         self.track_boxes: list[QCheckBox] = []
         self._tracks_sig = None
+        self._track_anchor: int | None = None   # last plain click for Shift-range ticks
+        self._track_tip = None
+        self._track_tip_for: _ElidedCheck | None = None
+        self._track_tip_timer = QTimer(self)
+        self._track_tip_timer.setSingleShot(True)
+        self._track_tip_timer.timeout.connect(self._show_track_tip)
         lay.addWidget(self.tracks_section)
         lay.addWidget(self._rule(body))
 
@@ -898,34 +959,37 @@ class NavigatorRail(QWidget):
         self.find_count = QLabel("", body)
         self.find_count.setStyleSheet(f"color: {muted};")
         self.find_section.right.addWidget(self.find_count)
-        frow = QHBoxLayout()
-        frow.setSpacing(6)
-        fl = QLabel("In", body)
-        fl.setStyleSheet(f"color: {muted};")
-        frow.addWidget(fl)
         self.find_track = _ChevronCombo(body)
         self.find_track.setObjectName("densityCombo")
-        self.find_track.setFixedHeight(18)
+        self.find_track.setFixedHeight(RAIL_FIELD_H)
         self.find_track.setFont(sf)
         self.find_track.setToolTip("Which annotation track to search (GFF, GTF, BED…); "
                                    "mapped reads are not searched")
         self.find_track.currentIndexChanged.connect(lambda _i: self._find_now())
-        frow.addWidget(self.find_track, 1)
-        self.find_section.content.addLayout(frow)
         self.find_box = QLineEdit(body)
         self.find_box.setPlaceholderText("Find a gene, ID or note…")
-        self.find_box.setFixedHeight(18)
+        self.find_box.setFixedHeight(RAIL_FIELD_H)
         self.find_box.setFont(sf)
         self.find_box.setClearButtonEnabled(True)
-        from PySide6.QtCore import QTimer
-
         self._find_timer = QTimer(self)
         self._find_timer.setSingleShot(True)
-        self._find_timer.setInterval(250)
+        self._find_timer.setInterval(FIND_DEBOUNCE_MS)
         self._find_timer.timeout.connect(self._find_now)
         self.find_box.textChanged.connect(lambda _t: self._find_timer.start())
-        self.find_box.returnPressed.connect(self._find_now)
-        self.find_section.content.addWidget(self.find_box)
+        # Enter searches even with one character; typing waits for FIND_MIN_CHARS.
+        self.find_box.returnPressed.connect(lambda: self._find_now(force=True))
+        # Tracks + Find fields share a left edge (label column for "Tracks").
+        find_form = QFormLayout()
+        find_form.setContentsMargins(0, 0, 0, 0)
+        find_form.setHorizontalSpacing(6)
+        find_form.setVerticalSpacing(4)
+        find_form.setFieldGrowthPolicy(
+            QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        fl = QLabel("Tracks", body)
+        fl.setStyleSheet(f"color: {muted};")
+        find_form.addRow(fl, self.find_track)
+        find_form.addRow("", self.find_box)
+        self.find_section.content.addLayout(find_form)
         self.find_results = QVBoxLayout()
         self.find_results.setSpacing(2)
         self.find_section.content.addLayout(self.find_results)
@@ -950,11 +1014,11 @@ class NavigatorRail(QWidget):
         scroll.viewport().setAutoFillBackground(False)
         self.setStyleSheet(
             "QWidget#navigatorRail, QWidget#navigatorBody { background: palette(window); }"
-            "QScrollArea { background: transparent; }"
+            "QScrollArea { background: transparent; border: none; }"
             "QLineEdit { border: 1px solid palette(midlight); border-radius: 6px;"
             " padding: 0px 8px; background: palette(base); }"
             "QLineEdit:focus { border-color: #3d7be0; }"
-            + _COMBO_QSS)
+            + _COMBO_QSS + _SCROLLBAR_QSS)
 
     def add_section(self, title: str) -> "_Section":
         """A section of the rail's own style below Find, hidden until shown."""
@@ -1071,13 +1135,21 @@ class NavigatorRail(QWidget):
             self.find_note.setText("Add a GFF, GTF or BED track to search its features.")
             self.find_note.setVisible(True)
 
-    def _find_now(self) -> None:
+    def _find_now(self, force: bool = False) -> None:
         self._find_timer.stop()
         text = self.find_box.text().strip()
         path = str(self.find_track.currentData() or "")
         if not text:
             self._find_last = ("", "")
             self.set_find_results([], 0)
+            self.find_note.setVisible(False)
+            return
+        # While typing, wait for a couple of characters so each keystroke is not a search.
+        if not force and len(text) < FIND_MIN_CHARS:
+            if self._find_last != ("", ""):
+                self._find_last = ("", "")
+                self.set_find_results([], 0)
+            self.find_count.setText("")
             self.find_note.setVisible(False)
             return
         if (path, text) == self._find_last:
@@ -1121,30 +1193,93 @@ class NavigatorRail(QWidget):
     # ------------------------------------------------ tracks
 
     def set_tracks(self, tracks: list[tuple[str, bool, str]]) -> None:
-        """The tracks in the order they are drawn: (name, shown, tooltip)."""
+        """The tracks in the order they are drawn: (name, shown, path)."""
         sig = tuple(tracks)
         if sig == self._tracks_sig:
             return
+        self._hide_track_tip()
         self._tracks_sig = sig
         self._clear(self.tracks_box)
         self.track_boxes = []
-        for i, (name, shown, tip) in enumerate(tracks):
-            box = _ElidedCheck(name)
+        if self._track_anchor is not None and self._track_anchor >= len(tracks):
+            self._track_anchor = None
+        for i, (name, shown, path) in enumerate(tracks):
+            box = _ElidedCheck(name, path=path or "")
             small = QFont(box.font())
             small.setPointSizeF(max(8.0, small.pointSizeF() - 1.5))   # a little smaller
             box.setFont(small)
             box.setChecked(shown)
-            box.setToolTip(f"{tip}\nDrag up or down to change the track order"
-                           if tip else "Drag up or down to change the track order")
-            box.toggled.connect(lambda on, i=i: self.trackShown.emit(i, bool(on)))
+            box.toggled.connect(lambda on, i=i: self._on_track_toggled(i, bool(on)))
             box.dragMoved.connect(lambda y, i=i: self._track_drag_at(i, y))
             box.dragDone.connect(lambda y, i=i: self._track_drop_at(i, y))
+            box.hoverText.connect(self._arm_track_tip)
+            box.hoverLeft.connect(self._hide_track_tip)
             self.tracks_box.addWidget(box)
             self.track_boxes.append(box)
         n_on = sum(1 for _n, on, _t in tracks if on)
         self.tracks_count.setText(f"{n_on} of {len(tracks)} shown" if n_on < len(tracks)
                                   else (f"{len(tracks)}" if tracks else ""))
         self.tracks_empty.setVisible(not tracks)
+
+    def _arm_track_tip(self, box: _ElidedCheck) -> None:
+        """Dwell on a track name before showing the figure-3 name+path card."""
+        if box is self._track_tip_for and self._track_tip is not None:
+            return
+        self._hide_track_tip()
+        self._track_tip_for = box
+        self._track_tip_timer.start(TRACK_HOVER_DELAY_MS)
+
+    def _hide_track_tip(self, _box=None) -> None:
+        self._track_tip_timer.stop()
+        tip = self._track_tip
+        self._track_tip = None
+        self._track_tip_for = None
+        if tip is not None:
+            tip.hide()
+            tip.close()
+            tip.deleteLater()
+
+    def _show_track_tip(self) -> None:
+        """Same rounded card as the track-label hover in the view (name + path)."""
+        from genomeflow.widgets.track_item_popup import HoverCard
+
+        box = self._track_tip_for
+        if box is None or not box.isVisible():
+            return
+        # Still under this row? Crossing quickly to another name should not tip.
+        under = QApplication.widgetAt(QCursor.pos())
+        if under is not box and (under is None or under.parent() is not box):
+            self._hide_track_tip()
+            return
+        name, path = box.full_text(), box.path
+        lines = [name] + ([path] if path and path != name else [])
+        if not lines:
+            return
+        host = self.window() or self
+        tip = HoverCard(lines=lines, parent=host)
+        self._track_tip = tip
+        tip.show_at(QCursor.pos())
+
+    def _on_track_toggled(self, i: int, on: bool) -> None:
+        """One tick, or Shift-click: the same shown state from the last click through ``i``."""
+        shift = bool(QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier)
+        if shift and self._track_anchor is not None and self.track_boxes:
+            a, b = sorted((self._track_anchor, i))
+            b = min(b, len(self.track_boxes) - 1)
+            changes: list[tuple[int, bool]] = []
+            for k in range(a, b + 1):
+                box = self.track_boxes[k]
+                if box.isChecked() != on:
+                    box.blockSignals(True)
+                    box.setChecked(on)
+                    box.blockSignals(False)
+                changes.append((k, on))
+            # Keep emitting trackShown for the clicked row (compat) and a batch for the rest.
+            self.tracksShown.emit(changes)
+            return
+        self._track_anchor = i
+        self.trackShown.emit(i, on)
+        self.tracksShown.emit([(i, on)])
 
     def _track_slot(self, gy: float) -> int:
         """The gap (0 = above the first name) nearest global y ``gy``."""
