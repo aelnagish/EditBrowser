@@ -348,6 +348,11 @@ class GenomeTracksMixin:
         upper = (gt.KIND_ANNOTATION, gt.KIND_SIGNAL, gt.KIND_VARIANT, gt.KIND_JUNCTION)
         if above_reads and track.kind in upper:
             at = next((i for i, t in enumerate(self.tracks) if t.kind not in upper), at)
+        # Display > Coverage default when the track has no saved scale of its own.
+        if (track.kind == gt.KIND_ALIGNMENT
+                and "coverage_scale" not in track.settings
+                and getattr(self, "coverage_scale_default", None)):
+            track.settings["coverage_scale"] = self.coverage_scale_default
         self.tracks.insert(at, track)
         self._tracks_changed()
 
@@ -1655,9 +1660,13 @@ class GenomeTracksMixin:
         # quantize so small pans reuse the strip
         tw = max(64, self.TILE_PX // 4)
         qa, qb = a - (a % tw), b + (tw - (b % tw)) % tw
+        # Peak in the key: otherwise a first-paint "depth max 1" strip stayed cached
+        # after the real .rvcov peak was known.
+        raw_peak, scale_peak = self._coverage_peaks(t, a, b)
         cov_rev = id(getattr(t, "_cov_cache", None))
         key = (id(t), m.ref_id, qa, qb, dw, body_h, note, cov_rev, dpr,
-               t.settings.get("coverage_scale", DEFAULT_COVERAGE_SCALE))
+               t.settings.get("coverage_scale", DEFAULT_COVERAGE_SCALE),
+               int(scale_peak), int(raw_peak))
         cache = getattr(self, "_wide_map_cache", None)
         if cache is None:
             cache = self._wide_map_cache = OrderedDict()
@@ -1676,6 +1685,12 @@ class GenomeTracksMixin:
                 cache.popitem(last=False)
         else:
             cache.move_to_end(key)
+            # Cache hit skips _paint_alignment_head — still publish the peak for the
+            # name-column "depth max" label.
+            self._cov_max = getattr(self, "_cov_max", {})
+            self._cov_raw = getattr(self, "_cov_raw", {})
+            self._cov_max[id(t)] = scale_peak
+            self._cov_raw[id(t)] = raw_peak if raw_peak > 0 else scale_peak
         p.drawPixmap(QPointF(x0, top), pm)
         self._blit_rects.append((top, body_h))
 
@@ -1797,12 +1812,17 @@ class GenomeTracksMixin:
         if held is None:
             held = self._cov_scale_hold = {}
         prev = held.get(id(t))
-        # Same place: ≥50% overlap on this chromosome.
+        # Same place: ≥50% overlap, and not a big zoom jump. Zooming a locus out to
+        # the whole scaffold used to keep the locus peak (wrong "depth max") while
+        # first-open whole-scaffold views with no tiles stayed at peak 1 (solid grey).
         same = False
         if prev is not None and prev[0] == ref:
             _ref, pa, pb, _pr, _ps = prev
+            old_span = max(1, pb - pa)
+            new_span = max(1, b - a)
             overlap = max(0, min(b, pb) - max(a, pa))
-            same = overlap >= 0.5 * max(1, min(b - a, pb - pa))
+            same = (overlap >= 0.5 * max(1, min(new_span, old_span))
+                    and max(old_span, new_span) <= 2.5 * min(old_span, new_span))
         if not ready and same:
             # Only climb while loading — never shrink (that was the shake).
             raw_h = max(raw, prev[3])
@@ -3715,8 +3735,15 @@ class GenomeTracksMixin:
             # Same hold as the read view: a partial BAM peak used to restyle the
             # strip and flip the max label on every arriving tile.
             raw_peak, peak = self._coverage_peaks(t, a, b)
-            if peak <= 0:
-                peak = float(cov.max()) or 1.0
+            cov_hi = float(np.max(cov)) if len(cov) else 0.0
+            # Wide views: coverage_peak used to be 0 (no BAM tiles) → rounded to 1,
+            # so bars went solid grey and the label said "depth max 1". Prefer the
+            # profile's own max whenever the tile/cache peak is missing or tiny.
+            if raw_peak <= 0 or (cov_hi > 0 and peak < cov_hi * 0.05 and peak <= 1.5):
+                raw_peak = cov_hi or raw_peak
+                peak = self._round_coverage_peak(raw_peak) if raw_peak > 0 else 1.0
+            elif peak <= 0:
+                peak = cov_hi or 1.0
                 raw_peak = peak
             self._cov_max[id(t)] = peak
             self._cov_raw[id(t)] = raw_peak

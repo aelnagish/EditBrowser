@@ -22,10 +22,11 @@ from PySide6.QtWidgets import (
 )
 
 from genomeflow.widgets.genome_navigator import RAIL_FIELD_H, _ChevronCombo
-from genomeflow.widgets.genome_tracks_view import ANN_STYLE_DEFAULT
+from genomeflow.widgets.genome_tracks_view import ANN_STYLE_DEFAULT, DEFAULT_COVERAGE_SCALE
 from genomeflow.widgets.spin_boxes import NoWheelSpinBox
 
 LABELS = (("On the gene", "on"), ("Below the gene", "below"), ("Hidden", "off"))
+COVERAGE_SCALES = (("Log", "log"), ("Linear", "linear"))
 SCROLL_READS_DEFAULT = 60     # % of the read columns in view drawn before a scroll goes on
 
 # Same rounded field look as Find / Density (figure 2).
@@ -76,6 +77,7 @@ class LayoutPanel(QWidget):
 
     styleChanged = Signal(dict)
     scrollReadsChanged = Signal(int)   # % (see SCROLL_READS_DEFAULT)
+    coverageScaleChanged = Signal(str)  # "log" | "linear"
 
     def __init__(self, style: dict | None = None, parent=None) -> None:
         super().__init__(parent)
@@ -129,6 +131,23 @@ class LayoutPanel(QWidget):
             "columns in view is drawn. 100 %: never a column without its reads "
             "(scrolling slows to the reading speed); 0 %: never waits.")
         form.addRow("Reads drawn", self.scroll_reads)
+        self.coverage_scale = _ChevronCombo(self)
+        self.coverage_scale.setObjectName("displayCombo")
+        self.coverage_scale.setFixedHeight(RAIL_FIELD_H)
+        self.coverage_scale.setFont(sf)
+        for text, key in COVERAGE_SCALES:
+            self.coverage_scale.addItem(text, key)
+        self.coverage_scale.setCurrentIndex(
+            max(0, self.coverage_scale.findData(DEFAULT_COVERAGE_SCALE)))
+        self.coverage_scale.currentIndexChanged.connect(
+            lambda _i: None if self._filling else self.coverageScaleChanged.emit(
+                str(self.coverage_scale.currentData())))
+        self._hints.bind(
+            self.coverage_scale,
+            "How BAM/CRAM coverage bars are scaled. Log keeps low depth visible "
+            "when peaks are high; Linear matches real depth. The number on the "
+            "strip is always the real maximum.")
+        form.addRow("Coverage", self.coverage_scale)
         box.addLayout(form)
         self.arrows = QCheckBox("Strand arrows", self)
         self.arrows.toggled.connect(lambda _on: self._emit())
@@ -143,8 +162,11 @@ class LayoutPanel(QWidget):
         reset.setObjectName("displayRestore")
         reset.setAutoDefault(False)
         reset.setDefault(False)
-        reset.clicked.connect(lambda: (self.set_style(ANN_STYLE_DEFAULT), self._emit(),
-                                       self.scroll_reads.setValue(SCROLL_READS_DEFAULT)))
+        reset.clicked.connect(lambda: (
+            self.set_style(ANN_STYLE_DEFAULT), self._emit(),
+            self.scroll_reads.setValue(SCROLL_READS_DEFAULT),
+            self.set_coverage_scale(DEFAULT_COVERAGE_SCALE),
+            self.coverageScaleChanged.emit(DEFAULT_COVERAGE_SCALE)))
         reset_row.addWidget(reset)
         reset_row.addStretch(1)
         box.addLayout(reset_row)
@@ -158,6 +180,15 @@ class LayoutPanel(QWidget):
         self._filling = True
         try:
             self.scroll_reads.setValue(int(pct))
+        finally:
+            self._filling = False
+
+    def set_coverage_scale(self, scale: str) -> None:
+        self._filling = True
+        try:
+            i = self.coverage_scale.findData(scale)
+            if i >= 0:
+                self.coverage_scale.setCurrentIndex(i)
         finally:
             self._filling = False
 

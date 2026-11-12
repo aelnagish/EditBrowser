@@ -1705,6 +1705,22 @@ def test_coverage_peak_does_not_fall_while_tiles_load(
     panel.close()
 
 
+def test_zoom_out_to_scaffold_does_not_keep_locus_peak(
+        qapp, genome, tmp_path, monkeypatch):
+    """Zooming a locus out to the whole scaffold used to keep the locus depth max."""
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    c = panel.canvas
+    t = c.tracks[0]
+    monkeypatch.setattr(t, "coverage_peak", lambda *_a, **_k: 80.0)
+    monkeypatch.setattr(t, "tile_complete", lambda *a, **k: True)
+    r_loc, _s = c._coverage_peaks(t, 100, 400)
+    assert r_loc == 80.0
+    monkeypatch.setattr(t, "coverage_peak", lambda *_a, **_k: 600.0)
+    r_wide, _s2 = c._coverage_peaks(t, 0, 2_000_000)
+    assert r_wide == 600.0                 # not stuck at 80 from the locus
+    panel.close()
+
+
 def test_bam_loads_in_the_background_and_neighbour_tiles_are_drawn_ahead(
         qapp, genome, tmp_path, monkeypatch):
     import threading

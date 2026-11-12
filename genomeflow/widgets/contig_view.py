@@ -3927,6 +3927,7 @@ class ContigViewPanel(QWidget):
         layout_sec.toggled.connect(lambda on: _write("rail_layout", bool(on)))
         self.layout_panel.styleChanged.connect(self._set_ann_style)
         from genomeflow.widgets.layout_panel import SCROLL_READS_DEFAULT
+        from genomeflow.widgets.genome_tracks_view import DEFAULT_COVERAGE_SCALE
 
         try:
             pct = int(_read_text("scroll_reads_pct", str(SCROLL_READS_DEFAULT)))
@@ -3935,6 +3936,12 @@ class ContigViewPanel(QWidget):
         self.canvas.scroll_reads_pct = max(0, min(100, pct))
         self.layout_panel.set_scroll_reads(self.canvas.scroll_reads_pct)
         self.layout_panel.scrollReadsChanged.connect(self._set_scroll_reads)
+        cov_scale = str(_read_text("coverage_scale", DEFAULT_COVERAGE_SCALE) or DEFAULT_COVERAGE_SCALE)
+        if cov_scale not in ("log", "linear"):
+            cov_scale = DEFAULT_COVERAGE_SCALE
+        self.canvas.coverage_scale_default = cov_scale
+        self.layout_panel.set_coverage_scale(cov_scale)
+        self.layout_panel.coverageScaleChanged.connect(self._set_coverage_scale)
         self.genes.attach(self._rail.add_section("Gene editor"))
         from genomeflow.widgets.sessions_panel import SessionsPanel
 
@@ -6441,6 +6448,20 @@ class ContigViewPanel(QWidget):
     def _set_scroll_reads(self, pct: int) -> None:
         self.canvas.scroll_reads_pct = max(0, min(100, int(pct)))
         _write("scroll_reads_pct", str(self.canvas.scroll_reads_pct))
+
+    def _set_coverage_scale(self, scale: str) -> None:
+        """Display > Coverage: apply log/linear to every BAM/CRAM track."""
+        from genomeflow.widgets.genome_tracks_view import DEFAULT_COVERAGE_SCALE
+
+        scale = scale if scale in ("log", "linear") else DEFAULT_COVERAGE_SCALE
+        self.canvas.coverage_scale_default = scale
+        _write("coverage_scale", scale)
+        self.layout_panel.set_coverage_scale(scale)
+        for t in self.canvas.tracks:
+            if t.kind == gt.KIND_ALIGNMENT:
+                t.settings["coverage_scale"] = scale
+        self.canvas._tracks_changed()
+        self._remember_tracks()
 
     def _set_ann_style(self, style: dict) -> None:
         self.canvas.set_ann_style(style)

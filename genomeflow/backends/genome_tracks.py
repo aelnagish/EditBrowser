@@ -2690,9 +2690,30 @@ class IndexedBamTrack(Track):
         return {g: len(le) for g, (le, _fs) in r.groups.items()}
 
     def coverage_peak(self, ref_id: str, start: int, end: int) -> float:
-        """Highest depth in [start, end) among the reads already loaded (no new fetch)."""
+        """Highest depth in [start, end).
+
+        Zoomed in: from loaded BAM tiles (matches the live coverage strip).
+        Zoomed out: from ``.rvcov.npz`` — the tile-only path returned 0, which made
+        whole-scaffold views scale bars to peak 1 (solid grey) and show
+        "depth max 1".
+        """
+        key = self.resolve(ref_id)
+        if key is None:
+            return 0.0
+        if not self.reads_visible(start, end):
+            if self._cov_cache is not None and key in self._cov_cache:
+                # Coarse bins: a short profile is enough for the scale / label.
+                cov = window_profile(self._cov_cache[key], self._cov_cache["__bin__"],
+                                     start, end, 512)
+                return float(cov.max()) if len(cov) else 0.0
+            return 0.0
         r = self._region
-        if r is None or r.key != self.resolve(ref_id):
+        if r is None or r.key != key:
+            # Tiles not in yet: coarse cache beats an empty strip / "depth max 1".
+            if self._cov_cache is not None and key in self._cov_cache:
+                cov = window_profile(self._cov_cache[key], self._cov_cache["__bin__"],
+                                     start, end, 512)
+                return float(cov.max()) if len(cov) else 0.0
             return 0.0
         a, b = max(start, r.lo * r.tile), min(end, r.hi * r.tile)
         if b <= a:

@@ -205,6 +205,12 @@ def test_indexed_bam_window_and_cache(tmp_path):
     live = t.coverage("c1", 0, 200, 50)
     assert live is not None and live.max() >= 1
     assert t.coverage_peak("c1", 0, 200) >= live.max() - 1e-6
+    # zoomed out: peak comes from .rvcov (not 0 → "depth max 1" / solid grey)
+    t._region = None
+    wide = gt.BAM_READ_WINDOW + 1
+    assert t.coverage_peak("c1", 0, wide) > 0
+    assert t.coverage_peak("c1", 0, wide) == pytest.approx(
+        float(t.coverage("c1", 0, wide, 512).max()), rel=1e-5)
 
 
 def test_coverage_cache_is_shared_across_hardlinked_bams(tmp_path):
