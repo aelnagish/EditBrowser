@@ -1600,6 +1600,50 @@ def test_track_height_show_all_fits_every_row(qapp, genome, tmp_path, monkeypatc
     assert "show_all" not in t.settings
 
 
+def test_zoom_into_reads_kicks_without_blocking(qapp, genome, tmp_path, monkeypatch):
+    """Zooming from a coverage-only span into reads starts workers and returns."""
+    import time
+
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    c = panel.canvas
+    t = c.tracks[0]
+    t.read_window = 400
+    c.show_range(0, 8000)
+    assert c.visible_span()[1] - c.visible_span()[0] > t.read_window
+    kicked = []
+    real = t.request_reads
+    monkeypatch.setattr(t, "request_reads",
+                        lambda *a, **k: kicked.append(a) or real(*a, **k))
+
+    def slow(*_a, **_k):
+        time.sleep(0.5)
+
+    monkeypatch.setattr(t, "_probe_job", slow)
+    # The old path scanned the BAM here, on the zoom call, whenever a place was set.
+    t._want = (t.resolve(c.model.ref_id), 0, 0)
+    t0 = time.monotonic()
+    c.zoom(40)
+    assert time.monotonic() - t0 < 0.3
+    span = c.visible_span()
+    assert span[1] - span[0] <= t.read_window
+    assert kicked and kicked[0][0] == c.model.ref_id
+    panel.close()
+
+
+def test_rows_in_view_does_not_decode_bam(qapp, genome, tmp_path, monkeypatch):
+    """Track height uses reads already in memory. It must not grow the BAM region."""
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    c = panel.canvas
+    t = c.tracks[0]
+    c.show_range(100, 400)
+    t.fetch(c.model.ref_id, 100, 400)
+    monkeypatch.setattr(
+        t, "_region_for",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("height layout decoded the BAM")))
+    assert c._rows_in_view(t) >= 1
+    panel.close()
+
+
 def test_show_range_kicks_bam_reads_before_paint(qapp, genome, tmp_path):
     """Coverage → reads jump starts workers in show_range, not only mid-paint."""
     _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
@@ -1609,6 +1653,51 @@ def test_show_range_kicks_bam_reads_before_paint(qapp, genome, tmp_path):
     t.request_reads = lambda ref, a, b: kicked.append((ref, a, b))
     c.show_range(100, 220)
     assert kicked and kicked[0][0] == c.model.ref_id
+    panel.close()
+
+
+def test_deep_place_still_draws_reads_inside_the_read_window(
+        qapp, genome, tmp_path, monkeypatch):
+    """>30k alignments used to blank the track with 'zoom in' even under 100 kb."""
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    c = panel.canvas
+    t = c.tracks[0]
+    c.show_range(100, 400)
+    monkeypatch.setattr(t, "loaded_near", lambda *a, **k: True)
+    monkeypatch.setattr(t, "tile_complete", lambda *a, **k: True)
+    monkeypatch.setattr(t, "count_in", lambda *a, **k: 35_000)
+    monkeypatch.setattr(t, "count_loaded", lambda *a, **k: 35_000)
+    monkeypatch.setattr(t, "reads_visible", lambda *a, **k: True)
+    w = c.viewport().width()
+    span = c._reads_span(t, 100, 400, w)
+    assert isinstance(span, tuple), span
+    assert "zoom in" not in str(span).lower()
+    panel.close()
+
+
+def test_coverage_peak_does_not_fall_while_tiles_load(
+        qapp, genome, tmp_path, monkeypatch):
+    """Partial BAM peaks used to shrink the strip and flip the max label."""
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    c = panel.canvas
+    t = c.tracks[0]
+    c.show_range(100, 400)
+    peaks = iter([50.0, 3500.0, 120.0])
+
+    def fake_peak(*_a, **_k):
+        try:
+            return next(peaks)
+        except StopIteration:
+            return 120.0
+
+    monkeypatch.setattr(t, "coverage_peak", fake_peak)
+    monkeypatch.setattr(t, "tile_complete", lambda *a, **k: False)
+    r1, s1 = c._coverage_peaks(t, 100, 400)
+    r2, s2 = c._coverage_peaks(t, 100, 400)
+    r3, s3 = c._coverage_peaks(t, 100, 400)
+    assert r2 >= r1 and s2 >= s1
+    assert r3 >= r2 and s3 >= s2          # never shrink mid-load
+    assert r3 == 3500.0
     panel.close()
 
 
@@ -2410,6 +2499,22 @@ def test_annotation_rows_below_the_track_height_are_hidden_not_overlaid(qapp, tm
     panel.close()
 
 
+def test_hidden_rows_do_not_flash_before_the_place_is_loaded(
+        qapp, genome, tmp_path, monkeypatch):
+    """A half-loaded BAM must not publish a tiny "1 more row" and then the real count."""
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    c = panel.canvas
+    c.show_range(100, 400)
+    t = c.tracks[0]
+    ref = c.model.ref_id
+    t._hidden_hold = (ref, 100, 400, 40)
+    monkeypatch.setattr(t, "tile_complete", lambda *a, **k: False)
+    assert c._hidden_rows(t) == 40
+    t._hidden_hold = None
+    assert c._hidden_rows(t) == 0
+    panel.close()
+
+
 def test_alignment_more_rows_counts_only_the_view(qapp, tmp_path):
     """The "N more rows" mark of a read track counts the rows the reads in view use."""
     fa = tmp_path / "g.fa"
@@ -3020,9 +3125,11 @@ def test_bam_zoom_keeps_snapshot_while_reads_reload(qapp, genome, tmp_path, monk
         qapp.processEvents()
         if any(k[0] == id(c.tracks[0]) for k in (c._tile_cache or {})):
             break
+    from genomeflow.widgets import genome_tracks_view as gtv
+
     t = c.tracks[0]
     top, h = c._extra_spans[0]
-    body_h = h - 2
+    body_h = h - gtv.TRACK_GAP
     mark = QColor(64, 96, 160)
     pm = QPixmap(200, max(1, body_h))
     pm.fill(mark)

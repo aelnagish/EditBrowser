@@ -397,7 +397,7 @@ def test_information_editor(browser, monkeypatch):
 def test_annotation_list_and_approve_and_next(qapp, browser):
     g = browser.genes
     panel = g.panel
-    panel.tabs.setCurrentIndex(1)
+    panel.tabs.setCurrentIndex(panel.PAGE_ALL)
     assert panel.annotations.table.rowCount() == 2
     panel.annotations.search.setText("t2")
     assert panel.annotations.table.rowCount() == 1
@@ -1657,3 +1657,66 @@ def test_assemble_isoforms_from_the_gene_bar(qapp, browser, tmp_path, monkeypatc
     browser.genes.assemble_isoforms()
     [cand] = seen[0]
     assert cand.kind == "read-based" and cand.exons[1] == (1440, 1600)
+
+
+def test_to_check_list_and_stepping(qapp, browser):
+    """The To check list holds what fails a check; ‹ › step through the list chosen."""
+    g = browser.genes
+    t = _track(browser)
+    g.review.schedule()
+    g.review.finish_now()
+    assert set(g.review.flags) == {"g1", "g2"}             # both: an mRNA without a CDS
+    checked = dict(g.review._checked)
+    p = g.panel
+    p.pages.setCurrentIndex(p.PAGE_CHECK)
+    assert [f.tid for f in p.checks.flags] == ["t1", "t2"]
+    assert "To check · 2" in p.seg.buttons[p.PAGE_CHECK].text()
+    p.checks.kind.setCurrentIndex(p.checks.kind.findData("splice"))
+    assert p.checks.flags == [] and "No gene fails" in p.checks.empty.text()
+    p.checks.kind.setCurrentIndex(0)
+    g.check_picked("t2")
+    assert t.selected == ["t2"] and p.pages.currentIndex() == p.PAGE_GENE
+    assert p.queue.currentData() == "check" and p.position.text() == "2 / 2"
+    assert not g.step_queue(1)                             # nothing after it
+    p.set_queue("all")
+    assert g.step_queue(-1) and t.selected == ["t1"]
+    assert p.position.text() == "1 / 2"
+    # an edit re-checks only that gene
+    t.doc.set_tag("t1", "Approved")
+    t.sync()
+    g.refresh()
+    g.review.finish_now()
+    assert g.review._checked["g2"] is checked["g2"]
+    assert g.review._checked["g1"] is not checked["g1"]
+    p.set_queue("open")                                    # not approved yet: only g2
+    assert g.step_queue(1) and t.selected == ["t2"]
+
+
+def test_stepping_crosses_to_the_next_sequence(qapp, tmp_path):
+    fa = tmp_path / "g.fa"
+    fa.write_text(">chr1\n" + "C" * 3000 + "\n>chr2\n" + "C" * 3000 + "\n")
+    ann = tmp_path / "ann.gff3"
+    ann.write_text("chr1\t.\tgene\t101\t400\t.\t+\t.\tID=a\n"
+                   "chr1\t.\tmRNA\t101\t400\t.\t+\t.\tID=ta;Parent=a\n"
+                   "chr1\t.\texon\t101\t400\t.\t+\t.\tParent=ta\n"
+                   "chr2\t.\tgene\t1001\t1300\t.\t+\t.\tID=b\n"
+                   "chr2\t.\tmRNA\t1001\t1300\t.\t+\t.\tID=tb;Parent=b\n"
+                   "chr2\t.\texon\t1001\t1300\t.\t+\t.\tParent=tb\n")
+    session = tmp_path / "g.rvgb"
+    gt.write_session(session, fa, [{"path": str(ann), "name": "ann.gff3", "settings": {}}])
+    panel = cv.ContigViewPanel(session)
+    panel.resize(1200, 700)
+    panel.show()
+    _wait(qapp, panel, 1)
+    panel.genes.start_editing(0)
+    _wait(qapp, panel, 2)
+    g = panel.genes
+    t = g.track()
+    t.select("ta")
+    g.next_gene()
+    assert t.selected == ["tb"] and panel.canvas.model.ref_id == "chr2"
+    g.next_gene(-1)
+    assert t.selected == ["ta"] and panel.canvas.model.ref_id == "chr1"
+    g.next_problem()                       # both lack a CDS; the next one is on chr2
+    assert t.selected == ["tb"]
+    panel.close()

@@ -1663,6 +1663,12 @@ class JunctionTrack(Track):
     def reads_visible(self, start: int, end: int) -> bool:
         return self._src().reads_visible(start, end)
 
+    def set_view_chrom(self, ref_id: str) -> None:
+        src = self._src()
+        fn = getattr(src, "set_view_chrom", None)
+        if fn is not None:
+            fn(ref_id)
+
     def has_junction_cache(self) -> bool:
         src = self._src()
         fn = getattr(src, "has_junction_cache", None)
@@ -1736,6 +1742,8 @@ class IndexedBamTrack(Track):
     read_window = BAM_READ_WINDOW
     TILE = 25_000               # smaller tiles: the first reads of a new place come sooner
     PAINT_WAIT = 0.015          # while drawing, wait at most this long for a tile (s)
+    VIEW_READ_BUDGET = 1_000_000   # reads scanned for one view at most (deep data)
+    SAMPLE_BP = 50              # deep tiles keep at most a few reads starting per 50 bp
     HTS_THREADS = max(2, min(4, (os.cpu_count() or 2) // 2))   # htslib decompression threads
 
     def __init__(self, path: Path, name: str | None = None, *,
@@ -1766,6 +1774,11 @@ class IndexedBamTrack(Track):
         self._lock = threading.Lock()
         self._pending: dict = {}
         self._local = threading.local()
+        self._want = None           # (chromosome, first tile, last tile) the view shows
+        self._view_key = None       # chromosome on screen, kept after reads are dropped
+        self._density: dict = {}    # (chromosome, tile) -> reads starting per base
+        self._probes: dict = {}     # the same, guessed from a tile's first reads
+        self._probe_pending: set = set()
         # two workers: the tile under the view is decoded while a neighbour still is
         self._pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="bam-prefetch")
         self.on_tile_ready = None   # called (from a worker) when a tile is decoded
@@ -1817,17 +1830,46 @@ class IndexedBamTrack(Track):
         return -1
 
     def _decode_tile(self, bam, key: str, t: int) -> tuple[list[TrackItem], bool]:
+        """The reads starting in tile ``t``: all of them up to BAM_FETCH_LIMIT. A deeper
+        tile is sampled evenly, at most a few reads starting in every SAMPLE_BP (as IGV
+        does); keeping the first BAM_FETCH_LIMIT reads put them all in the tile's first
+        few hundred bases."""
         s, e = t * self.TILE, (t + 1) * self.TILE
         items: list[TrackItem] = []
         truncated = False
+        step = self.SAMPLE_BP
+        cap = max(1, BAM_FETCH_LIMIT * step // self.TILE)
+        counts = [0] * (self.TILE // step + 1)
+        n = 0
         for a in bam.fetch(key, s, e):
             # each read belongs to the tile it starts in
-            if a.is_unmapped or a.reference_start < s:
+            if a.is_unmapped:
                 continue
-            if len(items) >= BAM_FETCH_LIMIT:
+            rs = a.reference_start
+            if rs < s:
+                continue
+            n += 1
+            b = (rs - s) // step
+            if truncated:
+                if counts[b] >= cap:
+                    continue
+            elif len(items) >= BAM_FETCH_LIMIT:
+                # too many: from here on sampled, and the reads kept so far thinned
+                # the same way (they are in start order)
                 truncated = True
-                break
+                counts = [0] * len(counts)
+                kept = []
+                for it in items:
+                    bb = (it.start - s) // step
+                    if counts[bb] < cap:
+                        counts[bb] += 1
+                        kept.append(it)
+                items = kept
+                if counts[b] >= cap:
+                    continue
+            counts[b] += 1
             items.append(BamItem(a))
+        self._density[(key, t)] = n / self.TILE
         return items, truncated
 
     def _tile(self, key: str, t: int, deadline: float | None = None):
@@ -1891,9 +1933,17 @@ class IndexedBamTrack(Track):
                 self._nonblocking -= 1
         return _ctx()
 
+    def set_view_chrom(self, ref_id: str) -> None:
+        """Remember which sequence is on screen, even when its reads are not loaded."""
+        key = self.resolve(ref_id)
+        if key is not None:
+            self._view_key = key
+
     def request_reads(self, ref_id: str, start: int, end: int) -> None:
         """Queue BAM tiles for ``[start, end)`` without waiting (for a jump into view)."""
         key = self.resolve(ref_id)
+        if key is not None:
+            self._view_key = key
         if key is None or not self.reads_visible(start, end):
             return
         length = self._lengths.get(key, end)
@@ -1946,6 +1996,110 @@ class IndexedBamTrack(Track):
                 except Exception:  # noqa: BLE001, S110 - the view may be gone
                     pass
 
+    def _tell_view(self) -> None:
+        cb = self.on_tile_ready
+        if cb is not None:
+            try:
+                cb()
+            except Exception:  # noqa: BLE001, S110 - the view may be gone
+                pass
+
+    def _density_near(self, start: int, end: int) -> float | None:
+        """Reads per base where [start, end) is, from the tiles read so far (None when
+        none of them is near)."""
+        # The chromosome on screen, not only a region we still hold. Dropping the
+        # reads (zoomed out, or too deep) used to forget this, so the next frame
+        # decided "show reads" again and the coverage strip jumped up and down.
+        key = getattr(self, "_view_key", None)
+        if key is None and self._want:
+            key = self._want[0]
+        if key is None and self._region is not None:
+            key = self._region.key
+        if key is None:
+            return None
+        T = self.TILE
+        lo, hi = max(0, start) // T, max(start, end - 1) // T
+        got = [d for tt in range(lo - 2, hi + 3)
+               if (d := self._density.get((key, tt))) is not None]
+        if got:
+            return max(got)
+        return self._probe_density(key, (lo + hi) // 2)
+
+    def _probe_density(self, key: str, t: int) -> float | None:
+        """Reads per base at tile ``t``, from a cache filled off the UI thread.
+
+        Scanning the BAM here used to run on the thread that decided whether reads
+        should appear (every zoom step that crossed the read window). At high depth
+        that scan holds the file for a long time, so the window froze and the reads
+        then all appeared at once. A miss only queues the scan and returns None.
+        """
+        got = self._probes.get((key, t))
+        if got is not None or t < 0 or t * self.TILE >= self._lengths.get(key, 0):
+            return got
+        self._schedule_probe(key, t)
+        return None
+
+    def _schedule_probe(self, key: str, t: int) -> None:
+        token = (key, t)
+        with self._lock:
+            if token in self._probes or token in self._probe_pending:
+                return
+            self._probe_pending.add(token)
+        self._pool.submit(self._probe_job, key, t)
+
+    def _probe_job(self, key: str, t: int) -> None:
+        """First couple of thousand reads of tile ``t`` (own BAM handle, not the UI's)."""
+        import pysam
+
+        d = None
+        try:
+            bam = getattr(self._local, "bam", None)
+            if bam is None:
+                path, mode, kw = self._open_args
+                bam = self._local.bam = pysam.AlignmentFile(
+                    path, mode, threads=self.HTS_THREADS, **kw)
+            # from a 16 kb index step: reading from inside one first skips (in htslib)
+            # every read since that step, ~180 ms at 13,000x; from its start it is ~1 ms
+            s = (t * self.TILE) >> 14 << 14
+            n, first, last = 0, None, s
+            try:
+                for a in bam.fetch(key, s, s + self.TILE):
+                    rs = a.reference_start
+                    if rs < s:
+                        continue
+                    n += 1
+                    last = rs
+                    if first is None:
+                        first = rs
+                    if n >= 2000:
+                        break
+            except (OSError, ValueError):
+                d = 0.0
+            # over the bases the reads cover (a deep stretch may start late in the tile)
+            if d is None:
+                d = n / max(1, last - first + 1) if n >= 2000 else n / self.TILE
+            with self._lock:
+                self._probes[(key, t)] = d
+        finally:
+            with self._lock:
+                self._probe_pending.discard((key, t))
+            if d is not None:
+                self._tell_view()
+
+    def reads_visible(self, start: int, end: int) -> bool:
+        if end - start > self.read_window:
+            return False
+        # very deep data: reads only where reading them stays quick; coverage only further out
+        d = self._density_near(start, end)
+        return d is None or (end - start) * d <= self.VIEW_READ_BUDGET
+
+    def read_span_here(self, start: int, end: int) -> int:
+        """Widest view (bp) that shows reads around here."""
+        d = self._density_near(start, end)
+        if not d:
+            return self.read_window
+        return int(min(self.read_window, self.VIEW_READ_BUDGET / d))
+
     def _region_for(self, ref_id: str, start: int, end: int) -> _BamRegion | None:
         """Reads from one view width left to one right of [start, end), in tiles that
         are added as the view moves (decoded ahead in the background)."""
@@ -1958,6 +2112,7 @@ class IndexedBamTrack(Track):
         # in the background (so the first reads of a new place come sooner)
         want_lo, want_hi = max(0, start), min(length, end)
         T = self.TILE
+        self._want = (key, want_lo // T, max(want_lo, want_hi - 1) // T)
         ahead = range(max(0, (start - span // 2) // T),
                       min(length, end + span // 2) // T + 1)
         deadline = self._deadline if self._nonblocking else None
@@ -1966,6 +2121,20 @@ class IndexedBamTrack(Track):
             for t in (*ahead, r.lo - 1, r.hi):
                 self._prefetch(key, t)
             return r
+        # While the view paints: pack every tile already in the decode cache so the
+        # visible span is covered (coverage from .rvcov with no reads in a column
+        # looked like "holes"). Do not wait on a tile that is still decoding — that
+        # used to freeze zoom-in when six BAMs each packed several 25 kb tiles.
+        drawing = bool(self._nonblocking)
+        added = 0
+        more = False
+        # 4 × 25 kb = 100 kb: one paint can fill the whole read window from cache
+        pack_cap = 4 if drawing else 10_000
+
+        def _cached(tile: int) -> bool:
+            with self._lock:
+                return self._cache.get((key, tile)) is not None
+
         if (r is None or r.key != key or want_hi // T < r.lo - 1 or want_lo // T > r.hi
                 or r.hi - r.lo >= _BamRegion.MAX_TILES):
             first = want_lo // T
@@ -1982,23 +2151,38 @@ class IndexedBamTrack(Track):
             r = self._region = _BamRegion(key, self._region_serial, T, self._group_fn,
                                           self.pairs)
             r.add_right(first, self._kept(got[0]))
+            added = 1
         self.truncated = False
         while r.hi * T < want_hi:
+            if drawing and added:
+                if not _cached(r.hi) or added >= pack_cap:
+                    more = True
+                    break
             got = self._tile(key, r.hi, deadline)
             if got is None:
+                more = True
                 break
             items, cut = got
             self.truncated |= cut
             r.add_right(r.hi, self._kept(items))
+            added += 1
         while r.lo > 0 and r.complete_from() > want_lo:
+            if drawing and added:
+                if not _cached(r.lo - 1) or added >= pack_cap:
+                    more = True
+                    break
             got = self._tile(key, r.lo - 1, deadline)
             if got is None:
+                more = True
                 break
             items, cut = got
             self.truncated |= cut
             r.add_left(r.lo - 1, self._kept(items))
+            added += 1
         for t in (*ahead, r.lo - 1, r.hi):
             self._prefetch(key, t)
+        if more:
+            self._tell_view()                 # draw again: the next tile goes in then
         return r
 
     def fetch(self, ref_id: str, start: int, end: int) -> list[tuple[TrackItem, int]]:
@@ -2016,6 +2200,19 @@ class IndexedBamTrack(Track):
         r = self._region_for(ref_id, start, end)
         return r.max_row(start, end) if r is not None else -1
 
+    def max_row_loaded(self, ref_id: str, start: int, end: int) -> int:
+        """Like ``max_row_in`` but only among reads already in memory.
+
+        Laying out the track height must not decode the rest of the view: that ran
+        on the UI thread the moment the first tile of a zoom-in arrived, and the
+        reads then appeared all at once.
+        """
+        r = self._region
+        key = self.resolve(ref_id)
+        if r is None or key is None or r.key != key or not r.chunks:
+            return -1
+        return r.max_row(start, end)
+
     def row_count(self, ref_id: str) -> int:
         r = self._region
         return len(r.last_end) if r is not None else 0
@@ -2025,6 +2222,27 @@ class IndexedBamTrack(Track):
         r = self._region
         return (r is not None and r.key == self.resolve(ref_id) and bool(r.chunks)
                 and r.lo * r.tile < end and r.hi * r.tile > start)
+
+    def fetch_loaded(self, ref_id: str, start: int, end: int,
+                     rows: int | None = None) -> list[tuple[TrackItem, int]]:
+        """Reads already in memory. Does not decode or replace the region.
+
+        Hover hit-testing uses this so moving across reads does not rebuild tiles.
+        """
+        r = self._region
+        key = self.resolve(ref_id)
+        if r is None or key is None or r.key != key or not r.chunks:
+            return []
+        if rows is None:
+            return r.query(start, end)
+        return r.query_below(start, end, rows)
+
+    def fetch_groups_loaded(self, ref_id: str, start: int, end: int) -> list[tuple]:
+        r = self._region
+        key = self.resolve(ref_id)
+        if r is None or key is None or r.key != key or not self.grouped:
+            return []
+        return r.query_groups(start, end)
 
     def rows_known(self, ref_id: str) -> bool:
         """Whether reads of this sequence are loaded, so row_count means something
@@ -2036,15 +2254,26 @@ class IndexedBamTrack(Track):
         r = self._region_for(ref_id, start, end)
         return r.count(start, end) if r is not None else 0
 
+    def count_loaded(self, ref_id: str, start: int, end: int) -> int:
+        """How many reads of [start, end) are already in memory (no decode)."""
+        r = self._region
+        key = self.resolve(ref_id)
+        if r is None or key is None or r.key != key or not r.chunks:
+            return 0
+        return r.count(start, end)
+
     def layout_version(self, ref_id: str, start: int, end: int):
         # never start a BAM fetch just to version tiles (wide views call this with
         # sub-window ranges that are still under BAM_READ_WINDOW)
         if not self.reads_visible(start, end):
             return 0
         r = self._region
-        if r is None or r.key != self.resolve(ref_id) or not r.covers(
-                start, end, self._lengths.get(self.resolve(ref_id) or "", end)):
+        if r is None or r.key != self.resolve(ref_id):
             return 0
+        # Do not require covers(). Waiting for the last tile used to flip the
+        # version from 0 → serial and wipe every painted column, so later BAM
+        # tracks (and the left of the view) showed coverage with no reads until
+        # the bake budget caught up.
         return (r.serial, tuple(sorted(r.groups))) if self.grouped else r.serial
 
     def _grouping_changed(self) -> None:
@@ -2102,8 +2331,16 @@ class IndexedBamTrack(Track):
         # ``coverage_peak`` / "depth max". The ``.rvcov.npz`` cache is 1 kb means —
         # using it here made bars look empty against a true peak of hundreds.
         if self.reads_visible(start, end):
-            r = self._region_for(ref_id, start, end)
-            if r is not None:
+            # Prefer the region already in memory while painting. Growing it here
+            # packed tiles on the UI thread during the coverage→reads jump.
+            r = self._region
+            if r is None or r.key != key or not r.chunks:
+                r = self._region_for(ref_id, start, end)
+            elif self._nonblocking and not r.covers(
+                    start, end, self._lengths.get(key, end)):
+                # one tile at most; workers already have the rest queued
+                r = self._region_for(ref_id, start, end)
+            if r is not None and r.chunks:
                 return _max_per_point(r.depth(start, end), n)
             # tiles still loading: coarse cache is better than a blank band
             if self._cov_cache is not None and key in self._cov_cache:

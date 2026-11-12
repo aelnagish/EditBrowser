@@ -53,7 +53,7 @@ DEFAULT_ALN_TRACK_H = 320   # a BAM / SAM track is at most this tall unless resi
 SHOW_ALL_MAX_H = 12_000     # Track height > Show all: as tall as the rows need, up to this
 MIN_ROWS_H = 12           # a track dragged shorter still keeps one row
 RESIZE_GRAB = 4           # px either side of a track's bottom line that resize it
-MAX_DRAWN = 30_000        # alignments in view above this: coverage only
+MAX_DRAWN = 30_000        # above this, paint only the rows on screen (not every read)
 MISMATCH_MIN_PPB = 0.5    # draw mismatches from 2 bp per pixel
 # past BAM_READ_WINDOW: coverage graph + note (no empty read-row stack)
 WIDE_ALN_H = ALN_COV_H + 2 + NOTE_H
@@ -667,6 +667,19 @@ class GenomeTracksMixin:
         if known is not None and not known(m.ref_id):
             # BAM not loaded for this chrom yet: do not sync-fetch just for height.
             return max(1, getattr(t, "_view_rows", None) or 1)
+        # Reads already in memory only. max_row_in would decode every tile of the
+        # new place on this thread (the freeze when zooming from coverage into reads).
+        mem = getattr(t, "max_row_loaded", None)
+        if mem is not None:
+            near = getattr(t, "loaded_near", None)
+            if near is not None and not near(m.ref_id, a, b):
+                req = getattr(t, "request_reads", None)
+                if req is not None and t.reads_visible(a, b):
+                    req(m.ref_id, a, b)
+                return max(1, getattr(t, "_view_rows", None) or 1)
+            n = mem(m.ref_id, a, b) + 1
+            t._view_rows_memo = (key, n)
+            return n
         if hasattr(t, "max_row_in"):
             n = t.max_row_in(m.ref_id, a, b) + 1     # reads: counted in numpy
         elif t.count_in(m.ref_id, a, b) > 20_000:
@@ -687,11 +700,26 @@ class GenomeTracksMixin:
         memo = t.__dict__.get("_view_group_rows_memo")
         if memo is not None and memo[0] == key:
             return memo[1]
+        loaded = getattr(t, "fetch_groups_loaded", None)
+        if loaded is not None:
+            near = getattr(t, "loaded_near", None)
+            if near is not None and not near(m.ref_id, a, b):
+                req = getattr(t, "request_reads", None)
+                if req is not None and t.reads_visible(a, b):
+                    req(m.ref_id, a, b)
+            groups = loaded(m.ref_id, a, b)
+        else:
+            groups = t.fetch_groups(m.ref_id, a, b)
         need: dict = {}
-        for _it, g, row in t.fetch_groups(m.ref_id, a, b):
+        for _it, g, row in groups:
             need[g] = max(need.get(g, 0), row + 1)
         t._view_group_rows_memo = (key, need)
         return need
+
+    def _note_view_chrom(self, t) -> None:
+        fn = getattr(t, "set_view_chrom", None)
+        if fn is not None and self.model is not None:
+            fn(self.model.ref_id)
 
     def _aln_reads_here(self, t) -> bool:
         """Whether this alignment/junction track draws reads in the current view
@@ -699,6 +727,7 @@ class GenomeTracksMixin:
         span = self.visible_span()
         if span is None:
             return True
+        self._note_view_chrom(t)
         return bool(t.reads_visible(span[0], span[1]))
 
     def _extra_track_h(self, t) -> int:
@@ -771,7 +800,8 @@ class GenomeTracksMixin:
             y += GROUP_HEAD_H + shown * rh
         return groups, y
 
-    def _placed(self, t, a: int, b: int, shown_only: bool = False):
+    def _placed(self, t, a: int, b: int, shown_only: bool = False,
+                loaded_only: bool = False):
         """(item, y offset under the coverage or None when its row is not shown) of the
         alignments in [a, b], in groups and sorted as the track settings say.
         ``shown_only``: the reads in hidden rows may be left out."""
@@ -781,6 +811,9 @@ class GenomeTracksMixin:
         perm = self._sort_perm(t)
         if not t.grouped:
             shown = groups[0][2] if groups else 0
+            if loaded_only and hasattr(t, "fetch_loaded"):
+                got = t.fetch_loaded(m.ref_id, a, b, shown if shown_only else None)
+                return [(it, row * rh if row < shown else None) for it, row in got]
             if shown_only and not perm and hasattr(t, "fetch_shown"):
                 # a deep place: only the reads of the rows shown become Python objects
                 return [(it, row * rh) for it, row in t.fetch_shown(m.ref_id, a, b, shown)]
@@ -791,7 +824,9 @@ class GenomeTracksMixin:
             return out
         where = {g: (top + GROUP_HEAD_H, shown) for g, top, shown in groups}
         out = []
-        for it, g, row in t.fetch_groups(m.ref_id, a, b):
+        groups_fetch = (t.fetch_groups_loaded if loaded_only and hasattr(t, "fetch_groups_loaded")
+                        else t.fetch_groups)
+        for it, g, row in groups_fetch(m.ref_id, a, b):
             if perm:
                 row = perm.get((g, row), row)
             top, shown = where.get(g, (0, 0))
@@ -1424,7 +1459,21 @@ class GenomeTracksMixin:
         if span is not None and not t.reads_visible(span[0], span[1]):
             return 0
         # the rows the reads in view use, not all the rows loaded for the sequence
-        return max(0, self._rows_in_view(t) - self._shown_rows(t))
+        a, b = (int(span[0]), int(span[1]) + 1) if span is not None else (0, 1)
+        n = max(0, self._rows_in_view(t) - self._shown_rows(t))
+        # A half-loaded place reports a tiny row count ("1 more row"), then the
+        # real one. That showed and hid the mark and the coverage strip jumped.
+        complete = getattr(t, "tile_complete", None)
+        ready = span is None or complete is None or complete(m.ref_id, a, b)
+        if ready:
+            t._hidden_hold = (m.ref_id, a, b, n)
+            return n
+        hold = t.__dict__.get("_hidden_hold")
+        if hold is not None and hold[0] == m.ref_id:
+            lo, hi = max(a, hold[1]), min(b, hold[2])
+            if hi - lo >= 0.5 * max(1, hold[2] - hold[1]):
+                return hold[3]
+        return 0
 
     def _paint_more_mark(self, p, t, top, h, w) -> None:
         """A track too short for all its rows: "⋯ N more rows" at its bottom right
@@ -1495,12 +1544,18 @@ class GenomeTracksMixin:
         if isinstance(span, tuple):
             # coverage and reads come from the tiles, coverage scaled to
             # the peak of the surrounding region so the tiles stay valid
-            self._tile_peak = self._coverage_peak(t, *span)
+            raw_peak, self._tile_peak = self._coverage_peaks(t, *span)
             self._cov_max = getattr(self, "_cov_max", {})
-            if self._cov_max.get(id(t), self._tile_peak) != self._tile_peak \
-                    and not self._view_busy():
+            self._cov_raw = getattr(self, "_cov_raw", {})
+            # Restyle only when the place is loaded. Mid-load scale climbs were
+            # redrawing every track and made the strip bounce.
+            scale_changed = self._cov_max.get(id(t), self._tile_peak) != self._tile_peak
+            complete = getattr(t, "tile_complete", None)
+            ready = complete is None or complete(self.model.ref_id, *span)
+            if scale_changed and ready and not self._view_busy():
                 self.viewport().update()     # a new depth scale: shifted pixels are stale
             self._cov_max[id(t)] = self._tile_peak
+            self._cov_raw[id(t)] = raw_peak
             if not t.grouped:
                 # always pixel-shift on pan (do not wait for tile_complete — otherwise
                 # every scroll is a full wipe + coverage LOD and the track goes white)
@@ -1510,7 +1565,7 @@ class GenomeTracksMixin:
                              extra_key=(self._tile_peak,
                                         t.settings.get("coverage_scale",
                                                        DEFAULT_COVERAGE_SCALE)))
-            self._paint_coverage_peak_label(p, t, top, self._tile_peak)
+            self._paint_coverage_peak_label(p, t, top, raw_peak)
             if t.grouped:
                 self._paint_group_heads(p, t, top + ALN_COV_H + 2, h, w)
             return
@@ -1527,6 +1582,10 @@ class GenomeTracksMixin:
 
     def _release_mapping_region(self, t) -> None:
         """Drop loaded BAM tiles when the view is past the read window so workers stop."""
+        # Drop the "place in view" too. Leaving it set made the next zoom-in scan
+        # the BAM on the UI thread just to decide whether reads should show.
+        if hasattr(t, "_want"):
+            t._want = None
         if getattr(t, "_region", None) is None and not getattr(t, "_pending", None):
             return
         cancel = getattr(t, "_cancel_far", None)
@@ -1593,7 +1652,12 @@ class GenomeTracksMixin:
     NEARBY_ZOOM_LOG = float(np.log(2.5))  # keep tiles within ~2.5× of current zoom longer
 
     def _reads_span(self, t, bp0: int, bp1: int, w: int):
-        """(a, b) to draw reads for, or the reason (text) they are not drawn."""
+        """(a, b) to draw reads for, or the reason (text) they are not drawn.
+
+        Inside the read window the rows on screen are always drawn. A place with
+        tens of thousands of alignments used to show only "zoom in to see them"
+        even at ~50 kb — the track already hides overflow with "⋯ N more rows".
+        """
         m = self.model
         a = max(0, self.bp_at(max(self.label_w, self.x_of(bp0))))
         b = max(a + 1, self.bp_at(min(w, self.x_of(bp1))))
@@ -1602,14 +1666,19 @@ class GenomeTracksMixin:
         # Ask whether tiles are ready before count_in (that starts a fetch). A jump
         # from a coverage-only place used to block on the first decode per track.
         loaded = getattr(t, "loaded_near", None)
+        req = getattr(t, "request_reads", None)
         if loaded is not None and not loaded(m.ref_id, a, b + 1):
-            req = getattr(t, "request_reads", None)
             if req is not None:
                 req(m.ref_id, a, b + 1)
             return "Loading reads…"
-        n_here = t.count_in(m.ref_id, a, b + 1)
-        if n_here > MAX_DRAWN:
-            return f"{n_here:,} alignments here: zoom in to see them"
+        # While tiles are still arriving, do not grow the region just to decide.
+        complete = getattr(t, "tile_complete", None)
+        if complete is not None and not complete(m.ref_id, a, b + 1):
+            if req is not None:
+                req(m.ref_id, a, b + 1)
+            count_fn = getattr(t, "count_loaded", None)
+            if count_fn is not None and count_fn(m.ref_id, a, b + 1) <= 0:
+                return "Loading reads…"
         return a, b
 
     def _kick_bam_reads(self) -> None:
@@ -1623,17 +1692,15 @@ class GenomeTracksMixin:
         for t in self.tracks:
             if getattr(t, "kind", None) != gt.KIND_ALIGNMENT:
                 continue
+            self._note_view_chrom(t)
             if not t.reads_visible(a, b):
                 continue
             req = getattr(t, "request_reads", None)
             if req is not None:
                 req(m.ref_id, a, b)
 
-    def _coverage_peak(self, t, a: int, b: int) -> float:
-        """Depth scale for the coverage: the highest depth within a view on either
-        side, rounded up to 1, 1.5, 2, 3, 5 or 7 × 10ⁿ so it rarely changes."""
-        span = max(1, b - a)
-        raw = t.coverage_peak(self.model.ref_id, max(0, a - span), b + span)
+    def _round_coverage_peak(self, raw: float) -> float:
+        """Nice scale step above ``raw`` so one spike does not restyle every pan."""
         if raw <= 0:
             return 1.0
         mag = 10 ** np.floor(np.log10(raw))
@@ -1641,6 +1708,46 @@ class GenomeTracksMixin:
             if raw <= f * mag:
                 return float(f * mag)
         return float(raw)
+
+    def _coverage_peaks(self, t, a: int, b: int) -> tuple[float, float]:
+        """(real maximum depth, rounded scale).
+
+        The bars use the rounded scale; the number on the strip is the real max.
+        While tiles are still arriving the peak used to climb and fall every frame
+        (strip and label shaking). Keep a high-water mark for this place until it
+        is fully loaded, then set both once.
+        """
+        span = max(1, b - a)
+        raw = float(t.coverage_peak(self.model.ref_id, max(0, a - span), b + span) or 0)
+        rounded = self._round_coverage_peak(raw)
+        ref = self.model.ref_id
+        complete = getattr(t, "tile_complete", None)
+        ready = complete is None or complete(ref, a, b)
+        held = getattr(self, "_cov_scale_hold", None)
+        if held is None:
+            held = self._cov_scale_hold = {}
+        prev = held.get(id(t))
+        # Same place: ≥50% overlap on this chromosome.
+        same = False
+        if prev is not None and prev[0] == ref:
+            _ref, pa, pb, _pr, _ps = prev
+            overlap = max(0, min(b, pb) - max(a, pa))
+            same = overlap >= 0.5 * max(1, min(b - a, pb - pa))
+        if not ready and same:
+            # Only climb while loading — never shrink (that was the shake).
+            raw_h = max(raw, prev[3])
+            rounded_h = max(rounded, prev[4])
+            held[id(t)] = (ref, a, b, raw_h, rounded_h)
+            return raw_h, rounded_h
+        if ready or prev is None or not same:
+            held[id(t)] = (ref, a, b, raw if raw > 0 else (prev[3] if same else 0.0),
+                           rounded if raw > 0 else (prev[4] if same else 1.0))
+        got = held[id(t)]
+        return got[3] if got[3] > 0 else raw, got[4]
+
+    def _coverage_peak(self, t, a: int, b: int) -> float:
+        """Rounded depth scale for the coverage bars."""
+        return self._coverage_peaks(t, a, b)[1]
 
     def _view_busy(self) -> bool:
         """Camera moving: prefer last-good tiles (stretch) over a full bake.
@@ -1794,6 +1901,9 @@ class GenomeTracksMixin:
                 self._tiles_deferred = True
         budget = self._tile_budget()
         builds = getattr(self, "_tile_builds", 0)
+        # Each mapping track gets at least one full bake per frame so later BAMs
+        # are not stuck on coverage-only while the first track spends the budget.
+        track_builds = 0
         drew_tiles = False
         for k in range(vis_k0, vis_k1 + 1):
             x = self.label_w + k * tw - hval
@@ -1805,30 +1915,53 @@ class GenomeTracksMixin:
             if pm is None:
                 a = max(0, int(k * tw / self.ppb) - 1)
                 b = min(m.length, int((k + 1) * tw / self.ppb) + 2)
-                if pan_live or builds >= budget:
+                over = builds >= budget and (not mapping or track_builds >= 1)
+                if pan_live or over:
                     self._enqueue_tile_bake(
                         key, t, a, b, x, top, tile_h, tw, dpr, peak, epoch, p.font())
                 if self._view_busy() and mapping:
                     # mid-move UI thread: only blit cache hits (worker fills the rest)
                     self._tiles_deferred = True
-                    continue
-                if builds >= budget:
-                    # over budget: keep stretch if we have one; else cheap LOD
-                    self._tiles_deferred = True
-                    if not (mapping and stretched):
+                    if not self._blit_last_column(p, cache, t, k, x, top):
                         self._cx0, self._cx1 = float(x), float(x + tw)
                         self._paint_tile_lod(p, t, top, a, b)
                     continue
-                # BAM still filling: keep stretch / skip — never coverage-only for mapping
+                if over:
+                    # over budget: keep the last picture; else cheap LOD (+ reads)
+                    self._tiles_deferred = True
+                    if not (mapping and (stretched or self._blit_last_column(
+                            p, cache, t, k, x, top))):
+                        self._cx0, self._cx1 = float(x), float(x + tw)
+                        self._paint_tile_lod(p, t, top, a, b)
+                    continue
+                # BAM still filling: keep the last picture — never a white hole.
+                # Three BAMs share one tile budget, so a later track often has no
+                # cached column yet; LOD (+ reads when loaded) fills that gap.
                 if mapping and not t.tile_complete(m.ref_id, a, b):
                     self._tiles_deferred = True
-                    continue
-                pm = self._bake_tile_pixmap(
-                    t, a, b, x, top, tile_h, tw, dpr, peak, p.font())
-                builds += 1
-                self._tile_builds = builds
-                cache[key] = pm
-                self._trim_tile_cache(cache)
+                    near = getattr(t, "loaded_near", None)
+                    if near is not None and near(m.ref_id, a, b) and track_builds < 1:
+                        pm = self._bake_tile_pixmap(
+                            t, a, b, x, top, tile_h, tw, dpr, peak, p.font())
+                        builds += 1
+                        track_builds += 1
+                        self._tile_builds = builds
+                        cache[key] = pm
+                        self._trim_tile_cache(cache)
+                    elif not self._blit_last_column(p, cache, t, k, x, top):
+                        self._cx0, self._cx1 = float(x), float(x + tw)
+                        self._paint_tile_lod(p, t, top, a, b)
+                        continue
+                    else:
+                        continue
+                else:
+                    pm = self._bake_tile_pixmap(
+                        t, a, b, x, top, tile_h, tw, dpr, peak, p.font())
+                    builds += 1
+                    track_builds += 1
+                    self._tile_builds = builds
+                    cache[key] = pm
+                    self._trim_tile_cache(cache)
             else:
                 cache.move_to_end(key)
             p.drawPixmap(QPointF(x, top), pm)
@@ -1846,15 +1979,31 @@ class GenomeTracksMixin:
                 and not any((*base_key, k) not in cache for k in range(vis_k0, vis_k1 + 1)):
             self._store_zoom_snapshot(t, cache, base_key, top, height, hval, vis_k0, vis_k1)
 
+    def _blit_last_column(self, p, cache, t, k: int, x: float, top: float) -> bool:
+        """Draw the previous pixmap for this tile column so a rebuild does not flash white."""
+        tid = id(t)
+        for key in reversed(cache):
+            if key and key[0] == tid and key[-1] == k:
+                p.drawPixmap(QPointF(x, top), cache[key])
+                return True
+        return False
+
     def _paint_tile_lod(self, p, t, top: int, a: int, b: int) -> None:
-        """Motion / over-budget fallback: coverage (or annotation shapes) without
-        expensive read geometry — same idea as a game's low LOD while the camera moves."""
+        """Motion / over-budget fallback while full tiles catch up.
+
+        Coverage alone looked like "reads missing on the left / other BAMs" when
+        the pixmap bake budget ran out. If the BAM region already has reads for
+        this column, draw those rows too (shown rows only).
+        """
         if t.kind == gt.KIND_ANNOTATION:
             pal = self.palette()
             self._paint_annotation_track(p, t, top, a, b, pal.color(pal.ColorRole.Text),
                                          labels=False)
             return
         self._paint_coverage_bars(p, t, top, a, b, getattr(self, "_tile_peak", 1.0))
+        near = getattr(t, "loaded_near", None)
+        if near is not None and near(self.model.ref_id, a, b):
+            self._paint_alignment_rows(p, t, top + ALN_COV_H + 2, a, b)
 
     # ---------------------------------------------------------------- tile bake / cache
 
@@ -2371,8 +2520,7 @@ class GenomeTracksMixin:
         """Highest depth for the coverage strip, drawn once over the plot (not per tile)."""
         if peak is None or peak <= 0:
             return
-        scale = self._coverage_scale_of(t)
-        text = f"{peak:,.0f}" + ("  log" if scale == "log" else "")
+        text = f"{peak:,.0f}"
         font = QFont(p.font())
         font.setPointSize(8)
         font.setBold(True)
@@ -3404,9 +3552,16 @@ class GenomeTracksMixin:
         b = max(a + 1, self.bp_at(x_end))
         cov = t.coverage(m.ref_id, a, b, max(1, (x_end - x_start) // 2))
         self._cov_max = getattr(self, "_cov_max", {})
+        self._cov_raw = getattr(self, "_cov_raw", {})
         if cov is not None and len(cov):
-            peak = float(cov.max()) or 1.0
+            # Same hold as the read view: a partial BAM peak used to restyle the
+            # strip and flip the max label on every arriving tile.
+            raw_peak, peak = self._coverage_peaks(t, a, b)
+            if peak <= 0:
+                peak = float(cov.max()) or 1.0
+                raw_peak = peak
             self._cov_max[id(t)] = peak
+            self._cov_raw[id(t)] = raw_peak
             from PySide6.QtGui import QPolygonF
 
             scale = self._coverage_scale_of(t)
@@ -3423,7 +3578,7 @@ class GenomeTracksMixin:
             p.setBrush(_COV_FILL)
             p.drawPolygon(QPolygonF(pts))
             p.setBrush(Qt.BrushStyle.NoBrush)
-            self._paint_coverage_peak_label(p, t, top, peak)
+            self._paint_coverage_peak_label(p, t, top, raw_peak)
         else:
             self._cov_max[id(t)] = 0.0
         if note:
@@ -3464,7 +3619,12 @@ class GenomeTracksMixin:
         mate_lines: list = []
         intron_lines: list = []
         intron_rects: list = []   # collapsed: each splice gap as a light-blue block (IGV)
-        for it, yoff in self._placed(t, a, b + 1, shown_only=alleles is None):
+        # Deep places: only the rows on screen. Fetching every alignment for allele
+        # bars used to force the "N alignments: zoom in" blank above MAX_DRAWN.
+        count_fn = getattr(t, "count_loaded", None)
+        n_here = count_fn(m.ref_id, a, b + 1) if count_fn is not None else 0
+        shown_only = alleles is None or n_here > MAX_DRAWN
+        for it, yoff in self._placed(t, a, b + 1, shown_only=shown_only):
             if alleles is not None and ref:
                 if it.cs:
                     gt.cs_details(it)
@@ -3796,11 +3956,11 @@ class GenomeTracksMixin:
                 if t.settings.get("range_max") is None:
                     note += " · autoscale"
             elif t.kind != gt.KIND_ANNOTATION:
-                peak = getattr(self, "_cov_max", {}).get(id(t))
+                peak = getattr(self, "_cov_raw", {}).get(id(t))
+                if not peak:
+                    peak = getattr(self, "_cov_max", {}).get(id(t))
                 if peak:
                     note = f"depth max {peak:,.0f}"
-                    if self._coverage_scale_of(t) == "log":
-                        note += " · log"
             elif self.model is not None:
                 n = t.count(self.model.ref_id)
                 note = f"{n:,} features" if n else "none on this sequence"
@@ -3864,9 +4024,13 @@ class GenomeTracksMixin:
         else:
             rows_top = top + ALN_COV_H + 2
             if y < rows_top:
-                cov = t.coverage(m.ref_id, bp, bp + 1, 1)
+                # The bar is the max over the pixel, not one base: a single base
+                # often sits in a dip and the tip never matches the gray you are on.
+                a = int(self.bp_at(pos.x()))
+                b = max(a + 1, int(self.bp_at(pos.x() + 2)))
+                cov = t.coverage(m.ref_id, a, b, 1)
                 depth = float(cov[0]) if cov is not None and len(cov) else 0.0
-                return i, [], f"Position {bp + 1:,}: depth {depth:,.0f}"
+                return i, [], f"Position {bp + 1:,}; depth {depth:,.0f}"
             # the same test as drawing: when the view is too wide for reads (only the
             # "Zoom in" note is drawn) there is nothing to hover
             span = self.visible_span()
@@ -3874,7 +4038,10 @@ class GenomeTracksMixin:
                 return i, [], None
             dy = y - rows_top
             rh = self._row_h(t)
-            hits = [it for it, yoff in self._placed(t, bp - slack, bp + slack + 1)
+            # Already-loaded reads only: a hover must not decode BAM or drop the
+            # region, which rebuilt every tile and flashed the tracks white.
+            hits = [it for it, yoff in self._placed(
+                        t, bp - slack, bp + slack + 1, shown_only=True, loaded_only=True)
                     if yoff is not None and yoff <= dy < yoff + rh]
         # the item under the pointer first, then the near ones
         hits.sort(key=lambda it: 0 if it.start <= bp < it.end else 1)
@@ -3906,7 +4073,8 @@ class GenomeTracksMixin:
             # Junction hover is already key–value rows: show only that (no track name).
             if isinstance(depth, list):
                 return {"rows": list(depth), "track_name": "", "footer": None}
-            return {"rows": [("Coverage", depth)],
+            # Coverage under the pointer: one plain line, sized to the text.
+            return {"lines": [depth], "rows": [], "compact": True,
                     "track_name": "", "footer": None}
         if not hits:
             return None

@@ -73,15 +73,14 @@ def limit_hover_value(text: str, *, max_width: int, font: QFont | None = None,
                       max_lines: int = HOVER_VALUE_MAX_LINES) -> str:
     """Wrap a hover value to ``max_width`` (pixel-measured); keep at most ``max_lines``, then ….
 
-    Prefers breaks after ``, `` (Flags lists). Used so QLabel can show fixed lines
-    without word-wrap painting through the next grid row.
+    Prefers breaks after ``, `` (Flags lists). Intentional newlines (Reads counts)
+    are kept and each line is wrapped on its own. Used so QLabel can show fixed
+    lines without word-wrap painting through the next grid row.
     """
     text = str(text or "")
     if not text or max_lines < 1 or max_width < 12:
         return text
     fm = QFontMetrics(font or QFont())
-    if fm.horizontalAdvance(text) <= max_width:
-        return text
 
     def _fit(s: str) -> str:
         if fm.horizontalAdvance(s) <= max_width:
@@ -91,42 +90,64 @@ def limit_hover_value(text: str, *, max_width: int, font: QFont | None = None,
             s = s[:-1].rstrip(" ,;")
         return (s + ell) if s else ell
 
-    rows: list[str] = []
-    parts = text.split(", ")
-    if len(parts) > 1:
-        cur = parts[0]
-        rest = parts[1:]
-        for i, part in enumerate(rest):
-            trial = f"{cur}, {part}"
-            if fm.horizontalAdvance(trial) <= max_width:
-                cur = trial
-                continue
-            rows.append(_fit(cur) if fm.horizontalAdvance(cur) > max_width else cur)
-            cur = part
-            if len(rows) >= max_lines:
-                # leftover including current part → ellipsis on last kept line
-                more = ", ".join([part, *rest[i + 1:]])
-                if more:
-                    last = rows[-1].rstrip(" ,;")
-                    rows[-1] = _fit(last + "…") if not last.endswith("…") else last
-                cur = ""
-                break
-        if cur and len(rows) < max_lines:
-            rows.append(_fit(cur))
-        elif cur and rows:
-            last = rows[-1].rstrip(" ,;")
-            rows[-1] = _fit(last + "…") if not last.endswith("…") else last
-    else:
-        # No commas: fall back to character wrap by measured width.
-        width_chars = max(8, int(max_width / max(1, fm.averageCharWidth())))
-        chunked = textwrap.wrap(text, width_chars, break_long_words=True,
-                                break_on_hyphens=False)
-        for line in chunked:
-            if len(rows) >= max_lines:
+    def _wrap_chunk(chunk: str, budget: int) -> list[str]:
+        """Wrap one paragraph into at most ``budget`` lines."""
+        if budget < 1:
+            return []
+        if fm.horizontalAdvance(chunk) <= max_width:
+            return [chunk]
+        rows: list[str] = []
+        parts = chunk.split(", ")
+        if len(parts) > 1:
+            cur = parts[0]
+            rest = parts[1:]
+            for i, part in enumerate(rest):
+                trial = f"{cur}, {part}"
+                if fm.horizontalAdvance(trial) <= max_width:
+                    cur = trial
+                    continue
+                rows.append(_fit(cur) if fm.horizontalAdvance(cur) > max_width else cur)
+                cur = part
+                if len(rows) >= budget:
+                    more = ", ".join([part, *rest[i + 1:]])
+                    if more:
+                        last = rows[-1].rstrip(" ,;")
+                        rows[-1] = _fit(last + "…") if not last.endswith("…") else last
+                    cur = ""
+                    break
+            if cur and len(rows) < budget:
+                rows.append(_fit(cur))
+            elif cur and rows:
                 last = rows[-1].rstrip(" ,;")
                 rows[-1] = _fit(last + "…") if not last.endswith("…") else last
-                break
-            rows.append(_fit(line))
+        else:
+            width_chars = max(8, int(max_width / max(1, fm.averageCharWidth())))
+            chunked = textwrap.wrap(chunk, width_chars, break_long_words=True,
+                                    break_on_hyphens=False)
+            for line in chunked:
+                if len(rows) >= budget:
+                    last = rows[-1].rstrip(" ,;")
+                    rows[-1] = _fit(last + "…") if not last.endswith("…") else last
+                    break
+                rows.append(_fit(line))
+        return rows or [_fit(chunk)]
+
+    # Preserve intentional newlines (junction "Reads": 8 involved / 2 support / …).
+    rows: list[str] = []
+    paragraphs = text.split("\n")
+    for pi, para in enumerate(paragraphs):
+        left = max_lines - len(rows)
+        if left <= 0:
+            if rows:
+                last = rows[-1].rstrip(" ,;")
+                rows[-1] = _fit(last + "…") if not last.endswith("…") else last
+            break
+        # Last paragraphs must fit in the remaining budget (ellipsis if not).
+        if pi < len(paragraphs) - 1 and left == 1 and (
+                len(paragraphs) - pi > 1 or fm.horizontalAdvance(para) > max_width):
+            rows.append(_fit(para + "…"))
+            break
+        rows.extend(_wrap_chunk(para, left))
     if not rows:
         return _fit(text)
     if len(rows) > max_lines:
@@ -134,6 +155,21 @@ def limit_hover_value(text: str, *, max_width: int, font: QFont | None = None,
         last = rows[-1].rstrip(" ,;")
         rows[-1] = _fit(last + "…") if not last.endswith("…") else last
     return "\n".join(rows)
+
+
+def _label_text_height(fm: QFontMetrics, text: str, width: int) -> int:
+    """Pixel height for multi-line label text (enough so lines never paint through)."""
+    from PySide6.QtCore import QRect
+
+    if not text:
+        return fm.height()
+    br = fm.boundingRect(
+        QRect(0, 0, max(12, width), 10_000),
+        int(Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextWordWrap),
+        text)
+    # +4: leading / anti-alias padding — lineSpacing alone was short on macOS and
+    # Flags' second line painted through Mate.
+    return max(fm.height(), br.height()) + 4
 
 
 class HoverCard(QFrame):
@@ -219,71 +255,126 @@ class HoverCard(QFrame):
 
         # Junction tips start with Position; read tips start with the read name.
         first_key = self.rows[0][0] if self.rows else ""
-        detail_w = HOVER_JUNCTION_W if first_key == "Position" else HOVER_DETAIL_W
-        # Pin width so wrap happens inside the card instead of stretching it.
-        self.setMinimumWidth(detail_w)
-        self.setMaximumWidth(detail_w)
+        is_junction = first_key == "Position"
+        max_card_w = HOVER_JUNCTION_W if is_junction else HOVER_DETAIL_W
+        fm = QFontMetrics(self.font())
+        pad_x = 14 * 2
+        gap = 14
         title_text = self.rows[0][1] if self.rows else "Item"
-        title = QLabel(title_text, self)
-        # Junction / position-only tips: plain weight (not a bold name).
-        title.setObjectName("plain" if first_key == "Position" else "title")
-        title.setWordWrap(True)
-        title.setMaximumWidth(detail_w)
-        outer.addWidget(title)
-
         # Read hover: row 1 is muted subtitle (position). Junction: Position is the
         # title already — Strand / Reads stay in the grid.
         body_start = 1
+        sub_text = ""
         if len(self.rows) > 1 and self.rows[1][0] in ("Position", "Track", ""):
             sub_text = self.rows[1][1]
             if track_name and self.rows[1][0] != "Position":
                 sub_text = " · ".join(p for p in (sub_text, track_name) if p)
-            if sub_text:
-                sub = QLabel(sub_text, self)
-                sub.setObjectName("sub")
-                sub.setWordWrap(True)
-                sub.setMaximumWidth(detail_w)
-                outer.addWidget(sub)
             body_start = 2
         elif track_name:
             body_start = 1
+        body_rows = self.rows[body_start:body_start + self.MAX_BODY_ROWS]
+        if is_junction:
+            # Shrink to content; HOVER_JUNCTION_W is only a ceiling (figure 3).
+            key_w = max((fm.horizontalAdvance(k) for k, _ in body_rows), default=40)
+            val_need = 40
+            for _k, v in body_rows:
+                for line in str(v).split("\n"):
+                    val_need = max(val_need, fm.horizontalAdvance(line))
+            title_need = min(fm.horizontalAdvance(title_text) + pad_x, max_card_w)
+            detail_w = max(title_need, pad_x + key_w + gap + val_need, 160)
+            detail_w = min(max_card_w, detail_w)
+            key_align = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop
+            # Key column only as wide as the labels — values sit just to the right.
+            key_col_w = key_w
+            val_w = max(40, detail_w - pad_x - key_col_w - gap)
+        else:
+            # Read tip: values use only the width left after the labels, so Flags
+            # wrap inside the card instead of being clipped at the edge.
+            detail_w = max_card_w
+            key_align = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop
+            key_col_w = max((fm.horizontalAdvance(k) for k, _ in body_rows), default=48)
+            val_w = max(80, detail_w - pad_x - gap - key_col_w)
+        self.setMaximumWidth(detail_w)
+        if not is_junction:
+            self.setMinimumWidth(detail_w)
+        else:
+            self.setMinimumWidth(min(detail_w, 160))
+
+        title = QLabel(title_text, self)
+        # Junction / position-only tips: plain weight (not a bold name).
+        title.setObjectName("plain" if is_junction else "title")
+        title.setWordWrap(True)
+        inner_w = max(40, detail_w - pad_x)
+        title.setFixedWidth(inner_w)
+        # Long read names: grow with wrapped lines so body rows are not covered.
+        title.setMinimumHeight(_label_text_height(fm, title_text, inner_w))
+        outer.addWidget(title)
+
+        if sub_text:
+            sub = QLabel(sub_text, self)
+            sub.setObjectName("sub")
+            sub.setWordWrap(True)
+            sub.setFixedWidth(inner_w)
+            sub.setMinimumHeight(_label_text_height(fm, sub_text, inner_w))
+            outer.addWidget(sub)
 
         body = QWidget()
         grid = QGridLayout(body)
         grid.setContentsMargins(0, 4, 0, 0)
-        grid.setHorizontalSpacing(14)
-        grid.setVerticalSpacing(4)
-        val_w = detail_w - 120
-        fm = QFontMetrics(self.font())
-        for r, (k, v) in enumerate(self.rows[body_start:body_start + self.MAX_BODY_ROWS]):
+        grid.setHorizontalSpacing(gap)
+        grid.setVerticalSpacing(6)
+        for r, (k, v) in enumerate(body_rows):
             key = QLabel(k, body)
             key.setProperty("class", "key")
-            key.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
+            key.setAlignment(key_align)
+            if key_col_w:
+                key.setFixedWidth(key_col_w)
             # Pre-wrap to a fixed line count (pixel-measured). Do not rely on
             # QLabel word-wrap height — that is what let Flags paint through Mate.
-            shown = limit_hover_value(v, max_width=val_w, font=self.font())
+            # Intentional newlines (Reads) keep a generous line budget.
+            # Show the whole value (Flags lists wrap); only cut a very long one.
+            line_cap = max(8, str(v).count("\n") + 1, HOVER_VALUE_MAX_LINES)
+            shown = limit_hover_value(v, max_width=val_w, font=self.font(),
+                                      max_lines=line_cap)
             val = QLabel(shown, body)
             val.setObjectName("hoverValue")
             val.setWordWrap(False)
             val.setFixedWidth(val_w)
             val.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
             val.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-            n_lines = max(1, shown.count("\n") + 1)
-            val.setFixedHeight(fm.lineSpacing() * n_lines + 2)
+            val.setFixedHeight(_label_text_height(fm, shown, val_w))
             grid.addWidget(key, r, 0, Qt.AlignmentFlag.AlignTop)
             grid.addWidget(val, r, 1, Qt.AlignmentFlag.AlignTop)
-        grid.setColumnStretch(1, 1)
+        if not is_junction:
+            grid.setColumnStretch(1, 1)
         outer.addWidget(body)
         if footer:
             foot = QLabel(footer, self)
             foot.setObjectName("footer")
             outer.addWidget(foot)
 
+    def retarget(self, text: str) -> None:
+        """Replace the compact line and fit the card to it (coverage follows the pointer)."""
+        labs = self.findChildren(QLabel, "plain")
+        if not labs:
+            return
+        lab = labs[0]
+        lab.setText(str(text))
+        fm = lab.fontMetrics()
+        cap = fm.horizontalAdvance(HOVER_LOCUS_SAMPLE)
+        lab.setFixedWidth(max(40, min(fm.horizontalAdvance(str(text)), cap)))
+        self.lines = [str(text)]
+        track_name = self._key[2] if len(self._key) > 2 else ""
+        footer = self._key[3] if len(self._key) > 3 else None
+        self._key = (tuple(self.rows), tuple(self.lines), track_name, footer, self.compact)
+        self.adjustSize()
+
     def show_at(self, global_pos: QPoint) -> None:
         """Place near ``global_pos``, clipped to the parent (viewport) if any."""
         self.adjustSize()
         parent = self.parentWidget()
-        if parent is None:
+        # Tool windows are positioned on the screen, even when owned by the browser.
+        if parent is None or self.isWindow():
             _place_card(self, global_pos)
             return
         local = parent.mapFromGlobal(global_pos)
@@ -458,9 +549,14 @@ class TrackItemPopup(QFrame):
         # long file names are shortened in the middle so the card stays narrow
         sub.setText(sub.fontMetrics().elidedText(sub_text, Qt.TextElideMode.ElideMiddle,
                                                  MAX_W))
-        if sub.text() != sub_text:
-            sub.setToolTip(sub_text)
+        sub.setToolTip("")
         self.sub = sub
+        self._sub_lines = [p for p in sub_parts if p]
+        self._sub_tip = None
+        # The cut-off subtitle used to open a system tooltip (one plain line).
+        # Hover shows the same rounded card as a track tip: place, then the file.
+        if sub.text() != sub_text and self._sub_lines:
+            sub.installEventFilter(self)
         outer.addWidget(sub)
 
         body = QWidget()
@@ -552,6 +648,46 @@ class TrackItemPopup(QFrame):
 
     def show_at(self, global_pos: QPoint) -> None:
         _place_card(self, global_pos)
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        if obj is getattr(self, "sub", None):
+            et = event.type()
+            if et == QEvent.Type.Enter:
+                self._show_sub_tip()
+            elif et in (QEvent.Type.Leave, QEvent.Type.MouseButtonPress,
+                        QEvent.Type.Hide):
+                self._hide_sub_tip()
+        return super().eventFilter(obj, event)
+
+    def _show_sub_tip(self) -> None:
+        """Full subtitle in a track-style hover card (not a system tooltip)."""
+        lines = list(getattr(self, "_sub_lines", ()) or ())
+        if not lines:
+            return
+        self._hide_sub_tip()
+        tip = HoverCard(lines=lines, parent=self)
+        tip.setWindowFlags(
+            Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+            | Qt.WindowType.WindowTransparentForInput)
+        tip.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        tip.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        tip.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._sub_tip = tip
+        anchor = self.sub.mapToGlobal(QPoint(0, self.sub.height()))
+        tip.show_at(anchor)
+
+    def _hide_sub_tip(self) -> None:
+        tip = getattr(self, "_sub_tip", None)
+        self._sub_tip = None
+        if tip is not None:
+            tip.hide()
+            tip.close()
+            tip.deleteLater()
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._hide_sub_tip()
+        super().closeEvent(event)
 
     def paintEvent(self, event) -> None:  # noqa: N802
         # the card itself: rounded, the window around its corners stays transparent

@@ -376,6 +376,93 @@ def test_bam_never_blocks_while_drawing_and_says_when_a_tile_is_ready(tmp_path, 
     assert t.fetch("c1", 1000, 3000)
 
 
+def test_drawing_packs_cached_tiles_to_cover_the_view(tmp_path):
+    """Tiles already decoded are packed in one paint so the view has no read holes.
+
+    Waiting tiles still stop the pack (workers finish them); that keeps zoom-in
+    from freezing when the cache is empty.
+    """
+    t = gt.IndexedBamTrack(_many_reads_bam(tmp_path, n=8000, length=100_000))
+    key = t.resolve("c1")
+    for tile in range(0, 4):
+        t._cache.put((key, tile), t._decode_tile(t._bam, key, tile))
+    with t.drawing(deadline=0):
+        r = t._region_for("c1", 10_000, 90_000)
+    assert r is not None
+    assert r.covers(10_000, 90_000, 100_000)
+    assert r.hi - r.lo <= 4
+
+    t2 = gt.IndexedBamTrack(_many_reads_bam(tmp_path, n=2000, length=100_000))
+    key2 = t2.resolve("c1")
+    # Only the first tile is ready: pack that one, do not wait on the rest.
+    t2._cache.put((key2, 0), t2._decode_tile(t2._bam, key2, 0))
+    with t2.drawing(deadline=0):
+        r2 = t2._region_for("c1", 10_000, 90_000)
+    assert r2 is not None
+    assert r2.hi - r2.lo == 1
+
+
+def test_layout_version_stable_while_tiles_still_arrive(tmp_path):
+    """Version must not jump when the next tile lands — that wiped painted columns."""
+    t = gt.IndexedBamTrack(_many_reads_bam(tmp_path, n=8000, length=100_000))
+    key = t.resolve("c1")
+    # One tile ready, then the next — version stays the region serial.
+    t._cache.put((key, 0), t._decode_tile(t._bam, key, 0))
+    with t.drawing(deadline=0):
+        t._region_for("c1", 10_000, 90_000)
+    v1 = t.layout_version("c1", 10_000, 90_000)
+    assert v1 != 0
+    assert not t.tile_complete("c1", 10_000, 90_000)
+    t._cache.put((key, 1), t._decode_tile(t._bam, key, 1))
+    with t.drawing(deadline=0):
+        t._region_for("c1", 10_000, 90_000)
+    assert t.layout_version("c1", 10_000, 90_000) == v1
+
+
+def test_deep_place_stays_hidden_after_reads_are_dropped(tmp_path):
+    """Forgetting the chromosome when reads are dropped made the next frame show
+    them again, so the coverage strip and the more-rows mark flipped every paint."""
+    t = gt.IndexedBamTrack(_many_reads_bam(tmp_path))
+    key = t.resolve("c1")
+    t.set_view_chrom("c1")
+    t._probes[(key, 0)] = 1000.0
+    t._want = None
+    t._region = None
+    assert not t.reads_visible(0, 50_000)
+    t._want = None
+    assert not t.reads_visible(0, 50_000)
+
+
+def test_density_probe_does_not_block_the_caller(tmp_path, monkeypatch):
+    """Deciding whether reads should show must not scan the BAM on this thread.
+
+    That scan ran on every zoom step into the read window and froze the UI until
+    it finished; the reads then appeared all at once.
+    """
+    import time
+
+    t = gt.IndexedBamTrack(_many_reads_bam(tmp_path))
+    key = t.resolve("c1")
+    t._want = (key, 0, 0)
+    entered = []
+
+    def slow(key_, tile):
+        entered.append(time.monotonic())
+        time.sleep(0.4)
+        with t._lock:
+            t._probes[(key_, tile)] = 1.0
+
+    monkeypatch.setattr(t, "_probe_job", slow)
+    t0 = time.monotonic()
+    assert t.reads_visible(0, 1000)
+    assert time.monotonic() - t0 < 0.15
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline and (key, 0) not in t._probes:
+        time.sleep(0.02)
+    assert entered and entered[0] - t0 < 1
+    assert t._probes[(key, 0)] == 1.0
+
+
 def test_request_reads_queues_tiles_without_waiting(tmp_path, monkeypatch):
     """Jump into the read window: queue tiles now, do not decode on this thread."""
     import threading

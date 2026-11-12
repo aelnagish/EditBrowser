@@ -662,6 +662,20 @@ class Repository:
         self.remote = str(path)
         for b in self.branches():
             self.push(path, b)
+        # teammates' branches as last fetched: a new shared copy made after the old
+        # one was lost still carries everyone's work this copy has seen
+        mine = set(self.branches())
+        for name in self.branches(shared=True):
+            branch, cid = name[len(SHARED):], self.ref(name)
+            if branch in mine or not cid:
+                continue
+            self._copy_to(path, self.ancestors(cid))
+            other = Repository.open(path)
+            try:
+                if not other.ref(branch):
+                    other._set_ref(branch, cid)
+            finally:
+                other.close()
         return path
 
     @classmethod

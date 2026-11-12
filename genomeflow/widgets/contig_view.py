@@ -1276,6 +1276,9 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
                 self._wrap_scroll_to(keep)
             elif keep is not None:
                 self._scroll_to(int(keep * self.ppb - self._data_w() / 2))
+            kick = getattr(self, "_kick_bam_reads", None)
+            if kick is not None:
+                kick()
             self.viewport().update()
             self.viewChanged.emit()
             return
@@ -1290,6 +1293,11 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             self._wrap_scroll_to(int(bp))          # just reached the bases: blocks start
         else:
             self._scroll_to(int(bp * self.ppb - (anchor_x - self.label_w)))
+        # Crossing from coverage into reads: start the BAM workers now. Waiting
+        # for the settled paint left the window frozen until every tile was in.
+        kick = getattr(self, "_kick_bam_reads", None)
+        if kick is not None:
+            kick()
         self.viewport().update()
         self.viewChanged.emit()
 
@@ -1586,6 +1594,19 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             return
         lines = list(card.get("lines") or ())
         rows = list(card.get("rows") or ())
+        # Coverage / value under the pointer: show at once and follow the mouse.
+        # The track-name dwell restarted on every base, so this window rarely appeared.
+        if card.get("compact") and lines and not rows:
+            self._hover_pending = None
+            self._hover_timer().stop()
+            tip = getattr(self, "_hover_card", None)
+            if (tip is not None and getattr(tip, "compact", False)
+                    and not getattr(tip, "rows", None)):
+                tip.retarget(lines[0])
+                tip.show_at(pos)
+                return
+            self._show_track_hover(pos, card)
+            return
         # Track label tip: same delay as the rail Tracks list (less twitchy).
         if lines and not rows:
             pending = getattr(self, "_hover_pending", None)
@@ -1629,8 +1650,19 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             old.hide()
             old.close()
             old.deleteLater()
+        # A viewport child forces that view to repaint under the card. The paint
+        # fills those pixels first, so the reads flash white until tiles return.
+        # A floating tool window does not touch the track backing store.
         tip = HoverCard(rows, lines=lines, track_name=card.get("track_name") or "",
-                        footer=card.get("footer"), parent=self.viewport())
+                        footer=card.get("footer"), parent=self.window(),
+                        compact=bool(card.get("compact")))
+        tip.setWindowFlags(
+            Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+            | Qt.WindowType.WindowTransparentForInput)
+        tip.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        tip.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        tip.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self._hover_card = tip
         tip.show_at(pos)
 

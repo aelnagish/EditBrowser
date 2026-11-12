@@ -11,7 +11,17 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QSettings, Qt, Signal
-from PySide6.QtGui import QAction, QBrush, QColor, QGuiApplication, QKeySequence
+from PySide6.QtGui import (
+    QAction,
+    QBrush,
+    QColor,
+    QFont,
+    QGuiApplication,
+    QIcon,
+    QKeySequence,
+    QPainter,
+    QPixmap,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -28,11 +38,11 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QComboBox,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QLineEdit,
     QPlainTextEdit,
-    QPushButton,
-    QTabWidget,
+    QSizePolicy,
     QTableWidget,
     QTableWidgetItem,
     QToolButton,
@@ -42,6 +52,8 @@ from PySide6.QtWidgets import (
 
 from genomeflow.backends import gene_models as gm
 from genomeflow.backends import genome_tracks as gt
+from genomeflow.widgets import rail_style as rs
+from genomeflow.widgets.genome_navigator import RAIL_FIELD_H
 
 SPLIT_MIN_INTRON = 40  # Split exon here: no shorter intron is proposed
 NEW_GENE_BP = 300     # New gene here: this long, centred on the mouse
@@ -175,29 +187,33 @@ class AnnotationList(QWidget):
         self.editor = editor
         self.stale = True
         box = QVBoxLayout(self)
-        box.setContentsMargins(0, 4, 0, 0)
-        box.setSpacing(4)
+        box.setContentsMargins(0, 2, 0, 0)
+        box.setSpacing(6)
+        row = QHBoxLayout()
+        row.setSpacing(6)
         self.search = QLineEdit(self)
         self.search.setPlaceholderText("Filter by name, ID or note…")
         self.search.setClearButtonEnabled(True)
+        self.search.setFixedHeight(RAIL_FIELD_H)
+        self.search.setFont(rs.small_font(self))
         self.search.textChanged.connect(self.fill)
-        box.addWidget(self.search)
-        self.status = QComboBox(self)
+        row.addWidget(self.search, 3)
+        self.status = rs.combo(self)
         self.status.addItems(["Any status", "No status", *gm.TAGS])
         self.status.currentIndexChanged.connect(self.fill)
-        box.addWidget(self.status)
+        row.addWidget(self.status, 2)
+        box.addLayout(row)
         self.table = QTableWidget(0, len(self.COLUMNS), self)
         self.table.setHorizontalHeaderLabels(self.COLUMNS)
         self.table.verticalHeader().setVisible(False)
-        self.table.verticalHeader().setDefaultSectionSize(20)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.horizontalHeader().setSectionResizeMode(
-            QHeaderView.ResizeMode.ResizeToContents)
+        rs.flat_table(self.table)
         self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.setMinimumHeight(220)
         self.table.cellClicked.connect(self._picked)
         box.addWidget(self.table, 1)
-        self.count = QLabel("", self)
+        self.count = rs.note("", self)
         box.addWidget(self.count)
 
     LIMIT = 5000           # rows listed at once; filter for the rest
@@ -236,12 +252,13 @@ class AnnotationList(QWidget):
             for c, v in enumerate(values):
                 item = QTableWidgetItem(v)
                 item.setData(Qt.ItemDataRole.UserRole, t.id)
+                if c == 3 and v:
+                    item.setForeground(QBrush(QColor(_tag_color(v))))
                 self.table.setItem(r, c, item)
         self.table.setSortingEnabled(True)
         n = len(rows)
         self.count.setText(f"{n:,} listed" + (f" (first {self.LIMIT:,} shown)"
                                               if n > self.LIMIT else "") + self.progress)
-        self.count.setWordWrap(True)
 
     def _picked(self, row: int, _col: int) -> None:
         item = self.table.item(row, 0)
@@ -249,117 +266,370 @@ class AnnotationList(QWidget):
             self.editor.go_to_transcript(item.data(Qt.ItemDataRole.UserRole))
 
 
-class GenePanel(QWidget):
-    """The selected transcript: what it is, what looks wrong, and its exons."""
+def _tag_color(tag: str) -> str:
+    return {"Approved": rs.GREEN, "Finished": rs.GREEN, "Needs review": rs.AMBER,
+            "TBD": rs.VIOLET}.get(tag, "#6b7480")
+
+
+_KIND_COLOR = {"splice": rs.RED, "reads": rs.VIOLET, "cds": rs.AMBER}
+
+
+def _dot_icon(color: str, size: int = 8) -> QIcon:
+    pm = QPixmap(size * 2, size * 2)
+    pm.fill(QColor(0, 0, 0, 0))
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor(color))
+    p.drawEllipse(size // 2, size // 2, size, size)
+    p.end()
+    return QIcon(pm)
+
+
+class _Pages(QWidget):
+    """Pages one above the other with only one shown: as tall as that page (a
+    QStackedWidget keeps the height of its tallest page)."""
+
+    currentChanged = Signal(int)
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._lay = QVBoxLayout(self)
+        self._lay.setContentsMargins(0, 0, 0, 0)
+        self._pages: list[QWidget] = []
+        self._current = -1
+
+    def addWidget(self, w: QWidget) -> None:  # noqa: N802 (Qt name)
+        self._pages.append(w)
+        self._lay.addWidget(w)
+        w.setVisible(len(self._pages) == 1)
+        if self._current < 0:
+            self._current = 0
+
+    def count(self) -> int:
+        return len(self._pages)
+
+    def widget(self, i: int) -> QWidget:
+        return self._pages[i]
+
+    def currentIndex(self) -> int:  # noqa: N802
+        return self._current
+
+    def setCurrentIndex(self, i: int) -> None:  # noqa: N802
+        if i == self._current or not 0 <= i < len(self._pages):
+            return
+        self._current = i
+        for k, w in enumerate(self._pages):
+            w.setVisible(k == i)
+        self.currentChanged.emit(i)
+
+
+def _fit_list(w: QListWidget, most: int = 110) -> None:
+    """A short list is as tall as its rows; a long one scrolls."""
+    h = sum(w.sizeHintForRow(i) for i in range(w.count())) + 4
+    w.setFixedHeight(max(0, min(most, h)))
+
+
+class CheckList(QWidget):
+    """The "To check" page: every transcript that fails a check, along the genome.
+    Click one to go there; the ‹ › buttons then step through this list."""
+
+    LIMIT = 300            # rows built at once (the count says how many there are)
 
     def __init__(self, editor: "GeneEditor") -> None:
         super().__init__()
+        from genomeflow.widgets.gene_review import KINDS
+        from genomeflow.widgets.genome_navigator import _PixelScrollArea
+
+        self.editor = editor
+        self.stale = True
+        box = QVBoxLayout(self)
+        box.setContentsMargins(0, 2, 0, 0)
+        box.setSpacing(6)
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        self.kind = rs.combo(self)
+        for text, key in KINDS:
+            self.kind.addItem(text, key)
+        self.kind.currentIndexChanged.connect(lambda _i: self.fill())
+        row.addWidget(self.kind, 1)
+        self.progress = rs.note("", self, wrap=False)
+        self.progress.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        row.addWidget(self.progress)
+        box.addLayout(row)
+        self.rows_host = QWidget(self)
+        self.rows = QVBoxLayout(self.rows_host)
+        self.rows.setContentsMargins(0, 0, 0, 0)
+        self.rows.setSpacing(2)
+        self.rows.addStretch(1)
+        self.scroll = _PixelScrollArea(self)
+        self.scroll.setWidget(self.rows_host)
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll.viewport().setAutoFillBackground(False)
+        self.scroll.setFixedHeight(10 * 40 + 6)
+        box.addWidget(self.scroll)
+        self.empty = rs.note("", self)
+        box.addWidget(self.empty)
+        self.flags: list = []
+
+    def fill(self) -> None:
+        from genomeflow.widgets.genome_navigator import _ListRow
+
+        self.stale = False
+        review = self.editor.review
+        key = self.kind.currentData() or ""
+        self.flags = review.ordered(key)
+        while self.rows.count() > 1:
+            w = self.rows.takeAt(0).widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+        for k, f in enumerate(self.flags[:self.LIMIT]):
+            kind = next((x for x in ("splice", "reads", "cds") if x in f.kinds), "cds")
+            r = _ListRow(f.name, f"{f.seqid}:{f.start + 1:,}", f.first(),
+                         _KIND_COLOR[kind], parent=self.rows_host,
+                         tip_lines=[f.name] + [i.text for i in f.issues])
+            r.note.setFont(rs.small_font(r)) if r.note is not None else None
+            r.clicked.connect(lambda tid=f.tid: self.editor.check_picked(tid))
+            self.rows.insertWidget(k, r)
+        n = len(self.flags)
+        self.scroll.setVisible(n > 0)
+        self.scroll.setFixedHeight(min(n, 8) * 46 + 6 if n else 0)
+        self.update_progress()
+
+    def update_progress(self) -> None:
+        review = self.editor.review
+        n = len(self.flags)
+        if review.busy:
+            pct = 100 * review.done // max(1, review.total)
+            self.progress.setText(f"checking… {pct}%")
+        else:
+            shown = f"first {self.LIMIT} of {n:,}" if n > self.LIMIT else f"{n:,}"
+            self.progress.setText(shown if n else "")
+        if review.busy and not n:
+            self.empty.setText("Checking every gene…")
+        elif not n:
+            what = self.kind.currentText().lower()
+            self.empty.setText("Every gene passes the checks." if not self.kind.currentData()
+                               else f"No gene fails on {what}.")
+        else:
+            self.empty.setText("" if review.with_reads else
+                               "Read support is checked here when a BAM has a junction "
+                               "cache (.rvcov.npz); the track shows it for the view.")
+        self.empty.setVisible(bool(self.empty.text()))
+
+
+QUEUES = (("All genes", "all"), ("To check", "check"), ("Not approved", "open"))
+
+
+class GenePanel(QWidget):
+    """The Gene editor section: step through genes, see what is wrong with the one
+    selected, fix it, and approve it. Three views: Gene, To check, All genes."""
+
+    PAGE_GENE, PAGE_CHECK, PAGE_ALL = 0, 1, 2
+
+    def __init__(self, editor: "GeneEditor") -> None:
+        super().__init__()
+        from genomeflow.widgets.track_item_popup import HoverTipBinder
+
         self.editor = editor
         self._filling = False
+        self.hints = HoverTipBinder(self)
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
-        self.tabs = QTabWidget(self)
-        self.tabs.setDocumentMode(True)
-        outer.addWidget(self.tabs)
+        outer.setSpacing(8)
+
+        # header (put into the section's title row by GeneEditor.attach)
+        self.unsaved = QLabel("", self)
+        self.unsaved.setStyleSheet(f"color: {rs.muted(self)};")
+        self.more = rs.more_button(self)
+        more = QMenu(self.more)
+        more.aboutToShow.connect(lambda: self._fill_more(more))
+        self.more.setMenu(more)
+        self.hints.bind(self.more, "Export, copy the sequence, splice rules")
+
+        # step through genes: ‹ › and what they step through
+        step = QHBoxLayout()
+        step.setSpacing(4)
+        self.prev_btn = rs.icon_button("‹", self)
+        self.next_btn = rs.icon_button("›", self)
+        for b in (self.prev_btn, self.next_btn):
+            f = QFont(b.font())
+            f.setPointSizeF((f.pointSizeF() or 12.0) + 3)
+            b.setFont(f)
+        self.prev_btn.clicked.connect(lambda: editor.step_queue(-1))
+        self.next_btn.clicked.connect(lambda: editor.step_queue(1))
+        self.hints.bind(self.prev_btn, "Previous gene in the list chosen beside",
+                        "Alt+Shift+J: previous of all genes")
+        self.hints.bind(self.next_btn, "Next gene in the list chosen beside",
+                        "Alt+J: next of all genes · Alt+K: next to check")
+        self.queue = rs.combo(self)
+        for text, key in QUEUES:
+            self.queue.addItem(text, key)
+        self.queue.setCurrentIndex(max(0, self.queue.findData(
+            str(QSettings().value(_QUEUE_KEY, "all") or "all"))))
+        self.queue.currentIndexChanged.connect(self._queue_changed)
+        self.hints.bind(self.queue, "What ‹ › step through: every gene, the genes that "
+                        "fail a check, or the ones not approved yet")
+        self.position = QLabel("", self)
+        self.position.setFont(rs.small_font(self))
+        self.position.setStyleSheet(f"color: {rs.muted(self)};")
+        self.position.setMinimumWidth(0)
+        step.addWidget(self.prev_btn)
+        step.addWidget(self.next_btn)
+        step.addWidget(self.queue, 1)
+        step.addWidget(self.position)
+        outer.addLayout(step)
+
+        self.seg = rs.Segmented(["Gene", "To check", "All genes"], self)
+        outer.addWidget(self.seg)
+        self.pages = _Pages(self)
+        outer.addWidget(self.pages)
+        self.tabs = self.pages          # the page shown: currentIndex / setCurrentIndex
         page = QWidget(self)
-        self.tabs.addTab(page, "Selected")
+        self.pages.addWidget(page)
+        self.checks = CheckList(editor)
+        self.pages.addWidget(self.checks)
         self.annotations = AnnotationList(editor)
-        self.tabs.addTab(self.annotations, "Annotations")
-        self.tabs.currentChanged.connect(
-            lambda i: self.annotations.fill() if i == 1 and self.annotations.stale else None)
+        self.pages.addWidget(self.annotations)
+        self.seg.changed.connect(self._page)
+        self.pages.currentChanged.connect(self._page_shown)
+        self._page_shown(self.PAGE_GENE)
+
+        # ---- the Gene page
         box = QVBoxLayout(page)
-        box.setContentsMargins(4, 6, 4, 4)
+        box.setContentsMargins(0, 2, 0, 0)
         box.setSpacing(6)
-        self.title = QLabel("Click a transcript on the editing track", self)
+        head = QHBoxLayout()
+        head.setSpacing(6)
+        self.title = QLabel("", self)
         self.title.setWordWrap(True)
         self.title.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        box.addWidget(self.title)
-        self.sub = QLabel("", self)
-        self.sub.setWordWrap(True)
+        tf = QFont(self.title.font())
+        tf.setPointSizeF((tf.pointSizeF() or 12.0) + 1)
+        self.title.setFont(tf)
+        head.addWidget(self.title, 1)
+        self.state_chip = rs.chip(self)
+        head.addWidget(self.state_chip, 0, Qt.AlignmentFlag.AlignTop)
+        box.addLayout(head)
+        self.sub = rs.note("", self)
+        self.sub.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         box.addWidget(self.sub)
         self.issues = QListWidget(self)
-        self.issues.setMaximumHeight(84)
-        self.issues.setToolTip("Click one to go there")
+        rs.flat_list(self.issues)
+        self.issues.setMaximumHeight(96)
         self.issues.itemClicked.connect(self._go_to_issue)
+        self.hints.bind(self.issues, "What fails the checks. Click one to go there")
         box.addWidget(self.issues)
-        self.evidence = QLabel("", self)
-        self.evidence.setWordWrap(True)
-        self.evidence.setToolTip("Introns: read alignments that splice exactly there. "
-                                 "Edges: exon edges that other tracks or read introns share")
+        self.evidence = rs.note("", self)
+        self.hints.bind(self.evidence, "Introns: read alignments that splice exactly "
+                        "there. Edges: exon edges that other tracks or read introns share")
         box.addWidget(self.evidence)
         self.fixes = QListWidget(self)
+        rs.flat_list(self.fixes)
         self.fixes.setMaximumHeight(70)
-        self.fixes.setToolTip("Suggested by the reads. Click to look, double-click to apply")
+        self.hints.bind(self.fixes, "Suggested by the reads",
+                        "Click to look, double-click to apply")
         self.fixes.itemClicked.connect(self._go_to_issue)
         self.fixes.itemDoubleClicked.connect(self._apply_fix)
         box.addWidget(self.fixes)
         approve = QHBoxLayout()
-        self.approve = QPushButton("Approve and next", self)
-        self.approve.setToolTip("Status Approved, then the next transcript (Alt+A)")
+        approve.setSpacing(6)
+        self.approve = rs.button("Approve and next", self, primary=True)
+        self.hints.bind(self.approve, "Status Approved, then the next one (Alt+A)")
         self.approve.clicked.connect(lambda: editor.approve_and_next())
-        self.review = QPushButton("Review later", self)
-        self.review.setToolTip("Status Needs review")
+        self.review = rs.button("Review later", self)
+        self.review.setFixedHeight(self.approve.height())
+        self.hints.bind(self.review, "Status Needs review")
         self.review.clicked.connect(lambda: editor.set_tag("Needs review"))
-        approve.addWidget(self.approve)
-        approve.addWidget(self.review)
+        approve.addWidget(self.approve, 3)
+        approve.addWidget(self.review, 2)
         box.addLayout(approve)
         self.exons = QTableWidget(0, 4, self)
-        self.exons.setHorizontalHeaderLabels(["Start", "End", "bp", "Intron"])
-        self.exons.verticalHeader().setDefaultSectionSize(20)
+        self.exons.setHorizontalHeaderLabels(["Start", "End", "bp", "Intron · reads"])
+        rs.flat_table(self.exons)
         self.exons.verticalHeader().setMinimumWidth(18)
-        head = self.exons.horizontalHeader()
-        head.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        head.setStretchLastSection(True)
+        self.exons.horizontalHeader().setStretchLastSection(True)
         self.exons.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.exons.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.exons.setFixedHeight(150)
-        self.exons.setToolTip("Exons, 5' to 3', with the intron after each and the reads "
-                              "that span it. Double-click a start or end to type it")
+        self.hints.bind(self.exons, "Exons, 5' to 3', with the intron after each and the "
+                        "reads that span it", "Double-click a start or end to type it")
         self.exons.cellChanged.connect(self._exon_typed)
         self.exons.itemSelectionChanged.connect(self._exon_picked)
         box.addWidget(self.exons)
-        self.history_label = QLabel("History of this gene", self)
-        box.addWidget(self.history_label)
-        self.history = QListWidget(self)
-        self.history.setMaximumHeight(90)
-        self.history.setToolTip("Select an edit, then Revert to put the gene back to how it "
-                                "was before it")
-        box.addWidget(self.history)
-        self.revert = QPushButton("Revert to before it", self)
+        hist = QHBoxLayout()
+        hist.setSpacing(4)
+        self.history_label = rs.subhead("History of this gene", self)
+        hist.addWidget(self.history_label)
+        hist.addStretch(1)
+        self.revert = rs.link("Revert to before it", self, height=18)
+        self.revert.setFont(rs.small_font(self))
         self.revert.clicked.connect(self._revert)
-        box.addWidget(self.revert)
+        self.hints.bind(self.revert, "Put the gene back to how it was before the edit "
+                        "selected below")
+        hist.addWidget(self.revert)
+        box.addLayout(hist)
+        self.history = QListWidget(self)
+        rs.flat_list(self.history)
+        self.history.setMaximumHeight(90)
+        box.addWidget(self.history)
+        box.addStretch(1)
+
+        # ---- always: undo / redo / save, then where it is saved
         row = QHBoxLayout()
-        row.setSpacing(4)
-        self.undo = QPushButton("Undo", self)
+        row.setSpacing(6)
+        self.undo = rs.button("Undo", self)
         self.undo.clicked.connect(editor.undo)
-        self.redo = QPushButton("Redo", self)
+        self.redo = rs.button("Redo", self)
         self.redo.clicked.connect(editor.redo)
-        self.save = QPushButton("Save", self)
-        self.save.setToolTip("Write the curated GFF3")
+        self.save = rs.button("Save", self)
         self.save.clicked.connect(lambda: editor.save_all(tell=True))
-        self.copy = QToolButton(self)
-        self.copy.setText("Copy ▾")
+        self.hints.bind(self.save, "Write the curated GFF3 (Ctrl+S)")
+        self.copy = rs.icon_button("Copy ▾", self, width=64)
+        self.copy.setFont(rs.small_font(self))
         self.copy.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         menu = QMenu(self.copy)
         for label, kind in (("mRNA", "exon"), ("CDS", "cds"), ("Protein", "protein")):
             menu.addAction(label, lambda k=kind: editor.copy_sequence(k))
         self.copy.setMenu(menu)
-        for w in (self.undo, self.redo, self.save, self.copy):
-            row.addWidget(w)
-        box.addLayout(row)
-        self.status = QLabel("", self)
-        self.status.setWordWrap(True)
-        box.addWidget(self.status)
+        self.hints.bind(self.copy, "Copy the selected transcript's sequence as FASTA")
+        for w in (self.undo, self.redo, self.save):
+            row.addWidget(w, 1)
+        row.addWidget(self.copy)
+        outer.addLayout(row)
+        self.status = rs.note("", self)
+        outer.addWidget(self.status)
+
+        # ---- splice rules and the colour key, folded away
+        self.key_toggle = QToolButton(self)
+        self.key_toggle.setCheckable(True)
+        self.key_toggle.setAutoRaise(True)
+        self.key_toggle.setFont(rs.small_font(self))
+        self.key_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.key_toggle.setStyleSheet(
+            f"QToolButton {{ border: none; padding: 0px; color: {rs.muted(self)}; }}")
+        self.key_toggle.toggled.connect(self._show_key)
+        outer.addWidget(self.key_toggle)
+        self.key_box = QWidget(self)
+        kb = QVBoxLayout(self.key_box)
+        kb.setContentsMargins(0, 0, 0, 0)
+        kb.setSpacing(4)
         splice = QHBoxLayout()
         splice.setSpacing(8)
-        splice_lbl = QLabel("Also accept:", self)
-        splice_lbl.setToolTip("GT–AG is always treated as a right splice site. Tick the "
-                              "rarer pairs to accept them too.")
+        splice_lbl = rs.note("Also accept", self, wrap=False)
+        self.hints.bind(splice_lbl, "GT–AG is always treated as a right splice site. "
+                        "Tick the rarer pairs to accept them too.")
         splice.addWidget(splice_lbl)
         self.accept_gc = QCheckBox("GC–AG", self)
-        self.accept_gc.setToolTip("U2-type GC–AG (~0.5–0.9% of human sites)")
+        self.accept_gc.setFont(rs.small_font(self))
+        self.hints.bind(self.accept_gc, "U2-type GC–AG (~0.5–0.9% of human sites)")
         self.accept_at = QCheckBox("AT–AC", self)
-        self.accept_at.setToolTip("U12-type AT–AC (~0.05–0.1% of human sites)")
+        self.accept_at.setFont(rs.small_font(self))
+        self.hints.bind(self.accept_at, "U12-type AT–AC (~0.05–0.1% of human sites)")
         s = QSettings()
         self.accept_gc.setChecked(bool(s.value(_SPLICE_GC_KEY, False, type=bool)))
         self.accept_at.setChecked(bool(s.value(_SPLICE_AT_KEY, False, type=bool)))
@@ -368,12 +638,74 @@ class GenePanel(QWidget):
         splice.addWidget(self.accept_gc)
         splice.addWidget(self.accept_at)
         splice.addStretch(1)
-        box.addLayout(splice)
+        kb.addLayout(splice)
         self.legend = QLabel("", self)
         self.legend.setWordWrap(True)
-        self.legend.setStyleSheet("color: palette(mid); font-size: 11px;")
-        box.addWidget(self.legend)
+        self.legend.setFont(rs.small_font(self, 2.0))
+        self.legend.setStyleSheet(f"color: {rs.muted(self)};")
+        kb.addWidget(self.legend)
+        outer.addWidget(self.key_box)
+        self.key_toggle.setChecked(bool(s.value(_KEY_OPEN_KEY, False, type=bool)))
+        self._show_key(self.key_toggle.isChecked())
         self._update_legend()
+        self.setStyleSheet(rs.RAIL_QSS)
+
+    # ---- pages and the step list ------------------------------------------------
+
+    def _page(self, i: int) -> None:
+        self.pages.setCurrentIndex(i)
+
+    def _page_shown(self, i: int) -> None:
+        if self.seg.current() != i:
+            self.seg.set_current(i)
+        if i == self.PAGE_ALL and self.annotations.stale:
+            self.annotations.fill()
+        if i == self.PAGE_CHECK and self.checks.stale:
+            self.checks.fill()
+
+    def _queue_changed(self, _i: int) -> None:
+        QSettings().setValue(_QUEUE_KEY, self.queue.currentData())
+        self.editor.update_position()
+
+    def set_queue(self, key: str) -> None:
+        k = self.queue.findData(key)
+        if k >= 0 and k != self.queue.currentIndex():
+            self.queue.setCurrentIndex(k)
+
+    def review_changed(self) -> None:
+        """The To check list moved on (checked more genes, or after an edit)."""
+        review = self.editor.review
+        n = review.count()
+        self.seg.set_text(self.PAGE_CHECK, f"To check · {n:,}" if n else "To check")
+        if self.pages.currentIndex() == self.PAGE_CHECK:
+            if review.busy:
+                self.checks.update_progress()
+                self.checks.stale = True
+            else:
+                self.checks.fill()
+        else:
+            self.checks.stale = True
+        if not review.busy:
+            self.editor.update_position()
+
+    def _fill_more(self, menu: QMenu) -> None:
+        menu.clear()
+        e = self.editor
+        e._update_actions()
+        e._add(menu, "save", "save_as", "export", "", "paste", "", "problem", "")
+        copy = menu.addMenu("Copy sequence")
+        for label, kind in (("Genomic", "genomic"), ("cDNA (spliced)", "exon"),
+                            ("CDS", "cds"), ("Protein", "protein")):
+            copy.addAction(label, lambda k=kind: e.copy_sequence(k))
+        copy.setEnabled(self.copy.isEnabled())
+        menu.addSeparator()
+        act = menu.addAction("Check every gene again", e.recheck)
+        act.setEnabled(e.track() is not None)
+
+    def _show_key(self, on: bool) -> None:
+        self.key_toggle.setText(("▾ " if on else "▸ ") + "Splice rules and colour key")
+        self.key_box.setVisible(on)
+        QSettings().setValue(_KEY_OPEN_KEY, bool(on))
 
     def _update_legend(self) -> None:
         pairs = gm.format_splice_pairs(allowed_canonical_sites()).replace("…", "-")
@@ -419,14 +751,22 @@ class GenePanel(QWidget):
         finally:
             self._filling = False
 
+    def _history_rows(self, track, gene_id: str) -> None:
+        for k, edit in reversed(track.doc.gene_history(gene_id)):
+            item = QListWidgetItem(f"{edit.time[11:16] or '—'}  {edit.label}")
+            item.setToolTip(edit.time)
+            item.setData(Qt.ItemDataRole.UserRole, k)
+            self.history.addItem(item)
+
     def _fill(self, track, fetch, support) -> None:
         got = track.primary() if track is not None else None
         self.undo.setEnabled(bool(track and track.doc.can_undo()))
         self.redo.setEnabled(bool(track and track.doc.can_redo()))
         self.save.setEnabled(bool(track and track.doc.unsaved))
         self.copy.setEnabled(got is not None)
+        n = track.doc.unsaved if track is not None else 0
+        self.unsaved.setText(f"{n} unsaved" if n else "")
         if track is not None:
-            n = track.doc.unsaved
             self.status.setText(f"{n} change{'' if n == 1 else 's'} not in the file yet"
                                 if n else f"Saved in {track.path.name}")
         self.issues.clear()
@@ -434,43 +774,39 @@ class GenePanel(QWidget):
         self.history.clear()
         self.fixes.clear()
         self.evidence.clear()
+        rs.set_chip(self.state_chip, "", "")
         if track is not None:
-            if self.tabs.currentIndex() == 1:
+            if self.pages.currentIndex() == self.PAGE_ALL:
                 self.annotations.fill()
             else:
                 self.annotations.stale = True
-        if got is not None:
-            for k, edit in reversed(track.doc.gene_history(got[0].id)):
-                item = QListWidgetItem(f"{edit.time[11:16] or '—'}  {edit.label}")
-                item.setToolTip(edit.time)
-                item.setData(Qt.ItemDataRole.UserRole, k)
-                self.history.addItem(item)
-        for w in (self.history_label, self.history, self.revert):
-            w.setVisible(bool(self.history.count()))
-        for w in (self.exons, self.approve, self.review, self.copy, self.evidence):
-            w.setVisible(got is not None)
         gsel = track.doc.genes.get(track.genes_sel[0]) \
             if got is None and track is not None and track.genes_sel else None
+        show = got is not None
+        for w in (self.exons, self.approve, self.review, self.evidence):
+            w.setVisible(show)
+        if got is not None:
+            self._history_rows(track, got[0].id)
+        elif gsel is not None:
+            self._history_rows(track, gsel.id)
+        _fit_list(self.history, 90)
+        for w in (self.history_label, self.history, self.revert):
+            w.setVisible(bool(self.history.count()))
         if gsel is not None:
             self.issues.hide()
             self.fixes.hide()
             self.approve.setEnabled(False)
             self.review.setEnabled(False)
             self.title.setText(f"<b>{gsel.name}</b> (gene)")
-            n = len(gsel.transcripts)
-            self.sub.setText(f"{gsel.seqid}:{gsel.start + 1:,}–{gsel.end:,} ({gsel.strand}) · "
-                             f"{gsel.kind} · {n} transcript{'' if n == 1 else 's'}: "
+            k = len(gsel.transcripts)
+            self.sub.setText(f"{gsel.seqid}:{gsel.start + 1:,}–{gsel.end:,} ({gsel.strand})"
+                             f" · {gsel.kind} · {k} transcript{'' if k == 1 else 's'}: "
                              + ", ".join(x.name for x in gsel.transcripts))
-            for k, edit in reversed(track.doc.gene_history(gsel.id)):
-                item = QListWidgetItem(f"{edit.time[11:16] or '—'}  {edit.label}")
-                item.setData(Qt.ItemDataRole.UserRole, k)
-                self.history.addItem(item)
-            for w in (self.history_label, self.history, self.revert):
-                w.setVisible(bool(self.history.count()))
             return
         if got is None:
-            self.title.setText("Click a transcript on the editing track")
-            self.sub.setText("Alt+drag an exon edge to move it. Right-click for the rest.")
+            self.title.setText("No gene selected")
+            self.sub.setText("Click a transcript on the editing track, or step with ‹ ›. "
+                             "Alt+drag an exon edge to move it; right-click for the rest.")
             self.issues.hide()
             self.fixes.hide()
             self.approve.setEnabled(False)
@@ -479,18 +815,22 @@ class GenePanel(QWidget):
         self.approve.setEnabled(True)
         self.review.setEnabled(True)
         g, t = got
-        tag = f" · {t.tag}" if t.tag else ""
+        if t.tag:
+            rs.set_chip(self.state_chip, t.tag, _tag_color(t.tag))
         n = sum(e - s for s, e in t.cds)
-        self.sub.setText(f"{g.name} · {g.seqid}:{t.start + 1:,}–{t.end:,} ({t.strand}) · "
+        gene = g.name if t.name == g.name else f"{g.name} · "
+        self.sub.setText((f"{g.name} · " if gene.endswith("· ") else "")
+                         + f"{g.seqid}:{t.start + 1:,}–{t.end:,} ({t.strand}) · "
                          f"{len(t.exons)} exon{'' if len(t.exons) == 1 else 's'} · "
-                         + (f"CDS {n:,} bp" if t.cds else "no CDS") + tag)
+                         + (f"CDS {n:,} bp" if t.cds else "no CDS"))
         others = [x for x in g.transcripts if x.id != t.id]
         span = (t.start, t.end)
         edges = self.editor.canvas.evidence_edges(*span, strand=t.strand)
         ev = gm.review(t, others, support, edges)
         self.evidence.setText(ev.text())
+        blue = _dot_icon(rs.ACCENT)
         for fix in ev.suggestions:
-            item = QListWidgetItem(fix.text)
+            item = QListWidgetItem(blue, fix.text)
             item.setData(Qt.ItemDataRole.UserRole, fix.start)
             item.setData(Qt.ItemDataRole.UserRole + 1, fix)
             self.fixes.addItem(item)
@@ -498,33 +838,48 @@ class GenePanel(QWidget):
         want = allowed_canonical_sites()
         found = gm.check_transcript(t, fetch, support, allowed=want)
         self.issues.setVisible(bool(found))
+        from genomeflow.widgets.gene_review import issue_kind
+
         for issue in found:
-            item = QListWidgetItem(issue.text)
+            item = QListWidgetItem(_dot_icon(_KIND_COLOR[issue_kind(issue.text)]),
+                                   issue.text)
             item.setData(Qt.ItemDataRole.UserRole, issue.pos)
             self.issues.addItem(item)
         # track name is red on any failing check; mirror that in the panel title
-        self.title.setText(
-            f"<b style='color:#d6452f'>{t.name}</b>" if found else f"<b>{t.name}</b>")
+        mark = (f" <span style='color:{rs.RED}; font-size:small'>· {len(found)} to fix</span>"
+                if found else f" <span style='color:{rs.GREEN}'>✓</span>")
+        self.title.setText((f"<b style='color:{rs.RED}'>{t.name}</b>" if found
+                            else f"<b>{t.name}</b>") + mark)
         sites = ({(x.start, x.end): x for x in gm.splice_sites(t, fetch, allowed=want)}
                  if fetch else {})
         parts = t.parts()
         self.exons.setRowCount(len(parts))
+        red = QBrush(QColor(rs.RED))
         for r, (s, e) in enumerate(parts):
             intron = None
             if r + 1 < len(parts):
                 nxt = parts[r + 1]
                 intron = (nxt[1], s) if t.strand == "-" else (e, nxt[0])
             text = ""
+            bad = False
             if intron is not None:
                 site = sites.get(intron)
                 text = f"{site.donor}–{site.acceptor}" if site else f"{intron[1] - intron[0]:,}"
+                bad = bool(site and not site.canonical)
                 if support is not None:
-                    text += f" · {support.get(intron, 0):,}"
+                    reads = support.get(intron, 0)
+                    text += f" · {reads:,}"
+                    bad = bad or not reads
             for c, value in enumerate((f"{s + 1}", f"{e}", f"{e - s:,}", text)):
                 item = QTableWidgetItem(value)
                 if c >= 2:
                     item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                if c == 3 and bad:
+                    item.setForeground(red)
                 self.exons.setItem(r, c, item)
+        self.exons.setFixedHeight(min(150, 26 + 20 * max(1, len(parts))))
+        for w in (self.issues, self.fixes):
+            _fit_list(w)
         if track.exon is not None:
             self.exons.selectRow(self._row_of(t, track.exon))
 
@@ -585,6 +940,10 @@ class GenePanel(QWidget):
             return
         track.exon = self._row_of(track.primary()[1], rows[0].row())
         self.editor.canvas.viewport().update()
+
+
+_QUEUE_KEY = "gene_editor/step_through"
+_KEY_OPEN_KEY = "gene_editor/colour_key_open"
 
 
 _ISO_SKIP_KEY = "genes/isoform_reads_left_out"   # mapping files unticked in "Reads from"
@@ -810,7 +1169,11 @@ class GeneEditor(QObject):
         super().__init__(owner)
         self.owner = owner
         self.canvas = owner.canvas
+        from genomeflow.widgets.gene_review import GeneReview
+
+        self.review = GeneReview(self)
         self.panel = GenePanel(self)
+        self.review.changed.connect(self.panel.review_changed)
         self.section = None
         self.actions: dict[str, QAction] = {}
         self._make_actions()
@@ -827,6 +1190,7 @@ class GeneEditor(QObject):
 
         self.team_section = section
         self.team_panel = TeamPanel(self.team)
+        section.right.addWidget(self.team_panel.more)
         section.content.addWidget(self.team_panel)
 
     def attach(self, section) -> None:
@@ -835,18 +1199,21 @@ class GeneEditor(QObject):
         from PySide6.QtWidgets import QSizePolicy
 
         self.section = section
+        p = self.panel
         ignored = QSizePolicy.Policy.Ignored
-        for w in (self.panel, self.panel.tabs, self.panel.exons, self.panel.issues,
-                  self.panel.fixes, self.panel.history, self.panel.annotations,
-                  self.panel.annotations.table, self.panel.title, self.panel.sub,
-                  self.panel.evidence, self.panel.status):
+        for w in (p, p.pages, p.exons, p.issues, p.fixes, p.history, p.annotations,
+                  p.annotations.table, p.checks, p.title, p.sub, p.evidence, p.status,
+                  p.seg, p.queue):
             w.setSizePolicy(ignored, w.sizePolicy().verticalPolicy())
             w.setMinimumWidth(0)
-        for b in (self.panel.approve, self.panel.review, self.panel.undo, self.panel.redo,
-                  self.panel.save, self.panel.revert):
+        for b in (p.approve, p.review, p.undo, p.redo, p.save):
             b.setMinimumWidth(0)
             b.setSizePolicy(ignored, b.sizePolicy().verticalPolicy())
-        section.content.addWidget(self.panel)
+        p.unsaved.setFont(section.head.font())
+        p.unsaved.setFixedHeight(section.HEAD_H)
+        section.right.addWidget(p.unsaved)
+        section.right.addWidget(p.more)
+        section.content.addWidget(p)
 
     # state ------------------------------------------------------------------
 
@@ -899,6 +1266,8 @@ class GeneEditor(QObject):
                                               strand=got[1].strand)
         self.panel.show_state(track, self._fetch(), support)
         self._update_actions()
+        self.review.schedule()
+        self.update_position()
 
     def run(self, change, track=None):
         """Do an edit; a refused one is explained and changes nothing."""
@@ -1320,7 +1689,11 @@ class GeneEditor(QObject):
             return
         t, _g, tr = got
         self.run(lambda: t.doc.set_tag(tr.id, "Approved"), t)
-        self.jump_transcript(1)
+        mode = str(self.panel.queue.currentData() or "all")
+        if mode == "all":
+            self.jump_transcript(1)
+        else:
+            self.step_queue(1, mode)
 
     def restore_original(self, gene_id: str) -> None:
         t = self.track()
@@ -1333,7 +1706,7 @@ class GeneEditor(QObject):
             return
         g, tr = t.doc.find(tid)
         c = self.canvas
-        if c.model is None or t.seqid_for(c.model.ref_id) != g.seqid:
+        if not self._show_sequence_of(t, g.seqid):
             self.owner._goto.setText(f"{g.seqid}:{tr.start + 1}-{tr.end}")
             self.owner._go_to()
         pad = max(200, int((tr.end - tr.start) * VIEW_PAD))
@@ -1596,12 +1969,167 @@ class GeneEditor(QObject):
             seq = tr.protein(fetch) if kind == "protein" else tr.sequence(fetch, kind)
         QGuiApplication.clipboard().setText(f">{tr.id}\n{seq}\n")
 
-    def _go_to_gene(self, t, g) -> None:
-        pad = max(200, int((g.end - g.start) * VIEW_PAD))
-        self.canvas.show_range(max(0, g.start - pad), g.end + pad)
-        t.select(g.transcripts[0].id)
+    def _seq_rank(self, t) -> dict:
+        """Sequence -> its place in the genome (the order of the sequence list), for
+        stepping from one sequence to the next."""
+        names = [str(self.owner._contig.itemData(i)) for i in range(self.owner._contig.count())] \
+            if hasattr(self.owner, "_contig") else []
+        rank = {n: i for i, n in enumerate(names)}
+        out = {}
+        for k, s in enumerate(t.doc.seqids()):
+            r = rank.get(s)
+            if r is None and names:
+                m = gt.match_chrom(names, s)
+                r = rank.get(m) if m else None
+            out[s] = r if r is not None else len(names) + k
+        return out
+
+    def _gene_order(self, t) -> list:
+        """Every gene of the track along the genome, sequence by sequence."""
+        key = (id(t), id(t.doc), t.revision)
+        if getattr(self, "_order_key", None) != key:
+            rank = self._seq_rank(t)
+            seqs = sorted(t.doc.seqids(), key=lambda s: rank.get(s, 1 << 30))
+            self._order = [g for s in seqs for g in t.doc.genes_on(s)]
+            self._order_index = {g.id: i for i, g in enumerate(self._order)}
+            self._order_keys = [(rank.get(g.seqid, 1 << 30), g.start) for g in self._order]
+            self._rank = rank
+            self._order_key = key
+            self._queues = {}
+        return self._order
+
+    def _queue(self, t, mode: str) -> list[int]:
+        """Places in ``_gene_order`` of the genes ‹ › step through."""
+        order = self._gene_order(t)
+        key = (mode, self.review.version if mode == "check" else 0)
+        got = self._queues.get(key)
+        if got is None:
+            if mode == "check":
+                flagged = self.review.flags
+                got = [i for i, g in enumerate(order) if g.id in flagged]
+            elif mode == "open":
+                done = ("Approved", "Finished")
+                got = [i for i, g in enumerate(order)
+                       if any(x.tag not in done for x in g.transcripts)]
+            else:
+                got = list(range(len(order)))
+            self._queues = {k: v for k, v in self._queues.items() if k[0] != mode}
+            self._queues[key] = got
+        return got
+
+    def _current_place(self, t) -> float | None:
+        """Where stepping starts: the selected gene, else the middle of the view."""
+        order = self._gene_order(t)
+        gid = t.genes_sel[0] if t.genes_sel else (t.primary()[0].id if t.primary() else None)
+        if gid in self._order_index:
+            return float(self._order_index[gid])
+        m = self.canvas.model
+        span = self.canvas.visible_span() if m is not None else None
+        if m is None or span is None or not order:
+            return None
+        from bisect import bisect_left
+
+        here = (self._rank.get(t.seqid_for(m.ref_id), -1), (span[0] + span[1]) // 2)
+        return bisect_left(self._order_keys, here) - 0.5
+
+    def step_queue(self, step: int, mode: str | None = None) -> bool:
+        """‹ / ›: the previous or next gene of the list chosen in the panel (all genes,
+        the ones to check, the ones not approved), across sequences."""
+        from bisect import bisect_left, bisect_right
+
+        t = self.track()
+        if t is None:
+            return False
+        mode = mode or str(self.panel.queue.currentData() or "all")
+        if mode == "check":
+            self.review.schedule()
+            self.review.finish_now()
+        order = self._gene_order(t)
+        queue = self._queue(t, mode)
+        here = self._current_place(t)
+        if here is None:
+            k = 0 if step > 0 else len(queue) - 1
+        elif step > 0:
+            k = bisect_right(queue, here)
+        else:
+            k = bisect_left(queue, here) - 1
+        if not queue or not 0 <= k < len(queue):
+            last = {"check": "to check", "open": "not approved"}.get(mode, "")
+            self.panel.position.setText(
+                ("No more " + (last + " " if last else "") + "genes") if step > 0
+                else "This is the first")
+            return False
+        g = order[queue[k]]
+        tid = None
+        if mode == "check":
+            flags = self.review.flags.get(g.id) or []
+            tid = flags[0].tid if flags else None
+        elif mode == "open":
+            tid = next((x.id for x in g.transcripts
+                        if x.tag not in ("Approved", "Finished")), None)
+        self._show_gene(t, g, tid)
+        return True
+
+    def update_position(self) -> None:
+        """"3 / 120" beside the step list: where the selected gene is in it."""
+        t = self.track()
+        p = self.panel
+        if t is None:
+            p.position.setText("")
+            return
+        mode = str(p.queue.currentData() or "all")
+        if mode == "check" and self.review.busy:
+            p.position.setText("checking…")
+            return
+        queue = self._queue(t, mode)
+        here = self._current_place(t)
+        n = len(queue)
+        if here is not None and here == int(here):
+            from bisect import bisect_left
+
+            k = bisect_left(queue, int(here))
+            if k < n and queue[k] == int(here):
+                p.position.setText(f"{k + 1:,} / {n:,}")
+                return
+        p.position.setText(f"{n:,}" if n else "none")
+
+    def check_picked(self, tid: str) -> None:
+        """A row of the To check list: go there, and let › continue down that list."""
+        self.panel.set_queue("check")
+        self.go_to_transcript(tid)
+        self.panel.pages.setCurrentIndex(self.panel.PAGE_GENE)
+
+    def recheck(self) -> None:
+        self.review._key = None
+        self.review.schedule()
+
+    def _show_sequence_of(self, t, seqid: str) -> bool:
+        """Bring the gene's sequence on screen (another chromosome / scaffold)."""
+        c = self.canvas
+        if c.model is not None and t.seqid_for(c.model.ref_id) == seqid:
+            return True
+        owner = self.owner
+        names = [str(owner._contig.itemData(i)) for i in range(owner._contig.count())]
+        name = seqid if seqid in names else gt.match_chrom(names, seqid)
+        if not name:
+            return False
+        owner._contig.setCurrentIndex(names.index(name))
+        return c.model is not None and t.seqid_for(c.model.ref_id) == seqid
+
+    def _show_gene(self, t, g, tid: str | None = None) -> None:
+        if not self._show_sequence_of(t, g.seqid):
+            return
+        tid = tid or g.transcripts[0].id
+        tr = next((x for x in g.transcripts if x.id == tid), g.transcripts[0])
+        a, b = (g.start, g.end) if tid == g.transcripts[0].id else (tr.start, tr.end)
+        pad = max(200, int((b - a) * VIEW_PAD))
+        self.canvas.show_range(max(0, a - pad), b + pad)
+        t.select(tr.id)
         self.canvas.viewport().update()
         self.refresh()
+
+    def _go_to_gene(self, t, g) -> None:
+        self._show_gene(t, g)
 
     def _anchor(self, t) -> int:
         got = t.primary()
@@ -1611,27 +2139,11 @@ class GeneEditor(QObject):
         return span[0] if span else 0
 
     def next_gene(self, step: int = 1) -> None:
-        t, m = self.track(), self.canvas.model
-        if t is None or m is None:
-            return
-        g = t.neighbour_gene(m.ref_id, self._anchor(t), step)
-        if g is not None:
-            self._go_to_gene(t, g)
+        self.step_queue(step, "all")
 
     def next_problem(self) -> None:
-        """The next gene along the sequence with something to look at."""
-        t, m = self.track(), self.canvas.model
-        fetch = self._fetch()
-        if t is None or m is None:
-            return
-        at = self._anchor(t)
-        for g in t.doc.genes_on(t.seqid_for(m.ref_id)):
-            if g.start > at and any(gm.check_transcript(x, fetch, allowed=allowed_canonical_sites())
-                                    for x in g.transcripts):
-                self._go_to_gene(t, g)
-                return
-        QMessageBox.information(self.owner, "Gene editor",
-                                f"Nothing to flag after here on {m.ref_id}.")
+        """The next gene with something to look at, on any sequence."""
+        self.step_queue(1, "check")
 
     # outside programs and sharing
 
