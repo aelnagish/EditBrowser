@@ -48,6 +48,20 @@ the libraries, the first run sets up a `.venv` here):
 
 Or double-click `GenomeFlow.command` in Finder.
 
+## Several genomes in one window
+
+Every genome opens as a tab of the same window (`Csat_v2 | Ccart_v1`), each with its own
+tracks, place and bookmarks; the genomes that were open come back as tabs next time.
+The sidebar on the left (File > Show Genomes & Files sidebar, Ctrl+Alt+S) has two parts:
+
+- **Genomes**: the open genomes with their tracks under them, then the recent ones.
+  Click a genome to bring it forward, a track to select it; right-click to hide or remove
+  a track or close a genome. Drop a FASTA here to open it, or track files on a genome to
+  add them to that genome.
+- **Files**: a folder of your data. Drag a track file onto the view to add it, or
+  double-click it to add it to the genome in view; double-click a FASTA (or a `.rvgb`
+  session) to open it as a genome in a new tab.
+
 A session (`<reference>_browser.rvgb`) sits next to the FASTA and keeps the tracks and the
 place. Session and `.rvmap` files made by RepeatViewer open unchanged.
 

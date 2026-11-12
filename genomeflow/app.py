@@ -26,7 +26,7 @@ _FONT_PT = 12
 
 
 class WindowManager(QObject):
-    """Opens genomes in windows of their own: one window per session."""
+    """Opens genomes in browser windows; a window holds several genomes as tabs."""
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -44,8 +44,37 @@ class WindowManager(QObject):
             reference = session_reference(session)
             if reference is not None:
                 self.show_genome(session, reference)
+                restore = getattr(self, "restore_tabs", None)
+                if restore is not None:
+                    restore(session)
                 return True
         return self.pick_genome()
+
+    def restore_tabs(self, shown: Path) -> None:
+        """The other genomes that were open as tabs with ``shown`` last time come back
+        as tabs too (each loads when its tab is first shown)."""
+        from genomeflow.widgets.genome_browser_window import saved_tabs, session_reference
+
+        win = self.window_of(shown)
+        if win is None or not hasattr(win, "add_genome"):
+            return
+        for session in saved_tabs():
+            if session == Path(shown):
+                continue
+            reference = session_reference(session)
+            if reference is not None:
+                win.add_genome(session, reference, activate=False)
+
+    def window_of(self, session: Path) -> QMainWindow | None:
+        """The window that has ``session`` open (as one of its tabs)."""
+        session = Path(session)
+        for w in self._visible():
+            find = getattr(w, "index_of_session", None)
+            if find is not None and find(session) >= 0:
+                return w
+            if getattr(w, "session", None) == session:
+                return w
+        return None
 
     def pick_genome(self, replace_window: QWidget | None = None) -> bool:
         name, _f = QFileDialog.getOpenFileName(replace_window, "Open a genome", "", _FASTA_FILTER)
@@ -88,17 +117,28 @@ class WindowManager(QObject):
 
     def show_genome(self, session: Path, reference: Path,
                     replace_window: QWidget | None = None) -> None:
-        """Opening the same reference again brings its window forward.
-        ``replace_window``: the window the new genome takes the place of."""
+        """Opening the same genome again brings its tab (and window) forward.
+        ``replace_window``: the window asking for the genome; it opens there as a new
+        tab, next to the genomes already open in it."""
         from genomeflow.widgets.genome_browser_window import GenomeBrowserWindow
 
-        for w in self._visible():
-            if getattr(w, "session", None) == session:
-                w.raise_()
-                w.activateWindow()
-                return
+        session = Path(session)
+        win = self.window_of(session)
+        if win is not None:
+            add = getattr(win, "add_genome", None)
+            if add is not None:
+                add(session, reference, activate=True)
+            win.raise_()
+            win.activateWindow()
+            return
+        if replace_window is not None and hasattr(replace_window, "add_genome") \
+                and replace_window.isVisible():
+            replace_window.add_genome(session, reference, activate=True)
+            replace_window.raise_()
+            replace_window.activateWindow()
+            return
         app = QApplication.instance()
-        app.setQuitOnLastWindowClosed(False)     # the swap closes the only window
+        app.setQuitOnLastWindowClosed(False)
         if replace_window is not None:
             replace_window.close()               # saves its size, which the new one reuses
             self.windows = [w for w in self.windows if w is not replace_window]
@@ -112,16 +152,23 @@ class WindowManager(QObject):
         win.open_session()
         app.setQuitOnLastWindowClosed(True)
 
-    def _on_genome_requested(self, win, session) -> None:
-        """The genome drop-down of a window: another genome replaces that window's."""
+    def _on_genome_requested(self, win, path) -> None:
+        """A window asks for another genome (its drop-down, the sidebar, a drop): a
+        session or a FASTA, opened as a new tab of that window; None asks for one."""
         from genomeflow.widgets.genome_browser_window import session_reference
 
-        if session is None:
+        if path is None:
             self.pick_genome(win)
             return
-        reference = session_reference(session)
-        if reference is not None and Path(session) != win.session:
-            self.show_genome(Path(session), reference, win)
+        path = Path(path)
+        if path.suffix.lower() != gt.SESSION_SUFFIX:
+            self.open_reference(path, win)       # a FASTA: its own session next to it
+            return
+        reference = session_reference(path)
+        if reference is None:
+            QMessageBox.warning(win, APP_NAME, f"The reference of {path.name} cannot be found.")
+            return
+        self.show_genome(path, reference, win)
 
     def show_mapping(self, path: Path) -> bool:
         """A Map to Reference result from RepeatViewer."""

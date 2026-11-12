@@ -2252,7 +2252,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
                     # tracks fit what is in view: the page grew or shrank
                     from PySide6.QtCore import QTimer
 
-                    QTimer.singleShot(0, self._update_scrollbars)
+                    QTimer.singleShot(0, self, self._update_scrollbars)
                 self._page_h_seen = page
                 return
             p.fillRect(self.viewport().rect(), bg)
@@ -4300,7 +4300,7 @@ class ContigViewPanel(QWidget):
         if browser:
             from PySide6.QtCore import QTimer
 
-            QTimer.singleShot(0, self._sync_nav_control_heights)
+            QTimer.singleShot(0, self, self._sync_nav_control_heights)
         # the panel icon shows / hides the navigator rail in the browser
         self._side_btn.blockSignals(True)
         self._side_btn.setChecked(_read_bool("rail_panel", True) if browser
@@ -4379,7 +4379,7 @@ class ContigViewPanel(QWidget):
     def _queue_nav_sync(self, *_args) -> None:
         from PySide6.QtCore import QTimer
 
-        QTimer.singleShot(0, self._sync_nav_right)
+        QTimer.singleShot(0, self, self._sync_nav_right)
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
