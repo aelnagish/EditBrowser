@@ -1,0 +1,14 @@
+[build-system]
+requires = ["maturin>=1.5,<2"]
+build-backend = "maturin"
+
+[project]
+name = "genomeflow-rs"
+version = "0.1.0"
+description = "Compiled hot paths for GenomeFlow (optional; GenomeFlow falls back to Python without it)"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24"]
+
+[tool.maturin]
+module-name = "genomeflow_rs"
+features = ["pyo3/extension-module"]

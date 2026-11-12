@@ -68,6 +68,35 @@ BIGWIG_SUFFIXES = (".bw", ".bigwig")
 BEDGRAPH_SUFFIXES = (".bedgraph", ".bdg", ".bedgraph.gz", ".bdg.gz")
 BLAST_SUFFIXES = (".blast", ".blastn", ".outfmt6", ".m8", ".tsv", ".txt", ".tab")
 
+
+
+def _load_rust():
+    """The compiled helpers (``rust/`` in the repository, module ``genomeflow_rs``), or
+    None: everything they do also exists in Python below, with the same results, so
+    GenomeFlow runs without them (only slower on deep BAMs). ``GENOMEFLOW_RUST=0``
+    turns them off."""
+    if os.environ.get("GENOMEFLOW_RUST", "1").strip().lower() in ("0", "false", "no", "off"):
+        return None
+    try:
+        import genomeflow_rs as rs
+    except Exception:  # noqa: BLE001 - not built, or built for another Python
+        return None
+    return rs if getattr(rs, "API", None) == 1 else None
+
+
+_RS = _load_rust()
+_RS_MIN = 64                     # below this many reads the Python loop is as quick
+
+
+def rust_active() -> bool:
+    """True when the compiled helpers are in use."""
+    return _RS is not None
+
+
+def _i64(a) -> np.ndarray:
+    return np.ascontiguousarray(a, dtype=np.int64)
+
+
 _CHILD_TYPES = {"exon", "cds", "five_prime_utr", "three_prime_utr", "utr", "start_codon",
                 "stop_codon", "5utr", "3utr"}
 
@@ -117,8 +146,14 @@ class ChromIndex:
     """Intervals of one sequence, sorted by start, for fast window queries."""
 
     def __init__(self, items: list[TrackItem]) -> None:
-        starts = np.fromiter((it.start for it in items), dtype=np.int64, count=len(items))
-        ends = np.fromiter((it.end for it in items), dtype=np.int64, count=len(items))
+        cols = getattr(items, "cols", None)
+        if cols is not None and len(cols[0]) == len(items):
+            starts, ends = cols[0], cols[1]   # read with the tile (compiled reader)
+        else:
+            cols = None
+            starts = np.fromiter((it.start for it in items), dtype=np.int64,
+                                 count=len(items))
+            ends = np.fromiter((it.end for it in items), dtype=np.int64, count=len(items))
         if len(items) > 1:
             # by start, then end; reads from a sorted BAM are usually in order already,
             # so the list is only rebuilt when it is not
@@ -126,6 +161,8 @@ class ChromIndex:
             if (order[1:] < order[:-1]).any():
                 items[:] = [items[i] for i in order.tolist()]
                 starts, ends = starts[order], ends[order]
+                if cols is not None:
+                    items.cols = tuple(c[order] for c in cols)
         self.items = items
         self.starts = starts
         self.ends = ends
@@ -161,6 +198,14 @@ class ChromIndex:
         """Starts and ends of every aligned block / exon (introns and deletions
         excluded), built once."""
         if self._blk is None:
+            items = self.items
+            if (_RS is not None and len(items) >= _RS_MIN
+                    and type(getattr(items[0], "seg", None)) is _RS.Record):
+                try:
+                    self._blk = _RS.block_arrays([it.seg for it in items])
+                    return self._blk
+                except (AttributeError, TypeError):
+                    pass                  # other kinds of reads among them
             bs: list[int] = []
             be: list[int] = []
             for it in self.items:
@@ -226,6 +271,9 @@ def _max_per_point(values: np.ndarray, n: int) -> np.ndarray:
 def pack_rows(starts: np.ndarray, ends: np.ndarray, gap: int = 2) -> tuple[list[int], int]:
     """Greedy first-fit rows for intervals sorted by start (genome-browser 'expanded')."""
     import heapq
+
+    if _RS is not None and len(starts) >= _RS_MIN:
+        return _RS.pack_rows(_i64(starts), _i64(ends), gap)
 
     rows: list[int] = []
     free: list[tuple[int, int]] = []      # (end + gap, row) of each row's last item
@@ -1102,6 +1150,16 @@ def prime_mismatches(items, reference: str) -> None:
             and (it._mm is None or it._mm[0] is not reference)]
     if len(todo) < 8:
         return
+    if _RS is not None:
+        rec = _RS.Record
+        fast = [it for it in todo if type(it.seg) is rec]
+        if fast:
+            got = _RS.mismatches([it.seg for it in fast], _reference_codes(reference))
+            for it, (full, pos) in zip(fast, got):
+                it._mm = (reference, full, pos)
+            if len(fast) == len(todo):
+                return
+            todo = [it for it in todo if type(it.seg) is not rec]
     ref_up = _reference_upper(reference)
     n_ref = len(ref_up)
     owner, rpos, qpos, size = [], [], [], []
@@ -1351,6 +1409,12 @@ def _pack_right(starts, ends, last_end: list[int], first_start: list[int],
     the earlier rows keep their reads (so drawn tiles stay valid)."""
     import heapq
 
+    if _RS is not None and len(starts) >= _RS_MIN:
+        rows, le, fs = _RS.pack_right(_i64(starts), _i64(ends), last_end, first_start, gap)
+        last_end[:] = le
+        first_start[:] = fs
+        return rows
+
     free = [(le + gap, r) for r, le in enumerate(last_end)]
     heapq.heapify(free)
     spare: list[int] = []
@@ -1374,6 +1438,12 @@ def _pack_left(starts, ends, last_end: list[int], first_start: list[int],
                gap: int = 2) -> list[int]:
     """Mirror of ``_pack_right`` for reads added on the left of the used rows."""
     import heapq
+
+    if _RS is not None and len(starts) >= _RS_MIN:
+        rows, le, fs = _RS.pack_left(_i64(starts), _i64(ends), last_end, first_start, gap)
+        last_end[:] = le
+        first_start[:] = fs
+        return rows
 
     s_list, e_list = starts.tolist(), ends.tolist()
     free = [(-(fs - gap), r) for r, fs in enumerate(first_start)]
@@ -1786,6 +1856,10 @@ class _TileItems(list):
     prepared: tuple | None = None
     kept: list | None = None          # the reads the filter keeps ...
     kept_for = None                   # ... and that filter
+    # (starts, ends, flags, mapqs) of the reads as arrays, in the list's order, when
+    # the compiled reader decoded the tile: sorting and filtering 50,000 reads then
+    # needs no Python loop over them
+    cols: tuple | None = None
 
 
 # Decoding BAM tiles into reads is Python work in background threads. One pool per BAM
@@ -1862,10 +1936,28 @@ _READS = _ReadQueue(int(os.environ.get("GENOMEFLOW_READ_WORKERS", "1")))
 
 def _prepare_tile(items: list, s0: int, tile: int, keep=None) -> list:
     out = _TileItems(items)
+    out.cols = cols = getattr(items, "cols", None)
     try:
         shown = out
         if keep is not None:
-            shown = out.kept = _TileItems(it for it in out if keep(it))
+            mask = getattr(keep, "flag_mask", None)
+            if cols is not None and mask is not None and len(cols[0]) == len(out):
+                # the filter of the track settings, on the arrays (same reads kept)
+                ok = (cols[2] & mask) == 0
+                min_mapq = getattr(keep, "min_mapq", 0)
+                if min_mapq > 0:
+                    ok &= cols[3] >= min_mapq
+                if ok.all():
+                    shown = _TileItems(out)
+                    shown.cols = cols
+                else:
+                    from itertools import compress
+
+                    shown = _TileItems(compress(out, ok.tolist()))
+                    shown.cols = tuple(c[ok] for c in cols)
+                out.kept = shown
+            else:
+                shown = out.kept = _TileItems(it for it in out if keep(it))
             out.kept_for = keep
         ix = ChromIndex(shown)                # sorts the list in place
         e0 = max(s0 + tile, int(ix.ends.max()) if len(ix) else s0 + tile)
@@ -1913,6 +2005,10 @@ class IndexedBamTrack(Track):
         self._lock = threading.Lock()
         self._pending: dict = {}
         self._local = threading.local()
+        ix_path = bam_index_path(self.path)
+        self._rs_index = str(ix_path) if ix_path is not None else ""
+        self._rs_ok = bool(_RS is not None and self._open_args[1] == "rb" and ix_path
+                           is not None and ix_path.suffix.lower() in (".bai", ".csi"))
         self._want = None           # (chromosome, first tile, last tile) the view shows
         self.read_lead = 0          # the view scrolls right (1) / left (-1) / not (0)
         self._view_key = None       # chromosome on screen, kept after reads are dropped
@@ -1981,6 +2077,23 @@ class IndexedBamTrack(Track):
         truncated = False
         step = self.SAMPLE_BP
         cap = max(1, BAM_FETCH_LIMIT * step // self.TILE)
+        rs = self._rs_bam()
+        if rs is not None:
+            # the compiled reader: the same reads, picked by the same rule, without
+            # holding Python while the file is read (the window stays responsive)
+            try:
+                recs, starts, ends, flags, mapqs, n, truncated = rs.decode_tile(
+                    key, s, e, step, cap, BAM_FETCH_LIMIT)
+            except Exception:  # noqa: BLE001 - read it with pysam instead, from now on
+                self._rs_ok = False
+            else:
+                self._density[(key, t)] = n / self.TILE
+                items = _TileItems(map(_rs_item, recs, starts.tolist(), ends.tolist(),
+                                       flags.tolist(), mapqs.tolist()))
+                items.cols = (starts, ends, flags, mapqs)
+                return items, truncated
+        if bam is None:
+            bam = self._thread_bam()
         counts = [0] * (self.TILE // step + 1)
         n = 0
         for a in bam.fetch(key, s, e):
@@ -2013,6 +2126,31 @@ class IndexedBamTrack(Track):
             items.append(BamItem(a))
         self._density[(key, t)] = n / self.TILE
         return items, truncated
+
+    def _thread_bam(self):
+        """This thread's own pysam handle (opened when first needed)."""
+        import pysam
+
+        bam = getattr(self._local, "bam", None)
+        if bam is None:
+            path, mode, kw = self._open_args
+            bam = self._local.bam = pysam.AlignmentFile(path, mode,
+                                                        threads=self.HTS_THREADS, **kw)
+        return bam
+
+    def _rs_bam(self):
+        """This thread's handle of the compiled BAM reader, or None (CRAM, no .bai /
+        .csi next to the file, helpers not built, or it failed once on this file)."""
+        if _RS is None or not self._rs_ok:
+            return None
+        rs = getattr(self._local, "rs", None)
+        if rs is None:
+            try:
+                rs = self._local.rs = _RS.BamFile(str(self.path), self._rs_index)
+            except Exception:  # noqa: BLE001 - e.g. an index kind it does not read
+                self._rs_ok = False
+                return None
+        return rs
 
     def _density_near(self, start: int, end: int) -> float | None:
         """Reads per base where [start, end) is, from the tiles read so far (None when
@@ -2065,21 +2203,23 @@ class IndexedBamTrack(Track):
 
     def _probe_job(self, key: str, t: int) -> None:
         """First couple of thousand reads of tile ``t`` (own BAM handle, not the UI's)."""
-        import pysam
-
         d = None
         try:
-            bam = getattr(self._local, "bam", None)
-            if bam is None:
-                path, mode, kw = self._open_args
-                bam = self._local.bam = pysam.AlignmentFile(
-                    path, mode, threads=self.HTS_THREADS, **kw)
             # from a 16 kb index step: reading from inside one first skips (in htslib)
             # every read since that step, ~180 ms at 13,000x; from its start it is ~1 ms
             s = (t * self.TILE) >> 14 << 14
             n, first, last = 0, None, s
+            rs = self._rs_bam()
+            if rs is not None:
+                try:
+                    n, first, last = rs.probe(key, s, s + self.TILE, 2000)
+                except Exception:  # noqa: BLE001 - pysam from now on
+                    self._rs_ok = False
+                    rs = None
+                    n, first, last = 0, None, s
             try:
-                for a in bam.fetch(key, s, s + self.TILE):
+                for a in (() if rs is not None else
+                          self._thread_bam().fetch(key, s, s + self.TILE)):
                     rs = a.reference_start
                     if rs < s:
                         continue
@@ -2246,15 +2386,11 @@ class IndexedBamTrack(Track):
                                                     urgent=urgent)
 
     def _prefetch_job(self, key: str, t: int):
-        import pysam
-
         try:
-            bam = getattr(self._local, "bam", None)
-            if bam is None:
-                path, mode, kw = self._open_args
-                bam = self._local.bam = pysam.AlignmentFile(path, mode,
-                                                            threads=self.HTS_THREADS, **kw)
-            res = self._decode_tile(bam, key, t)
+            # None: the compiled reader needs no pysam handle in this thread (one is
+            # opened if it has to fall back)
+            res = self._decode_tile(None if self._rs_bam() is not None
+                                    else self._thread_bam(), key, t)
             res = (_prepare_tile(res[0], t * self.TILE, self.TILE, self._filter_fn),
                    res[1])
             with self._lock:
@@ -2738,6 +2874,20 @@ class BamItem:
         return {"flag": self.seg.flag, "cigar": self.seg.cigarstring or ""}
 
 
+def _rs_item(rec, start: int, end: int, flag: int, mapq: int) -> BamItem:
+    """A ``BamItem`` on a record of the compiled reader (which has pysam's names for
+    everything a read is asked for), with the fields the decode already read."""
+    it = BamItem.__new__(BamItem)
+    it.seg = rec
+    it.start = start
+    it.end = end
+    it.strand = "-" if flag & 16 else "+"
+    it.mapq = mapq
+    it.secondary = bool(flag & 0x900)
+    it._layout = it._rb = it._mm = it._clip = it._ins = None
+    return it
+
+
 def _from_pysam(a) -> TrackItem:
     ops = [(_CIGAR_OPS[op], n) for op, n in (a.cigartuples or [])]
     end, blocks, ins, aligned = cigar_layout(a.reference_start, ops)
@@ -3000,6 +3150,19 @@ def _rvc_scan_batch(path_str: str, mode: str, open_kw: dict, bin_size: int,
     import pysam
 
     out: list[tuple[str, np.ndarray, dict, int]] = []
+    ix_path = bam_index_path(Path(path_str))
+    if (_RS is not None and mode == "rb" and ix_path is not None
+            and ix_path.suffix.lower() in (".bai", ".csi")):
+        try:
+            rs = _RS.BamFile(path_str, str(ix_path))
+            for name, length, start, end in shards:
+                sums, junc = rs.coverage_scan(name, length, start, end, bin_size,
+                                              _RVC_SKIP_FLAGS)
+                bucket = {(a, b): [p, m, u] for a, b, p, m, u in junc.tolist()}
+                out.append((name, sums, bucket, max(1, end - start)))
+            return out
+        except Exception:  # noqa: BLE001 - scan it with pysam instead
+            out = []
     with pysam.AlignmentFile(path_str, mode, threads=1, **(open_kw or {})) as bam:
         for name, length, start, end in shards:
             out.append(_rvc_scan_on_bam(bam, name, length, start, end, bin_size))

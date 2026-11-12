@@ -621,6 +621,9 @@ def read_filter(settings: dict):
                 return False
         return True
 
+    # the same rule as numbers, for readers that hold the flags of many reads as arrays
+    keep.flag_mask = mask
+    keep.min_mapq = min_mapq
     return (mask, min_mapq), keep
 
 

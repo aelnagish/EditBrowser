@@ -20,6 +20,21 @@ Or double-click `GenomeFlow.command` in Finder.
 A session (`<reference>_browser.rvgb`) sits next to the FASTA and keeps the tracks and the
 place. Session and `.rvmap` files made by RepeatViewer open unchanged.
 
+## Deep BAM files: the compiled helpers
+
+Reading very deep BAM files (thousands of reads over every base) is limited by Python
+itself. `rust/` holds the same work written in Rust, as an optional module the Python
+code uses when it is there. The window and every function stay the same, and the reads,
+rows and coverage are identical; they just arrive several times sooner and the window
+stays responsive meanwhile.
+
+```bash
+rust/build.sh        # once; needs Rust (https://rustup.rs)
+```
+
+Without it (or with `GENOMEFLOW_RUST=0`) GenomeFlow runs on Python alone, as before.
+More in [rust/README.md](rust/README.md).
+
 ## Edit gene models
 
 Adding a GFF3 or GTF asks whether to also open it for editing (or right-click the track:

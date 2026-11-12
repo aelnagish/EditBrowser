@@ -1,0 +1,304 @@
+"""The compiled helpers (``rust/``, module ``genomeflow_rs``) against the Python code
+they stand in for: every result must be the same. Skipped when they are not built."""
+
+from __future__ import annotations
+
+import array
+import random
+
+import numpy as np
+import pytest
+
+from genomeflow.backends import alignment_style as style
+from genomeflow.backends import genome_tracks as gt
+
+pysam = pytest.importorskip("pysam")
+rs = pytest.importorskip("genomeflow_rs")
+if not gt.rust_active():                     # built, but switched off (GENOMEFLOW_RUST=0)
+    pytest.skip("the compiled helpers are switched off", allow_module_level=True)
+
+L = 60_000
+RL = 100
+
+
+def _reference() -> str:
+    rng = random.Random(3)
+    return "".join(rng.choice("ACGT") for _ in range(L))
+
+
+def _write_bam(path, ref: str, n: int = 6000, seed: int = 5, deep_at: int | None = None):
+    """Reads with every kind of CIGAR and tag the browser looks at."""
+    rng = random.Random(seed)
+    pos = sorted(rng.randrange(0, L - 600) for _ in range(n))
+    if deep_at is not None:
+        pos = sorted(pos + [rng.randrange(deep_at, deep_at + 3000) for _ in range(60_000)])
+    hdr = {"HD": {"VN": "1.6", "SO": "coordinate"},
+           "SQ": [{"SN": "chrA", "LN": L}, {"SN": "chrB", "LN": 5000}],
+           "RG": [{"ID": "g1", "SM": "s1"}]}
+    with pysam.AlignmentFile(str(path), "wb", header=hdr) as bam:
+        for i, p in enumerate(pos):
+            a = pysam.AlignedSegment(bam.header)
+            a.query_name = f"read{i}"
+            k = rng.random()
+            rev = bool(i & 1)
+            flag = 1 | 2 | (16 if rev else 32) | (128 if rev else 64)
+            if k < 0.04:
+                flag |= 0x400
+            elif k < 0.06:
+                flag |= 0x200
+            elif k < 0.08:
+                flag |= 0x100
+            elif k < 0.10:
+                flag |= 0x800
+            a.flag = flag
+            a.reference_id = 0
+            a.reference_start = p
+            a.mapping_quality = rng.choice((0, 3, 20, 60))
+            if k > 0.9:
+                seq = ref[p:p + 40] + ref[p + 340:p + 400]
+                cig = [(0, 40), (3, 300), (0, 60)]
+            elif k > 0.8:
+                seq = "N" * 8 + ref[p:p + RL - 8]
+                cig = [(4, 8), (0, RL - 8)]
+            elif k > 0.7:
+                seq = ref[p:p + 50] + ref[p + 55:p + 105]
+                cig = [(0, 50), (2, 5), (0, 50)]
+            elif k > 0.6:
+                seq = ref[p:p + 30] + "ACGTA" + ref[p + 30:p + 95]
+                cig = [(0, 30), (1, 5), (0, 65)]
+            elif k > 0.55:
+                seq = ref[p:p + RL - 5] + "GGGGG"
+                cig = [(7, 60), (8, 1), (7, RL - 66), (4, 5)]
+            elif k > 0.5:
+                seq = ref[p:p + RL]
+                cig = [(5, 12), (0, RL), (5, 3)]
+            else:
+                seq = ref[p:p + RL]
+                cig = [(0, RL)]
+            seq = list(seq)
+            for _ in range(rng.randrange(0, 4)):
+                q = rng.randrange(len(seq))
+                seq[q] = rng.choice("ACGTN")
+            a.query_sequence = "".join(seq)
+            a.cigartuples = cig
+            if i % 11:
+                a.query_qualities = array.array("B", [rng.randrange(2, 41)
+                                                      for _ in range(len(seq))])
+            a.next_reference_id = 0 if i % 7 else 1
+            a.next_reference_start = max(0, p + (-180 if rev else 180))
+            a.template_length = -280 if rev else 280
+            tags = [("NM", rng.randrange(0, 5)), ("AS", -rng.randrange(0, 300)),
+                    ("RG", "g1"), ("XA", "x" * rng.randrange(0, 5))]
+            if k > 0.9:
+                tags.append(("XS", rng.choice("+-")) if i % 3 else ("TS", rng.choice("+-")))
+            if i % 13 == 0:
+                tags += [("ZF", 1.5), ("ZB", array.array("i", [1, -2, 300000])),
+                         ("ZC", array.array("B", [1, 2, 255])),
+                         ("ZH", array.array("f", [0.5, 2.0])), ("ZI", 3_000_000_000),
+                         ("Zs", -30000), ("ZS", 60000)]
+            a.set_tags(tags)
+            bam.write(a)
+        # a read on the second sequence, and an unmapped one placed with its mate
+        for name, tid, p, flag in (("other", 1, 100, 0), ("lost", 1, 100, 4)):
+            a = pysam.AlignedSegment(bam.header)
+            a.query_name, a.flag, a.reference_id, a.reference_start = name, flag, tid, p
+            a.query_sequence = "ACGT" * 5
+            if not flag & 4:
+                a.cigartuples = [(0, 20)]
+            bam.write(a)
+    pysam.index(str(path))
+    return path
+
+
+@pytest.fixture(scope="module")
+def data(tmp_path_factory):
+    d = tmp_path_factory.mktemp("rs")
+    ref = _reference()
+    bam = _write_bam(d / "a.bam", ref)
+    return d, ref, bam
+
+
+def _python_track(path):
+    t = gt.IndexedBamTrack(path)
+    t._rs_ok = False
+    return t
+
+
+def _fields(it):
+    return (it.start, it.end, it.strand, it.mapq, it.secondary, it.name, it.length,
+            it.ref_blocks, it.blocks, it.ins, it.seq, it.score, it.info, style.flag(it),
+            style.mate(it), style.clips(it), style.insertions(it),
+            None if style.qualities(it) is None else list(style.qualities(it)),
+            # ZI is over 2^31: pysam's get_tags() wraps it to a negative number, the
+            # helpers give the value in the file (checked on its own below)
+            [(k, v.tolist() if hasattr(v, "tolist") else v) for k, v in style.all_tags(it)
+             if k != "ZI"],
+            style.tag(it, "NM"), style.tag(it, "QQ"), gt.item_junctions(it),
+            gt._pair_span(it, "chrA"),
+            [row for row in style.details(it, chrom="chrA") if row[0] != "ZI"])
+
+
+def test_records_read_like_pysam(data):
+    _d, _ref, bam = data
+    t_rs, t_py = gt.IndexedBamTrack(bam), _python_track(bam)
+    assert t_rs._rs_bam() is not None
+    big = []
+    for key in ("chrA", "chrB"):
+        for tile in range(3 if key == "chrA" else 1):
+            a, cut_a = t_rs._decode_tile(t_rs._bam, key, tile)
+            b, cut_b = t_py._decode_tile(t_py._bam, key, tile)
+            assert type(a[0].seg) is rs.Record and type(b[0].seg) is not rs.Record
+            assert cut_a == cut_b and len(a) == len(b)
+            assert t_rs._density == t_py._density
+            assert [_fields(x) for x in a] == [_fields(y) for y in b]
+            big += [style.tag(x, "ZI") for x in a if x.seg.has_tag("ZI")]
+    assert big and set(big) == {3_000_000_000}
+
+
+def test_a_csi_index_reads_the_same(data, tmp_path):
+    d, _ref, bam = data
+    import shutil
+
+    other = tmp_path / "c.bam"
+    shutil.copy(bam, other)
+    pysam.index("-c", str(other))
+    assert other.with_name("c.bam.csi").is_file()
+    t_rs, t_py = gt.IndexedBamTrack(other), _python_track(bam)
+    a, _ = t_rs._decode_tile(t_rs._bam, "chrA", 1)
+    b, _ = t_py._decode_tile(t_py._bam, "chrA", 1)
+    assert t_rs._rs_ok and type(a[0].seg) is rs.Record
+    assert [(x.start, x.end, x.name) for x in a] == [(y.start, y.end, y.name) for y in b]
+
+
+def test_deep_tiles_are_sampled_the_same(tmp_path, monkeypatch):
+    ref = _reference()
+    bam = _write_bam(tmp_path / "deep.bam", ref, n=2000, seed=9, deep_at=26_000)
+    monkeypatch.setattr(gt, "BAM_FETCH_LIMIT", 5000)
+    t_rs, t_py = gt.IndexedBamTrack(bam), _python_track(bam)
+    a, cut_a = t_rs._decode_tile(t_rs._bam, "chrA", 1)
+    b, cut_b = t_py._decode_tile(t_py._bam, "chrA", 1)
+    assert cut_a and cut_b and len(a) == len(b) < 60_000
+    assert t_rs._density == t_py._density
+    assert [(x.start, x.end, x.name) for x in a] == [(y.start, y.end, y.name) for y in b]
+
+
+def test_filter_sort_blocks_and_depth_are_the_same(data):
+    _d, _ref, bam = data
+    t_rs, t_py = gt.IndexedBamTrack(bam), _python_track(bam)
+    T = t_rs.TILE
+    for settings in ({}, {"min_mapq": 10, "hide_secondary": True},
+                     {"hide_duplicates": False, "hide_qcfail": False}):
+        _key, keep = style.read_filter(settings)
+        out = []
+        for t in (t_rs, t_py):
+            items, _cut = t._decode_tile(t._bam, "chrA", 1)
+            pre = gt._prepare_tile(items, T, T, keep)
+            shown = pre.kept if keep is not None else pre
+            ix = gt.ChromIndex(shown)
+            (bs, be), (s0, depth) = shown.prepared
+            assert [it.start for it in ix.items] == ix.starts.tolist()
+            assert [it.end for it in ix.items] == ix.ends.tolist()
+            out.append(([(it.start, it.end, it.name) for it in shown], bs.tolist(),
+                        be.tolist(), s0, depth.tolist(), ix.starts.tolist(),
+                        ix.ends.tolist()))
+        assert out[0] == out[1]
+
+
+def _python(monkeypatch, fn, *args):
+    with monkeypatch.context() as m:
+        m.setattr(gt, "_RS", None)
+        return fn(*args)
+
+
+def test_rows_are_packed_the_same(monkeypatch):
+    rng = np.random.default_rng(2)
+    for n in (64, 500, 20_000):
+        starts = np.sort(rng.integers(0, n * 3, n))
+        ends = starts + rng.integers(1, 400, n)
+        assert gt.pack_rows(starts, ends) == _python(monkeypatch, gt.pack_rows, starts, ends)
+        state = {}
+        for name in ("rs", "py"):
+            le, fs = [], []
+            got = []
+            for lo in (2, 3, 1, 0, 4):        # grow right, then left, then right again
+                sel = (starts >= lo * n * 3 // 5) & (starts < (lo + 1) * n * 3 // 5)
+                s_, e_ = starts[sel], ends[sel]
+                pack = gt._pack_left if lo < 2 else gt._pack_right
+                rows = pack(s_, e_, le, fs) if name == "rs" else \
+                    _python(monkeypatch, pack, s_, e_, le, fs)
+                got.append((rows, list(le), list(fs)))
+            state[name] = got
+        assert state["rs"] == state["py"]
+        assert all(type(r) is int for r in state["rs"][0][0][:5])
+
+
+def test_mismatches_are_the_same(data, monkeypatch):
+    _d, ref, bam = data
+    ref = ref[:30_000] + "n" * 50 + ref[30_050:]          # lower case and N in the reference
+    t_rs, t_py = gt.IndexedBamTrack(bam), _python_track(bam)
+    a, _ = t_rs._decode_tile(t_rs._bam, "chrA", 1)
+    b, _ = t_py._decode_tile(t_py._bam, "chrA", 1)
+    gt.prime_mismatches(a, ref)
+    _python(monkeypatch, gt.prime_mismatches, b, ref)
+    assert all(x._mm is not None for x in a)
+    assert [x._mm[1:] for x in a] == [y._mm[1:] for y in b]
+    assert any(x._mm[1] for x in a)
+    one = [gt._scan_mismatches(x, ref) for x in a[:300]]   # the per-read Python scan
+    assert one == [x._mm[1] for x in a[:300]]
+    cut = [gt.mismatches_against(x, ref, 26_000, 31_000, offsets=True) for x in a]
+    assert cut == [gt.mismatches_against(y, ref, 26_000, 31_000, offsets=True) for y in b]
+
+
+def test_the_coverage_cache_is_the_same(data, tmp_path, monkeypatch):
+    import shutil
+
+    _d, _ref, bam = data
+    got = []
+    for name, off in (("r.bam", False), ("p.bam", True)):
+        p = tmp_path / name
+        shutil.copy(bam, p)
+        shutil.copy(str(bam) + ".bai", str(p) + ".bai")
+        with monkeypatch.context() as m:
+            if off:
+                m.setattr(gt, "_RS", None)
+            gt.build_bam_coverage(p, bin_size=100, workers=1, shard_bp=17_000)
+        z = np.load(gt.coverage_cache_path(p))
+        got.append({k: z[k].tolist() for k in z.files if k != "__mtime__"})
+    assert got[0] == got[1]
+    assert got[0]["__junc_count__"][0] > 0 and len(got[0]["__junc__chrA"]) > 0
+
+
+def test_region_fetch_and_density_probe_are_the_same(data):
+    _d, _ref, bam = data
+    out = []
+    for t in (gt.IndexedBamTrack(bam), _python_track(bam)):
+        rows = t.fetch("chrA", 24_000, 31_000)
+        t._probe_job("chrA", 1)
+        out.append((sorted((it.start, it.end, it.name, r) for it, r in rows),
+                    t._probes[("chrA", 1)], t.coverage("chrA", 20_000, 40_000, 500).tolist()))
+    assert out[0] == out[1] and len(out[0][0]) > 100
+
+
+def test_a_file_the_helpers_cannot_read_falls_back_to_pysam(data, tmp_path, monkeypatch):
+    _d, _ref, bam = data
+    t = gt.IndexedBamTrack(bam)
+
+    class Broken:
+        def decode_tile(self, *a):
+            raise OSError("no")
+
+    t._local.rs = Broken()
+    items, _cut = t._decode_tile(t._bam, "chrA", 0)
+    assert items and not t._rs_ok and type(items[0].seg) is not rs.Record
+    # and a worker without a pysam handle of its own opens one
+    t2 = gt.IndexedBamTrack(bam)
+    t2._local.rs = Broken()
+    items2, _ = t2._decode_tile(None, "chrA", 0)
+    assert len(items2) == len(items)
+
+
+def test_switched_off_by_the_environment(monkeypatch):
+    monkeypatch.setenv("GENOMEFLOW_RUST", "0")
+    assert gt._load_rust() is None
+    monkeypatch.setenv("GENOMEFLOW_RUST", "1")
+    assert gt._load_rust() is rs
