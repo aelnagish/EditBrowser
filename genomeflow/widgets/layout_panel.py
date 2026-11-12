@@ -1,4 +1,5 @@
-"""The Display section of the navigator rail: how annotation tracks are drawn.
+"""The Display section of the navigator rail: how annotation tracks are drawn, and
+how far a sideways scroll may run ahead of the drawn reads.
 
 Where labels go (on the gene, below it, or not at all), gene height, row spacing,
 label size, strand colours and arrows, and whether details show on hover. One
@@ -25,6 +26,7 @@ from genomeflow.widgets.genome_tracks_view import ANN_STYLE_DEFAULT
 from genomeflow.widgets.spin_boxes import NoWheelSpinBox
 
 LABELS = (("On the gene", "on"), ("Below the gene", "below"), ("Hidden", "off"))
+SCROLL_READS_DEFAULT = 60     # % of the read columns in view drawn before a scroll goes on
 
 # Same rounded field look as Find / Density (figure 2).
 _FIELD_QSS = """
@@ -73,6 +75,7 @@ class LayoutPanel(QWidget):
     """Emits ``styleChanged`` with the whole style whenever a setting changes."""
 
     styleChanged = Signal(dict)
+    scrollReadsChanged = Signal(int)   # % (see SCROLL_READS_DEFAULT)
 
     def __init__(self, style: dict | None = None, parent=None) -> None:
         super().__init__(parent)
@@ -112,6 +115,20 @@ class LayoutPanel(QWidget):
             colors.addWidget(b)
         colors.addStretch(1)
         form.addRow("Strand + / −", colors)
+        self.scroll_reads = NoWheelSpinBox(self)
+        self.scroll_reads.setRange(0, 100)
+        self.scroll_reads.setSingleStep(10)
+        self.scroll_reads.setSuffix(" %")
+        self.scroll_reads.setFixedHeight(RAIL_FIELD_H)
+        self.scroll_reads.setValue(SCROLL_READS_DEFAULT)
+        self.scroll_reads.valueChanged.connect(
+            lambda v: None if self._filling else self.scrollReadsChanged.emit(int(v)))
+        self._hints.bind(
+            self.scroll_reads,
+            "Scrolling sideways at read zoom waits until this share of the read "
+            "columns in view is drawn. 100 %: never a column without its reads "
+            "(scrolling slows to the reading speed); 0 %: never waits.")
+        form.addRow("Reads drawn", self.scroll_reads)
         box.addLayout(form)
         self.arrows = QCheckBox("Strand arrows", self)
         self.arrows.toggled.connect(lambda _on: self._emit())
@@ -126,7 +143,8 @@ class LayoutPanel(QWidget):
         reset.setObjectName("displayRestore")
         reset.setAutoDefault(False)
         reset.setDefault(False)
-        reset.clicked.connect(lambda: (self.set_style(ANN_STYLE_DEFAULT), self._emit()))
+        reset.clicked.connect(lambda: (self.set_style(ANN_STYLE_DEFAULT), self._emit(),
+                                       self.scroll_reads.setValue(SCROLL_READS_DEFAULT)))
         reset_row.addWidget(reset)
         reset_row.addStretch(1)
         box.addLayout(reset_row)
@@ -135,6 +153,13 @@ class LayoutPanel(QWidget):
             w.setSizePolicy(QSizePolicy.Policy.Ignored, w.sizePolicy().verticalPolicy())
         self.setStyleSheet(_FIELD_QSS)
         self.set_style(style or ANN_STYLE_DEFAULT)
+
+    def set_scroll_reads(self, pct: int) -> None:
+        self._filling = True
+        try:
+            self.scroll_reads.setValue(int(pct))
+        finally:
+            self._filling = False
 
     def _spin(self, lo: int, hi: int, suffix: str) -> NoWheelSpinBox:
         s = NoWheelSpinBox(self)

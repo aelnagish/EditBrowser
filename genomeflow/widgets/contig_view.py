@@ -1212,12 +1212,17 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
     def x_of(self, bp: float) -> float:
         if self._wrap_origin is not None:
             return self.label_w + (bp - self._wrap_origin) * self.ppb
-        return self.label_w + bp * self.ppb - self.horizontalScrollBar().value()
+        return self.label_w + bp * self.ppb - self._hval()
+
+    def _hval(self) -> float:
+        """The scroll position drawing uses: a tile worker's own (see _hval_pin)."""
+        pin = getattr(self, "_hval_pin", None)
+        return self.horizontalScrollBar().value() if pin is None else pin
 
     def bp_at(self, x: float) -> int:
         if self._wrap_origin is not None:
             return int(self._wrap_origin + (x - self.label_w) / self.ppb)
-        return int((x - self.label_w + self.horizontalScrollBar().value()) / self.ppb)
+        return int((x - self.label_w + self._hval()) / self.ppb)
 
     def _wrap_locate(self, pos: QPointF) -> tuple[int, float] | None:
         """Wrapped view: (block, y inside the block) under ``pos``."""
@@ -2024,6 +2029,121 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         self._mark_view_interaction()
         self.viewport().update()
 
+    SCROLL_HOLD_S = 1.5     # longest a sideways scroll stands still for reads
+    scroll_reads_pct = 60   # % of the read columns in view drawn before it scrolls on
+
+    def _hold_for_reads(self, value: int) -> bool:
+        """Sideways scroll at read zoom: the view moves only as far as every read
+        track on screen has at least ``scroll_reads_pct`` % of the columns in view
+        drawn; the rest of the scroll follows as reads come in (a slower scroll
+        instead of blank read tracks; 100 %: never a blank column). True when the
+        scroll was held back (the scrollbar was set to the allowed place, which has
+        been handled)."""
+        import time
+
+        if getattr(self, "_holding", False):
+            return False
+        old = getattr(self, "_hscroll_last", None)
+        m = self.model
+        dx = 0 if old is None else value - old
+        ppb = self.ppb
+        frac = max(0.0, min(1.0, self.scroll_reads_pct / 100.0))
+        if (not dx or frac <= 0 or m is None or not m.browser or self.wrap_active()
+                or getattr(self, "_zoom_live", False)
+                or getattr(self, "_hold_ppb", ppb) != ppb
+                or abs(dx) >= self._data_w()):
+            self._hold_ppb = ppb
+            self._scroll_target = None
+            return False
+        now = time.monotonic()
+        since = getattr(self, "_hold_since", None)
+        if since is not None and now - since > self.SCROLL_HOLD_S:
+            self._hold_since = None
+            self._scroll_target = None
+            return False                   # reads this slow: scroll on (coverage shows)
+        dw = self._data_w()
+        a, b = value / ppb, (value + dw) / ppb
+        allowed = value
+        spans = getattr(self, "_extra_spans", ())
+        vtop = self.verticalScrollBar().value()
+        vh = self.viewport().height()
+        for i, t in enumerate(getattr(self, "tracks", ())):
+            span_of = getattr(t, "loaded_span", None)
+            if span_of is None or t.kind == gt.KIND_ANNOTATION or not t.reads_visible(
+                    int(a), int(b) + 1):
+                continue
+            if i < len(spans) and not (spans[i][0] - vtop < vh
+                                       and spans[i][0] + spans[i][1] - vtop > 0):
+                continue                   # scrolled out of sight: not waited for
+            got = span_of(m.ref_id)
+            if got is None:
+                continue
+            lo, hi = got
+            # the view may reach (1 - frac) of its width past where reads are
+            slack = (1.0 - frac) * dw
+            if dx > 0 and b > hi + slack / ppb:
+                allowed = min(allowed, int(hi * ppb + slack) - dw)
+            elif dx < 0 and a < lo - slack / ppb:
+                allowed = max(allowed, int(np.ceil(lo * ppb - slack)))
+            # and drawn: a column whose reads are in but not yet drawn shows only
+            # its coverage for a moment
+            edge = self._drawn_frontier(t, old, dx) if hasattr(
+                self, "_drawn_frontier") else None
+            if edge is not None:
+                if dx > 0 and value + dw > edge + slack:
+                    allowed = min(allowed, int(edge + slack) - dw - 1)
+                elif dx < 0 and value < edge - slack:
+                    allowed = max(allowed, int(np.ceil(edge - slack)))
+        if allowed == value:
+            self._hold_since = None
+            self._scroll_target = None
+            return False
+        # never backwards: at most where we were
+        allowed = max(old, allowed) if dx > 0 else min(old, allowed)
+        tgt = getattr(self, "_scroll_target", None)
+        self._scroll_target = value if tgt is None or (tgt - old) * dx <= 0 else tgt + dx
+        if since is None or allowed != old:
+            self._hold_since = now          # waits counted from the last step forward
+        self._schedule_hold_retry()
+        if allowed == old:
+            sb = self.horizontalScrollBar()
+            self._holding = True
+            try:
+                sb.setValue(old)
+            finally:
+                self._holding = False
+            return True
+        self._holding = True
+        try:
+            self.horizontalScrollBar().setValue(allowed)
+        finally:
+            self._holding = False
+        return True
+
+    def _schedule_hold_retry(self) -> None:
+        if getattr(self, "_hold_timer_on", False):
+            return
+        from PySide6.QtCore import QTimer
+
+        self._hold_timer_on = True
+
+        def go():
+            self._hold_timer_on = False
+            tgt = getattr(self, "_scroll_target", None)
+            if tgt is None:
+                return
+            sb = self.horizontalScrollBar()
+            if sb.value() == tgt:
+                self._scroll_target = None
+                self._hold_since = None
+                return
+            self._scroll_target = None
+            sb.setValue(int(tgt))          # held again if reads are still not there
+            if getattr(self, "_scroll_target", None) is not None:
+                self._schedule_hold_retry()
+
+        QTimer.singleShot(16, go)
+
     def _on_hscroll(self, value: int) -> None:
         """Sideways scroll. Genome browser: the read tracks' pixels are shifted (the
         screen copies them) and only the strip that comes into view is drawn; the
@@ -2031,11 +2151,15 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         from PySide6.QtCore import QRect
         from PySide6.QtGui import QRegion
 
+        if self._hold_for_reads(value):
+            return
         self._hide_track_hover()
         vp = self.viewport()
         old = getattr(self, "_hscroll_last", value)
         self._hscroll_last = value
         dx = old - value
+        if dx:
+            self._pan_dir = -1 if dx > 0 else 1     # which way new tiles come from
         m = self.model
         rects = getattr(self, "_blit_rects", [])
         w = vp.width()
@@ -3802,6 +3926,15 @@ class ContigViewPanel(QWidget):
         layout_sec.set_open(_read_bool("rail_layout", True))
         layout_sec.toggled.connect(lambda on: _write("rail_layout", bool(on)))
         self.layout_panel.styleChanged.connect(self._set_ann_style)
+        from genomeflow.widgets.layout_panel import SCROLL_READS_DEFAULT
+
+        try:
+            pct = int(_read_text("scroll_reads_pct", str(SCROLL_READS_DEFAULT)))
+        except ValueError:
+            pct = SCROLL_READS_DEFAULT
+        self.canvas.scroll_reads_pct = max(0, min(100, pct))
+        self.layout_panel.set_scroll_reads(self.canvas.scroll_reads_pct)
+        self.layout_panel.scrollReadsChanged.connect(self._set_scroll_reads)
         self.genes.attach(self._rail.add_section("Gene editor"))
         from genomeflow.widgets.sessions_panel import SessionsPanel
 
@@ -6304,6 +6437,10 @@ class ContigViewPanel(QWidget):
         if paths:
             self._load_tracks(paths, [e.get("settings", {}) for e in entries
                                       if Path(e.get("path", "")).is_file()], remember=False)
+
+    def _set_scroll_reads(self, pct: int) -> None:
+        self.canvas.scroll_reads_pct = max(0, min(100, int(pct)))
+        _write("scroll_reads_pct", str(self.canvas.scroll_reads_pct))
 
     def _set_ann_style(self, style: dict) -> None:
         self.canvas.set_ann_style(style)

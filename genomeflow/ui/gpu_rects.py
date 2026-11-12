@@ -327,6 +327,18 @@ def _painter_bounds(painter) -> tuple[QRectF, float] | tuple[None, float]:
     return bounds, dpr
 
 
+def wanted(n: int) -> bool:
+    """Whether ``n`` rectangles would be drawn on the GPU here, so callers can skip
+    building the GPU's list when they will be drawn with QPainter anyway."""
+    import threading
+
+    if n < MIN_RECTS or _unavailable:
+        return False
+    if threading.current_thread() is not threading.main_thread():
+        return False
+    return warmup()
+
+
 def paint_colored_rects(painter, items: list[tuple]) -> bool:
     """Draw ``(x, y, w, h, r, g, b, a)`` rectangles. True when the GPU did it.
 

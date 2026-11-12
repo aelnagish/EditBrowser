@@ -376,46 +376,62 @@ def test_bam_never_blocks_while_drawing_and_says_when_a_tile_is_ready(tmp_path, 
     assert t.fetch("c1", 1000, 3000)
 
 
-def test_drawing_packs_cached_tiles_to_cover_the_view(tmp_path):
-    """Tiles already decoded are packed in one paint so the view has no read holes.
+def _draw_frames(t, start, end, frames):
+    """``frames`` paints of [start, end): each lays out at most one decoded tile, in
+    the row-layout worker (the window never packs rows itself)."""
+    r = None
+    for _ in range(frames):
+        with t.drawing(deadline=0):
+            r = t._region_for("c1", start, end)
+        busy = t._layout_busy
+        if busy is not None:
+            busy.result(timeout=10)
+    with t.drawing(deadline=0):
+        return t._region_for("c1", start, end)
 
-    Waiting tiles still stop the pack (workers finish them); that keeps zoom-in
-    from freezing when the cache is empty.
-    """
+
+def test_drawing_packs_cached_tiles_to_cover_the_view(tmp_path):
+    """Tiles already decoded go into the rows one per paint, off the window's thread,
+    until the view is covered; a tile still decoding is not waited for."""
     t = gt.IndexedBamTrack(_many_reads_bam(tmp_path, n=8000, length=100_000))
     key = t.resolve("c1")
     for tile in range(0, 4):
         t._cache.put((key, tile), t._decode_tile(t._bam, key, tile))
-    with t.drawing(deadline=0):
-        r = t._region_for("c1", 10_000, 90_000)
+    r = _draw_frames(t, 10_000, 90_000, 6)
     assert r is not None
     assert r.covers(10_000, 90_000, 100_000)
     assert r.hi - r.lo <= 4
 
     t2 = gt.IndexedBamTrack(_many_reads_bam(tmp_path, n=2000, length=100_000))
     key2 = t2.resolve("c1")
-    # Only the first tile is ready: pack that one, do not wait on the rest.
+    # Only the first tile is ready: lay out that one, do not wait on the rest.
     t2._cache.put((key2, 0), t2._decode_tile(t2._bam, key2, 0))
-    with t2.drawing(deadline=0):
-        r2 = t2._region_for("c1", 10_000, 90_000)
+    with t2._lock:
+        for k in list(t2._pending):
+            t2._pending[k].cancel()
+    r2 = t2._region
+    for _ in range(3):
+        with t2.drawing(deadline=0):
+            t2._region_for("c1", 10_000, 90_000)
+        if t2._layout_busy is not None:
+            t2._layout_busy.result(timeout=10)
+        r2 = t2._region
+        if r2 is not None:
+            break
     assert r2 is not None
-    assert r2.hi - r2.lo == 1
+    assert r2.lo == 0
 
 
 def test_layout_version_stable_while_tiles_still_arrive(tmp_path):
     """Version must not jump when the next tile lands — that wiped painted columns."""
     t = gt.IndexedBamTrack(_many_reads_bam(tmp_path, n=8000, length=100_000))
     key = t.resolve("c1")
-    # One tile ready, then the next — version stays the region serial.
     t._cache.put((key, 0), t._decode_tile(t._bam, key, 0))
-    with t.drawing(deadline=0):
-        t._region_for("c1", 10_000, 90_000)
+    _draw_frames(t, 10_000, 90_000, 1)
     v1 = t.layout_version("c1", 10_000, 90_000)
     assert v1 != 0
-    assert not t.tile_complete("c1", 10_000, 90_000)
     t._cache.put((key, 1), t._decode_tile(t._bam, key, 1))
-    with t.drawing(deadline=0):
-        t._region_for("c1", 10_000, 90_000)
+    _draw_frames(t, 10_000, 90_000, 2)
     assert t.layout_version("c1", 10_000, 90_000) == v1
 
 

@@ -85,6 +85,15 @@ def _seg(it):
     return getattr(it, "seg", None)
 
 
+def _keep(it, name: str, value) -> None:
+    """Remember a value worked out from a BAM record on the read (each tile and frame
+    asks again); items without room for it just work it out again."""
+    try:
+        setattr(it, name, value)
+    except AttributeError:
+        pass
+
+
 def flag(it) -> int | None:
     s = _seg(it)
     if s is not None:
@@ -139,10 +148,15 @@ def insertions(it) -> list[tuple[int, int]]:
     """(reference position, inserted length) of each insertion in the read."""
     s = _seg(it)
     if s is not None:
+        got = getattr(it, "_ins", None)
+        if got is not None:
+            return got
         from genomeflow.backends.genome_tracks import _CIGAR_OPS, cigar_extras
 
-        return cigar_extras(it.start, [(_CIGAR_OPS[op], n)
-                                       for op, n in (s.cigartuples or [])])[0]
+        got = cigar_extras(it.start, [(_CIGAR_OPS[op], n)
+                                      for op, n in (s.cigartuples or [])])[0]
+        _keep(it, "_ins", got)
+        return got
     info = getattr(it, "info", None) or {}
     if "_ins" in info:
         return info["_ins"]
@@ -154,9 +168,13 @@ def clips(it) -> tuple[int, int]:
     the reference."""
     s = _seg(it)
     if s is not None:
+        got = getattr(it, "_clip", None)
+        if got is not None:
+            return got
         cig = s.cigartuples or []
         left = cig[0][1] if cig and cig[0][0] == 4 else 0
         right = cig[-1][1] if len(cig) > 1 and cig[-1][0] == 4 else 0
+        _keep(it, "_clip", (left, right))
         return left, right
     return tuple((getattr(it, "info", None) or {}).get("_clip", (0, 0)))
 

@@ -1444,7 +1444,9 @@ def test_tile_builds_are_budgeted_like_a_game_frame(
     c._zoom_live = False
     c.viewport().repaint()
     assert c._tile_builds <= 1
-    assert c._tiles_deferred or lod
+    # the rest: a refine pass, cheap LOD, or (with the last picture shown stretched)
+    # background workers
+    assert c._tiles_deferred or lod or c._tile_bake_pending
     # settle refine fills the rest without staying in interaction LOD forever
     c._end_view_interaction()
     for _ in range(8):
@@ -1631,12 +1633,14 @@ def test_zoom_into_reads_kicks_without_blocking(qapp, genome, tmp_path, monkeypa
 
 
 def test_rows_in_view_does_not_decode_bam(qapp, genome, tmp_path, monkeypatch):
-    """Track height uses reads already in memory. It must not grow the BAM region."""
+    """Track height at a new place (no reads loaded near it) does not decode the
+    BAM on the window's thread: it asks for the reads and keeps the old height."""
     _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
     c = panel.canvas
     t = c.tracks[0]
     c.show_range(100, 400)
-    t.fetch(c.model.ref_id, 100, 400)
+    t._region = None
+    t.__dict__.pop("_view_rows_memo", None)
     monkeypatch.setattr(
         t, "_region_for",
         lambda *a, **k: (_ for _ in ()).throw(AssertionError("height layout decoded the BAM")))
@@ -1736,9 +1740,15 @@ def test_bam_loads_in_the_background_and_neighbour_tiles_are_drawn_ahead(
     assert c._placed(t, 100, 221)
     # after a pause the tiles beside the view are drawn into the cache too
     before = len(c._tile_cache)
+    t0 = time.monotonic()
     c._prerender()
-    assert len(c._tile_cache) > before
+    assert time.monotonic() - t0 < 0.5          # queued for workers, not drawn here
     assert c._extra_tiles == 0
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and len(c._tile_cache) <= before:
+        qapp.processEvents()
+        time.sleep(0.01)
+    assert len(c._tile_cache) > before
     assert c.PREFETCH_TILES >= 3
 
 
@@ -3152,4 +3162,59 @@ def test_bam_zoom_keeps_snapshot_while_reads_reload(qapp, genome, tmp_path, monk
     sample = img.pixelColor(c.label_w + 20, top + min(20, max(1, body_h // 2)))
     assert sample.red() == mark.red() and sample.blue() == mark.blue(), sample
     c._zoom_live = False
+    panel.close()
+
+
+def test_sideways_scroll_waits_for_reads(qapp, genome, tmp_path, monkeypatch):
+    """At read zoom a sideways scroll stops where the reads end (no blank read
+    columns) and goes on to where it was asked once they are in."""
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    c = panel.canvas
+    t = c.tracks[0]
+    c.show_range(100, 400)
+    qapp.processEvents()
+    sb = c.horizontalScrollBar()
+    v0 = sb.value()
+    edge = int((v0 + c._data_w()) / c.ppb) + 20        # reads end 20 bp past the view
+    monkeypatch.setattr(t, "loaded_span", lambda _ref: (0, edge))
+    monkeypatch.setattr(c, "_drawn_frontier", lambda *_a: None)
+    c.scroll_reads_pct = 100
+    sb.setValue(v0 + int(200 * c.ppb))
+    assert sb.value() < v0 + int(200 * c.ppb)
+    assert (sb.value() + c._data_w()) / c.ppb <= edge + 1
+    monkeypatch.setattr(t, "loaded_span", lambda _ref: (0, 1 << 40))
+    import time
+    end = time.monotonic() + 2
+    while time.monotonic() < end and sb.value() != v0 + int(200 * c.ppb):
+        qapp.processEvents()
+    assert sb.value() == v0 + int(200 * c.ppb)
+    panel.close()
+
+
+def test_sideways_scroll_may_run_ahead_of_the_reads_by_the_setting(qapp, genome, tmp_path,
+                                                                   monkeypatch):
+    """Display > Reads drawn: 60 % lets the view scroll until 40 % of its width is
+    past the reads; 0 % never waits."""
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    c = panel.canvas
+    t = c.tracks[0]
+    c.show_range(100, 400)
+    qapp.processEvents()
+    sb = c.horizontalScrollBar()
+    v0 = sb.value()
+    dw = c._data_w()
+    edge = int((v0 + dw) / c.ppb)                       # reads end at the view's edge
+    monkeypatch.setattr(t, "loaded_span", lambda _ref: (0, edge))
+    monkeypatch.setattr(c, "_drawn_frontier", lambda *_a: None)
+    far = v0 + dw - 2
+    c.scroll_reads_pct = 60
+    sb.setValue(far)
+    ahead = sb.value() + dw - edge * c.ppb               # px of the view past the reads
+    assert 0.35 * dw <= ahead <= 0.41 * dw
+    c.scroll_reads_pct = 0
+    c._scroll_target = None
+    sb.setValue(v0)
+    c._hold_since = None
+    sb.setValue(far)
+    assert sb.value() == far
     panel.close()

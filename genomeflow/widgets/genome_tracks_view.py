@@ -221,6 +221,34 @@ def _fmt_value(v: float) -> str:
     return f"{v:.3g}"
 
 
+_SHADES: dict = {}
+_TEXT_W: dict = {}
+
+
+def _text_widths(font: QFont, fm: QFontMetrics) -> dict:
+    """Name -> width in this font, kept between draws (a gene track measured every
+    name on every frame)."""
+    key = font.key()
+    got = _TEXT_W.get(key)
+    if got is None:
+        if len(_TEXT_W) > 16:
+            _TEXT_W.clear()
+        got = _TEXT_W[key] = {}
+    return got
+
+
+def _shade(color: QColor, how: str, factor: int) -> QColor:
+    """``color.darker(factor)`` / ``color.lighter(factor)``, made once per colour: a
+    zoomed-out gene track asked for them hundreds of thousands of times a second."""
+    key = (color.rgba(), how, factor)
+    got = _SHADES.get(key)
+    if got is None:
+        if len(_SHADES) > 4096:
+            _SHADES.clear()
+        got = _SHADES[key] = color.darker(factor) if how == "d" else color.lighter(factor)
+    return got
+
+
 def _type_color(kind: str, custom: dict[str, str]) -> QColor:
     if kind in custom:
         return QColor(custom[kind])
@@ -282,6 +310,9 @@ class GenomeTracksMixin:
     _cx0 = _per_thread("cx0")
     _cx1 = _per_thread("cx1")
     _tile_peak = _per_thread("tile_peak")
+    # a tile worker draws at the scroll position the tile was asked for: the scrollbar
+    # moves on while it draws, and the reads came out shifted against their coverage
+    _hval_pin = _per_thread("hval_pin")
 
     def _init_tracks(self) -> None:
         self.tracks: list[gt.Track] = []
@@ -667,19 +698,17 @@ class GenomeTracksMixin:
         if known is not None and not known(m.ref_id):
             # BAM not loaded for this chrom yet: do not sync-fetch just for height.
             return max(1, getattr(t, "_view_rows", None) or 1)
-        # Reads already in memory only. max_row_in would decode every tile of the
-        # new place on this thread (the freeze when zooming from coverage into reads).
-        mem = getattr(t, "max_row_loaded", None)
-        if mem is not None:
-            near = getattr(t, "loaded_near", None)
-            if near is not None and not near(m.ref_id, a, b):
-                req = getattr(t, "request_reads", None)
-                if req is not None and t.reads_visible(a, b):
-                    req(m.ref_id, a, b)
-                return max(1, getattr(t, "_view_rows", None) or 1)
-            n = mem(m.ref_id, a, b) + 1
-            t._view_rows_memo = (key, n)
-            return n
+        # A new place (nothing loaded near it): ask for its reads and keep the old
+        # height. max_row_in here decoded every tile of the new place on this thread
+        # (the freeze when zooming from coverage into reads). Next to what is loaded
+        # (scrolling), max_row_in adds the next tile: the reads come in with the
+        # scroll instead of leaving blank columns.
+        near = getattr(t, "loaded_near", None)
+        if near is not None and not near(m.ref_id, a, b):
+            req = getattr(t, "request_reads", None)
+            if req is not None and t.reads_visible(a, b):
+                req(m.ref_id, a, b)
+            return max(1, getattr(t, "_view_rows", None) or 1)
         if hasattr(t, "max_row_in"):
             n = t.max_row_in(m.ref_id, a, b) + 1     # reads: counted in numpy
         elif t.count_in(m.ref_id, a, b) > 20_000:
@@ -976,8 +1005,16 @@ class GenomeTracksMixin:
         # Jumping from a coverage-only view into reads used to stack those waits
         # and freeze the UI until each track's first tile arrived.
         import time as _time
-        bam_deadline = None if exporting else (
-            _time.monotonic() + float(getattr(gt.IndexedBamTrack, "PAINT_WAIT", 0.015)))
+        # While scrolling sideways there is no wait at all: reads that are not in yet
+        # repaint the view when they come, and the frame stays smooth.
+        panning = bool(getattr(self, "_view_live", False)) \
+            and not bool(getattr(self, "_zoom_live", False))
+        bam_deadline = None if exporting else (_time.monotonic() + (
+            0.0 if panning else float(getattr(gt.IndexedBamTrack, "PAINT_WAIT", 0.015))))
+        lead = getattr(self, "_pan_dir", 0) if panning else 0
+        for t in self.tracks:
+            if hasattr(t, "read_lead"):
+                t.read_lead = lead
         for k, (t, (top, h)) in enumerate(zip(self.tracks, self._extra_spans)):
             if only is not None and k != only:
                 continue
@@ -1019,7 +1056,11 @@ class GenomeTracksMixin:
                             draw_ctx = _no_ctx()
                         with draw_ctx:
                             self._paint_aln_track(p, t, top, h, bp0, bp1, w, mid)
-                self._paint_more_mark(p, t, top, h, w)
+                # counting the rows that do not fit reads the BAM too: within the
+                # frame's short wait, never until a tile is decoded (that froze a frame)
+                drawing = getattr(t, "drawing", None) if not exporting else None
+                with (drawing(deadline=bam_deadline) if drawing is not None else _no_ctx()):
+                    self._paint_more_mark(p, t, top, h, w)
             except Exception as exc:  # noqa: BLE001 - a bad file must not break the view
                 p.setPen(mid)
                 p.drawText(QRectF(self.label_w + 6, top, w, NOTE_H),
@@ -1536,7 +1577,7 @@ class GenomeTracksMixin:
         # 512 px picture tile is often < 100 kb, which made coverage()/layout_version
         # fetch reads for every track on every frame and kept the UI lagging.
         if not self._aln_reads_here(t):
-            note = (f"Zoom in below {gt.BAM_READ_WINDOW // 1000:,} kb to see the reads")
+            note = f"Zoom in below {self._read_span_kb(t)} to see the reads"
             self._paint_wide_mapping(p, t, top, bp0, bp1, w, mid, note)
             return
         span = self._reads_span(t, bp0, bp1, w)
@@ -1647,9 +1688,17 @@ class GenomeTracksMixin:
     TILE_CACHE_BYTES = 768_000_000   # keep more pan/revisit + nearby-zoom tiles in RAM
     PREFETCH_TILES = 3               # idle / mid-pan: bake this many tiles past each edge
     TILES_PER_FRAME = 4              # full-quality tiles rasterized per paint (UI thread)
-    MAX_BAKE_INFLIGHT = 6            # background QImage bakes in flight
+    MAX_BAKE_INFLIGHT = 16           # background QImage bakes in flight
+    INLINE_TILE_READS = 2000         # a read tile with more is drawn by a worker
     INTERACT_SETTLE_MS = 90          # pan/scroll quiet this long → full-quality refine
     NEARBY_ZOOM_LOG = float(np.log(2.5))  # keep tiles within ~2.5× of current zoom longer
+
+    def _read_span_kb(self, t) -> str:
+        """'100 kb', or less where the reads are very deep (see reads_visible)."""
+        span = self.visible_span()
+        fn = getattr(t, "read_span_here", None)
+        bp = fn(*span) if fn is not None and span is not None else gt.BAM_READ_WINDOW
+        return f"{bp // 1000:,} kb" if bp >= 2000 else f"{bp:,} bp"
 
     def _reads_span(self, t, bp0: int, bp1: int, w: int):
         """(a, b) to draw reads for, or the reason (text) they are not drawn.
@@ -1662,7 +1711,7 @@ class GenomeTracksMixin:
         a = max(0, self.bp_at(max(self.label_w, self.x_of(bp0))))
         b = max(a + 1, self.bp_at(min(w, self.x_of(bp1))))
         if not t.reads_visible(a, b):
-            return f"Zoom in below {gt.BAM_READ_WINDOW // 1000:,} kb to see the reads"
+            return f"Zoom in below {self._read_span_kb(t)} to see the reads"
         # Ask whether tiles are ready before count_in (that starts a fetch). A jump
         # from a coverage-only place used to block on the first decode per track.
         loaded = getattr(t, "loaded_near", None)
@@ -1689,11 +1738,32 @@ class GenomeTracksMixin:
         if m is None or span is None:
             return
         a, b = int(span[0]), int(span[1])
-        for t in self.tracks:
+        # The read queue serves the newest request first: tracks out of sight are
+        # asked first, then the ones on screen from the bottom up, so the top track
+        # on screen gets its reads first.
+        spans = getattr(self, "_extra_spans", ())
+        vtop = self.verticalScrollBar().value()
+        vh = self.viewport().height()
+
+        def on_screen(i: int) -> bool:
+            return i >= len(spans) or (spans[i][0] - vtop < vh
+                                       and spans[i][0] + spans[i][1] - vtop > 0)
+
+        order = sorted(range(len(self.tracks)), key=lambda i: (on_screen(i), -i))
+        for i in order:
+            t = self.tracks[i]
             if getattr(t, "kind", None) != gt.KIND_ALIGNMENT:
                 continue
             self._note_view_chrom(t)
             if not t.reads_visible(a, b):
+                # Zooming in towards the read window: decode the middle of the view
+                # already (behind every read in view), so crossing into reads finds
+                # them mostly ready instead of starting then.
+                warm = getattr(t, "prewarm_reads", None)
+                win = getattr(t, "read_window", None)
+                if warm is not None and win and b - a <= 2.5 * win:
+                    mid = (a + b) // 2
+                    warm(m.ref_id, mid - int(win * 0.4), mid + int(win * 0.4))
                 continue
             req = getattr(t, "request_reads", None)
             if req is not None:
@@ -1809,8 +1879,13 @@ class GenomeTracksMixin:
         pan_live = bool(getattr(self, "_view_live", False)) \
             and not bool(getattr(self, "_zoom_live", False))
         prefetch = extra or (self.PREFETCH_TILES if pan_live else 0)
-        k0 = max(0, int(hval // tw) - prefetch)
-        k1 = int((hval + self._data_w()) // tw) + prefetch
+        behind = ahead = prefetch
+        lead = getattr(self, "_pan_dir", 0) if pan_live and not extra else 0
+        if lead:
+            # scrolling: the tiles coming into view first, twice as far; one behind
+            ahead, behind = 2 * prefetch, 1
+        k0 = max(0, int(hval // tw) - (behind if lead > 0 else ahead))
+        k1 = int((hval + self._data_w()) // tw) + (ahead if lead >= 0 else behind)
         vis_k0 = max(0, int(hval // tw) - extra)
         vis_k1 = int((hval + self._data_w()) // tw) + extra
         if not extra:
@@ -1837,6 +1912,12 @@ class GenomeTracksMixin:
                     t.layout_version(m.ref_id, bp0, bp1 + 1), dpr,
                     hash(tuple(sorted(colors.items()))), epoch,
                     extra_key, edit_key)
+        if t.kind != gt.KIND_ANNOTATION:
+            # the tile keys of this read track (a sideways scroll waits for them)
+            self._col_keys = getattr(self, "_col_keys", {})
+            self._col_keys[id(t)] = base_key
+        self._blit_geom = getattr(self, "_blit_geom", {})
+        self._blit_geom[id(t)] = (m.ref_id, self.ppb, tile_h, dpr)
         clip = p.clipBoundingRect() if p.hasClipping() else None
         missing = any((*base_key, k) not in cache for k in range(vis_k0, vis_k1 + 1))
         mapping = t.kind != gt.KIND_ANNOTATION
@@ -1854,14 +1935,16 @@ class GenomeTracksMixin:
             # Stretching old tiles + new labels left a second scale ghosted on screen.
             if not mapping and self._view_busy():
                 self._tiles_deferred = True
-                for k in range(vis_k0, vis_k1 + 1):
-                    x = self.label_w + k * tw - hval
-                    if (clip is not None
-                            and not clip.intersects(QRectF(x, top, tw, height))):
-                        continue
-                    a = max(0, int(k * tw / self.ppb) - 1)
-                    b = min(m.length, int((k + 1) * tw / self.ppb) + 2)
-                    self._cx0, self._cx1 = float(x), float(x + tw)
+                # the tiles' span in one pass (per tile, a gene crossing a tile edge was
+                # drawn twice and every tile queried the genes again)
+                ks = [k for k in range(vis_k0, vis_k1 + 1)
+                      if clip is None or clip.intersects(
+                          QRectF(self.label_w + k * tw - hval, top, tw, height))]
+                if ks:
+                    a = max(0, int(ks[0] * tw / self.ppb) - 1)
+                    b = min(m.length, int((ks[-1] + 1) * tw / self.ppb) + 2)
+                    self._cx0 = float(self.label_w + ks[0] * tw - hval)
+                    self._cx1 = float(self.label_w + (ks[-1] + 1) * tw - hval)
                     self._paint_tile_lod(p, t, top, a, b)
                 self._cx0, self._cx1 = float(self.label_w), float(w)
                 pal = self.palette()
@@ -1896,15 +1979,15 @@ class GenomeTracksMixin:
                         x = self.label_w + k * tw - hval
                         p.drawPixmap(QPointF(x, top), pm)
                     return
-            elif stretched and mapping:
-                # settled but new tiles still building: keep the stretch under them
-                self._tiles_deferred = True
+            # settled with a stretch: workers draw the new tiles and each one that
+            # arrives repaints (no refine loop redrawing the page meanwhile)
         budget = self._tile_budget()
         builds = getattr(self, "_tile_builds", 0)
         # Each mapping track gets at least one full bake per frame so later BAMs
         # are not stuck on coverage-only while the first track spends the budget.
         track_builds = 0
         drew_tiles = False
+        on0, on1 = int(hval // tw), int((hval + self._data_w()) // tw)   # really in view
         for k in range(vis_k0, vis_k1 + 1):
             x = self.label_w + k * tw - hval
             if (clip is not None and not extra
@@ -1923,6 +2006,31 @@ class GenomeTracksMixin:
                     # mid-move UI thread: only blit cache hits (worker fills the rest)
                     self._tiles_deferred = True
                     if not self._blit_last_column(p, cache, t, k, x, top):
+                        self._cx0, self._cx1 = float(x), float(x + tw)
+                        self._paint_tile_lod(p, t, top, a, b)
+                    continue
+                complete = not mapping or t.tile_complete(m.ref_id, a, b)
+                if not complete and on0 <= k <= on1:
+                    # a tile reaching past the view's edge: ask for its reads too (the
+                    # rows grow to it), or it stayed empty and the view redrew forever
+                    t.count_in(m.ref_id, a, b)
+                if (extra and not on0 <= k <= on1) or (mapping and (
+                        stretched or not t.tile_complete(m.ref_id, a, b)
+                        or t.count_in(m.ref_id, a, b) > self.INLINE_TILE_READS)):
+                    # Never make the window wait for a tile it can do without: tiles
+                    # beside the view, and many reads (a dense tile takes 100+ ms, and
+                    # longer while the other tracks load), are drawn by a worker; its
+                    # arrival repaints the view. Meanwhile the last picture stays
+                    # stretched, or the track's coverage is drawn in the tile's place.
+                    self._enqueue_tile_bake(
+                        key, t, a, b, x, top, tile_h, tw, dpr, peak, epoch, p.font())
+                    if mapping and not stretched and on0 <= k <= on1:
+                        self._tiles_deferred = True
+                    # reads loaded: their coverage meanwhile (still loading, it would
+                    # wait for the reads, so the place stays empty as before)
+                    if mapping and not stretched and on0 <= k <= on1 \
+                            and not self._blit_last_column(p, cache, t, k, x, top) \
+                            and t.tile_complete(m.ref_id, a, b):
                         self._cx0, self._cx1 = float(x), float(x + tw)
                         self._paint_tile_lod(p, t, top, a, b)
                     continue
@@ -1979,31 +2087,55 @@ class GenomeTracksMixin:
                 and not any((*base_key, k) not in cache for k in range(vis_k0, vis_k1 + 1)):
             self._store_zoom_snapshot(t, cache, base_key, top, height, hval, vis_k0, vis_k1)
 
+    def _drawn_frontier(self, t, hval: float, dx: int) -> float | None:
+        """Scroll position (px) up to which this read track has a picture (its tiles
+        at this scale, or the last ones drawn there), going right (dx > 0: the right
+        edge) or left (dx < 0: the left edge) from the view at ``hval``."""
+        want = getattr(self, "_blit_geom", {}).get(id(t))
+        cache = getattr(self, "_tile_cache", None)
+        if want is None or cache is None or want[1] != self.ppb:
+            return None
+        tid = id(t)
+        have = {key[-1] for key in cache
+                if len(key) > 9 and key[0] == tid and key[1] == want[0]
+                and key[2] == want[1] and key[5] == want[2] and key[9] == want[3]}
+        tw = self.TILE_PX
+        if dx > 0:
+            k = int((hval + self._data_w()) // tw)
+            while k in have:
+                k += 1
+            return float(k * tw)
+        k = int(hval // tw)
+        while k >= 0 and k in have:
+            k -= 1
+        return float((k + 1) * tw)
+
     def _blit_last_column(self, p, cache, t, k: int, x: float, top: float) -> bool:
         """Draw the previous pixmap for this tile column so a rebuild does not flash white."""
+        # Only a picture of the same place at the same scale and size: column k at
+        # another zoom is another stretch of the sequence (that flashed wrong reads
+        # in for a frame). Rows, version or depth scale may differ.
         tid = id(t)
+        want = getattr(self, "_blit_geom", {}).get(tid)
+        if want is None:
+            return False
         for key in reversed(cache):
-            if key and key[0] == tid and key[-1] == k:
+            if (len(key) > 9 and key[0] == tid and key[-1] == k and key[1] == want[0]
+                    and key[2] == want[1] and key[5] == want[2] and key[9] == want[3]):
                 p.drawPixmap(QPointF(x, top), cache[key])
                 return True
         return False
 
     def _paint_tile_lod(self, p, t, top: int, a: int, b: int) -> None:
-        """Motion / over-budget fallback while full tiles catch up.
-
-        Coverage alone looked like "reads missing on the left / other BAMs" when
-        the pixmap bake budget ran out. If the BAM region already has reads for
-        this column, draw those rows too (shown rows only).
-        """
+        """Motion / over-budget fallback while full tiles catch up: coverage (or
+        annotation shapes) without the read rows. Drawing the rows here took 100+ ms
+        a column; a sideways scroll now waits for the drawn tiles instead."""
         if t.kind == gt.KIND_ANNOTATION:
             pal = self.palette()
             self._paint_annotation_track(p, t, top, a, b, pal.color(pal.ColorRole.Text),
                                          labels=False)
             return
         self._paint_coverage_bars(p, t, top, a, b, getattr(self, "_tile_peak", 1.0))
-        near = getattr(t, "loaded_near", None)
-        if near is not None and near(self.model.ref_id, a, b):
-            self._paint_alignment_rows(p, t, top + ALN_COV_H + 2, a, b)
 
     # ---------------------------------------------------------------- tile bake / cache
 
@@ -2157,6 +2289,7 @@ class GenomeTracksMixin:
             if epoch != getattr(self, "_tiles_epoch", 0):
                 return
             self._tile_peak = peak
+            self._hval_pin = float(self.label_w + key[-1] * tw - x)
             self._cx0, self._cx1 = float(x), float(x + tw)
             tp = QPainter(img)
             tp.setFont(font)
@@ -2171,6 +2304,7 @@ class GenomeTracksMixin:
         except Exception:
             pass
         finally:
+            self._hval_pin = None
             if not delivered:
                 pending = getattr(self, "_tile_bake_pending", None)
                 if pending is not None:
@@ -2585,26 +2719,35 @@ class GenomeTracksMixin:
             flag_support[None] = self.read_introns(bp0, bp1)
             flag_support["+"] = self.read_introns(bp0, bp1, strand="+")
             flag_support["-"] = self.read_introns(bp0, bp1, strand="-")
+        x_of = self._x_mapper()
+        cx0 = getattr(self, "_cx0", self.label_w)
+        cx1 = getattr(self, "_cx1", None)
+        if cx1 is None:
+            cx1 = self.viewport().width()
+        widths = _text_widths(font, fm)
+        kind_color: dict = {}       # one QColor per feature type for this draw
         for it, row in t.fetch(m.ref_id, bp0, bp1 + 1):
             if row >= max_rows:
                 # a row below the track's height is hidden (the "more rows" mark says so),
                 # not drawn over the last one
                 continue
             y = top + row * rh
-            x0, x1 = self.x_of(it.start), self.x_of(it.end)
-            color = _type_color(it.kind, colors)
+            x0, x1 = x_of(it.start), x_of(it.end)
+            color = kind_color.get(it.kind)
+            if color is None:
+                color = kind_color[it.kind] = _type_color(it.kind, colors)
             if editable or (it.strand in ("+", "-") and _is_gene_model(it)):
                 # one colour system for gene models: amber + strand, blue - strand, the
                 # gene's own bar darker than its transcripts
                 color = rev if it.strand == "-" else fwd
                 if "_gid" in it.info or it.kind.lower() in _GENE_KINDS:
-                    color = color.darker(135)
+                    color = _shade(color, "d", 135)
                 k = it.info.get("_preview")
                 if k is not None and k not in getattr(t, "preview_on", ()):
                     color = PREVIEW_GREY        # predicted, not ticked: grey
             if shapes:
                 self._draw_feature(p, it, x0, x1, y, body_h, color, squished,
-                                   ticks=bool(st["arrows"]))
+                                   ticks=bool(st["arrows"]), x_of=x_of)
             if editable and it.info.get("_preview") is not None \
                     and it.info["_preview"] == getattr(t, "preview_current", None) \
                     and not shapes:
@@ -2613,9 +2756,11 @@ class GenomeTracksMixin:
                 p.drawRect(QRectF(x0 - 2, y, x1 - x0 + 4, body_h + 2))
             if not labels or squished or not it.name or (row, it.name) in named:
                 continue
-            text_w = fm.horizontalAdvance(it.name)
-            vis0 = max(x0, getattr(self, "_cx0", self.label_w))
-            vis1 = min(x1, getattr(self, "_cx1", self.viewport().width()))
+            text_w = widths.get(it.name)
+            if text_w is None:
+                text_w = widths[it.name] = fm.horizontalAdvance(it.name)
+            vis0 = max(x0, cx0)
+            vis1 = min(x1, cx1)
             if below:
                 # the name under the model, plain text, centred on its visible part
                 if vis1 - vis0 < 4:
@@ -3437,25 +3582,38 @@ class GenomeTracksMixin:
         self.viewport().update()
         self.geneSelectionChanged.emit()
 
+    def _x_mapper(self):
+        """``x_of`` for one draw: the scroll position read once, not per call (a gene
+        track zoomed out maps millions of positions while zooming). Same arithmetic."""
+        if self._wrap_origin is not None:
+            return self.x_of
+        lw, ppb, hv = self.label_w, self.ppb, self._hval()
+        return lambda bp: lw + bp * ppb - hv
+
     def _draw_feature(self, p, it, x0: float, x1: float, y: float, body_h: float,
-                      color: QColor, squished: bool, ticks: bool = True) -> None:
+                      color: QColor, squished: bool, ticks: bool = True,
+                      x_of=None) -> None:
+        if x_of is None:
+            x_of = self.x_of
         if it.blocks:
             # gene model: line through introns, exons thin, CDS full height
             mid_y = y + 1 + body_h / 2
-            p.setPen(QPen(color.darker(130), 1))
+            ppb = self.ppb
+            p.setPen(QPen(_shade(color, "d", 130), 1))
             p.drawLine(QPointF(x0, mid_y), QPointF(x1, mid_y))
             thin = max(2.0, body_h * 0.55)
+            light = _shade(color, "l", 115)
             for s_, e_, _q in it.blocks:
-                p.fillRect(QRectF(self.x_of(s_), mid_y - thin / 2,
-                                  max(1.0, (e_ - s_) * self.ppb), thin), color.lighter(115))
+                p.fillRect(QRectF(x_of(s_), mid_y - thin / 2,
+                                  max(1.0, (e_ - s_) * ppb), thin), light)
             for s_, e_ in it.thick:
-                p.fillRect(QRectF(self.x_of(s_), y + 1, max(1.0, (e_ - s_) * self.ppb),
+                p.fillRect(QRectF(x_of(s_), y + 1, max(1.0, (e_ - s_) * ppb),
                                   body_h), color)
             if ticks and not squished and x1 - x0 > 30:
-                exons = [(self.x_of(s_), self.x_of(e_)) for s_, e_, _q in it.blocks]
+                exons = [(x_of(s_), x_of(e_)) for s_, e_, _q in it.blocks]
                 self._strand_ticks(p, it.strand, x0 + (8 if it.strand == "-" else 0),
                                    x1 - (8 if it.strand == "+" else 0), mid_y,
-                                   color.darker(160), inside=exons,
+                                   _shade(color, "d", 160), inside=exons,
                                    inside_color=QColor(255, 255, 255, 170))
             if it.strand in ("+", "-") and x1 - x0 > 6:
                 # the 3' end is pointed, at the height of the part it ends on (a thin
@@ -3465,7 +3623,7 @@ class GenomeTracksMixin:
                 in_cds = any(s_ <= end <= e_ for s_, e_ in it.thick)
                 h = body_h if in_cds else thin
                 top = y + 1 if in_cds else mid_y - thin / 2
-                fill = color if in_cds else color.lighter(115)
+                fill = color if in_cds else light
                 d = min(max(2.5, h * 0.6), (x1 - x0) / 3)
                 cut = QRectF(x0, top, d, h) if rev else QRectF(x1 - d, top, d, h)
                 p.fillRect(cut, self.palette().color(self.palette().ColorRole.Base))
@@ -3624,7 +3782,10 @@ class GenomeTracksMixin:
         count_fn = getattr(t, "count_loaded", None)
         n_here = count_fn(m.ref_id, a, b + 1) if count_fn is not None else 0
         shown_only = alleles is None or n_here > MAX_DRAWN
-        for it, yoff in self._placed(t, a, b + 1, shown_only=shown_only):
+        placed = self._placed(t, a, b + 1, shown_only=shown_only)
+        if alleles is not None and ref:
+            gt.prime_mismatches([it for it, _y in placed], ref)   # all at once
+        for it, yoff in placed:
             if alleles is not None and ref:
                 if it.cs:
                     gt.cs_details(it)
@@ -3713,18 +3874,22 @@ class GenomeTracksMixin:
         p.setPen(Qt.PenStyle.NoPen)
         # One instanced draw for splice gaps and read bars (a game batches by
         # pipeline, not by colour). Two GPU passes here used to stall twice per tile.
-        bar_batch: list[tuple] = []
-        if intron_rects:
-            ir, ig, ib, ia = (_INTRON_FILL.redF(), _INTRON_FILL.greenF(),
-                              _INTRON_FILL.blueF(), _INTRON_FILL.alphaF())
-            bar_batch.extend((x, y, w, h, ir, ig, ib, ia) for x, y, w, h in intron_rects)
-        for key, (fill, _pen) in fills.items():
-            if rects[key]:
-                cr, cg, cb, ca = fill.redF(), fill.greenF(), fill.blueF(), fill.alphaF()
-                bar_batch.extend((x, y, w, h, cr, cg, cb, ca) for x, y, w, h in rects[key])
-        from genomeflow.ui.gpu_rects import paint_colored_rects
+        from genomeflow.ui import gpu_rects
 
-        if not paint_colored_rects(p, bar_batch):
+        on_gpu = False
+        if gpu_rects.wanted(len(intron_rects) + sum(len(v) for v in rects.values())):
+            bar_batch: list[tuple] = []
+            if intron_rects:
+                ir, ig, ib, ia = (_INTRON_FILL.redF(), _INTRON_FILL.greenF(),
+                                  _INTRON_FILL.blueF(), _INTRON_FILL.alphaF())
+                bar_batch.extend((x, y, w, h, ir, ig, ib, ia) for x, y, w, h in intron_rects)
+            for key, (fill, _pen) in fills.items():
+                if rects[key]:
+                    cr, cg, cb, ca = fill.redF(), fill.greenF(), fill.blueF(), fill.alphaF()
+                    bar_batch.extend((x, y, w, h, cr, cg, cb, ca)
+                                     for x, y, w, h in rects[key])
+            on_gpu = gpu_rects.paint_colored_rects(p, bar_batch)
+        if not on_gpu:
             if intron_rects:
                 p.setBrush(_INTRON_FILL)
                 p.drawRects([QRectF(*r) for r in intron_rects])
@@ -3785,6 +3950,9 @@ class GenomeTracksMixin:
                 if letters:
                     texts.append((QRectF(*rect), base))
         p.setPen(Qt.PenStyle.NoPen)
+        from genomeflow.ui import gpu_rects
+
+        gpu = gpu_rects.wanted(sum(len(rs) for rs in boxes.values()))
         mis_batch: list[tuple] = []
         styled: list[tuple] = []
         for (base, step), rs in boxes.items():
@@ -3792,11 +3960,10 @@ class GenomeTracksMixin:
             if step < 8:
                 c.setAlphaF(step / 8)
             styled.append((c, rs))
-            cr, cg, cb, ca = c.redF(), c.greenF(), c.blueF(), c.alphaF()
-            mis_batch.extend((x, y, ww, hh, cr, cg, cb, ca) for x, y, ww, hh in rs)
-        from genomeflow.ui.gpu_rects import paint_colored_rects
-
-        if not paint_colored_rects(p, mis_batch):
+            if gpu:
+                cr, cg, cb, ca = c.redF(), c.greenF(), c.blueF(), c.alphaF()
+                mis_batch.extend((x, y, ww, hh, cr, cg, cb, ca) for x, y, ww, hh in rs)
+        if not (gpu and gpu_rects.paint_colored_rects(p, mis_batch)):
             for c, rs in styled:
                 p.setBrush(c)
                 p.drawRects([QRectF(x, y, w, h) for x, y, w, h in rs])
@@ -3855,16 +4022,18 @@ class GenomeTracksMixin:
                 bars.setdefault(base, []).append((x, y - h, w, h))
                 y -= h
         p.setPen(Qt.PenStyle.NoPen)
+        from genomeflow.ui import gpu_rects
+
+        gpu = gpu_rects.wanted(sum(len(rs) for rs in bars.values()))
         allele_batch: list[tuple] = []
         styled_bars: list[tuple] = []
         for base, rs in bars.items():
             c = self._colors.get(base, (QColor("#888888"), None))[0]
             styled_bars.append((c, rs))
-            cr, cg, cb, ca = c.redF(), c.greenF(), c.blueF(), c.alphaF()
-            allele_batch.extend((x, y, ww, hh, cr, cg, cb, ca) for x, y, ww, hh in rs)
-        from genomeflow.ui.gpu_rects import paint_colored_rects
-
-        if not paint_colored_rects(p, allele_batch):
+            if gpu:
+                cr, cg, cb, ca = c.redF(), c.greenF(), c.blueF(), c.alphaF()
+                allele_batch.extend((x, y, ww, hh, cr, cg, cb, ca) for x, y, ww, hh in rs)
+        if not (gpu and gpu_rects.paint_colored_rects(p, allele_batch)):
             for c, rs in styled_bars:
                 p.setBrush(c)
                 p.drawRects([QRectF(x, y, w, h) for x, y, w, h in rs])
