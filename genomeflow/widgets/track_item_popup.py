@@ -163,6 +163,14 @@ def _label_text_height(fm: QFontMetrics, text: str, width: int) -> int:
 
     if not text:
         return fm.height()
+    # Explicit newlines (Reads: involved / support / …): one row per line.
+    if "\n" in text:
+        lines = text.split("\n")
+        return max(fm.height(), len(lines) * fm.lineSpacing()) + 2
+    # Single visual line: avoid boundingRect+WordWrap, which often returns ~2×
+    # height and left a large blank above junction Position titles.
+    if width <= 0 or fm.horizontalAdvance(text) <= max(12, width):
+        return fm.height() + 2
     br = fm.boundingRect(
         QRect(0, 0, max(12, width), 10_000),
         int(Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextWordWrap),
@@ -209,6 +217,9 @@ class HoverCard(QFrame):
         else:
             outer.setContentsMargins(14, 12, 14, 10)
         outer.setSpacing(4)
+        from PySide6.QtWidgets import QLayout
+
+        outer.setSizeConstraint(QLayout.SizeConstraint.SetFixedSize)
 
         # Track-name hover: plain left-aligned lines; wrap to multiple lines at max width
         # (never elide — long names / paths stay fully readable). Soft breaks after
@@ -244,7 +255,9 @@ class HoverCard(QFrame):
                 lab.setFixedWidth(max_w)
                 if wide:
                     lab.setMinimumWidth(min(HOVER_MAX_W, 420))
-                if i > 0:
+                # Coverage tips (Position / Depth): every line stays black. Name+path
+                # and similar wide tips still mute the secondary line.
+                if i > 0 and not self.compact:
                     lab.setStyleSheet(f"color: {muted}; font-size: 11px; font-weight: 400;")
                 outer.addWidget(lab)
             if footer:
@@ -274,6 +287,10 @@ class HoverCard(QFrame):
             body_start = 1
         body_rows = self.rows[body_start:body_start + self.MAX_BODY_ROWS]
         if is_junction:
+            # Modest top pad — some air above Position, not the old half-empty card.
+            outer.setContentsMargins(10, 10, 10, 8)
+            outer.setSpacing(3)
+            pad_x = 10 * 2
             # Shrink to content; HOVER_JUNCTION_W is only a ceiling (figure 3).
             key_w = max((fm.horizontalAdvance(k) for k, _ in body_rows), default=40)
             val_need = 40
@@ -304,25 +321,31 @@ class HoverCard(QFrame):
         # Junction / position-only tips: plain weight (not a bold name).
         title.setObjectName("plain" if is_junction else "title")
         title.setWordWrap(True)
+        title.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        title.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         inner_w = max(40, detail_w - pad_x)
         title.setFixedWidth(inner_w)
-        # Long read names: grow with wrapped lines so body rows are not covered.
-        title.setMinimumHeight(_label_text_height(fm, title_text, inner_w))
+        # Exact height (not a loose minimum): AlignVCenter in a tall label left a
+        # large blank above Position on junction tips.
+        title.setFixedHeight(_label_text_height(fm, title_text, inner_w))
         outer.addWidget(title)
 
         if sub_text:
             sub = QLabel(sub_text, self)
             sub.setObjectName("sub")
             sub.setWordWrap(True)
+            sub.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+            sub.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
             sub.setFixedWidth(inner_w)
-            sub.setMinimumHeight(_label_text_height(fm, sub_text, inner_w))
+            sub.setFixedHeight(_label_text_height(fm, sub_text, inner_w))
             outer.addWidget(sub)
 
         body = QWidget()
+        body.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         grid = QGridLayout(body)
-        grid.setContentsMargins(0, 4, 0, 0)
+        grid.setContentsMargins(0, 2 if is_junction else 4, 0, 0)
         grid.setHorizontalSpacing(gap)
-        grid.setVerticalSpacing(6)
+        grid.setVerticalSpacing(4 if is_junction else 6)
         for r, (k, v) in enumerate(body_rows):
             key = QLabel(k, body)
             key.setProperty("class", "key")

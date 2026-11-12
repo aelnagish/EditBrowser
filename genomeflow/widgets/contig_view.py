@@ -5385,17 +5385,6 @@ class ContigViewPanel(QWidget):
         if t.kind not in (gt.KIND_ANNOTATION, gt.KIND_VARIANT) and not signal:
             has_c = any(x.kind == gt.KIND_COVERAGE and x.path == t.path
                         for x in self.canvas.tracks)
-            if not has_c:
-                cov_scale = menu.addMenu("Coverage scale")
-                from genomeflow.widgets.genome_tracks_view import DEFAULT_COVERAGE_SCALE
-
-                cur_scale = t.settings.get("coverage_scale", DEFAULT_COVERAGE_SCALE)
-                for label, value in (("Linear (real depth)", "linear"),
-                                     ("Log", "log")):
-                    act = cov_scale.addAction(
-                        label, lambda v=value: self._set_track_setting(i, "coverage_scale", v))
-                    act.setCheckable(True)
-                    act.setChecked(cur_scale == value)
             self._fill_color_menu(menu.addMenu("Colour by"), i)
             self._fill_group_menu(menu.addMenu("Group by"), i)
             bp = getattr(self.canvas, "track_menu_bp", None)
@@ -6002,18 +5991,10 @@ class ContigViewPanel(QWidget):
                 # New BAM/SAM from the UI: coverage is its own track by default.
                 # Session restore already lists coverage entries — do not double-add.
                 if (remember and t.kind == gt.KIND_ALIGNMENT
+                        and t.settings.get("show_coverage", True)
                         and not any(x.kind == gt.KIND_COVERAGE and x.path == t.path
                                     for x in self.canvas.tracks)):
-                    cov = gt.CoverageTrack(t.path, source=t)
-                    from genomeflow.widgets.genome_tracks_view import DEFAULT_COVERAGE_SCALE
-                    cov.settings["coverage_scale"] = t.settings.get(
-                        "coverage_scale",
-                        getattr(self.canvas, "coverage_scale_default",
-                                DEFAULT_COVERAGE_SCALE))
-                    at = next((i for i, x in enumerate(self.canvas.tracks) if x is t),
-                              len(self.canvas.tracks))
-                    self.canvas.tracks.insert(at, cov)
-                    self.canvas._tracks_changed()
+                    self._insert_coverage_track(t)
                 custom = t.kind in (gt.KIND_SIGNAL, gt.KIND_VARIANT, gt.KIND_JUNCTION,
                                     gt.KIND_COVERAGE)
                 if self.canvas.model is not None and (
@@ -6021,21 +6002,15 @@ class ContigViewPanel(QWidget):
                         else not t.count(self.canvas.model.ref_id)):
                     t.warnings.append(f"Nothing on {self.canvas.model.ref_id} (the file names: "
                                       + ", ".join(t.chrom_names()[:5]) + ")")
-            # Older sessions: BAMs without a coverage track get one (default on).
+            # Older sessions: BAMs without a coverage track get one (default on),
+            # unless the user turned coverage off (show_coverage: false).
             if not remember:
-                from genomeflow.widgets.genome_tracks_view import DEFAULT_COVERAGE_SCALE
                 for t in list(self.canvas.tracks):
                     if (t.kind == gt.KIND_ALIGNMENT
+                            and t.settings.get("show_coverage", True)
                             and not any(x.kind == gt.KIND_COVERAGE and x.path == t.path
                                         for x in self.canvas.tracks)):
-                        cov = gt.CoverageTrack(t.path, source=t)
-                        cov.settings["coverage_scale"] = t.settings.get(
-                            "coverage_scale",
-                            getattr(self.canvas, "coverage_scale_default",
-                                    DEFAULT_COVERAGE_SCALE))
-                        at = next((i for i, x in enumerate(self.canvas.tracks) if x is t),
-                                  len(self.canvas.tracks))
-                        self.canvas.tracks.insert(at, cov)
+                        self._insert_coverage_track(t)
                 self.canvas._tracks_changed()
             if remember:
                 self._remember_tracks()
@@ -6125,25 +6100,38 @@ class ContigViewPanel(QWidget):
             self.canvas._tracks_changed()
         self._remember_tracks()
 
-    def _toggle_coverage_track(self, i: int, on: bool) -> None:
-        """Add (just above each BAM) or remove its standalone coverage track."""
+    def _insert_coverage_track(self, t) -> None:
+        """Put a standalone coverage track just above alignment track ``t``."""
         from genomeflow.widgets.genome_tracks_view import DEFAULT_COVERAGE_SCALE
 
+        if t.kind != gt.KIND_ALIGNMENT:
+            return
+        if any(x.kind == gt.KIND_COVERAGE and x.path == t.path for x in self.canvas.tracks):
+            return
+        cov = gt.CoverageTrack(t.path, source=t)
+        cov.settings["coverage_scale"] = t.settings.get(
+            "coverage_scale",
+            getattr(self.canvas, "coverage_scale_default", DEFAULT_COVERAGE_SCALE))
+        t.settings["show_coverage"] = True
+        at = next((i for i, x in enumerate(self.canvas.tracks) if x is t),
+                  len(self.canvas.tracks))
+        self.canvas.tracks.insert(at, cov)
+
+    def _coverage_off_for_paths(self, paths: set) -> None:
+        """Remember that coverage was removed for these BAMs (no strip, no auto-add)."""
+        for x in self.canvas.tracks:
+            if x.kind == gt.KIND_ALIGNMENT and x.path in paths:
+                x.settings["show_coverage"] = False
+
+    def _toggle_coverage_track(self, i: int, on: bool) -> None:
+        """Add (just above each BAM) or remove its standalone coverage track."""
         targets = [j for j in self._menu_targets(i)
                    if self.canvas.tracks[j].kind == gt.KIND_ALIGNMENT]
         if not targets:
             return
         if on:
             for j in sorted(targets, reverse=True):
-                t = self.canvas.tracks[j]
-                if any(x.kind == gt.KIND_COVERAGE and x.path == t.path
-                       for x in self.canvas.tracks):
-                    continue
-                cov = gt.CoverageTrack(t.path, source=t)
-                cov.settings["coverage_scale"] = t.settings.get(
-                    "coverage_scale",
-                    getattr(self.canvas, "coverage_scale_default", DEFAULT_COVERAGE_SCALE))
-                self.canvas.tracks.insert(j, cov)
+                self._insert_coverage_track(self.canvas.tracks[j])
             self.canvas._tracks_changed()
         else:
             paths = {self.canvas.tracks[j].path for j in targets}
@@ -6151,6 +6139,7 @@ class ContigViewPanel(QWidget):
                 x = self.canvas.tracks[k]
                 if x.kind == gt.KIND_COVERAGE and x.path in paths:
                     del self.canvas.tracks[k]
+            self._coverage_off_for_paths(paths)
             self.canvas._tracks_changed()
         self._remember_tracks()
 
@@ -6272,8 +6261,17 @@ class ContigViewPanel(QWidget):
         idxs = sorted({int(i) for i in indices if 0 <= int(i) < len(self.canvas.tracks)})
         if not idxs:
             return
+        # Removing only the coverage track: keep BAM, remember coverage is off
+        # (do not bring the old embedded strip back onto the reads).
+        cov_only = {self.canvas.tracks[i].path for i in idxs
+                    if self.canvas.tracks[i].kind == gt.KIND_COVERAGE}
+        bam_also = {self.canvas.tracks[i].path for i in idxs
+                    if self.canvas.tracks[i].kind == gt.KIND_ALIGNMENT}
+        cov_only -= bam_also
         for i in idxs:
             self.genes.save_track(self.canvas.tracks[i])
+        if cov_only:
+            self._coverage_off_for_paths(cov_only)
         self.canvas.remove_tracks(idxs)
         self._remember_tracks()
         self.genes.refresh()

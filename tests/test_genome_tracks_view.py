@@ -1005,12 +1005,14 @@ def test_no_read_hover_when_the_view_is_too_wide_for_reads(qapp, genome, tmp_pat
 
     _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
     c = panel.canvas
-    t = c.tracks[0]
+    t = next(x for x in c.tracks if x.kind == gt.KIND_ALIGNMENT)
     c.show_range(100, 220)
     c.viewport().grab()
-    top, _h = c._extra_spans[0]
+    i = c.tracks.index(t)
+    top, _h = c._extra_spans[i]
     yoff = next(y for _it, y in c._placed(t, 150, 151) if y is not None)
-    y = top + gtv.ALN_COV_H + 2 + yoff + 1 - c.verticalScrollBar().value()
+    # coverage is its own track — no embedded ALN_COV_H strip above the reads
+    y = top + yoff + 1 - c.verticalScrollBar().value()
     pos = QPointF(c.x_of(150) + 1, y)
     assert c.track_items_at(pos)[1]
     # the view is wider than the read window: only "Zoom in" is drawn, no hover
@@ -1390,19 +1392,20 @@ def test_mark_button_bookmarks_the_view(qapp, genome, monkeypatch):
 
 def test_wide_view_mapping_tracks_are_compact_without_read_layout(
         qapp, genome, tmp_path, monkeypatch):
-    """Past BAM_READ_WINDOW reads are not drawn: keep a short coverage+note strip
-    and skip laying out empty read rows."""
+    """Past BAM_READ_WINDOW reads are not drawn: short zoom-in note only (coverage
+    lives on its own track) and skip laying out empty read rows."""
     from genomeflow.widgets import genome_tracks_view as gtv
 
     _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
     c = panel.canvas
-    t = c.tracks[0]
+    t = next(x for x in c.tracks if x.kind == gt.KIND_ALIGNMENT)
     # the test genome is only 10 kb — shrink the window so "wide" applies here
     t.read_window = 50
     c.show_range(0, 400)
     c._update_scrollbars()
     assert not t.reads_visible(*c.visible_span())
-    assert c._extra_track_h(t) == gtv.WIDE_ALN_H + gtv.TRACK_GAP
+    assert c._aln_cov_band(t) == 0
+    assert c._extra_track_h(t) == gtv.NOTE_H + gtv.TRACK_GAP
     assert c._hidden_rows(t) == 0
     layouts = []
     real = c._layout
@@ -1411,19 +1414,13 @@ def test_wide_view_mapping_tracks_are_compact_without_read_layout(
     fetches = []
     monkeypatch.setattr(t, "_region_for",
                         lambda *a, **k: fetches.append(a) or None)
-    heads = []
-    real_head = c._paint_alignment_head
-    monkeypatch.setattr(c, "_paint_alignment_head",
-                        lambda *a, **k: heads.append(1) or real_head(*a, **k))
     c.viewport().grab()
     assert layouts == []
     assert fetches == []                      # must not decode BAM when zoomed out
-    assert heads                              # coverage + note strip is drawn
-    assert getattr(c, "_wide_map_cache", None)
     t.read_window = gt.BAM_READ_WINDOW
     c.show_range(100, 220)
     c._update_scrollbars()
-    assert c._extra_track_h(t) == gtv.DEFAULT_ALN_TRACK_H
+    assert c._extra_track_h(t) == gtv.DEFAULT_ALN_TRACK_H - gtv.ALN_COV_H - 2
 
 
 def test_wide_view_does_not_fetch_bam_for_subwindow_tiles(
@@ -1497,15 +1494,17 @@ def test_mapping_track_has_a_fixed_height_and_marks_hidden_rows(
     c = panel.canvas
     c.show_range(100, 220)
     c.viewport().grab()
-    t = c.tracks[0]
+    t = next(x for x in c.tracks if x.kind == gt.KIND_ALIGNMENT)
+    i = c.tracks.index(t)
     rh = c._row_h(t)
-    # the default height, whatever the reads need
-    assert c._extra_track_h(t) == gtv.DEFAULT_ALN_TRACK_H
+    # the default height, whatever the reads need (no embedded coverage strip)
+    assert c._aln_cov_band(t) == 0
+    assert c._extra_track_h(t) == gtv.DEFAULT_ALN_TRACK_H - gtv.ALN_COV_H - 2
     assert c._hidden_rows(t) == 0
     # a set height is kept exactly; rows that do not fit are counted for the mark
     rows = t.row_count(c.model.ref_id)
-    c.set_track_height(0, 2 * rh)
-    assert c._extra_track_h(t) == gtv.ALN_COV_H + 2 + 2 * rh + gtv.TRACK_GAP
+    c.set_track_height(i, 2 * rh)
+    assert c._extra_track_h(t) == 2 * rh + gtv.TRACK_GAP
     assert c._hidden_rows(t) == rows - 2
     marks = []
     real = c._paint_more_mark
@@ -1515,7 +1514,7 @@ def test_mapping_track_has_a_fixed_height_and_marks_hidden_rows(
     c.viewport().grab()
     assert marks == [rows - 2]
     # the mark's strip is never shifted sideways with the reads
-    top, h = c._extra_spans[0]
+    top, h = c._extra_spans[i]
     assert c._blit_rects == [(top, h - gtv.TRACK_GAP - gtv.GenomeTracksMixin.MORE_H)]
 
 def test_rail_sessions_under_gene_editor(qapp, genome, tmp_path, monkeypatch):
@@ -1608,20 +1607,21 @@ def test_track_height_show_all_fits_every_row(qapp, genome, tmp_path, monkeypatc
     c = panel.canvas
     c.show_range(100, 220)
     c.viewport().grab()
-    t = c.tracks[0]
+    t = next(x for x in c.tracks if x.kind == gt.KIND_ALIGNMENT)
+    i = c.tracks.index(t)
     rh = c._row_h(t)
     monkeypatch.setattr(t, "row_count", lambda ref: 100)      # 100 rows: past 320 px
     assert c._extra_track_h(t) <= gtv.DEFAULT_ALN_TRACK_H
     menu = QMenu()
-    panel._fill_track_menu(menu, 0)
+    panel._fill_track_menu(menu, i)
     sub = next(a.menu() for a in menu.actions() if a.text() == "Track height")
     acts = {a.text(): a for a in sub.actions()}
     assert "320 px" in acts and "Default" in acts
     acts["Show all rows"].trigger()
     assert t.settings.get("show_all") and "height" not in t.settings
-    assert c._extra_track_h(t) == gtv.ALN_COV_H + 2 + 100 * rh + gtv.TRACK_GAP
+    assert c._extra_track_h(t) == 100 * rh + gtv.TRACK_GAP
     # dragging (or a set height) leaves Show all
-    c.set_track_height(0, 90)
+    c.set_track_height(i, 90)
     assert "show_all" not in t.settings
 
 
@@ -1995,6 +1995,50 @@ def test_vcf_track_draws_sites_and_sample_genotypes(qapp, genome, tmp_path):
     assert "Squished" in labels and "Collapsed" not in labels and "Colour by" not in labels
 
 
+def test_removing_coverage_track_does_not_restore_embedded_strip(
+        qapp, genome, tmp_path):
+    """Remove the standalone coverage track: BAM reads stay without a coverage strip."""
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    c = panel.canvas
+    aln = next(x for x in c.tracks if x.kind == gt.KIND_ALIGNMENT)
+    cov = next(x for x in c.tracks if x.kind == gt.KIND_COVERAGE and x.path == aln.path)
+    assert c._aln_cov_band(aln) == 0
+    panel._remove_track(c.tracks.index(cov))
+    assert all(x.kind != gt.KIND_COVERAGE or x.path != aln.path for x in c.tracks)
+    assert aln.settings.get("show_coverage") is False
+    assert c._aln_cov_band(aln) == 0
+    # Session restore must not bring coverage (or the strip) back
+    panel._toggle_coverage_track(c.tracks.index(aln), False)  # no-op if already off
+    assert c._aln_cov_band(aln) == 0
+
+
+def test_junction_track_hidden_past_read_window(qapp, genome, tmp_path):
+    """Past BAM_READ_WINDOW: no junction arcs (even with .rvcov) — zoom-in note only."""
+    from genomeflow.backends import genome_tracks as gt
+    from genomeflow.widgets import genome_tracks_view as gtv
+    from tests.test_genome_tracks import _spliced_bam
+
+    bam = _spliced_bam(tmp_path)
+    gt.build_bam_coverage(bam, bin_size=100)
+    _session, panel = _open_bam(qapp, genome, bam)
+    c = panel.canvas
+    aln_i = next(i for i, x in enumerate(c.tracks) if x.kind == gt.KIND_ALIGNMENT)
+    panel._toggle_junction_track(aln_i, True)
+    j = c.tracks[0]
+    assert j.kind == gt.KIND_JUNCTION and j.has_junction_cache()
+    wide = gt.BAM_READ_WINDOW + 50_000
+    c.show_range(0, wide)
+    qapp.processEvents()
+    assert not j.reads_visible(*c.visible_span())
+    assert c._extra_track_h(j) == gtv.WIDE_JUNCTION_H + gtv.TRACK_GAP
+    got = c._junction_arcs(j, 0, wide, c.viewport().width())
+    assert isinstance(got, str) and "Zoom in below" in got and "junctions" in got
+    c.show_range(0, 2000)
+    qapp.processEvents()
+    arcs = c._junction_arcs(j, 0, 2000, c.viewport().width())
+    assert isinstance(arcs, tuple) and len(arcs[0]) > 0
+
+
 def test_junction_track_sashimi_and_saving_images(qapp, genome, tmp_path):
     from PySide6.QtCore import QPointF
     from PySide6.QtGui import QImage
@@ -2006,16 +2050,19 @@ def test_junction_track_sashimi_and_saving_images(qapp, genome, tmp_path):
     _session, panel = _open_bam(qapp, genome, bam)
     c = panel.canvas
     c.show_range(0, 2000)
+    aln_i = next(i for i, x in enumerate(c.tracks) if x.kind == gt.KIND_ALIGNMENT)
     menu = QMenu()
-    panel._fill_track_menu(menu, 0)
+    panel._fill_track_menu(menu, aln_i)
     labels = [a.text() for a in menu.actions()]
     assert "Show splice junctions" in labels and "Sashimi plot…" in labels
-    panel._toggle_junction_track(0, True)
-    j = c.tracks[0]
-    assert j.kind == gt.KIND_JUNCTION and j.source is c.tracks[1]     # reads shared
+    panel._toggle_junction_track(aln_i, True)
+    j = next(x for x in c.tracks if x.kind == gt.KIND_JUNCTION)
+    aln = next(x for x in c.tracks if x.kind == gt.KIND_ALIGNMENT)
+    assert j.source is aln     # reads shared
     c.viewport().grab()
     assert c._junction_peak[id(j)] == 5
-    top, h = c._extra_spans[0]
+    j_i = c.tracks.index(j)
+    top, h = c._extra_spans[j_i]
     v = c.verticalScrollBar().value()
     tip = c.track_tooltip(QPointF(c.x_of(300), top + 10 - v))
     assert tip and "151–550" in tip and "Junction" not in tip
@@ -2054,9 +2101,10 @@ def test_junction_track_sashimi_and_saving_images(qapp, genome, tmp_path):
         top + 1, top + h - 1, float(c.label_w), float(c.viewport().width()))
     assert len(red) == 1 and red[0][0].top() >= mid_y - 1
     # sashimi: depth and the arcs with their read counts
-    panel.open_sashimi([1])
+    aln_i = c.tracks.index(aln)
+    panel.open_sashimi([aln_i])
     dlg = panel._sashimi
-    assert dlg.view.tracks == [c.tracks[1]]
+    assert dlg.view.tracks == [aln]
     dlg.min_box.setValue(3)
     assert dlg.view.min_junction == 3
     dlg.view.grab()
@@ -2072,7 +2120,7 @@ def test_junction_track_sashimi_and_saving_images(qapp, genome, tmp_path):
 
     out = write_image(tmp_path / "s.svg", 400, 300, dlg.view.render_to)
     assert "<svg" in out.read_text()
-    panel._toggle_junction_track(1, False)
+    panel._toggle_junction_track(aln_i, False)
     assert all(t.kind != gt.KIND_JUNCTION for t in c.tracks)
     dlg.close()
 

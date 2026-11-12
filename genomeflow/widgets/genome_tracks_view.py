@@ -648,11 +648,12 @@ class GenomeTracksMixin:
         return any(_is_coverage(x) and x.path == t.path for x in self.tracks)
 
     def _aln_cov_band(self, t) -> int:
-        """Pixels reserved for the embedded coverage strip on a BAM track (0 when
-        coverage is its own track)."""
-        if t.kind != gt.KIND_ALIGNMENT or self._aln_has_coverage_track(t):
-            return 0
-        return ALN_COV_H + 2
+        """Pixels for an embedded coverage strip on a BAM track.
+
+        Always 0: coverage is only drawn as its own ``CoverageTrack``. Removing that
+        track must not bring the old strip back onto the reads.
+        """
+        return 0
 
     def _link_coverage(self, t) -> None:
         """Coverage track uses the open alignment track of the same file when present."""
@@ -825,9 +826,8 @@ class GenomeTracksMixin:
         if t.settings.get("hidden"):
             return 0                     # unticked in the side panel's Tracks list
         if _is_custom(t):
-            # zoomed out without a junction cache: short note strip; with cache, arcs
-            if _is_junction(t) and not self._aln_reads_here(t) and not getattr(
-                    t, "has_junction_cache", lambda: False)():
+            # past BAM_READ_WINDOW: short "zoom in" note (same idea as reads), no arcs
+            if _is_junction(t) and not self._aln_reads_here(t):
                 return WIDE_JUNCTION_H + TRACK_GAP
             return self.rows_height(t) + TRACK_GAP
         if t.kind == gt.KIND_ANNOTATION:
@@ -1096,7 +1096,7 @@ class GenomeTracksMixin:
                 elif _is_variant(t):
                     self._paint_variant_track(p, t, top, h - TRACK_GAP, bp0, bp1, w)
                 elif _is_junction(t):
-                    # past the read window: no arcs, no BAM decode — note only
+                    # past the read window: no arcs (even with .rvcov), note only
                     if self._aln_reads_here(t):
                         self._link_junctions(t)
                         t.source.on_tile_ready = self._tile_ready_soon
@@ -1220,9 +1220,9 @@ class GenomeTracksMixin:
         m = self.model
         a = max(0, self.bp_at(self.label_w))
         b = max(a + 1, self.bp_at(w))
-        cached = getattr(t, "has_junction_cache", lambda: False)()
-        if not t.reads_visible(a, b) and not cached:
-            return f"Zoom in below {gt.BAM_READ_WINDOW // 1000:,} kb to see the junctions"
+        # Same window as reads: past BAM_READ_WINDOW never draw arcs (cache or live).
+        if not t.reads_visible(a, b):
+            return f"Zoom in below {self._read_span_kb(t)} to see the junctions"
         j = t.junctions(m.ref_id, a, b)
         least = int(t.settings.get("min_junction", 1))
         depth = j[:, 2:].sum(axis=1) if len(j) else np.zeros(0, dtype=np.int64)
@@ -1265,13 +1265,15 @@ class GenomeTracksMixin:
         layers; higher-read junctions keep the preferred layer and paint on top."""
         got = self._junction_arcs(t, bp0, bp1, w)
         pal = self.palette()
-        mid_y = top + h / 2
-        p.setPen(QPen(pal.color(pal.ColorRole.Mid), 1))
-        p.drawLine(QPointF(self.label_w, mid_y), QPointF(w, mid_y))
+        mid = pal.color(pal.ColorRole.Mid)
         if isinstance(got, str):
-            p.drawText(QRectF(self.label_w + 6, top, w - self.label_w - 12, NOTE_H),
-                       Qt.AlignmentFlag.AlignVCenter, got)
+            p.setPen(mid)
+            p.drawText(QRectF(self.label_w + 6, top + 2, w - self.label_w - 12, NOTE_H),
+                       Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, got)
             return
+        mid_y = top + h / 2
+        p.setPen(QPen(mid, 1))
+        p.drawLine(QPointF(self.label_w, mid_y), QPointF(w, mid_y))
         j, depth = got
         if not len(j):
             return
