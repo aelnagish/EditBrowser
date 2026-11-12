@@ -4492,6 +4492,7 @@ class GenomeTracksMixin:
                 getattr(self, "select_mode", False) or self._in_sequence_rows(pos))):
             # drag on the ruler, the sequence rows, or anywhere in select mode (S):
             # mark a region
+            self.set_selected_track(None)   # click away: clear name-column selection
             self._ruler_drag = (pos.x(), pos.x())
             self.setFocus(Qt.FocusReason.MouseFocusReason)   # Enter / Esc for the selection
             return True
@@ -4502,6 +4503,7 @@ class GenomeTracksMixin:
                 edge[1] not in self.tracks[edge[0]].selected:
             edge = None              # an unselected transcript: Alt / Cmd + drag, or select first
         if edge is not None:
+            self.set_selected_track(None)
             self._resize_hover = None
             i, tid, index, side = edge
             t = self.tracks[i]
@@ -4536,6 +4538,7 @@ class GenomeTracksMixin:
         k = self.resize_edge_at(pos)
         if k >= 0:
             # drag a track's bottom line to set its height
+            self.set_selected_track(None)
             self._track_resize = (k, pos.y(), self._rows_area_h(self.tracks[k]))
             self._apply_resize_cursor(True)
             return True
@@ -4543,7 +4546,9 @@ class GenomeTracksMixin:
             y = self._header_y(pos)
             if y is not None and self.track_at_y(y) >= 0:
                 # drag the track body to pan (as in IGV); a click without moving
-                # opens the item under the pointer
+                # opens the item under the pointer. Clicking the data clears the
+                # name-column selection (same idea as Esc).
+                self.set_selected_track(None)
                 self._body_press = (pos.x(), self.horizontalScrollBar().value(), False)
                 return True
         if browser and pos.x() < self.label_w and self._in_sequence_rows(pos):
@@ -4560,6 +4565,10 @@ class GenomeTracksMixin:
                 self._track_drag_mods = event.modifiers()
                 self._track_drop = k        # the arrow stays: the drop line shows where
                 return True
+        # Empty chrome (below tracks, gaps): clear the name-column highlight.
+        if self.selected_tracks:
+            self.set_selected_track(None)
+            return True
         return False
 
     def tracks_mouse_move(self, event) -> bool:

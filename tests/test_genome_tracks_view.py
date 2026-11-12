@@ -304,6 +304,13 @@ def test_browser_has_the_navigator_rail_not_the_side_panel(qapp, genome):
     QTest.mouseClick(c.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
                      QPoint(20, top0 + 5))
     assert asked == [] and c.selected_track == 0
+    # click the data area (or other chrome): deselect
+    QTest.mouseClick(c.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                     QPoint(c.label_w + 40, top0 + 5))
+    assert c.selected_track is None
+    QTest.mouseClick(c.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                     QPoint(20, top0 + 5))
+    assert c.selected_track == 0
     QTest.keyClick(c, Qt.Key.Key_Escape)
     assert c.selected_track is None
 

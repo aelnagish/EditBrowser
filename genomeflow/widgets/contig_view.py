@@ -1805,6 +1805,10 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
                 and event.button() == Qt.MouseButton.LeftButton
                 and event.position().x() >= self.label_w and self.region_sel is not None):
             self.set_region_selection(None)      # a click below the tracks clears it too
+        if (self.model is not None and self.model.browser
+                and event.button() == Qt.MouseButton.LeftButton
+                and self.selected_tracks):
+            self.set_selected_track(None)        # click away from the name column
         i = self.read_at(event.position())
         mods = event.modifiers()
         if i >= 0:
