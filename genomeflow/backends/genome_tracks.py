@@ -50,6 +50,7 @@ KIND_ALIGNMENT = "alignment"
 KIND_SIGNAL = "signal"           # a value along the genome (bigWig, bedGraph)
 KIND_VARIANT = "variant"         # VCF: variant sites and each sample's genotype
 KIND_JUNCTION = "junction"       # splice junctions of an RNA-seq BAM's reads
+KIND_COVERAGE = "coverage"       # depth histogram of a BAM / SAM (own track)
 
 COV_BIN = 64                     # bp per bin of the in-memory coverage profile
 BAM_READ_WINDOW = 100_000        # wider than this: coverage only for BAM / CRAM
@@ -1767,6 +1768,83 @@ def _window_junctions(chunks, start: int, end: int) -> np.ndarray:
     counts = np.zeros((len(keys), 3), dtype=np.int64)
     np.add.at(counts, (inv.ravel(), j[:, 2]), 1)
     return np.concatenate([keys, counts], axis=1)
+
+
+class CoverageTrack(Track):
+    """Read-depth histogram of an alignment track (same BAM / SAM), as its own
+    movable / resizable track. ``source`` is that alignment track when open."""
+
+    kind = KIND_COVERAGE
+    format = "coverage"
+
+    def __init__(self, path: Path, name: str | None = None, source: Track | None = None,
+                 reference_fasta: Path | None = None) -> None:
+        super().__init__(path, name or f"{Path(path).name} coverage")
+        self.source = source
+        self._ref_fa = reference_fasta
+        self.settings["view"] = "coverage"
+
+    def _src(self) -> Track:
+        if self.source is None:
+            self.source = open_track(self.path, reference_fasta=self._ref_fa)
+        return self.source
+
+    def chrom_names(self) -> list[str]:
+        return self._src().chrom_names()
+
+    def resolve(self, ref_id: str) -> str | None:
+        return self._src().resolve(ref_id)
+
+    def reads_visible(self, start: int, end: int) -> bool:
+        return self._src().reads_visible(start, end)
+
+    def set_view_chrom(self, ref_id: str) -> None:
+        src = self._src()
+        fn = getattr(src, "set_view_chrom", None)
+        if fn is not None:
+            fn(ref_id)
+
+    def fetch(self, ref_id: str, start: int, end: int) -> list[tuple[TrackItem, int]]:
+        return []
+
+    def row_count(self, ref_id: str) -> int:
+        return 0
+
+    def count(self, ref_id: str) -> int:
+        return 0
+
+    def count_in(self, ref_id: str, start: int, end: int) -> int:
+        return 0
+
+    def coverage(self, ref_id: str, start: int, end: int, n: int) -> np.ndarray | None:
+        return self._src().coverage(ref_id, start, end, n)
+
+    def coverage_peak(self, ref_id: str, start: int, end: int) -> float:
+        return float(self._src().coverage_peak(ref_id, start, end) or 0)
+
+    def drawing(self, deadline: float | None = None):
+        d = getattr(self._src(), "drawing", None)
+        if d is None:
+            from contextlib import nullcontext
+
+            return nullcontext()
+        try:
+            return d(deadline=deadline)
+        except TypeError:
+            return d()
+
+    def request_reads(self, ref_id: str, start: int, end: int) -> None:
+        req = getattr(self._src(), "request_reads", None)
+        if req is not None:
+            req(ref_id, start, end)
+
+    def tile_complete(self, ref_id: str, start: int, end: int) -> bool:
+        fn = getattr(self._src(), "tile_complete", None)
+        return bool(fn(ref_id, start, end)) if fn is not None else True
+
+    def loaded_near(self, ref_id: str, start: int, end: int) -> bool:
+        fn = getattr(self._src(), "loaded_near", None)
+        return bool(fn(ref_id, start, end)) if fn is not None else True
 
 
 class JunctionTrack(Track):
@@ -3902,6 +3980,10 @@ def open_track(path: Path, *, reference_names: Iterable[str] = (),
     kind = track_kind_for(path)
     if (settings or {}).get("view") == "junctions" and kind in ("bam", "sam"):
         track: Track = JunctionTrack(path, reference_fasta=reference_fasta)
+        track.settings.update(settings or {})
+        return track
+    if (settings or {}).get("view") == "coverage" and kind in ("bam", "sam"):
+        track = CoverageTrack(path, reference_fasta=reference_fasta)
         track.settings.update(settings or {})
         return track
     if kind == "annotation" and (settings or {}).get("editable"):

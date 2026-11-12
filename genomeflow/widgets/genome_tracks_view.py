@@ -45,7 +45,10 @@ VAR_SITE_H = 24             # a VCF track's variant band (allele frequency bars)
 VAR_ROW_H = 10              # one sample's genotype row (Squished: VAR_SQUISH_H)
 VAR_SQUISH_H = 4
 DEFAULT_VAR_ROWS = 30       # samples shown by default (Show all / a drag: more)
-JUNCTION_H = 90             # a splice junction track's default height (room for labels)
+JUNCTION_H = 80             # a splice junction track's default height (room for labels)
+JUNCTION_MIN_H = 40         # Track height menu / drag floor
+JUNCTION_MAX_H = 150        # Track height menu / drag ceiling
+COVERAGE_H = 35             # standalone BAM coverage track default height
 JUNCTION_COLORS = ("#c8453a", "#3a6bc8", "#8a6aa8")    # + strand, - strand, unknown
 JUNCTION_LABEL_H = 12       # px: read-count / support-% label row
 JUNCTION_LABEL_GAP = 2      # px between stacked label layers
@@ -154,6 +157,10 @@ def _is_junction(t) -> bool:
     return getattr(t, "kind", None) == gt.KIND_JUNCTION
 
 
+def _is_coverage(t) -> bool:
+    return getattr(t, "kind", None) == gt.KIND_COVERAGE
+
+
 def _tid_of(t, it) -> str:
     """The transcript an item stands for: itself, or a gene's first transcript."""
     tid = it.info.get("_tid")
@@ -200,8 +207,9 @@ def _edit_modifier(mods) -> bool:
 
 
 def _is_custom(t) -> bool:
-    """Tracks drawn by their own code (no read rows, no coverage band)."""
-    return getattr(t, "kind", None) in (gt.KIND_SIGNAL, gt.KIND_VARIANT, gt.KIND_JUNCTION)
+    """Tracks drawn by their own code (no read rows, no embedded coverage band)."""
+    return getattr(t, "kind", None) in (gt.KIND_SIGNAL, gt.KIND_VARIANT,
+                                        gt.KIND_JUNCTION, gt.KIND_COVERAGE)
 
 
 # genotype colours (index = GT_* code), light and dark
@@ -345,11 +353,12 @@ class GenomeTracksMixin:
         track goes above the read tracks, as in IGV, so it never has to be dragged past
         a tall alignment track. Sessions load with their saved order."""
         at = len(self.tracks)
-        upper = (gt.KIND_ANNOTATION, gt.KIND_SIGNAL, gt.KIND_VARIANT, gt.KIND_JUNCTION)
+        upper = (gt.KIND_ANNOTATION, gt.KIND_SIGNAL, gt.KIND_VARIANT,
+                 gt.KIND_JUNCTION, gt.KIND_COVERAGE)
         if above_reads and track.kind in upper:
             at = next((i for i, t in enumerate(self.tracks) if t.kind not in upper), at)
         # Display > Coverage default when the track has no saved scale of its own.
-        if (track.kind == gt.KIND_ALIGNMENT
+        if (track.kind in (gt.KIND_ALIGNMENT, gt.KIND_COVERAGE)
                 and "coverage_scale" not in track.settings
                 and getattr(self, "coverage_scale_default", None)):
             track.settings["coverage_scale"] = self.coverage_scale_default
@@ -365,12 +374,13 @@ class GenomeTracksMixin:
         keep = {int(i) for i in indices if 0 <= int(i) < len(self.tracks)}
         if not keep:
             return
-        # junctions are a view of a BAM/SAM: they must not outlive the reads
+        # junctions / coverage are views of a BAM/SAM: they must not outlive the reads
         bam_paths = {self.tracks[i].path for i in keep
                      if self.tracks[i].kind == gt.KIND_ALIGNMENT}
         if bam_paths:
             keep |= {i for i, t in enumerate(self.tracks)
-                     if t.kind == gt.KIND_JUNCTION and t.path in bam_paths}
+                     if t.kind in (gt.KIND_JUNCTION, gt.KIND_COVERAGE)
+                     and t.path in bam_paths}
         self.tracks = [t for i, t in enumerate(self.tracks) if i not in keep]
         self.selected_tracks = []
         self._tracks_changed()
@@ -387,8 +397,27 @@ class GenomeTracksMixin:
             return
         t = self.tracks.pop(src)
         self.tracks.insert(max(0, min(dst, n - 1)), t)
-        # the moved track is the selected one
         self.selected_tracks = [max(0, min(dst, n - 1))]
+        self._tracks_changed()
+        self.tracksReordered.emit()
+
+    def move_tracks_block(self, indices: list[int], insert_at: int) -> None:
+        """Move tracks at ``indices`` (top-to-bottom order kept) to insertion slot
+        ``insert_at`` (0 = before first, ``len(tracks)`` = after last)."""
+        n = len(self.tracks)
+        idxs = sorted({int(i) for i in indices if 0 <= int(i) < n})
+        if not idxs:
+            return
+        moving = [self.tracks[i] for i in idxs]
+        remaining = [t for i, t in enumerate(self.tracks) if i not in set(idxs)]
+        # Slots counted before removal: subtract how many removed sit above the slot.
+        adj = int(insert_at) - sum(1 for i in idxs if i < insert_at)
+        adj = max(0, min(len(remaining), adj))
+        # No-op when the block already sits there.
+        if remaining[:adj] + moving + remaining[adj:] == self.tracks:
+            return
+        self.tracks = remaining[:adj] + moving + remaining[adj:]
+        self.selected_tracks = list(range(adj, adj + len(moving)))
         self._tracks_changed()
         self.tracksReordered.emit()
 
@@ -518,15 +547,23 @@ class GenomeTracksMixin:
         self.viewport().update()
         self.viewChanged.emit()
 
+    def _clamp_rows_height(self, t, rows_h: int) -> int:
+        """Floor/ceiling for a track's row height (junctions: 40–150 px)."""
+        h = max(MIN_ROWS_H, int(rows_h))
+        if _is_junction(t):
+            return max(JUNCTION_MIN_H, min(JUNCTION_MAX_H, h))
+        return h
+
     def _defined_rows_height(self, t) -> int:
         h = t.settings.get("height")
         if h is not None:
-            h = max(MIN_ROWS_H, int(h))
-            return h
+            return self._clamp_rows_height(t, int(h))
         if _is_signal(t):
             return SIGNAL_H
         if _is_junction(t):
             return JUNCTION_H
+        if _is_coverage(t):
+            return COVERAGE_H
         if _is_variant(t):
             n = len(t.samples)
             if not t.settings.get("show_all"):
@@ -590,7 +627,7 @@ class GenomeTracksMixin:
         elif rows_h is None:
             t.settings.pop("height", None)
         else:
-            t.settings["height"] = max(MIN_ROWS_H, int(rows_h))
+            t.settings["height"] = self._clamp_rows_height(t, int(rows_h))
         t.settings.pop("max_rows", None)
         if live:
             if hasattr(self, "_update_scrollbars"):
@@ -603,8 +640,28 @@ class GenomeTracksMixin:
         """The height the track's rows take now (what a bottom-edge drag starts from)."""
         h = self._extra_track_h(t) - TRACK_GAP
         if t.kind != gt.KIND_ANNOTATION and not _is_custom(t):
-            h -= ALN_COV_H + 2
+            h -= self._aln_cov_band(t)
         return max(MIN_ROWS_H, h)
+
+    def _aln_has_coverage_track(self, t) -> bool:
+        """Whether this BAM already has a standalone coverage track (same file)."""
+        return any(_is_coverage(x) and x.path == t.path for x in self.tracks)
+
+    def _aln_cov_band(self, t) -> int:
+        """Pixels reserved for the embedded coverage strip on a BAM track (0 when
+        coverage is its own track)."""
+        if t.kind != gt.KIND_ALIGNMENT or self._aln_has_coverage_track(t):
+            return 0
+        return ALN_COV_H + 2
+
+    def _link_coverage(self, t) -> None:
+        """Coverage track uses the open alignment track of the same file when present."""
+        src = t.source
+        if src is not None and any(x is src for x in self.tracks):
+            return
+        t.source = next((x for x in self.tracks if x.path == t.path
+                         and x.kind == gt.KIND_ALIGNMENT), src)
+        t._src()
 
     def resize_edge_at(self, pos: QPointF) -> int:
         """Index of the track whose bottom line is under ``pos``, or -1.
@@ -779,8 +836,11 @@ class GenomeTracksMixin:
             return self.rows_height(t) + TRACK_GAP
         # zoomed out past the read window: no empty row stack under coverage
         if not self._aln_reads_here(t):
-            return WIDE_ALN_H + TRACK_GAP
-        return ALN_COV_H + 2 + self._layout(t)[1] + TRACK_GAP
+            band = self._aln_cov_band(t)
+            if band:
+                return WIDE_ALN_H + TRACK_GAP
+            return NOTE_H + TRACK_GAP
+        return self._aln_cov_band(t) + self._layout(t)[1] + TRACK_GAP
 
     # ---------------------------------------------------------------- groups and sorting
 
@@ -871,7 +931,7 @@ class GenomeTracksMixin:
         """Name band of each group (kept at the left edge of the data area), and a
         relayout when reading the file brought new groups."""
         groups, rows_h = self._layout(t)
-        if ALN_COV_H + 2 + rows_h + TRACK_GAP != h:
+        if self._aln_cov_band(t) + rows_h + TRACK_GAP != h:
             from PySide6.QtCore import QTimer
 
             def relayout():
@@ -1045,6 +1105,17 @@ class GenomeTracksMixin:
                             self._paint_junction_track(p, t, top, h - TRACK_GAP, bp0, bp1, w)
                     else:
                         self._paint_junction_track(p, t, top, h - TRACK_GAP, bp0, bp1, w)
+                elif _is_coverage(t):
+                    self._link_coverage(t)
+                    src = t._src()
+                    drawing = getattr(src, "drawing", None) if not exporting else None
+                    if drawing is not None:
+                        src.on_tile_ready = self._tile_ready_soon
+                        draw_ctx = drawing(deadline=bam_deadline)
+                    else:
+                        draw_ctx = _no_ctx()
+                    with draw_ctx:
+                        self._paint_coverage_track(p, t, top, h - TRACK_GAP, bp0, bp1, w)
                 elif t.kind == gt.KIND_ANNOTATION:
                     self._paint_body(p, t, top, h - TRACK_GAP, bp0, bp1)
                 else:
@@ -1530,6 +1601,7 @@ class GenomeTracksMixin:
         pal = self.palette()
         font = QFont(p.font())
         font.setPointSize(7)
+        font.setBold(True)   # always: BAM paint left bold on; annotation left regular
         p.setFont(font)
         what = "sample" if _is_variant(t) else "row"
         text = f"⋯ {n:,} more {what}{'s' if n != 1 else ''}"
@@ -1581,9 +1653,16 @@ class GenomeTracksMixin:
         # Past BAM_READ_WINDOW the view must not touch BAM tiles at all: even a
         # 512 px picture tile is often < 100 kb, which made coverage()/layout_version
         # fetch reads for every track on every frame and kept the UI lagging.
+        cov_band = self._aln_cov_band(t)
         if not self._aln_reads_here(t):
             note = f"Zoom in below {self._read_span_kb(t)} to see the reads"
-            self._paint_wide_mapping(p, t, top, bp0, bp1, w, mid, note)
+            if cov_band:
+                self._paint_wide_mapping(p, t, top, bp0, bp1, w, mid, note)
+            else:
+                # Coverage is its own track: only the zoom note on the BAM row stack.
+                p.setPen(mid)
+                p.drawText(QRectF(self.label_w + 6, top + 2, w - self.label_w - 12, NOTE_H),
+                           Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, note)
             return
         span = self._reads_span(t, bp0, bp1, w)
         body_h = h - TRACK_GAP
@@ -1610,10 +1689,12 @@ class GenomeTracksMixin:
             self._paint_body(p, t, top, body_h, *span,
                              extra_key=(self._tile_peak,
                                         t.settings.get("coverage_scale",
-                                                       DEFAULT_COVERAGE_SCALE)))
-            self._paint_coverage_peak_label(p, t, top, raw_peak)
+                                                       DEFAULT_COVERAGE_SCALE),
+                                        cov_band))
+            if cov_band:
+                self._paint_coverage_peak_label(p, t, top, raw_peak, cov_h=ALN_COV_H)
             if t.grouped:
-                self._paint_group_heads(p, t, top + ALN_COV_H + 2, h, w)
+                self._paint_group_heads(p, t, top + cov_band, h, w)
             return
         # Loading / too-many: keep the last-good reads stretched (zoom flash was
         # coverage + "Loading…" wiping the mapping strip until BAM caught up)
@@ -1621,10 +1702,19 @@ class GenomeTracksMixin:
             cut = self.MORE_H if self._hidden_rows(t) else 0
             self._blit_rects.append((top, body_h - cut))
         if self._keep_mapping_preview(p, t, top, body_h):
-            if not self._view_busy():
+            if not self._view_busy() and cov_band:
                 self._paint_alignment_head(p, t, top, bp0, bp1, w, mid, note=span)
+            elif not self._view_busy() and isinstance(span, str):
+                p.setPen(mid)
+                p.drawText(QRectF(self.label_w + 6, top + 2, w - self.label_w - 12, NOTE_H),
+                           Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, span)
             return
-        self._paint_alignment_head(p, t, top, bp0, bp1, w, mid, note=span)
+        if cov_band:
+            self._paint_alignment_head(p, t, top, bp0, bp1, w, mid, note=span)
+        elif isinstance(span, str):
+            p.setPen(mid)
+            p.drawText(QRectF(self.label_w + 6, top + 2, w - self.label_w - 12, NOTE_H),
+                       Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, span)
 
     def _release_mapping_region(self, t) -> None:
         """Drop loaded BAM tiles when the view is past the read window so workers stop."""
@@ -1859,7 +1949,7 @@ class GenomeTracksMixin:
         height = max(1, int(height))
         if t.kind == gt.KIND_ANNOTATION or _is_custom(t):
             return max(rh, (height // rh) * rh)
-        chrome = ALN_COV_H + 2
+        chrome = self._aln_cov_band(t)
         rows_px = max(0, height - chrome)
         rows = max(1, rows_px // rh)
         return min(height, chrome + rows * rh)
@@ -2155,7 +2245,10 @@ class GenomeTracksMixin:
             self._paint_annotation_track(p, t, top, a, b, pal.color(pal.ColorRole.Text),
                                          labels=False)
             return
-        self._paint_coverage_bars(p, t, top, a, b, getattr(self, "_tile_peak", 1.0))
+        band = self._aln_cov_band(t)
+        if band:
+            self._paint_coverage_bars(p, t, top, a, b, getattr(self, "_tile_peak", 1.0),
+                                      cov_h=ALN_COV_H)
 
     # ---------------------------------------------------------------- tile bake / cache
 
@@ -2654,10 +2747,13 @@ class GenomeTracksMixin:
                     else rh - 1
                 self._paint_gene_checks(p, t, top, a, b, rh, self._shown_rows(t), body_h)
         else:
-            self._paint_coverage_bars(p, t, top, a, b, getattr(self, "_tile_peak", 1.0))
+            band = self._aln_cov_band(t)
+            if band:
+                self._paint_coverage_bars(p, t, top, a, b, getattr(self, "_tile_peak", 1.0),
+                                          cov_h=ALN_COV_H)
             # past the read window tiles are coverage-only (see _paint_aln_track)
             if self._aln_reads_here(t):
-                self._paint_alignment_rows(p, t, top + ALN_COV_H + 2, a, b)
+                self._paint_alignment_rows(p, t, top + band, a, b)
 
     def _coverage_scale_of(self, t) -> str:
         return str(t.settings.get("coverage_scale", DEFAULT_COVERAGE_SCALE))
@@ -2670,37 +2766,71 @@ class GenomeTracksMixin:
             return np.log1p(clipped) / np.log1p(peak)
         return clipped / peak
 
-    def _paint_coverage_peak_label(self, p, t, top: float, peak: float) -> None:
-        """Highest depth for the coverage strip, drawn once over the plot (not per tile)."""
+    def _coverage_mid_depth(self, peak: float, scale: str) -> float:
+        """Depth at half the strip height (matches ``_coverage_bar_heights``)."""
+        peak = max(float(peak), 1e-6)
+        if scale == "log":
+            return float(np.expm1(0.5 * np.log1p(peak)))
+        return peak * 0.5
+
+    def _fmt_cov_tick(self, value: float) -> str:
+        """Compact tick label for the coverage strip scale."""
+        if value <= 0:
+            return "0"
+        if value >= 100:
+            return f"{value:,.0f}"
+        if value >= 10:
+            return f"{value:.0f}"
+        if value >= 1:
+            return f"{value:.1f}".rstrip("0").rstrip(".")
+        return f"{value:.2f}".rstrip("0").rstrip(".")
+
+    def _paint_coverage_peak_label(self, p, t, top: float, peak: float,
+                                   *, cov_h: int | None = None) -> None:
+        """Coverage scale: bottom (0), middle, and top depth ticks."""
         if peak is None or peak <= 0:
             return
-        text = f"{peak:,.0f}"
+        cov_h = int(cov_h if cov_h is not None else ALN_COV_H)
+        if cov_h < 16:
+            return
+        scale = self._coverage_scale_of(t)
+        # Bars use the rounded scale in ``_cov_max`` / ``_tile_peak`` when present.
+        scale_peak = float(getattr(self, "_cov_max", {}).get(id(t), peak) or peak)
+        mid = self._coverage_mid_depth(scale_peak, scale)
+        ticks = (
+            (f"{peak:,.0f}", top + 1),
+            (self._fmt_cov_tick(mid), top + (cov_h - 10) * 0.5),
+            ("0", top + cov_h - 11),
+        )
         font = QFont(p.font())
-        font.setPointSize(8)
+        font.setPointSize(7)
         font.setBold(True)
         p.setFont(font)
         fm = QFontMetrics(font)
         x = float(self.label_w) + 4
-        box = QRectF(x, top + 1, fm.horizontalAdvance(text) + 6, 12)
-        base = self.palette().color(self.palette().ColorRole.Base)
-        base.setAlpha(200)
-        p.fillRect(box, base)
+        line_h = 10
+        bg = self.palette().color(self.palette().ColorRole.Base)
+        bg.setAlpha(200)
         p.setPen(QColor("#3a4450"))
-        p.drawText(box, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
+        for text, y in ticks:
+            box = QRectF(x, y, fm.horizontalAdvance(text) + 6, line_h)
+            p.fillRect(box, bg)
+            p.drawText(box, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
 
-    def _paint_coverage_bars(self, p, t, top, a, b, peak) -> None:
+    def _paint_coverage_bars(self, p, t, top, a, b, peak, *, cov_h: int | None = None) -> None:
+        cov_h = int(cov_h if cov_h is not None else ALN_COV_H)
         x0, x1 = self.x_of(a), self.x_of(b)
         n = max(1, int((x1 - x0) // 2))
         cov = t.coverage(self.model.ref_id, a, b, n)
-        if cov is None or not len(cov):
+        if cov is None or not len(cov) or cov_h < 8:
             return
         from PySide6.QtGui import QPolygonF
 
         scale = self._coverage_scale_of(t)
         frac = self._coverage_bar_heights(cov, peak, scale)
-        base = top + ALN_COV_H - 1
+        base = top + cov_h - 1
         step = (x1 - x0) / len(cov)
-        ys = (base - frac * (ALN_COV_H - 4)).tolist()
+        ys = (base - frac * max(1, cov_h - 4)).tolist()
         xs = (x0 + np.arange(len(cov) + 1) * step).tolist()
         pts = [QPointF(x0, base)]
         for i, y in enumerate(ys):
@@ -2710,6 +2840,26 @@ class GenomeTracksMixin:
         p.setBrush(_COV_FILL)
         p.drawPolygon(QPolygonF(pts))
         p.setBrush(Qt.BrushStyle.NoBrush)
+
+    def _paint_coverage_track(self, p, t, top, h, bp0, bp1, w) -> None:
+        """Standalone BAM coverage track (movable / resizable, like junctions)."""
+        m = self.model
+        if m is None or h <= 4:
+            return
+        a = max(0, self.bp_at(max(self.label_w, self.x_of(bp0))))
+        b = max(a + 1, self.bp_at(min(w, self.x_of(bp1))))
+        src = t._src() if hasattr(t, "_src") else t
+        # Prefer the alignment track's peak hold when linked (same scale as before).
+        raw_peak, scale_peak = self._coverage_peaks(src, a, b)
+        self._cov_max = getattr(self, "_cov_max", {})
+        self._cov_raw = getattr(self, "_cov_raw", {})
+        self._cov_max[id(t)] = scale_peak
+        self._cov_raw[id(t)] = raw_peak if raw_peak > 0 else scale_peak
+        self._cov_max[id(src)] = scale_peak
+        self._cov_raw[id(src)] = raw_peak if raw_peak > 0 else scale_peak
+        self._paint_coverage_bars(p, t, top, a, b, scale_peak, cov_h=h)
+        self._paint_coverage_peak_label(p, t, top, raw_peak if raw_peak > 0 else scale_peak,
+                                        cov_h=h)
 
     def _paint_annotation_track(self, p, t, top, bp0, bp1, fg, *, shapes: bool = True,
                                 labels: bool = True) -> None:
@@ -3763,7 +3913,7 @@ class GenomeTracksMixin:
             p.setBrush(_COV_FILL)
             p.drawPolygon(QPolygonF(pts))
             p.setBrush(Qt.BrushStyle.NoBrush)
-            self._paint_coverage_peak_label(p, t, top, raw_peak)
+            self._paint_coverage_peak_label(p, t, top, raw_peak, cov_h=ALN_COV_H)
         else:
             self._cov_max[id(t)] = 0.0
         if note:
@@ -4151,11 +4301,16 @@ class GenomeTracksMixin:
                 note = "bigWig" if t.format == "bigwig" else "bedGraph"
                 if t.settings.get("range_max") is None:
                     note += " · autoscale"
+            elif _is_coverage(t):
+                peak = getattr(self, "_cov_raw", {}).get(id(t))
+                if not peak:
+                    peak = getattr(self, "_cov_max", {}).get(id(t))
+                note = f"depth max {peak:,.0f}" if peak else "coverage"
             elif t.kind != gt.KIND_ANNOTATION:
                 peak = getattr(self, "_cov_raw", {}).get(id(t))
                 if not peak:
                     peak = getattr(self, "_cov_max", {}).get(id(t))
-                if peak:
+                if peak and self._aln_cov_band(t):
                     note = f"depth max {peak:,.0f}"
             elif self.model is not None:
                 n = t.count(self.model.ref_id)
@@ -4204,6 +4359,13 @@ class GenomeTracksMixin:
         if _is_junction(t):
             self._link_junctions(t)
             return i, [], self._junction_hover(t, pos, y - top, _h - TRACK_GAP)
+        if _is_coverage(t):
+            self._link_coverage(t)
+            a = int(self.bp_at(pos.x()))
+            b = max(a + 1, int(self.bp_at(pos.x() + 2)))
+            cov = t.coverage(m.ref_id, a, b, 1)
+            depth = float(cov[0]) if cov is not None and len(cov) else 0.0
+            return i, [], [f"Position {bp + 1:,}", f"Depth {depth:,.0f}"]
         if _is_signal(t):
             # the value under the pointer: the highest in its pixel column
             a = self.bp_at(pos.x())
@@ -4218,7 +4380,7 @@ class GenomeTracksMixin:
             hits = [it for it, r in t.fetch(m.ref_id, bp - slack, bp + slack + 1)
                     if r == row and r < self._shown_rows(t)]
         else:
-            rows_top = top + ALN_COV_H + 2
+            rows_top = top + self._aln_cov_band(t)
             if y < rows_top:
                 # The bar is the max over the pixel, not one base: a single base
                 # often sits in a dip and the tip never matches the gray you are on.
@@ -4226,7 +4388,7 @@ class GenomeTracksMixin:
                 b = max(a + 1, int(self.bp_at(pos.x() + 2)))
                 cov = t.coverage(m.ref_id, a, b, 1)
                 depth = float(cov[0]) if cov is not None and len(cov) else 0.0
-                return i, [], f"Position {bp + 1:,}; depth {depth:,.0f}"
+                return i, [], [f"Position {bp + 1:,}", f"Depth {depth:,.0f}"]
             # the same test as drawing: when the view is too wide for reads (only the
             # "Zoom in" note is drawn) there is nothing to hover
             span = self.visible_span()
@@ -4266,10 +4428,12 @@ class GenomeTracksMixin:
             return None
         _i, hits, depth = found
         if depth:
-            # Junction hover is already key–value rows: show only that (no track name).
+            # Junction hover: key–value rows. Coverage: plain lines (Position / Depth).
             if isinstance(depth, list):
-                return {"rows": list(depth), "track_name": "", "footer": None}
-            # Coverage under the pointer: one plain line, sized to the text.
+                if depth and isinstance(depth[0], (tuple, list)):
+                    return {"rows": list(depth), "track_name": "", "footer": None}
+                return {"lines": [str(x) for x in depth], "rows": [], "compact": True,
+                        "track_name": "", "footer": None}
             return {"lines": [depth], "rows": [], "compact": True,
                     "track_name": "", "footer": None}
         if not hits:
@@ -4406,6 +4570,7 @@ class GenomeTracksMixin:
             # 2 px steps while dragging: fewer layout passes, still feels smooth
             new_h = max(MIN_ROWS_H, int(h0 + pos.y() - y0))
             new_h = max(MIN_ROWS_H, (new_h // 2) * 2)
+            new_h = self._clamp_rows_height(self.tracks[i], new_h)
             if self.tracks[i].settings.get("height") != new_h:
                 self.set_track_height(i, new_h, live=True)
             return True
@@ -4630,17 +4795,25 @@ class GenomeTracksMixin:
             self._track_drag = self._track_drop = None
             self._track_drag_mods = Qt.KeyboardModifier.NoModifier
             self.viewport().unsetCursor()
+            selected = [k for k in self.selected_tracks if 0 <= k < len(self.tracks)]
+            multi = len(selected) > 1 and src in selected
             if dst is None or dst in (src, src + 1):
                 # a click without moving selects the track (its name is highlighted);
-                # Cmd / Ctrl adds to the selection, Shift extends a range; menu on right-click
+                # Cmd / Ctrl adds to the selection, Shift extends a range; menu on right-click.
+                # A no-op drop on a multi-selection keeps that selection.
+                if multi:
+                    return True
                 add = bool(mods & (Qt.KeyboardModifier.ControlModifier
                                    | Qt.KeyboardModifier.MetaModifier))
                 extend = bool(mods & Qt.KeyboardModifier.ShiftModifier)
                 self.set_selected_track(src, add=add, extend=extend)
                 return True
             if dst is not None:
-                # dst is an insertion slot 0..n; account for the removed track
-                self.move_track(src, dst - 1 if dst > src else dst)
+                # dst is an insertion slot 0..n (before that track, or n = end).
+                if multi:
+                    self.move_tracks_block(selected, dst)
+                else:
+                    self.move_track(src, dst - 1 if dst > src else dst)
             self.viewport().update()
             return True
         return False
@@ -5069,9 +5242,14 @@ class GenomeTracksMixin:
             spans = self._extra_spans
             k = self._track_drop
             y = spans[k][0] if k < len(spans) else spans[-1][0] + spans[-1][1]
-            top, hh = spans[self._track_drag]
             p.setClipping(False)
-            p.fillRect(QRectF(0, top, self.label_w - 1, hh - 1), QColor(31, 95, 191, 25))
+            moving = [i for i in self.selected_tracks
+                      if 0 <= i < len(spans) and self._track_drag in self.selected_tracks]
+            if len(moving) < 2:
+                moving = [self._track_drag]
+            for i in moving:
+                top, hh = spans[i]
+                p.fillRect(QRectF(0, top, self.label_w - 1, hh - 1), QColor(31, 95, 191, 25))
             p.fillRect(QRectF(0, y - 1.5, self.viewport().width(), 3), QColor("#1f5fbf"))
 
 

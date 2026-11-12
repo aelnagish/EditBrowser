@@ -913,7 +913,7 @@ class NavigatorRail(QWidget):
     sectionToggled = Signal(str, bool)             # "genome" / "bookmarks", open
     trackShown = Signal(int, bool)                 # track index, shown (one at a time)
     tracksShown = Signal(list)                     # [(index, shown), ...] Shift range
-    trackMoved = Signal(int, int)                  # track index, its new index
+    trackMoved = Signal(int, int)                  # track index, insertion slot 0..n
     trackMenuRequested = Signal(int, object)       # track index, global QPoint
 
     def sizeHint(self) -> QSize:
@@ -1599,7 +1599,7 @@ class NavigatorRail(QWidget):
         k = self._track_slot(gy)
         if k in (i, i + 1):
             return
-        self.trackMoved.emit(i, k - 1 if k > i else k)
+        self.trackMoved.emit(i, k)
 
     # ------------------------------------------------ bookmarks
 

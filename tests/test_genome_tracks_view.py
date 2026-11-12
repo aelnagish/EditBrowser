@@ -137,6 +137,29 @@ def test_drag_track_name_reorders_and_is_saved(qapp, genome):
     assert [t.name for t in c.tracks] == ["a.gff3", "r.paf"]
 
 
+def test_move_tracks_block_keeps_order_and_selection(qapp, genome):
+    """Multi-selected tracks move as one block to an insertion slot."""
+    _session, panel = _browser(qapp, genome)
+    c = panel.canvas
+    assert len(c.tracks) >= 2
+    before = [t.name for t in c.tracks]
+    # No-op: block already at the top
+    c.selected_tracks = [0, 1]
+    c.move_tracks_block([0, 1], 0)
+    assert [t.name for t in c.tracks] == before
+    assert c.selected_tracks == [0, 1]
+    # Move the first two tracks to the bottom (order kept)
+    n = len(c.tracks)
+    c.move_tracks_block([0, 1], n)
+    after = before[2:] + before[:2]
+    assert [t.name for t in c.tracks] == after
+    assert c.selected_tracks == [n - 2, n - 1]
+    # Move that block back to the top
+    c.move_tracks_block(c.selected_tracks, 0)
+    assert [t.name for t in c.tracks] == before
+    assert c.selected_tracks == [0, 1]
+
+
 def test_drag_on_ruler_zooms_to_region(qapp, genome):
     from PySide6.QtCore import QPoint, Qt
     from PySide6.QtTest import QTest
