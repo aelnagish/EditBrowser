@@ -51,6 +51,24 @@ Or double-click `GenomeFlow.command` in Finder.
 A session (`<reference>_browser.rvgb`) sits next to the FASTA and keeps the tracks and the
 place. Session and `.rvmap` files made by RepeatViewer open unchanged.
 
+## Tabs and split view
+
+Every genome opens as a tab of the same window (`Csat_v2 | Ccart_v1`), each with its own
+session: tracks, place and bookmarks. The tabs, and how they were split, come back next time.
+
+- **Sessions** (navigator rail): click a recent session to open it in place of the genome
+  in front; middle-click opens it in a new tab; right-click offers *Open*, *Open in new
+  tab* and *Open to the side*.
+- **Split view**: View > Split into two sides (Ctrl+\\), or right-click a tab > Move to a
+  new side. The side whose tab title is bold is the one the menus act on; click into a side to
+  use it. View > Link navigation of the two sides makes zooming or scrolling one side take
+  the other to the same place (same sequence name), e.g. two assemblies, or CroSat arrays
+  next to methylation calls.
+- **Memory**: a tab hidden for 10 minutes is unloaded (its title turns grey) and loads
+  again from its session when shown. Tabs still loading or computing coverage are kept.
+  View > Unload hidden tabs now frees them at once; right-click a tab > Unload from memory
+  for one. Switch it off in View.
+
 ## Deep BAM files: the compiled helpers
 
 Reading very deep BAM files (thousands of reads over every base) is limited by Python

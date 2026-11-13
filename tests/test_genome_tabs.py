@@ -1,0 +1,248 @@
+"""Several genomes in one window: tabs, two sides (split view), linked navigation,
+opening sessions from the Sessions rail, and unloading hidden tabs."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from genomeflow.backends import genome_tracks as gt
+
+
+def _fasta(folder: Path, name: str, seq: str = "ACGT" * 2000) -> Path:
+    path = folder / name
+    path.write_text(">chr1\n" + seq + "\n>chr2\n" + seq[:4000] + "\n")
+    return path
+
+
+def _wait(qapp, cond, ms: int = 4000) -> bool:
+    from PySide6.QtCore import QElapsedTimer
+
+    t = QElapsedTimer()
+    t.start()
+    while not cond() and t.elapsed() < ms:
+        qapp.processEvents()
+    return cond()
+
+
+def _session(fasta: Path) -> Path:
+    return fasta.with_name(fasta.name + "_browser.rvgb")
+
+
+@pytest.fixture
+def isolated_settings(tmp_path, monkeypatch):
+    """Keep recent genomes / open tabs out of the real settings."""
+    from PySide6.QtCore import QSettings
+
+    QSettings.setDefaultFormat(QSettings.Format.IniFormat)
+    QSettings.setPath(QSettings.Format.IniFormat, QSettings.Scope.UserScope,
+                      str(tmp_path / "settings"))
+    QSettings().clear()
+    yield
+    QSettings().clear()
+
+
+@pytest.fixture
+def genomes(tmp_path):
+    a = _fasta(tmp_path, "Csat_v2.fa")
+    b = _fasta(tmp_path, "Ccart_v1.fa")
+    c = _fasta(tmp_path, "Cpall_v1.fa")
+    (tmp_path / "CroSat.bed").write_text("chr1\t10\t90\tCroSat1\n")
+    return a, b, c
+
+
+@pytest.fixture
+def manager(qapp, isolated_settings):
+    from genomeflow.app import WindowManager
+
+    m = WindowManager()
+    yield m
+    for w in list(m.windows):
+        try:
+            w.close()
+        except RuntimeError:
+            pass
+    qapp.processEvents()
+
+
+def _names(win, pane=None) -> list[str]:
+    return [t.reference.name for t in win.genome_tabs(pane)]
+
+
+def test_another_genome_opens_as_a_tab_of_the_same_window(qapp, manager, genomes):
+    a, b, _c = genomes
+    assert manager.open_path(a)
+    win = manager.windows[0]
+    win.genomeRequested.emit(b)
+    assert len(manager._visible()) == 1
+    assert _names(win) == ["Csat_v2.fa", "Ccart_v1.fa"]
+    assert win.windowTitle() == "GenomeFlow — Ccart_v1.fa"
+    assert win.reference == b and win.session == _session(b)
+    assert _wait(qapp, lambda: win._tab().loaded and win.panel.canvas.model is not None)
+    # a genome that is open comes forward instead of opening twice
+    manager.open_path(a)
+    assert win.tab_widget.count() == 2 and win.reference == a
+    # a genome opened from outside (command line, Finder) joins the window as a tab
+    manager.open_path(_fasta(a.parent, "other.fa"))
+    assert len(manager._visible()) == 1 and win.tab_widget.count() == 3
+
+
+def test_closing_tabs(qapp, manager, genomes):
+    a, b, _c = genomes
+    manager.open_path(a)
+    win = manager.windows[0]
+    win.genomeRequested.emit(b)
+    win.close_tab(1)
+    assert _names(win) == ["Csat_v2.fa"] and win.isVisible()
+    win.close_tab(0)
+    qapp.processEvents()
+    assert not manager._visible()
+
+
+def test_sessions_rail_opens_in_place_in_a_new_tab_or_to_the_side(qapp, manager, genomes):
+    a, b, c = genomes
+    manager.open_path(a)
+    win = manager.windows[0]
+    for f in (b, c):
+        gt.write_session(_session(f), f, [])
+    rail = win.panel.sessions_panel
+    # right-click > Open in new tab
+    rail.openInRequested.emit(_session(b), "tab")
+    assert _names(win) == ["Csat_v2.fa", "Ccart_v1.fa"] and win.reference == b
+    # a click (Open) takes the place of the genome in front
+    win.panel.sessions_panel.loadRequested.emit(_session(c))
+    assert _names(win) == ["Csat_v2.fa", "Cpall_v1.fa"] and win.reference == c
+    # Open to the side: the window splits, the genome opens on the right
+    win.panel.sessions_panel.openInRequested.emit(_session(b), "side")
+    assert win.split
+    assert _names(win, win._panes[0]) == ["Csat_v2.fa", "Cpall_v1.fa"]
+    assert _names(win, win._panes[1]) == ["Ccart_v1.fa"]
+    assert win.reference == b            # the menus act on the side just opened
+    assert _wait(qapp, lambda: all(t.loaded for t in win._visible_tabs()))
+
+
+def test_the_session_menu_offers_the_three_places(qapp, manager, genomes):
+    a, b, _c = genomes
+    manager.open_path(a)
+    win = manager.windows[0]
+    gt.write_session(_session(b), b, [])
+    rail = win.panel.sessions_panel
+    menu = rail.session_menu(_session(b))
+    assert [x.text() for x in menu.actions()] == [
+        "Open", "Open in new tab", "Open to the side"]
+    menu.actions()[1].trigger()
+    assert _names(win) == ["Csat_v2.fa", "Ccart_v1.fa"]
+
+
+def test_split_moves_tabs_and_an_empty_side_goes(qapp, manager, genomes):
+    a, b, c = genomes
+    manager.open_path(a)
+    win = manager.windows[0]
+    assert not win.move_to_other_side()          # one tab: nothing to split off
+    win.genomeRequested.emit(b)
+    win.genomeRequested.emit(c)
+    assert win.move_to_other_side()              # Cpall to the right
+    assert win.split and _names(win, win._panes[1]) == ["Cpall_v1.fa"]
+    left_tab = win._tab(None, win._panes[0])
+    win._set_active(win._panes[0])
+    assert win.panel is left_tab.panel or win.reference == left_tab.reference
+    # the last tab of the right side moves back: the side goes
+    right = win._tab(None, win._panes[1])
+    win.move_to_other_side(right)
+    assert not win.split and len(win.genome_tabs()) == 3
+    # split again, then View > Split off: all back on one side
+    win.split_action.trigger()
+    assert win.split
+    win.split_action.trigger()
+    assert not win.split and len(win.genome_tabs()) == 3
+    # closing the only tab of a side removes the side
+    win.move_to_other_side(win.genome_tabs()[0])
+    assert win.split
+    win.close_tab(0, win._panes[1])
+    assert not win.split and len(win.genome_tabs()) == 2
+
+
+def test_linked_sides_follow_each_other(qapp, manager, genomes):
+    a, b, _c = genomes
+    manager.open_path(a)
+    win = manager.windows[0]
+    win.resize(2400, 900)                 # room for two views side by side
+    win.open_genome_in(b, "side")
+    assert _wait(qapp, lambda: all(t.loaded and t.panel.canvas.model is not None
+                                   for t in win._visible_tabs()))
+    left, right = win._visible_tabs()
+    win.link_action.setChecked(True)
+    _wait(qapp, lambda: False, 200)        # both sides laid out
+    left.panel.canvas.show_range(1000, 1400)
+    qapp.processEvents()
+    span = right.panel.canvas.visible_span()
+    assert span is not None and abs(span[0] - 1000) < 60
+    # not linked: the other side stays
+    win.link_action.setChecked(False)
+    left.panel.canvas.show_range(3000, 3400)
+    qapp.processEvents()
+    assert abs(right.panel.canvas.visible_span()[0] - 1000) < 60
+
+
+def test_hidden_tabs_unload_and_load_again(qapp, manager, genomes, monkeypatch):
+    from genomeflow.widgets import genome_browser_window as gbw
+
+    a, b, _c = genomes
+    manager.open_path(a)
+    win = manager.windows[0]
+    first = win._tab()
+    assert _wait(qapp, lambda: first.loaded and first.panel.canvas.model is not None)
+    first.panel.canvas.show_range(2000, 2600)
+    win.genomeRequested.emit(b)
+    assert _wait(qapp, lambda: win._tab().loaded)
+    # the tab in view never unloads
+    assert not win.unload(win._tab())
+    # recently hidden: kept; hidden long enough: unloaded, its place saved
+    assert win.unload_idle_tabs() == 0
+    monkeypatch.setattr(gbw, "UNLOAD_AFTER_S", 0)
+    assert win.unload_idle_tabs() == 1
+    assert first.asleep and not first.loaded
+    data = json.loads(first.session.read_text())
+    assert data["locus"].startswith("chr1:")
+    # shown again: a fresh view, loaded from its session
+    win.activate(first)
+    assert _wait(qapp, lambda: first.loaded and first.panel is not None
+                 and first.panel.canvas.model is not None)
+
+
+def test_a_busy_tab_is_not_unloaded(qapp, manager, genomes, monkeypatch):
+    from genomeflow.widgets import genome_browser_window as gbw
+
+    a, b, _c = genomes
+    manager.open_path(a)
+    win = manager.windows[0]
+    first = win._tab()
+    assert _wait(qapp, lambda: first.loaded)
+    win.genomeRequested.emit(b)
+    monkeypatch.setattr(gbw, "_busy", lambda panel: True)
+    assert not win.unload(first) and not first.asleep
+
+
+def test_tabs_and_sides_come_back_next_time(qapp, manager, genomes):
+    from genomeflow.app import WindowManager
+
+    a, b, c = genomes
+    manager.open_path(a)
+    win = manager.windows[0]
+    win.genomeRequested.emit(b)
+    win.open_genome_in(c, "side")
+    win.close()
+    qapp.processEvents()
+    again = WindowManager()
+    assert again.open_last()
+    win2 = again.windows[0]
+    assert win2.split
+    assert _names(win2, win2._panes[0]) == ["Csat_v2.fa", "Ccart_v1.fa"]
+    assert _names(win2, win2._panes[1]) == ["Cpall_v1.fa"]
+    # only the tabs in front were loaded
+    hidden = [t for t in win2.genome_tabs() if t not in win2._visible_tabs()]
+    assert hidden and all(t.asleep for t in hidden)
+    win2.close()
+    qapp.processEvents()
