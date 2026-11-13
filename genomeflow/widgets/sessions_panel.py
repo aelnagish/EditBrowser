@@ -1,7 +1,9 @@
 """Sessions section of the navigator rail: store the current view, load a saved one.
 
 Lists recent ``.rvgb`` sessions under Gene editor. Store / Load open the same
-dialogs as File > Save Session… / Open Session…; clicking a recent name loads it.
+dialogs as File > Save Session… / Open Session…; clicking a recent name opens it in
+place of the genome in front, a middle click opens it in a new tab, and its right-click
+menu also opens it on the other side of a split window.
 """
 
 from __future__ import annotations
@@ -12,6 +14,7 @@ from PySide6.QtCore import Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QHBoxLayout,
+    QMenu,
     QLabel,
     QPushButton,
     QSizePolicy,
@@ -27,6 +30,9 @@ class SessionsPanel(QWidget):
 
     loadRequested = Signal(object)   # Path | None (None → pick a file)
     storeRequested = Signal(object)  # Path | None (None → pick a file)
+    # Path, "replace" | "tab" | "side": in place of the genome in front, in a new tab,
+    # or on the other side of the window
+    openInRequested = Signal(object, str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -109,5 +115,18 @@ class SessionsPanel(QWidget):
                            name_first=True, show_note=False, tip_delay_ms=0,
                            parent=self)
             row.clicked.connect(lambda p=path: self.loadRequested.emit(p))
+            row.middleClicked.connect(lambda p=path: self.openInRequested.emit(p, "tab"))
+            row.menuRequested.connect(lambda pos, p=path: self._row_menu(p, pos))
             self._list.addWidget(row)
         self.empty.setVisible(not shown)
+
+    def _row_menu(self, path: Path, pos) -> None:
+        """Right-click on a recent session: where to open it."""
+        self.session_menu(path).exec(pos)
+
+    def session_menu(self, path: Path) -> QMenu:
+        menu = QMenu(self)
+        menu.addAction("Open", lambda: self.openInRequested.emit(path, "replace"))
+        menu.addAction("Open in new tab", lambda: self.openInRequested.emit(path, "tab"))
+        menu.addAction("Open to the side", lambda: self.openInRequested.emit(path, "side"))
+        return menu

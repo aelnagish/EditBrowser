@@ -508,6 +508,7 @@ class _ListRow(QFrame):
 
     clicked = Signal()
     menuRequested = Signal(object)
+    middleClicked = Signal()
     hoverText = Signal(object)
     hoverLeft = Signal(object)
 
@@ -610,6 +611,8 @@ class _ListRow(QFrame):
             self.clicked.emit()
         elif event.button() == Qt.MouseButton.RightButton:
             self.menuRequested.emit(event.globalPosition().toPoint())
+        elif event.button() == Qt.MouseButton.MiddleButton:
+            self.middleClicked.emit()
 
     def contextMenuEvent(self, event) -> None:
         event.accept()

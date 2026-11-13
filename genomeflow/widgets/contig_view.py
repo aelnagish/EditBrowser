@@ -3957,6 +3957,7 @@ class ContigViewPanel(QWidget):
         sessions_sec.toggled.connect(lambda on: _write("rail_sessions", bool(on)))
         self.sessions_panel.loadRequested.connect(self._sessions_load)
         self.sessions_panel.storeRequested.connect(self._sessions_store)
+        self.sessions_panel.openInRequested.connect(self._sessions_open_in)
         team_sec = self._rail.add_section("Team")
         self.genes.attach_team(team_sec)
         team_sec.toggled.connect(lambda on: self.genes.refresh() if on else None)
@@ -6605,9 +6606,21 @@ class ContigViewPanel(QWidget):
         self.fileWritten.emit(Path(target))
         self._refresh_sessions_panel(Path(target))
 
+    def _sessions_open_in(self, path, where: str) -> None:
+        """Sessions rail, a recent .rvgb: in place of this genome, in a new tab, or on
+        the other side (a browser window with tabs); else it is loaded here."""
+        win = self.window()
+        if hasattr(win, "open_genome_in"):
+            win.open_genome_in(Path(path), where)
+            return
+        self._sessions_load(path)
+
     def _sessions_load(self, path=None) -> None:
         """Sessions rail: Load… or a recent .rvgb row."""
         win = self.window()
+        if path is not None and hasattr(win, "open_genome_in"):
+            win.open_genome_in(Path(path), "replace")
+            return
         if hasattr(win, "open_session_file"):
             win.open_session_file(str(path) if path else None)
             self._refresh_sessions_panel()
