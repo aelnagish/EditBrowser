@@ -17,6 +17,7 @@ import zlib
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import unquote
 
 from genome_vcs import diff as df
 from genome_vcs import merge as mg
@@ -46,6 +47,21 @@ CREATE TABLE IF NOT EXISTS merge_state(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS conflicts(
     unit TEXT PRIMARY KEY, base TEXT, ours TEXT, theirs TEXT);
 """
+
+
+def change_kind(detail: str) -> str:
+    """The kind of one line of ``diff.describe``: what a curator changed in a gene."""
+    if ": status " in detail:
+        return "status"
+    if detail.startswith("transcript "):
+        return "transcripts added or removed"
+    if " exon " in detail:
+        return "exons"
+    if ": CDS " in detail:
+        return "CDS"
+    if ": strand " in detail:
+        return "strand"
+    return "names and notes"
 
 
 class VCSError(RuntimeError):
@@ -87,6 +103,36 @@ class MergeResult:
     merged: int = 0             # units taken from the other side or merged
     conflicts: list[Conflict] | None = None
     warnings: list[str] | None = None
+    two: list[str] | None = None    # genes now kept in two versions (never a stop)
+
+
+@dataclass
+class Review:
+    """A manager's word on a gene: "confirmed" or "returned" (with a note)."""
+    unit: str
+    state: str
+    by: str
+    at: str
+    note: str
+    current: bool               # still about the gene as it is now (not changed since)
+
+
+@dataclass
+class TwoVersions:
+    """A gene two curators changed differently: one version is shown (it is in the
+    annotation), the other is kept beside it until they settle which stays."""
+    unit: str
+    shown_by: str
+    kept_by: str
+    ask: str                    # who asked a manager ("" when no one)
+    base: str | None            # the unit's text in each version (None: not there)
+    shown: str | None
+    kept: str | None
+    since: str = ""             # when the two versions met
+
+    @property
+    def place(self) -> tuple[str, int, int, str]:
+        return ser.unit_place(self.shown or self.kept or self.base or "")
 
 
 def _now() -> str:
@@ -313,6 +359,9 @@ class Repository:
         except Exception:
             self.db.execute("ROLLBACK")
             raise
+        # the kept second versions are not in the file: they stay as they are
+        out.update({k: h for k, h in self.state(self.head_commit()).items()
+                    if ser.is_extra(k)})
         return out
 
     def write_working(self, state: dict[str, str]) -> None:
@@ -339,6 +388,7 @@ class Repository:
         None when nothing changed (stamps and line order do not count)."""
         author = (author or self.user or "unknown").strip()
         parent = self.head_commit()
+        say = message
         state = self.read_working() if state is None else state
         before = self.state(parent)
         changes = {k: h for k, h in state.items() if before.get(k) != h}
@@ -346,6 +396,8 @@ class Repository:
         if parent2 is None and parent is not None:
             if not df.diff_states(before, state, self.blob):
                 return None
+        if callable(say):
+            message = say(sorted(changes))   # a note written from what changed
         graph = self._graph()
         depth = 1 + max([graph[p][2] for p in (parent, parent2) if p in graph] or [0])
         when = _now()
@@ -369,6 +421,103 @@ class Repository:
             raise
         self._states[cid] = dict(state)
         return cid
+
+    def start_units(self) -> int:
+        """How many units (genes) the first commit of the team had."""
+        row = self.db.execute(
+            "SELECT id FROM commits WHERE parent IS NULL ORDER BY time, id LIMIT 1").fetchone()
+        if row is None:
+            return 0
+        got = self.db.execute(
+            "SELECT COUNT(*) FROM changes WHERE commit_id=? AND hash IS NOT NULL "
+            "AND unit NOT LIKE '#%'", (row[0],)).fetchone()
+        return int(got[0]) if got else 0
+
+    def start_places(self) -> dict[str, tuple[str, int, int, str]]:
+        """Where each gene of the first commit was: unit -> (seqid, start, end, strand)."""
+        row = self.db.execute(
+            "SELECT id FROM commits WHERE parent IS NULL ORDER BY time, id LIMIT 1").fetchone()
+        if row is None:
+            return {}
+        return {unit: ser.unit_place(self.blob(h)) for unit, h in self.state(row[0]).items()
+                if not unit.startswith("#")}
+
+    def contributions(self, ref: str | None = None, working: bool = False) -> dict[str, dict]:
+        """Who did what since the team started: for each curator the genes they
+        approved without changing them, modified (and what), created and deleted.
+
+        The version of ``ref`` (default: this branch; ``working``: the file as it is)
+        is compared, gene by gene, with the first save point. A gene is credited to the
+        curator stamped on it (the last one who edited it), else to the author of the
+        last save point that changed it. ``{name: {"approved", "modified", "new",
+        "deleted", "marked": counts, "what": {kind: count}, "genes": [(gene, kind,
+        [details])]}}``."""
+        row = self.db.execute(
+            "SELECT id FROM commits WHERE parent IS NULL ORDER BY time, id LIMIT 1").fetchone()
+        if row is None:
+            return {}
+        start = self.state(row[0])
+        if working:
+            now = self.read_working()
+        else:
+            now = self.state(self.resolve_ref(ref) if ref else self.head_commit())
+        out: dict[str, dict] = {}
+
+        def person(name: str) -> dict:
+            return out.setdefault(name or "no name", {
+                "approved": 0, "modified": 0, "new": 0, "deleted": 0, "marked": 0,
+                "what": {}, "genes": []})
+
+        def last_author(unit: str) -> str:
+            got = self.db.execute(
+                "SELECT c.author FROM changes x JOIN commits c ON c.id = x.commit_id "
+                "WHERE x.unit=? AND c.parent2 IS NULL ORDER BY c.time DESC, c.depth DESC "
+                "LIMIT 1", (unit,)).fetchone()
+            return got[0] if got else ""
+
+        def who(unit: str, text: str | None) -> str:
+            if text:
+                top = next((f for f in ser.features(text) if not f.parents), None)
+                name = unquote(top.attr("last_curator")) if top is not None else ""
+                if name:
+                    return name
+            return last_author(unit)
+
+        for unit in set(start) | set(now):
+            if unit.startswith("#"):
+                continue
+            ha, hb = start.get(unit), now.get(unit)
+            if ha == hb:
+                continue
+            ta = self.blob(ha) if ha is not None else None
+            tb = self.blob(hb) if hb is not None else None
+            if ta is not None and tb is not None and ser.semantic(ta) == ser.semantic(tb):
+                continue
+            if tb is None:
+                p = person(last_author(unit))
+                p["deleted"] += 1
+                p["genes"].append((unit, "deleted", []))
+                continue
+            p = person(who(unit, tb))
+            if ta is None:
+                p["new"] += 1
+                p["genes"].append((unit, "new", []))
+                continue
+            details = df.describe(ta, tb)
+            kinds = {change_kind(d) for d in details}
+            if kinds <= {"status"}:
+                done = any(d.endswith(("-> Approved", "-> Finished")) for d in details)
+                key = "approved" if done else "marked"
+                p[key] += 1
+                p["genes"].append((unit, "approved, unchanged" if done else "marked", details))
+                continue
+            p["modified"] += 1
+            for k in sorted(kinds - {"status"}):
+                p["what"][k] = p["what"].get(k, 0) + 1
+            p["genes"].append((unit, "modified", details))
+        for p in out.values():
+            p["genes"].sort()
+        return out
 
     def log(self, ref: str | None = None, n: int = 200) -> list[Commit]:
         """The commits behind a branch, newest first."""
@@ -453,10 +602,13 @@ class Repository:
     def merging(self) -> bool:
         return bool(self._get("merge_state", "theirs"))
 
-    def merge(self, branch: str, author: str | None = None) -> MergeResult:
+    def merge(self, branch: str, author: str | None = None, prefer=None) -> MergeResult:
         """Merge another branch into this one, gene by gene. Without conflicts this makes
         the merge commit; with conflicts the working file keeps our version of those
-        genes until ``resolve`` and ``finish_merge``."""
+        genes until ``resolve`` and ``finish_merge``.
+
+        With ``prefer`` (see ``merge.merge_states``) the merge never stops: a gene both
+        sides changed differently keeps both versions (``two_versions``)."""
         self._need_clean("merging")
         theirs = self.resolve_ref(branch)
         ours = self.head_commit()
@@ -473,14 +625,19 @@ class Repository:
             self.write_working(self.state(theirs))
             return MergeResult(branch, "fast-forward", theirs, merged=n)
         base = self.merge_base(ours, theirs)
-        sm = mg.merge_states(self.state(base), self.state(ours), self.state(theirs), self.blob)
+        other = branch.split("/")[-1]
+        sm = mg.merge_states(self.state(base), self.state(ours), self.state(theirs), self.blob,
+                             prefer, (self.head.split("/")[-1], other))
         for text in sm.new_blobs.values():
             self.put_blob(text)
         n = sum(1 for how in sm.auto.values() if how != "ours")
         if not sm.conflicts:
-            cid = self.commit(f"Merge {branch}", author, state=sm.merged, parent2=theirs)
+            note = f"Merge {branch}" + (
+                f" (two versions kept: {', '.join(sm.two[:5])}"
+                f"{', …' if len(sm.two) > 5 else ''})" if sm.two else "")
+            cid = self.commit(note, author, state=sm.merged, parent2=theirs)
             self.write_working(sm.merged)
-            return MergeResult(branch, "merged", cid, n, [], sm.warnings)
+            return MergeResult(branch, "merged", cid, n, [], sm.warnings, sm.two)
         self.db.execute("BEGIN")
         self._set("merge_state", "theirs", theirs)
         self._set("merge_state", "branch", branch)
@@ -524,6 +681,120 @@ class Repository:
         cid = self.commit(f"Merge {branch}", author, parent2=theirs)
         self.db.execute("DELETE FROM merge_state")
         return cid
+
+    # two versions of a gene ---------------------------------------------------
+
+    def two_versions(self, ref: str | None = None) -> list[TwoVersions]:
+        """The genes kept in two versions, on this branch (or ``ref``)."""
+        state = self.state(self.resolve_ref(ref) if ref else self.head_commit())
+        out = []
+        for key in sorted(k for k in state if k.startswith(ser.TWO)):
+            unit = key[len(ser.TWO):]
+            info, kept = ser.two_parse(self.blob(state[key]))
+            base = info.get("base") or None
+            try:
+                base_text = self.blob(base) if base else None
+            except VCSError:
+                base_text = None
+            when = self.db.execute(
+                "SELECT MIN(c.time) FROM changes x JOIN commits c ON c.id = x.commit_id "
+                "WHERE x.unit=? AND x.hash=?", (key, state[key])).fetchone()
+            out.append(TwoVersions(
+                unit, info.get("shown", ""), info.get("kept", ""), info.get("ask", ""),
+                base_text, self.blob(state[unit]) if unit in state else None, kept,
+                (when[0] if when else "") or ""))
+        return out
+
+    def settle(self, unit: str, keep: str = "shown", author: str | None = None) -> str | None:
+        """Settle a gene kept in two versions: ``keep`` "shown" (the gene as it is in
+        the file now, with any edit made since) or "kept" (the other version comes
+        back). The version not chosen stays in the history."""
+        key = ser.TWO + unit
+        state = self.read_working()
+        if key not in state:
+            raise VCSError(f"{unit} is not kept in two versions.")
+        info, kept = ser.two_parse(self.blob(state[key]))
+        if keep == "kept":
+            if kept is None:
+                state.pop(unit, None)
+            else:
+                state[unit] = self.put_blob(kept)
+        del state[key]
+        whose = info.get("kept" if keep == "kept" else "shown") or "?"
+        cid = self.commit(f"Settled {unit}: {whose}'s version stays", author, state=state)
+        self.write_working(state)
+        return cid
+
+    def ask_manager(self, unit: str, who: str) -> str | None:
+        """Hand a gene kept in two versions to the managers (``who`` asks)."""
+        key = ser.TWO + unit
+        state = self.read_working()
+        if key not in state:
+            raise VCSError(f"{unit} is not kept in two versions.")
+        info, kept = ser.two_parse(self.blob(state[key]))
+        text = ser.two_text(info.get("shown", ""), info.get("kept", ""),
+                            info.get("base") or None, kept, who)
+        state[key] = self.put_blob(text)
+        return self.commit(f"{who} asked a manager about {unit}", who, state=state)
+
+    # the managers' approval ------------------------------------------------------
+
+    def reviews(self, ref: str | None = None, working: bool = False) -> dict[str, Review]:
+        """The managers' word on each gene that has one (``working``: against the file
+        as it is now, so an edit not yet in a save point already counts as a change)."""
+        if working:
+            state = self.read_working()
+        else:
+            state = self.state(self.resolve_ref(ref) if ref else self.head_commit())
+        out = {}
+        for key, h in state.items():
+            if not key.startswith(ser.REVIEW):
+                continue
+            unit = key[len(ser.REVIEW):]
+            info = ser.review_parse(self.blob(h))
+            now = ser.unit_sum(self.blob(state[unit]) if unit in state else None)
+            out[unit] = Review(unit, info.get("state", ""), info.get("by", ""),
+                               info.get("at", ""), info.get("note", ""),
+                               info.get("sum", "") == now)
+        return out
+
+    def review(self, units: list[str], state: str, by: str, note: str = "") -> str | None:
+        """A manager confirms genes as they are now, or returns them to their curator
+        with a note ("": the word is taken back). One save point."""
+        now = self.read_working()
+        when = _now()
+        for unit in units:
+            key = ser.REVIEW + unit
+            if not state:
+                now.pop(key, None)
+                continue
+            about = ser.unit_sum(self.blob(now[unit]) if unit in now else None)
+            now[key] = self.put_blob(ser.review_text(state, by, when, about, note))
+        word = {ser.CONFIRMED: "confirmed", ser.RETURNED: "returned"}.get(state, "took back")
+        n = len(units)
+        names = ", ".join(units[:3]) + (", …" if n > 3 else "")
+        return self.commit(f"{by} {word} {n} gene{'' if n == 1 else 's'} ({names})"
+                           + (f": {note}" if note else ""), by, state=now)
+
+    def confirmed_state(self, ref: str | None = None) -> tuple[dict[str, str], int]:
+        """The official result: every gene a manager confirmed, as confirmed; every
+        other gene as it was when the team started (a new gene not confirmed yet is
+        not in it). Returns the state and the number of confirmed genes."""
+        row = self.db.execute(
+            "SELECT id FROM commits WHERE parent IS NULL ORDER BY time, id LIMIT 1").fetchone()
+        start = self.state(row[0]) if row else {}
+        state = self.state(self.resolve_ref(ref) if ref else self.head_commit())
+        out = {k: h for k, h in start.items() if not ser.is_extra(k)}
+        n = 0
+        for unit, r in self.reviews(ref).items():
+            if r.state != ser.CONFIRMED or not r.current:
+                continue
+            n += 1
+            if unit in state:
+                out[unit] = state[unit]
+            else:
+                out.pop(unit, None)
+        return out, n
 
     def abort_merge(self) -> None:
         self.db.execute("DELETE FROM merge_state")

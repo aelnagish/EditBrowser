@@ -24,10 +24,10 @@ from genomeflow.backends.features import SequenceFeature, pack_feature_display_r
 
 ANNOTATION_SELECT_BUTTON_RENDERED_WIDTH = 64
 ANNOTATION_FIT_BUTTON_RENDERED_WIDTH = 37
-ZOOM_CONTROL_HEIGHT = 22          # − / + (synced to chips when the bar is shown)
-ZOOM_SLIDER_HEIGHT = 22
+ZOOM_CONTROL_HEIGHT = 20          # − / + (synced under the locus chips)
+ZOOM_SLIDER_HEIGHT = 20
 ANNOTATION_ZOOM_SLIDER_WIDTH = 120
-OVERVIEW_SELECT_FIT_HEIGHT = 22   # Select / Fit / Mark fallback before chip sync
+OVERVIEW_SELECT_FIT_HEIGHT = 20   # Select / Fit / Mark fallback before chip sync
 _ZOOM_BTN_SIDE = ZOOM_CONTROL_HEIGHT
 
 # background of each base in the sequence rows

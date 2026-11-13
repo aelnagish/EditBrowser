@@ -219,11 +219,40 @@ def test_coverage_hover_shows_at_once(qapp, tmp_path):
     local = QPointF(c.x_of(150), top + 4)
     card = c.track_hover_card(local)
     assert card is not None and card.get("compact")
-    assert "; depth " in card["lines"][0]
-    assert ": depth " not in card["lines"][0]
+    assert len(card["lines"]) >= 2
+    assert card["lines"][0].startswith("Position ")
+    assert card["lines"][1].startswith("Depth ")
     c._request_track_hover(c.viewport().mapToGlobal(local.toPoint()), card)
     assert c._hover_card is not None
-    assert "; depth " in c._hover_card.lines[0]
+    assert c._hover_card.lines[0].startswith("Position ")
+    assert c._hover_card.lines[1].startswith("Depth ")
+    panel.close()
+
+
+def test_coverage_hover_depth_follows_the_pointer(qapp, tmp_path):
+    """Moving along the strip refreshes Depth, not only Position."""
+    fa = tmp_path / "g.fa"
+    fa.write_text(">chr1\n" + "ACGT" * 2500 + "\n")
+    _session, panel = _open_bam(qapp, fa, _snp_bam(tmp_path))
+    c = panel.canvas
+    c.show_range(100, 400)
+    c.viewport().grab()
+    top, _h = c._extra_spans[0]
+    a = QPointF(c.x_of(120), top + 4)
+    b = QPointF(c.x_of(280), top + 4)
+    card_a = c.track_hover_card(a)
+    card_b = c.track_hover_card(b)
+    assert card_a and card_b and card_a["compact"] and card_b["compact"]
+    assert card_a["lines"] != card_b["lines"]
+    c._request_track_hover(c.viewport().mapToGlobal(a.toPoint()), card_a)
+    tip = c._hover_card
+    assert tip is not None
+    assert tip.lines == card_a["lines"]
+    c._request_track_hover(c.viewport().mapToGlobal(b.toPoint()), card_b)
+    assert c._hover_card is tip
+    assert tip.lines == card_b["lines"]
+    plains = tip.findChildren(QLabel, "plain")
+    assert [p.text() for p in plains] == card_b["lines"]
     panel.close()
 
 

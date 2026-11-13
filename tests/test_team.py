@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import time
 
-from genome_vcs import Repository
+from genome_vcs import Repository, team_files
+
+BLOCK = [0]          # genes per block the manager picks when the team starts (0: none)
 
 GFF = "".join(
     f"c\t.\tgene\t{a}\t{b}\t.\t+\t.\tID=g{k}\n"
@@ -44,6 +46,7 @@ def test_two_curators_in_genomeflow(qapp, tmp_path, monkeypatch):
     from genomeflow.widgets import team_ui
 
     said = []
+    monkeypatch.setattr(team_ui.QInputDialog, "getInt", lambda *a, **k: (BLOCK[0], True))
     monkeypatch.setattr(team_ui.QMessageBox, "information", lambda *a: said.append(a[2]))
     monkeypatch.setattr(team_ui.QMessageBox, "warning", lambda *a: said.append("!" + a[2]))
     texts, folders, files, items = [], [], [], []
@@ -83,7 +86,10 @@ def test_two_curators_in_genomeflow(qapp, tmp_path, monkeypatch):
     _wait(qapp, alice, 0)
     files += [str(shared)]
     folders += [str(tmp_path / "alice" / "copy")]
-    texts += ["Alice"]
+    team = team_files.TeamFolder(shared)
+    assert team.managers() == ["Bob"]      # who makes the team is its first manager
+    team.add_member("Alice", by="Bob")     # … and puts the names in the list
+    items[:] = ["Alice"]                   # she picks hers from the list
     alice.genes.team.join()
     _wait(qapp, alice, 1)
     a = alice.genes
@@ -104,11 +110,23 @@ def test_two_curators_in_genomeflow(qapp, tmp_path, monkeypatch):
     t.sync()
     a.team.changes()
     items[:] = ["Alice"]
-    g.team.get_work()                       # g2 conflicts: settled as hers
-    assert not repo.merging(), said
+    g.team.get_work()                       # g2: changed differently by both
+    assert not repo.merging(), said         # nothing stops: both versions are kept
+    [two] = repo.two_versions()
+    assert two.unit == "g2" and {two.shown_by, two.kept_by} == {"Alice", "Bob"}
+    assert "both versions are kept" in said[-1], said
+    g.refresh()
+    assert "kept in two versions" in g.team_panel.conflict_text.text()
+    assert g.team_panel.buttons["resolve"].text() == "Settle 1 gene…"
+    hover = dict(g.team.hover_rows(t, type("I", (), {"info": {"_gid": "g2"}})()))
+    assert "settle in Team" in hover["Two versions"]
+    # the dialog: Bob is one of the two, so he may settle; he takes hers
+    dlg = team_ui.TwoVersionsDialog(g.team, repo)
+    assert dlg.keep.isEnabled() and dlg.other.isEnabled() and dlg.table.rowCount() == 1
+    dlg._settle("shown" if two.shown_by == "Alice" else "kept")
+    assert dlg.table.rowCount() == 0 and repo.two_versions() == []
     assert t.doc.find("t2")[1].exons == [(999, 1500)]
     assert t.doc.find("t1")[1].tag == "Approved"
-    assert any("merge is complete" in x for x in said)
     g.team.push()
     assert "Shared" in said[-1], said
     # history and the rail
@@ -139,6 +157,7 @@ def test_sync_with_team_and_the_panel(qapp, tmp_path, monkeypatch):
     from genomeflow.widgets import team_ui
 
     said = []
+    monkeypatch.setattr(team_ui.QInputDialog, "getInt", lambda *a, **k: (BLOCK[0], True))
     monkeypatch.setattr(team_ui.QMessageBox, "information", lambda *a: said.append(a[2]))
     monkeypatch.setattr(team_ui.QMessageBox, "warning", lambda *a: said.append("!" + a[2]))
     texts, folders, files = [], [], []
@@ -168,7 +187,9 @@ def test_sync_with_team_and_the_panel(qapp, tmp_path, monkeypatch):
     _wait(qapp, alice, 0)
     files += [str(shared)]
     folders += [str(tmp_path / "alice" / "copy")]
-    texts += ["Alice"]
+    team_files.TeamFolder(shared).add_member("Alice", by="Bob")
+    monkeypatch.setattr(team_ui.QInputDialog, "getItem",
+                        lambda _p, _t, _l, opts, *a, **k: ("Alice", True))
     alice.genes.team.join()
     _wait(qapp, alice, 1)
     a = alice.genes
@@ -176,7 +197,6 @@ def test_sync_with_team_and_the_panel(qapp, tmp_path, monkeypatch):
     at.doc.set_exon_edge("t2", 0, "end", 1500)
     at.doc.set_tag("t3", "Approved")
     at.sync()
-    texts += ["alice fixes t2"]
     a.team.sync()
     assert "shared" in a.team.last_result, said
 
@@ -195,9 +215,8 @@ def test_sync_with_team_and_the_panel(qapp, tmp_path, monkeypatch):
     assert p.where.full_text() == shared.name
     lines = [p.waiting.itemAt(i).layout().itemAt(1).widget().text()
              for i in range(p.waiting.count())]
-    assert any("not in a save point" in x for x in lines), lines
+    assert any("not shared yet" in x for x in lines), lines
     assert any("New work from Alice" in x for x in lines), lines
-    texts += ["bob approves t1"]
     g.team.sync()
     assert t.doc.find("t2")[1].exons == [(999, 1500)]
     assert t.doc.find("t3")[1].tag == "Approved"
@@ -206,22 +225,46 @@ def test_sync_with_team_and_the_panel(qapp, tmp_path, monkeypatch):
     g.refresh()
     lines = [p.waiting.itemAt(i).layout().itemAt(1).widget().text()
              for i in range(p.waiting.count())]
-    assert lines == ["Up to date with the shared copy"], lines
+    assert lines == ["Up to date with the shared copy",
+                     "2 checked genes to confirm (⋯ > Approval…)"], lines
+    # the history notes are written from what changed, under the author's name
+    notes = [(c.author, c.message) for c in g.team.repo(t).log()]
+    assert ("Alice", "Alice: 2 genes (g2, g3)") in notes, notes
+    assert ("Bob", "Bob: 1 gene (g1)") in notes, notes
+    # progress: checked genes out of all, who checked them, and the starting count
+    got = g.progress_counts()
+    assert (got["done"], got["total"], got["start"]) == (2, 3, 3), got
+    assert got["by"] == {"Alice": 1, "Bob": 1}, got
+    assert g.panel.progress.text.startswith("Checked 2 of 3 genes"), g.panel.progress.text
 
-    # both change g2: Alice's Sync stops at the conflict, settles it, then shares
+    # both change g2: Alice's Sync does not stop; both versions are kept and shared
     t.doc.set_exon_edge("t2", 0, "end", 1450)
     t.sync()
-    texts += ["bob t2"]
     g.team.sync()
     at.doc.set_exon_edge("t2", 0, "end", 1480)
     at.sync()
-    texts += ["alice t2 again"]
     a.team.sync()
-    assert any("merge is complete" in x for x in said), said
-    assert at.doc.find("t2")[1].exons == [(999, 1450)]       # "theirs" = Bob's
-    from genome_vcs import Repository
-
-    assert not Repository.find(at.path).merging()
+    assert "both versions are kept" in a.team.last_result, a.team.last_result
+    arepo = a.team.repo(at)
+    assert not arepo.merging()
+    [two] = arepo.two_versions()
+    assert (two.shown_by, two.kept_by) == ("Alice", "Bob")   # the later edit is shown
+    assert at.doc.find("t2")[1].exons == [(999, 1480)]
+    a.refresh()
+    assert a.team_panel.buttons["resolve"].text() == "Settle 1 gene…"
+    # Bob's next Sync shows him the same; a third curator could look but not settle
+    g.team.sync()
+    assert [x.unit for x in g.team.repo(t).two_versions()] == ["g2"]
+    assert t.doc.find("t2")[1].exons == [(999, 1480)]
+    assert not a.team.two_is_mine(arepo, type("X", (), {"shown_by": "Carol",
+                                                        "kept_by": "Dave"})())
+    # Alice asks a manager (Bob made the team: he is one); then takes Bob's version
+    assert a.team.ask_manager("g2") and arepo.two_versions()[0].ask == "Alice"
+    assert a.team.settle_two("g2", "kept")
+    assert at.doc.find("t2")[1].exons == [(999, 1450)]
+    a.team.sync()
+    g.team.sync()
+    assert g.team.repo(t).two_versions() == []
     # any version can be written out as a plain GFF3
     out = tmp_path / "alice_version.gff3"
     monkeypatch.setattr(team_ui.QFileDialog, "getSaveFileName", lambda *a, **k: (str(out), ""))
@@ -241,6 +284,7 @@ def test_join_refuses_a_copy_inside_the_shared_folder(qapp, tmp_path, monkeypatc
     from genomeflow.widgets import team_ui
 
     said = []
+    monkeypatch.setattr(team_ui.QInputDialog, "getInt", lambda *a, **k: (BLOCK[0], True))
     monkeypatch.setattr(team_ui.QMessageBox, "warning", lambda *a: said.append(a[2]))
     shared_dir = tmp_path / "shared"
     shared_dir.mkdir()
@@ -306,10 +350,47 @@ def test_a_name_already_in_the_team_is_refused(qapp, tmp_path, monkeypatch):
                         lambda *a, **k: (str(shared), ""))
     monkeypatch.setattr(team_ui.QFileDialog, "getExistingDirectory",
                         lambda *a, **k: str(tmp_path / "alice" / "copy"))
+    monkeypatch.setattr(team_ui.TeamMenu, "_is_me", lambda self, name, computers=None: False)
     p.genes.team.join()
     assert any("already uses the name" in x for x in said), said
     _wait(qapp, p, 1)
     assert p.genes.team.repo(p.genes.track()).head == "curator/Alice"
+    p.close()
+
+
+def test_the_same_curator_on_a_second_computer(qapp, tmp_path, monkeypatch):
+    """Bob joins again from another computer under his own name: that copy carries on
+    with his branch and the work he shared from the first one."""
+    from genome_vcs import Repository
+    from genomeflow.widgets import team_ui
+
+    said, texts = [], ["Bob"]
+    monkeypatch.setattr(team_ui.QMessageBox, "warning", lambda *a: said.append(a[2]))
+    monkeypatch.setattr(team_ui.QMessageBox, "information", lambda *a: said.append(a[2]))
+    monkeypatch.setattr(team_ui.QInputDialog, "getText", lambda *a, **k: (texts.pop(0), True))
+    monkeypatch.setattr(team_ui.TeamMenu, "_is_me", lambda self, name, computers=None: True)
+    (tmp_path / "pc1").mkdir()
+    (tmp_path / "pc1" / "ann.gff3").write_text(GFF)
+    pc1 = Repository.init(tmp_path / "pc1" / "ann.gff3", "Bob")
+    pc1.create_branch("curator/Bob")
+    pc1.switch("curator/Bob")
+    shared = pc1.make_shared(tmp_path / "shared" / "ann.team.gvcs")
+    text = (tmp_path / "pc1" / "ann.gff3").read_text().replace("\t1400\t", "\t1450\t")
+    (tmp_path / "pc1" / "ann.gff3").write_text(text)
+    pc1.commit("on the first computer")
+    pc1.push()
+    pc1.close()
+    p = _panel(qapp, tmp_path / "pc2", "")
+    monkeypatch.setattr(team_ui.QFileDialog, "getOpenFileName",
+                        lambda *a, **k: (str(shared), ""))
+    monkeypatch.setattr(team_ui.QFileDialog, "getExistingDirectory",
+                        lambda *a, **k: str(tmp_path / "pc2" / "copy"))
+    p.genes.team.join()
+    assert not any("already uses the name" in x for x in said), said
+    _wait(qapp, p, 1)
+    t = p.genes.track()
+    assert p.genes.team.repo(t).head == "curator/Bob"
+    assert t.doc.find("t2")[1].exons[-1][1] == 1450
     p.close()
 
 
@@ -341,3 +422,416 @@ def test_editing_on_a_teammates_branch(tmp_path):
     text = alice.working.read_text()
     assert "\t450\t" in text and "\t2700\t" in text
     assert {c.author for c in alice.log()} >= {"Bob", "Alice"}
+
+
+def test_contributions_count_who_did_what(tmp_path):
+    """Approved without a change, modified (and what), new and deleted genes, each
+    counted for the curator who did it."""
+    from genome_vcs import Repository
+
+    f = tmp_path / "ann.gff3"
+    f.write_text(GFF)
+    repo = Repository.init(f, "Boss")
+    text = f.read_text()
+    # Alice approves g1 as it is and moves an exon edge of g2
+    text = text.replace("ID=t1;Parent=g1", "ID=t1;Parent=g1;status=Approved")
+    text = text.replace("ID=g1\n", "ID=g1;last_curator=Alice;last_edited=2026-11-12\n")
+    text = text.replace("\t1400\t", "\t1450\t")
+    text = text.replace("ID=g2\n", "ID=g2;last_curator=Alice;last_edited=2026-11-12\n")
+    f.write_text(text)
+    repo.commit("alice", "Alice")
+    # Bob deletes g3 and adds g4
+    text = "".join(ln for ln in f.read_text().splitlines(True) if "g3" not in ln and "t3" not in ln)
+    text += ("c\t.\tgene\t3000\t3300\t.\t+\t.\tID=g4;last_curator=Bob\n"
+             "c\t.\tmRNA\t3000\t3300\t.\t+\t.\tID=t4;Parent=g4\n"
+             "c\t.\texon\t3000\t3300\t.\t+\t.\tParent=t4\n")
+    f.write_text(text)
+    repo.commit("bob", "Bob")
+    got = repo.contributions()
+    a, b = got["Alice"], got["Bob"]
+    assert (a["approved"], a["modified"], a["new"], a["deleted"]) == (1, 1, 0, 0), a
+    assert a["what"] == {"exons": 1}, a
+    assert (b["approved"], b["modified"], b["new"], b["deleted"]) == (0, 0, 1, 1), b
+    assert got == repo.contributions(working=True)
+    assert repo.start_units() == 3
+
+
+def test_the_team_folder_keeps_names_roles_and_computers(tmp_path):
+    team = team_files.TeamFolder(tmp_path / "ann.team.gvcs")
+    assert not team.exists() and team.is_manager("Anyone")    # no list yet: all may
+    team.add_member("Bob", team_files.MANAGER)
+    team.add_member("Alice", by="Bob")
+    assert team.exists() and team.root.name == "ann.team.gvcs.team"
+    assert team.managers() == ["Bob"] and team.role("Alice") == "curator"
+    assert team.is_manager("Bob") and not team.is_manager("Alice")
+    try:
+        team.add_member("alice")                  # the same name, typed differently
+    except ValueError as exc:
+        assert "Alice" in str(exc)
+    else:
+        raise AssertionError("a second spelling of a name was taken")
+    # the same name from two computers: each is told about the other
+    assert team.seen("Alice", "pc1", "office") == []
+    other = team.seen("Alice", "pc2", "laptop")
+    assert [o["host"] for o in other] == ["office"]
+    assert {c["id"] for c in team.computers("Alice")} == {"pc1", "pc2"}
+    assert set(team.everyone()) == {"Alice"}
+    # no manager left: anyone can become one
+    team.remove_member("Bob")
+    assert team.is_manager("Alice")
+
+
+def test_names_roles_and_the_hover_line(qapp, tmp_path, monkeypatch):
+    """The maker of a team is its manager and adds the names; a curator sees the list
+    but cannot change it; a second computer under the same name is noticed at Sync;
+    hovering a gene says what happened to it."""
+    from genomeflow.widgets import team_ui
+
+    said = []
+    monkeypatch.setattr(team_ui.QInputDialog, "getInt", lambda *a, **k: (BLOCK[0], True))
+    monkeypatch.setattr(team_ui.QMessageBox, "information", lambda *a: said.append(a[2]))
+    monkeypatch.setattr(team_ui.QMessageBox, "warning", lambda *a: said.append("!" + a[2]))
+    texts, folders, files = [], [], []
+    monkeypatch.setattr(team_ui.QInputDialog, "getText",
+                        lambda *a, **k: (texts.pop(0) if texts else "", True))
+    monkeypatch.setattr(team_ui.QInputDialog, "getItem",
+                        lambda _p, _t, _l, opts, *a, **k: ("Alice", True))
+    monkeypatch.setattr(team_ui.QFileDialog, "getExistingDirectory",
+                        lambda *a, **k: folders.pop(0))
+    monkeypatch.setattr(team_ui.QFileDialog, "getOpenFileName",
+                        lambda *a, **k: (files.pop(0), ""))
+
+    bob = _panel(qapp, tmp_path / "bob", GFF)
+    _wait(qapp, bob, 1)
+    bob.genes.start_editing(0)
+    _wait(qapp, bob, 2)
+    g = bob.genes
+    t = g.track()
+    (tmp_path / "shared").mkdir()
+    texts += ["Bob"]
+    folders += [str(tmp_path / "shared")]
+    g.team.setup()
+    repo = g.team.repo(t)
+    shared = next((tmp_path / "shared").glob("*.gvcs"))
+    team = team_files.TeamFolder(shared)
+    assert g.team.is_manager(repo)
+
+    # the manager's dialog: add a name
+    dlg = team_ui.MembersDialog(g.team, team, "Bob")
+    assert not dlg.add.isHidden() and dlg.names() == ["Bob"]
+    texts += ["Alice"]
+    dlg._add()
+    assert dlg.names() == ["Bob", "Alice"] and team.role("Alice") == "curator"
+
+    # alice joins with her name from the list; she is no manager
+    alice = _panel(qapp, tmp_path / "alice", "")
+    _wait(qapp, alice, 0)
+    files += [str(shared)]
+    folders += [str(tmp_path / "alice" / "copy")]
+    alice.genes.team.join()
+    _wait(qapp, alice, 1)
+    a = alice.genes
+    at = a.track()
+    arepo = a.team.repo(at)
+    assert arepo.head == "curator/Alice" and not a.team.is_manager(arepo)
+    hers = team_ui.MembersDialog(a.team, team, "Alice")
+    assert hers.add.isHidden() and hers.become.isHidden()
+    assert "Alice" in team.everyone()                 # her computer is on record
+
+    # the same name turns up on another computer: said once, at the next Sync
+    team.seen("Alice", "another-pc", "lab-laptop")
+    line = a.team._seen(arepo)
+    assert "lab-laptop" in line and "tell a manager" in line
+    assert a.team._seen(arepo) == ""
+
+    # the hover line of a gene
+    def rows(track, gid):
+        return dict(a.team.hover_rows(track, type("I", (), {"info": {"_gid": gid}})()))
+
+    assert rows(at, "g1")["Curation"] == "Original, not changed"
+    at.doc.set_tag("t1", "Approved")
+    at.doc.set_exon_edge("t2", 0, "end", 1500)
+    at.sync()
+    assert rows(at, "g1")["Curation"].startswith("Original, approved by Alice")
+    got = rows(at, "g2")
+    assert got["Curation"].startswith("Changed by Alice") and "What" in got, got
+    for p in (bob, alice):
+        p.close()
+
+
+def test_blocks_who_works_where(qapp, tmp_path, monkeypatch):
+    """The manager sets the block size; curators take blocks themselves; everyone sees
+    who holds what on the Blocks track; a change in someone else's block needs a note;
+    the block's holder's version is the one shown when two versions meet."""
+    from genomeflow.widgets import team_ui
+
+    said = []
+    monkeypatch.setattr(team_ui.QMessageBox, "information", lambda *a: said.append(a[2]))
+    monkeypatch.setattr(team_ui.QMessageBox, "warning", lambda *a: said.append("!" + a[2]))
+    texts, folders, files = [], [], []
+    monkeypatch.setattr(team_ui.QInputDialog, "getText",
+                        lambda *a, **k: (texts.pop(0) if texts else "", True))
+    monkeypatch.setattr(team_ui.QInputDialog, "getInt", lambda *a, **k: (1, True))
+    monkeypatch.setattr(team_ui.QInputDialog, "getItem",
+                        lambda _p, _t, _l, opts, *a, **k: ("Alice", True))
+    monkeypatch.setattr(team_ui.QFileDialog, "getExistingDirectory",
+                        lambda *a, **k: folders.pop(0))
+    monkeypatch.setattr(team_ui.QFileDialog, "getOpenFileName",
+                        lambda *a, **k: (files.pop(0), ""))
+
+    bob = _panel(qapp, tmp_path / "bob", GFF)
+    _wait(qapp, bob, 1)
+    bob.genes.start_editing(0)
+    _wait(qapp, bob, 2)
+    g = bob.genes
+    t = g.track()
+    (tmp_path / "shared").mkdir()
+    texts += ["Bob"]
+    folders += [str(tmp_path / "shared")]
+    g.team.setup()                                   # asks the block size: 1 gene
+    repo = g.team.repo(t)
+    shared = next((tmp_path / "shared").glob("*.gvcs"))
+    team = team_files.TeamFolder(shared)
+    assert team.block_size() == 1
+    blocks = g.team.blocks(repo)
+    assert len(blocks) == 3 and blocks.of("g2") == 2
+
+    # bob takes a block: it is his at once, on the panel and on the Blocks track
+    g.refresh()
+    p = g.team_panel
+    assert "You hold no block yet" in p.blocks_text.text()
+    assert "0 of 3 blocks taken" in p.blocks_text.text()
+    g.team.take_block()
+    [mine] = g.team.my_blocks(repo)
+    g.refresh()
+    assert f"Block {mine}: 1 genes" in p.blocks_text.text()
+    track = next(x for x in bob.canvas.tracks if getattr(x, "team_blocks", False))
+    names = sorted(it.name for it, _row in track.fetch("c", 0, 4000))
+    assert f"Block {mine} · Bob" in names and sum("free" in n for n in names) == 2
+    assert track.path.is_file() and "Bob" in track.path.read_text()
+    assert not bob.canvas.grab().isNull()            # the Blocks track is drawn
+    # a block that is taken cannot be taken again
+    assert not team.take("Alice", mine)
+    # two curators take the same block before seeing each other: the earlier holds it
+    other = next(k for k in (1, 2, 3) if k != mine)
+    data = team.person("Alice")
+    data["blocks"] = {str(other): {"taken": "2026-01-01T00:00:00Z", "done": ""}}
+    team.save_person("Alice", data)
+    data = team.person("Bob")
+    data["blocks"][str(other)] = {"taken": "2026-01-02T00:00:00Z", "done": ""}
+    team.save_person("Bob", data)
+    g.team.refresh_claims()
+    assert g.team.my_blocks(repo) == [mine]
+    assert f"Alice took block {other} a moment before you" in g.team.last_result
+    assert team.claims()[other]["name"] == "Alice"
+    # finished, and open again
+    g.team._go_to_block(blocks.get(mine))
+    g.team.finish_block()
+    assert team.claims()[mine]["done"]
+    g.team.finish_block()
+    assert not team.claims()[mine]["done"]
+
+    # bob changes a gene of Alice's block: Sync asks for a note, kept on the gene
+    gene = blocks.get(other).genes[0]
+    tid = "t" + gene[1:]
+    t.doc.set_tag(tid, "Needs review")
+    t.sync()
+    g.team.sync()                                    # no note given: no Sync
+    assert "Sync was not done" in said[-1], said
+    texts += ["the last exon had no read support"]
+    g.team.sync()
+    assert "Synced" in g.team.last_result, (g.team.last_result, said)
+    hover = dict(g.team.hover_rows(t, type("I", (), {"info": {"_gid": gene}})()))
+    assert hover["Block"] == f"{other} · Alice"
+    assert hover["Note"].startswith("Bob, ") and "no read support" in hover["Note"]
+    assert "curation_note=" in t.path.read_text()
+    # the holder of a block goes first when two versions meet
+    owner = g.team.block_owner(repo)
+    assert owner(gene) == "Alice" and owner(blocks.get(mine).genes[0]) == "Bob"
+    # give a block back
+    g.team._go_to_block(blocks.get(mine))
+    g.team.give_back_block()
+    assert g.team.my_blocks(repo) == [] and mine not in team.claims()
+    # only a manager sets the size, and not once blocks are taken
+    g.team.set_block_size()
+    assert "stays as it is" in said[-1]
+    bob.close()
+
+
+def test_a_manager_confirms_and_returns(qapp, tmp_path, monkeypatch):
+    """Curators check genes; the manager confirms them or returns one with a note; the
+    progress bar has both levels; the confirmed version is the official export."""
+    from genomeflow.backends import gene_models as gm
+    from genomeflow.widgets import team_ui
+
+    said = []
+    monkeypatch.setattr(team_ui.QMessageBox, "information", lambda *a: said.append(a[2]))
+    monkeypatch.setattr(team_ui.QMessageBox, "warning", lambda *a: said.append("!" + a[2]))
+    texts, folders, files = [], [], []
+    monkeypatch.setattr(team_ui.QInputDialog, "getText",
+                        lambda *a, **k: (texts.pop(0) if texts else "", True))
+    monkeypatch.setattr(team_ui.QInputDialog, "getInt", lambda *a, **k: (0, True))
+    monkeypatch.setattr(team_ui.QInputDialog, "getItem",
+                        lambda _p, _t, _l, opts, *a, **k: ("Alice", True))
+    monkeypatch.setattr(team_ui.QFileDialog, "getExistingDirectory",
+                        lambda *a, **k: folders.pop(0))
+    monkeypatch.setattr(team_ui.QFileDialog, "getOpenFileName",
+                        lambda *a, **k: (files.pop(0), ""))
+
+    bob = _panel(qapp, tmp_path / "bob", GFF)
+    _wait(qapp, bob, 1)
+    bob.genes.start_editing(0)
+    _wait(qapp, bob, 2)
+    g = bob.genes
+    t = g.track()
+    (tmp_path / "shared").mkdir()
+    texts += ["Bob"]
+    folders += [str(tmp_path / "shared")]
+    g.team.setup()
+    repo = g.team.repo(t)
+    shared = next((tmp_path / "shared").glob("*.gvcs"))
+    team_files.TeamFolder(shared).add_member("Alice", by="Bob")
+    alice = _panel(qapp, tmp_path / "alice", "")
+    _wait(qapp, alice, 0)
+    files += [str(shared)]
+    folders += [str(tmp_path / "alice" / "copy")]
+    alice.genes.team.join()
+    _wait(qapp, alice, 1)
+    a = alice.genes
+    at = a.track()
+    arepo = a.team.repo(at)
+
+    # alice checks g1 as it is, and changes and checks g2
+    at.doc.set_tag("t1", "Approved")
+    at.doc.set_exon_edge("t2", 0, "end", 1500)
+    at.doc.set_tag("t2", "Approved")
+    at.sync()
+    a.team.sync()
+    # she is no manager: she cannot confirm
+    assert not a.team.review_genes(["g1"], "confirmed")
+    assert "Only a manager" in said[-1]
+    # bob (the manager) gets her work: two genes wait for him
+    g.team.sync()
+    g.refresh()
+    lines = [g.team_panel.waiting.itemAt(i).layout().itemAt(1).widget().text()
+             for i in range(g.team_panel.waiting.count())]
+    assert any("2 checked genes to confirm" in x for x in lines), lines
+    dlg = team_ui.ReviewDialog(g.team, t, repo)
+    assert dlg.rows == ["g1", "g2"] and dlg.confirm_all.isEnabled()
+    assert "Changed by Alice" in dlg.table.item(1, 3).text()
+    dlg.table.selectRow(0)
+    dlg._word("confirmed", dlg.picked())               # g1 confirmed
+    assert dlg.rows == ["g2"]
+    texts += ["the exon end has no read support"]
+    dlg.table.selectRow(0)
+    dlg._word("returned", dlg.picked())                # g2 returned with a note
+    assert dlg.rows == []
+    got = g.progress_counts()
+    assert (got["done"], got["confirmed"]) == (2, 1), got
+    assert g.panel.progress.text.endswith("· 1 confirmed"), g.panel.progress.text
+    hover = dict(g.team.hover_rows(t, type("I", (), {"info": {"_gid": "g1"}})()))
+    assert hover["Approval"].startswith("Confirmed by Bob")
+    g.team.sync()
+
+    # alice sees the returned gene with the note, fixes it; it waits for bob again
+    a.team.sync()
+    a.refresh()
+    lines = [a.team_panel.waiting.itemAt(i).layout().itemAt(1).widget().text()
+             for i in range(a.team_panel.waiting.count())]
+    assert any("1 gene returned to you" in x for x in lines), lines
+    hover = dict(a.team.hover_rows(at, type("I", (), {"info": {"_gid": "g2"}})()))
+    assert "no read support" in hover["Approval"]
+    hers = team_ui.ReviewDialog(a.team, at, arepo)
+    assert hers.view.currentData() == "returned" and hers.rows == ["g2"]
+    assert not hers.confirm.isEnabled() and not hers.ret.isEnabled()
+    at.doc.set_exon_edge("t2", 0, "end", 1450)
+    at.sync()
+    a.team.sync()
+    assert a.team.approval(at, arepo)["waiting"] == ["g2"]
+    assert a.team.approval(at, arepo)["returned"] == []
+
+    # the official result: g1 as confirmed, g2 (not confirmed) as at the start
+    out = tmp_path / "confirmed.gff3"
+    monkeypatch.setattr(team_ui.QFileDialog, "getSaveFileName", lambda *a, **k: (str(out), ""))
+    assert a.team.export_confirmed()
+    doc = gm.GeneDocument(out, journal=False)
+    assert doc.find("t1")[1].tag == "Approved"
+    assert doc.find("t2")[1].exons == [(999, 1400)] and not doc.find("t2")[1].tag
+    assert "1 of them confirmed" in said[-1]
+    for w in (bob, alice):
+        w.close()
+
+
+def test_history_models_on_the_track(qapp, tmp_path, monkeypatch):
+    """Right-click a gene > Show history models: its earlier versions under it, grey,
+    named by date and curator; one of them can be restored."""
+    from genomeflow.widgets import team_ui
+
+    said = []
+    monkeypatch.setattr(team_ui.QMessageBox, "information", lambda *a: said.append(a[2]))
+    monkeypatch.setattr(team_ui.QMessageBox, "warning", lambda *a: said.append("!" + a[2]))
+    texts, folders = [], []
+    monkeypatch.setattr(team_ui.QInputDialog, "getText",
+                        lambda *a, **k: (texts.pop(0) if texts else "", True))
+    monkeypatch.setattr(team_ui.QInputDialog, "getInt", lambda *a, **k: (0, True))
+    monkeypatch.setattr(team_ui.QFileDialog, "getExistingDirectory",
+                        lambda *a, **k: folders.pop(0))
+
+    bob = _panel(qapp, tmp_path / "bob", GFF)
+    _wait(qapp, bob, 1)
+    bob.genes.start_editing(0)
+    _wait(qapp, bob, 2)
+    g = bob.genes
+    t = g.track()
+    (tmp_path / "shared").mkdir()
+    texts += ["Bob"]
+    folders += [str(tmp_path / "shared")]
+    g.team.setup()
+    # no earlier version yet
+    g.team.toggle_history_models(t, "g2")
+    assert "no earlier version" in said[-1]
+    # two edits, each its own save point
+    t.doc.set_exon_edge("t2", 0, "end", 1500)
+    t.sync()
+    g.team.sync()
+    t.doc.set_exon_edge("t2", 0, "end", 1450)
+    t.sync()
+    g.team.sync()
+    versions = g.team.gene_versions(t, "g2")
+    assert [v["label"].split(" · ")[-1] for v in versions] == ["Bob", "Original"]
+    assert any("1,500 -> 1,000-1,450" in d for d in versions[0]["now"]), versions[0]
+    assert any("1,400 -> 1,000-1,500" in d for d in versions[0]["then"]), versions[0]
+
+    g.team.toggle_history_models(t, "g2")
+    got = sorted(((r, it) for it, r in t.fetch("c", 0, 4000) if "_history" in it.info),
+                 key=lambda x: x[0])
+    items = [it for _r, it in got]                # by row: the newest first
+    assert len(items) == 2 and [it.blocks[0][:2] for it in items] == [(999, 1500), (999, 1400)]
+    assert items[1].name == "Original" and items[0].name.endswith("· Bob")
+    rows = {it.info.get("_tid", it.name): r for it, r in t.fetch("c", 0, 4000)
+            if it.info.get("Parent") == "g2"}
+    assert rows["t2"] < got[0][0] < got[1][0]     # the transcript, then the two versions
+    bob._goto.setText("c:900-1600")
+    bob._go_to()
+    assert not bob.canvas.grab().isNull()         # drawn (grey, under the gene)
+    card = g.team.hover_rows(t, items[0])
+    assert card[0] == ("Earlier version", items[0].name)
+    assert any(k == "To get to now" for k, _v in card)
+    # the right-click menu of a history model
+    menu = team_ui.QMenu()
+    g.team.fill_history_menu(menu, t, items[1])
+    assert [a.text() for a in menu.actions()][1:] == ["Restore this version",
+                                                     "Hide history models"]
+    # an edit keeps the models; hiding takes them away
+    t.doc.set_tag("t1", "Approved")
+    t.sync()
+    assert sum("_history" in it.info for it, _r in t.fetch("c", 0, 4000)) == 2
+    g.team.toggle_history_models(t, "g2")
+    assert not any("_history" in it.info for it, _r in t.fetch("c", 0, 4000))
+    # restore the original: the gene is as at the start, and nothing is lost
+    g.team.toggle_history_models(t, "g2")
+    assert g.team.restore_version(t, "g2", 1)
+    assert t.doc.find("t2")[1].exons == [(999, 1400)]
+    assert not any("_history" in it.info for it, _r in t.fetch("c", 0, 4000))
+    assert len(g.team.gene_versions(t, "g2")) == 2       # both edits are still there
+    bob.close()

@@ -680,11 +680,15 @@ def test_the_rail_keeps_its_width(qapp, browser):
     assert body.width() <= rail.width()
 
 
-def test_no_hover_card_on_the_editing_track(browser):
+def test_the_hover_card_of_the_editing_track_says_what_happened(browser):
     c = browser.canvas
     t = _track(browser)
     y = _row_y(browser, t)
-    assert c.track_tooltip(QPointF(c.x_of(1100), y)) is None
+    card = c.track_hover_card(QPointF(c.x_of(1100), y))
+    assert card is not None and "Curation" in dict(card["rows"])
+    t.hover_rows = None                      # no card without the line
+    assert c.track_hover_card(QPointF(c.x_of(1100), y)) is None
+    del t.hover_rows
     i = c.tracks.index(t)
     assert c.track_tooltip(QPointF(c.label_w - 5, y)) is not None or i >= 0
 

@@ -670,6 +670,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         self._comp_cache: tuple[int, str] | None = None
         self.selected = -1
         self.mark_bp: int | None = None     # current difference column (0-based)
+        self._pointer_x: float | None = None  # last pointer x over the sequence (zoom fallback)
         self.sort_key = SORT_START
         self.color_by = COLOR_STRAND
         self.min_identity = 0.0
@@ -1244,6 +1245,60 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
 
     # ---------------------------------------------------------------- zoom and scroll
 
+    VIEW_HISTORY = 50          # views kept for "back to the previous view"
+    VIEW_GESTURE_S = 1.0       # zoom steps closer than this are one zoom (one view kept)
+
+    def remember_view(self) -> None:
+        """Keep the view as it is now, before a zoom or jump changes it, for
+        ``back_to_previous_view`` (right-click / two-finger click on the ruler). The
+        steps of one wheel or pinch zoom keep only the view it started from."""
+        import time
+
+        m = self.model
+        if m is None or not m.browser or self.wrap_active() \
+                or getattr(self, "_restoring_view", False):
+            return
+        now = time.monotonic()
+        last = getattr(self, "_view_mark_t", 0.0)
+        self._view_mark_t = now
+        if now - last < self.VIEW_GESTURE_S:
+            return
+        hist = self.__dict__.setdefault("_view_history", [])
+        here = (m.ref_id, float(self.ppb), int(self.horizontalScrollBar().value()))
+        if hist and hist[-1] == here:
+            return
+        hist.append(here)
+        del hist[:-self.VIEW_HISTORY]
+
+    def back_to_previous_view(self) -> bool:
+        """Back to the view before the last zoom or jump on this sequence. False when
+        there is none (the caller then zooms out as before)."""
+        m = self.model
+        hist = self.__dict__.get("_view_history") or []
+        if m is None or self.wrap_active():
+            return False
+        while hist:
+            ref, ppb, hval = hist.pop()
+            if ref != m.ref_id:
+                continue
+            if abs(ppb - self.ppb) < 1e-12 and hval == self.horizontalScrollBar().value():
+                continue                   # that is the view on screen now
+            self._restoring_view = True
+            try:
+                self.ppb = ppb
+                self._update_scrollbars()
+                self._scroll_to(hval)
+            finally:
+                self._restoring_view = False
+            self._view_mark_t = 0.0
+            kick = getattr(self, "_kick_bam_reads", None)
+            if kick is not None:
+                kick()
+            self.viewport().update()
+            self.viewChanged.emit()
+            return True
+        return False
+
     def _scroll_to(self, value: int) -> None:
         """Set the horizontal scroll without treating it as a user camera move."""
         self._scroll_guard = getattr(self, "_scroll_guard", 0) + 1
@@ -1262,18 +1317,50 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         self.viewport().update()
         self.viewChanged.emit()
 
+    def _zoom_anchor(self, anchor_x: float | None) -> tuple[float, float]:
+        """Where a zoom step stays fixed: ``(anchor_bp, anchor_x)``.
+
+        Genome browser: a ruler selection always wins (midpoint of the marked
+        columns). Otherwise the pointer (argument, last move over the sequence,
+        or the live cursor), then the middle of the view.
+        """
+        m = self.model
+        assert m is not None
+        mid_x = self.label_w + self._data_w() / 2
+        browser = bool(getattr(m, "browser", False))
+        sel = getattr(self, "region_sel", None) if browser else None
+        if sel is not None:
+            bp = (sel[0] + sel[1]) / 2.0
+            x = self.x_of(bp)
+            if self.label_w <= x <= self.label_w + self._data_w():
+                return bp, x
+            # selection off-screen: zoom with it brought to the centre
+            return bp, mid_x
+        if anchor_x is None and browser:
+            hover = getattr(self, "_ruler_hover", None)
+            if hover is not None and hover >= self.label_w:
+                anchor_x = float(hover)
+            elif getattr(self, "_pointer_x", None) is not None:
+                anchor_x = float(self._pointer_x)
+            else:
+                pos = self.viewport().mapFromGlobal(QCursor.pos())
+                if self.viewport().rect().contains(pos) and pos.x() >= self.label_w:
+                    anchor_x = float(pos.x())
+        if anchor_x is None:
+            anchor_x = mid_x
+        if self.wrap_active():
+            bp = float(self.bp_at(anchor_x))
+        else:
+            bp = (anchor_x - self.label_w + self.horizontalScrollBar().value()) / self.ppb
+        return bp, anchor_x
+
     def zoom(self, factor: float, anchor_x: float | None = None) -> None:
         if self.model is None:
             return
-        sel = getattr(self, "region_sel", None)
-        if anchor_x is None and sel is not None and self.model.browser:
-            # genome browser: − / + / slider zoom around the marked position or region
-            x = self.x_of((sel[0] + sel[1]) / 2)
-            if self.label_w <= x <= self.label_w + self._data_w():
-                anchor_x = x
-        anchor_x = self.label_w + self._data_w() / 2 if anchor_x is None else anchor_x
+        self.remember_view()
+        bp, anchor_x = self._zoom_anchor(anchor_x)
         if self.wrap_active():
-            keep = self.view_center_bp()
+            keep = bp
             fit = (self._data_w() - 12) / max(1, self.model.length)
             self.ppb = min(MAX_PPB, max(fit, self.ppb * factor))
             self._update_scrollbars()
@@ -1290,7 +1377,6 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         was_letters = self.letters()
         if getattr(self.model, "browser", False) and hasattr(self, "begin_zoom_preview"):
             self.begin_zoom_preview()
-        bp = (anchor_x - self.label_w + self.horizontalScrollBar().value()) / self.ppb
         fit = (self._data_w() - 12) / max(1, self.model.length)
         self.ppb = min(MAX_PPB, max(fit, self.ppb * factor))
         self._update_scrollbars()
@@ -1307,6 +1393,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         self.viewChanged.emit()
 
     def show_base(self, bp: int, *, zoom_to_letters: bool = False, mark: bool = False) -> None:
+        self.remember_view()
         if mark:
             self.mark_bp = int(bp)
         if zoom_to_letters and self.ppb < LETTER_PPB:
@@ -1606,8 +1693,9 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             self._hover_timer().stop()
             tip = getattr(self, "_hover_card", None)
             if (tip is not None and getattr(tip, "compact", False)
-                    and not getattr(tip, "rows", None)):
-                tip.retarget(lines[0])
+                    and not getattr(tip, "rows", None)
+                    and len(getattr(tip, "lines", ()) or ()) == len(lines)):
+                tip.retarget(lines)
                 tip.show_at(pos)
                 return
             self._show_track_hover(pos, card)
@@ -1834,10 +1922,28 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             return
         if self.model is not None and self.model.browser:
             # genome browser: zoom in 2x around the spot (never Fit, which would
-            # throw away the place in view); the names column does nothing
+            # throw away the place in view); the names column does nothing. With a
+            # column marked (Select), around that column; a marked region: to it.
             x = event.position().x()
             if x >= self.label_w and event.button() == Qt.MouseButton.LeftButton:
-                self.zoom_in_at(x)
+                import time
+
+                from PySide6.QtWidgets import QApplication
+
+                sel = getattr(self, "region_sel", None)
+                gone = getattr(self, "_sel_cleared", None)
+                if sel is None and gone is not None and time.monotonic() - gone[1] \
+                        <= QApplication.doubleClickInterval() / 1000 + 0.2:
+                    sel = gone[0]          # the first click of this double-click cleared it
+                self._sel_cleared = None
+                if sel is not None and sel[1] - sel[0] > 1:
+                    self.show_range(*sel)
+                    self.set_region_selection(*sel)
+                elif sel is not None:
+                    self.zoom_in_at(self.x_of(sel[0] + 0.5))
+                    self.set_region_selection(*sel)
+                else:
+                    self.zoom_in_at(x)
             event.accept()
             return
         i = self.read_at(event.position())
@@ -1863,6 +1969,8 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         if m is None:
             return
         start0, end0 = max(0, start0), min(m.length, max(end0, start0 + 1))
+        self.remember_view()
+        self._view_mark_t = 0.0 if end0 - start0 > 1 else self._view_mark_t
         if end0 - start0 <= 1:
             self.show_base(start0, zoom_to_letters=True, mark=True)
             return
@@ -1881,6 +1989,8 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
         x = event.position().x()
         pos = event.position()
+        if x >= self.label_w:
+            self._pointer_x = float(x)
         if self._edge_drag:
             self.set_label_width(int(x))
             return
@@ -3633,11 +3743,12 @@ class ContigViewPanel(QWidget):
             return b
 
         alt = "Option" if sys.platform == "darwin" else "Alt"
-        zoom_out = tool("−", "Zoom out\nMouse wheel or trackpad pinch zooms around the mouse; "
-                        f"so does Shift + scroll; {alt} + wheel moves along",
+        zoom_tip = ("Zoom around the selected columns, or the pointer if none are "
+                    f"marked.\nMouse wheel, trackpad pinch and Shift + scroll zoom "
+                    f"the same way; {alt} + wheel moves along")
+        zoom_out = tool("−", f"Zoom out\n{zoom_tip}",
                         lambda: self.canvas.zoom(0.66))
-        zoom_in = tool("+", "Zoom in\nMouse wheel or trackpad pinch zooms around the mouse; "
-                       f"so does Shift + scroll; {alt} + wheel moves along",
+        zoom_in = tool("+", f"Zoom in\n{zoom_tip}",
                        lambda: self.canvas.zoom(1.5))
         fit = tool("Fit", "Show the whole reference (or double-click empty space in the view)",
                    self.canvas.fit)
@@ -4175,18 +4286,20 @@ class ContigViewPanel(QWidget):
         lay = QHBoxLayout(host)
         lay.setContentsMargins(6, 0, 0, 0)
         lay.setSpacing(6)
+        zoom_tip = ("Around the selected columns, or the pointer if none are marked")
         out_ = make_overview_zoom_button("−", host)
-        out_.setToolTip("Zoom out")
+        out_.setToolTip(f"Zoom out\n{zoom_tip}")
         out_.clicked.connect(lambda: self.canvas.zoom(0.66))
         in_ = make_overview_zoom_button("+", host)
-        in_.setToolTip("Zoom in")
+        in_.setToolTip(f"Zoom in\n{zoom_tip}")
         in_.clicked.connect(lambda: self.canvas.zoom(1.5))
         sl = NoWheelSlider(Qt.Orientation.Horizontal, host)
         sl.setObjectName("annotationZoomSlider")
         sl.setRange(0, self.ZOOM_STEPS)
         sl.setFixedWidth(ANNOTATION_ZOOM_SLIDER_WIDTH)
         sl.setFixedHeight(ZOOM_SLIDER_HEIGHT)
-        sl.setToolTip("Zoom: left shows the whole sequence, right single bases")
+        sl.setToolTip("Zoom: left shows the whole sequence, right single bases "
+                      f"({zoom_tip.lower()})")
         apply_annotation_zoom_slider_style(sl)
         sl.valueChanged.connect(self._nav_zoom_slid)
         sel = QPushButton("Select", host)
@@ -4225,18 +4338,19 @@ class ContigViewPanel(QWidget):
         return host
 
     def _sync_nav_control_heights(self) -> None:
-        """Select / Fit / Mark / − / + follow the scaffold / range chips (a touch shorter)."""
+        """Select / Fit / Mark / − / +: under the locus chips, but not as short as the label."""
         from genomeflow.widgets.common import OVERVIEW_SELECT_FIT_HEIGHT, style_compact_button
 
         crumbs = getattr(self, "_crumbs", None)
         if crumbs is None or not getattr(self, "_nav_mode", False):
             return
         crumbs._match_chip_font()
-        # Use the painted chip height (sizeHint can run taller than the box).
+        # Painted chip height (sizeHint can run taller than the box).
         chip = max(int(crumbs.range.height() or 0), int(crumbs.chrom.height() or 0))
         if chip <= 0:
             chip = OVERVIEW_SELECT_FIT_HEIGHT
-        h = max(18, chip - 2)          # a little under the left boxes
+        # ~80% of the left box: shorter than the chips, taller than a bare text row.
+        h = max(18, min(chip - 1, round(chip * 0.8)))
         style_compact_button(self._select_btn, h)
         style_compact_button(self._nav_fit_btn, h)
         style_compact_button(self._mark_btn, h)

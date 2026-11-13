@@ -32,8 +32,9 @@ HOVER_MAX_W = 640          # track name + path tip (wraps long paths)
 HOVER_DETAIL_W = 320       # read tip — wrap Flags / Mate; stay compact
 HOVER_JUNCTION_W = 400     # junction tip — strand counts + multi-line reads
 HOVER_HINT_W = 300         # short control hints (+ Add, ⋯, section heads, …)
-# Bookmark / find tips: max width = a full locus as in figure 2 (name above, place below).
-HOVER_LOCUS_SAMPLE = "scaffold_6:1,358,014–1,359,823"
+# Bookmark / find / coverage tips: wide enough for a long locus or "Position 12,345,678,901"
+# on one line (Qt word-wrap was splitting "Position" from the coordinate).
+HOVER_LOCUS_SAMPLE = "Position 12,345,678,901 · scaffold_6:12,345,678–12,456,789"
 HOVER_HINT_DELAY_MS = 450  # dwell before control hint cards
 HOVER_VALUE_MAX_LINES = 2  # Flags etc.: wrap, then stop (click popup has the rest)
 
@@ -237,7 +238,9 @@ class HoverCard(QFrame):
             if self.compact or not wide:
                 fig2 = fm.horizontalAdvance(HOVER_LOCUS_SAMPLE)
                 longest = max((fm.horizontalAdvance(t) for t in raw), default=0)
-                max_w = max(40, min(longest, fig2))
+                # +8: advance can undershoot, and a tight width wraps at the space in
+                # "Position 4,278,410".
+                max_w = max(40, min(longest + 8, fig2))
                 soft_break = False
             else:
                 max_w = HOVER_MAX_W
@@ -250,7 +253,8 @@ class HoverCard(QFrame):
                 lab = QLabel(wrapable, self)
                 lab.setObjectName("plain")
                 lab.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-                lab.setWordWrap(True)
+                # Compact coverage tips stay one line each; name/path tips still wrap.
+                lab.setWordWrap(not self.compact)
                 # Pin every line to the same width so a short title cannot squeeze the card.
                 lab.setFixedWidth(max_w)
                 if wide:
@@ -376,17 +380,25 @@ class HoverCard(QFrame):
             foot.setObjectName("footer")
             outer.addWidget(foot)
 
-    def retarget(self, text: str) -> None:
-        """Replace the compact line and fit the card to it (coverage follows the pointer)."""
+    def retarget(self, lines: list[str] | str) -> None:
+        """Replace every compact line and refit (coverage Position / Depth follow the pointer)."""
+        texts = [str(lines)] if isinstance(lines, str) else [str(x) for x in lines]
+        if not texts:
+            return
         labs = self.findChildren(QLabel, "plain")
         if not labs:
             return
-        lab = labs[0]
-        lab.setText(str(text))
-        fm = lab.fontMetrics()
+        # Moving used to update only the first label, so Depth stayed on the first base.
+        if len(texts) != len(labs):
+            return
+        fm = labs[0].fontMetrics()
         cap = fm.horizontalAdvance(HOVER_LOCUS_SAMPLE)
-        lab.setFixedWidth(max(40, min(fm.horizontalAdvance(str(text)), cap)))
-        self.lines = [str(text)]
+        width = max(40, min(max(fm.horizontalAdvance(t) for t in texts) + 8, cap))
+        for lab, text in zip(labs, texts):
+            lab.setText(text)
+            lab.setWordWrap(False)
+            lab.setFixedWidth(width)
+        self.lines = texts
         track_name = self._key[2] if len(self._key) > 2 else ""
         footer = self._key[3] if len(self._key) > 3 else None
         self._key = (tuple(self.rows), tuple(self.lines), track_name, footer, self.compact)

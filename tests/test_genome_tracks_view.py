@@ -861,6 +861,44 @@ def test_shift_scroll_zooms_around_the_mouse(qapp, genome, tmp_path):
         assert scroll(QPoint(-120, 0), phase) < 0.85
 
 
+def test_zoom_prefers_selection_over_the_mouse(qapp, genome, tmp_path):
+    """With marked columns, − / + / wheel zoom around that region, not the pointer."""
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtGui import QWheelEvent
+
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    c = panel.canvas
+    c.resize(800, 300)
+    qapp.processEvents()
+    c.show_range(2000, 6000)
+    qapp.processEvents()
+    c.set_region_selection(3000, 3200)
+    mid = 3100.0
+    mouse_x = c.label_w + 50.0          # far from the selection mid on screen
+    ax = c.x_of(mid)
+    assert abs(ax - mouse_x) > 40
+
+    c.zoom(1.5, mouse_x)
+    qapp.processEvents()
+    assert abs(c.bp_at(ax) - mid) <= 2 / c.ppb
+
+    ax = c.x_of(mid)
+    scale = c.ppb
+    c.wheelEvent(QWheelEvent(QPointF(mouse_x, 100), QPointF(mouse_x, 100),
+                             QPoint(0, 0), QPoint(0, 120),
+                             Qt.MouseButton.NoButton, Qt.KeyboardModifier.ShiftModifier,
+                             Qt.ScrollPhase.NoScrollPhase, False))
+    qapp.processEvents()
+    assert c.ppb / scale > 1.2
+    assert abs(c.bp_at(ax) - mid) <= 2 / c.ppb
+
+    c.set_region_selection(None)
+    before = c.bp_at(mouse_x)
+    c.zoom(1.5, mouse_x)
+    qapp.processEvents()
+    assert abs(c.bp_at(mouse_x) - before) <= 2 / c.ppb
+
+
 def test_added_gene_track_goes_above_the_reads(qapp, genome, tmp_path):
     session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
     panel._load_tracks([genome.parent / "a.gff3"])
@@ -1748,6 +1786,26 @@ def test_zoom_out_to_scaffold_does_not_keep_locus_peak(
     monkeypatch.setattr(t, "coverage_peak", lambda *_a, **_k: 600.0)
     r_wide, _s2 = c._coverage_peaks(t, 0, 2_000_000)
     assert r_wide == 600.0                 # not stuck at 80 from the locus
+    panel.close()
+
+
+def test_coverage_peak_uses_the_visible_window_only(qapp, genome, tmp_path, monkeypatch):
+    """Scale max must come from what is on screen, not ± one window of padding."""
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    c = panel.canvas
+    t = c.tracks[0]
+    seen = []
+
+    def fake_peak(ref, start, end):
+        seen.append((start, end))
+        return 42.0 if (start, end) == (100, 400) else 10_290.0
+
+    monkeypatch.setattr(t, "coverage_peak", fake_peak)
+    monkeypatch.setattr(t, "tile_complete", lambda *a, **k: True)
+    raw, rounded = c._coverage_peaks(t, 100, 400)
+    assert seen == [(100, 400)]
+    assert raw == 42.0
+    assert rounded == c._round_coverage_peak(42.0)
     panel.close()
 
 
@@ -3312,3 +3370,55 @@ def test_sideways_scroll_may_run_ahead_of_the_reads_by_the_setting(qapp, genome,
     sb.setValue(far)
     assert sb.value() == far
     panel.close()
+
+
+def test_right_click_on_the_ruler_goes_back_to_the_previous_view(qapp, genome):
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtTest import QTest
+
+    _session, panel = _browser(qapp, genome)
+    c = panel.canvas
+    vp = c.viewport()
+    c.show_range(3000, 5000)
+    qapp.processEvents()
+    first = c.visible_span()
+    c.show_range(3500, 4500)
+    second = c.visible_span()
+    c.show_range(3800, 3900)
+    qapp.processEvents()
+    x = int(c.label_w + c._data_w() * 0.3)
+    yr = 8
+    while yr < 60 and not c._in_ruler(QPointF(x, yr)):
+        yr += 2
+    QTest.mouseClick(vp, Qt.MouseButton.RightButton, Qt.KeyboardModifier.NoModifier,
+                     QPoint(x, yr))
+    assert c.visible_span() == second
+    QTest.mouseClick(vp, Qt.MouseButton.RightButton, Qt.KeyboardModifier.NoModifier,
+                     QPoint(x, yr))
+    assert c.visible_span() == first
+    # nothing left to go back to: zooms out 2x
+    w = first[1] - first[0]
+    QTest.mouseClick(vp, Qt.MouseButton.RightButton, Qt.KeyboardModifier.NoModifier,
+                     QPoint(x, yr))
+    s, e = c.visible_span()
+    assert e - s > 1.8 * w
+
+
+def test_double_click_with_a_marked_column_zooms_in_on_that_column(qapp, genome):
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+
+    _session, panel = _browser(qapp, genome)
+    c = panel.canvas
+    c.show_range(1000, 9000)
+    qapp.processEvents()
+    a0, b0 = c.visible_span()
+    c.set_region_selection(3000, 3001)
+    x = int(c.label_w + c._data_w() * 0.8)               # far from the column
+    y = c.viewport().height() - 20
+    QTest.mouseDClick(c.viewport(), Qt.MouseButton.LeftButton,
+                      Qt.KeyboardModifier.NoModifier, QPoint(x, y))
+    a1, b1 = c.visible_span()
+    assert abs((b1 - a1) - (b0 - a0) / 2) < (b0 - a0) * 0.05
+    assert abs((a1 + b1) / 2 - 3000) < (b0 - a0) * 0.02
+    assert c.region_sel == (3000, 3001)                    # still marked

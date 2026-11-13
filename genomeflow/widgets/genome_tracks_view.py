@@ -1669,8 +1669,8 @@ class GenomeTracksMixin:
         span = self._reads_span(t, bp0, bp1, w)
         body_h = h - TRACK_GAP
         if isinstance(span, tuple):
-            # coverage and reads come from the tiles, coverage scaled to
-            # the peak of the surrounding region so the tiles stay valid
+            # coverage and reads come from the tiles; scale to this window's peak
+            # (held while panning) so the top tick matches what you can hover
             raw_peak, self._tile_peak = self._coverage_peaks(t, *span)
             self._cov_max = getattr(self, "_cov_max", {})
             self._cov_raw = getattr(self, "_cov_raw", {})
@@ -1887,15 +1887,14 @@ class GenomeTracksMixin:
         return float(raw)
 
     def _coverage_peaks(self, t, a: int, b: int) -> tuple[float, float]:
-        """(real maximum depth, rounded scale).
+        """(real maximum depth, rounded scale) for the visible window [a, b).
 
-        The bars use the rounded scale; the number on the strip is the real max.
-        While tiles are still arriving the peak used to climb and fall every frame
-        (strip and label shaking). Keep a high-water mark for this place until it
-        is fully loaded, then set both once.
+        Peak used to be taken from ± one screen of padding, so the top tick could
+        show a depth that was only off-screen — linear bars never reached it, and
+        hovering the visible hills found nothing near that max. Scale is still
+        rounded and held while panning so the strip does not shake.
         """
-        span = max(1, b - a)
-        raw = float(t.coverage_peak(self.model.ref_id, max(0, a - span), b + span) or 0)
+        raw = float(t.coverage_peak(self.model.ref_id, a, b) or 0)
         rounded = self._round_coverage_peak(raw)
         ref = self.model.ref_id
         complete = getattr(t, "tile_complete", None)
@@ -2789,7 +2788,12 @@ class GenomeTracksMixin:
 
     def _paint_coverage_peak_label(self, p, t, top: float, peak: float,
                                    *, cov_h: int | None = None) -> None:
-        """Coverage scale: bottom (0), middle, and top depth ticks."""
+        """Coverage scale: bottom (0), middle, and top depth ticks.
+
+        The top tick is the same ceiling the bars use (rounded scale). Labelling
+        the unrounded max while scaling to a higher nice number left empty space
+        above every bar on linear display.
+        """
         if peak is None or peak <= 0:
             return
         cov_h = int(cov_h if cov_h is not None else ALN_COV_H)
@@ -2800,7 +2804,7 @@ class GenomeTracksMixin:
         scale_peak = float(getattr(self, "_cov_max", {}).get(id(t), peak) or peak)
         mid = self._coverage_mid_depth(scale_peak, scale)
         ticks = (
-            (f"{peak:,.0f}", top + 1),
+            (f"{scale_peak:,.0f}", top + 1),
             (self._fmt_cov_tick(mid), top + (cov_h - 10) * 0.5),
             ("0", top + cov_h - 11),
         )
@@ -4421,7 +4425,13 @@ class GenomeTracksMixin:
             return {"lines": [t.name, str(t.path)], "rows": [],
                     "track_name": "", "footer": None}
         if _is_gene_edit(t):
-            return None            # the editing track: no hover card (the rail shows it)
+            # the editing track: its own card (who changed what), when it gives one
+            rows_of = getattr(t, "hover_rows", None)
+            if rows_of is None or not bool(self.ann_style().get("hover_info", True)):
+                return None
+            found = self.track_items_at(pos)
+            rows = rows_of(found[1][0]) if found is not None and found[1] else None
+            return {"rows": rows, "track_name": "", "footer": None} if rows else None
         # Display → "Show feature info on hover" covers reads, junctions, and genes.
         if not bool(self.ann_style().get("hover_info", True)):
             return None
@@ -4644,8 +4654,9 @@ class GenomeTracksMixin:
             QTimer.singleShot(30, self._drag_autoscroll)
 
     def ruler_zoom_out_click(self, event) -> bool:
-        """Right-click, or Shift + click, on the genome browser's ruler: zoom out,
-        keeping the clicked place under the mouse."""
+        """Right-click (a two-finger click on a trackpad) on the genome browser's
+        ruler: back to the view before the last zoom or jump (zoom out 2x when there
+        is none). Shift + click: zoom out, keeping the clicked place under the mouse."""
         m = self.model
         pos = event.position()
         if m is None or not m.browser or not self._in_ruler(pos):
@@ -4655,6 +4666,9 @@ class GenomeTracksMixin:
                  and event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
         if not (right or shift):
             return False
+        back = getattr(self, "back_to_previous_view", None)
+        if right and back is not None and back():
+            return True
         self.zoom(0.5, pos.x())
         return True
 
@@ -4764,8 +4778,12 @@ class GenomeTracksMixin:
                 self._interactive_at = 0.0
                 self.viewChanged.emit()         # where the drag stopped, at once
             else:
-                # a click (no drag) in the tracks: the marked region goes away
+                # a click (no drag) in the tracks: the marked region goes away (kept
+                # a moment: the second click of a double-click zooms to it)
                 if getattr(self, "region_sel", None) is not None:
+                    import time
+
+                    self._sel_cleared = (self.region_sel, time.monotonic())
                     self.set_region_selection(None)
                 found = self.track_items_at(event.position())
                 if found is not None and _is_gene_edit(self.tracks[found[0]]):

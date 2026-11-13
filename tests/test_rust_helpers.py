@@ -264,18 +264,27 @@ def test_the_coverage_cache_is_the_same(data, tmp_path, monkeypatch):
             gt.build_bam_coverage(p, bin_size=100, workers=1, shard_bp=17_000)
         z = np.load(gt.coverage_cache_path(p))
         got.append({k: z[k].tolist() for k in z.files if k != "__mtime__"})
+        assert gt.bam_bigwig_path(p).is_file()
     assert got[0] == got[1]
     assert got[0]["__junc_count__"][0] > 0 and len(got[0]["__junc__chrA"]) > 0
 
 
-def test_region_fetch_and_density_probe_are_the_same(data):
+def test_region_fetch_and_density_probe_are_the_same(data, tmp_path):
+    import shutil
+
     _d, _ref, bam = data
+    p = tmp_path / "probe.bam"
+    shutil.copy(bam, p)
+    shutil.copy(str(bam) + ".bai", str(p) + ".bai")
+    gt.build_bam_coverage(p, bin_size=100, workers=1)
     out = []
-    for t in (gt.IndexedBamTrack(bam), _python_track(bam)):
+    for t in (gt.IndexedBamTrack(p), _python_track(p)):
         rows = t.fetch("chrA", 24_000, 31_000)
         t._probe_job("chrA", 1)
+        cov = t.coverage("chrA", 20_000, 40_000, 500)
+        assert cov is not None
         out.append((sorted((it.start, it.end, it.name, r) for it, r in rows),
-                    t._probes[("chrA", 1)], t.coverage("chrA", 20_000, 40_000, 500).tolist()))
+                    t._probes[("chrA", 1)], cov.tolist()))
     assert out[0] == out[1] and len(out[0][0]) > 100
 
 

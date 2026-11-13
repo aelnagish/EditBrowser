@@ -7,7 +7,8 @@ It knows nothing about Qt or GenomeFlow, so other programs (RepeatViewer) can us
 See SPEC.md.
 """
 
-from genome_vcs.repository import Conflict, MergeResult, Repository, VCSError
+from genome_vcs.repository import (Conflict, MergeResult, Repository, Review, TwoVersions,
+                                   VCSError)
 from genome_vcs.diff import Change
 
-__all__ = ["Repository", "VCSError", "MergeResult", "Conflict", "Change"]
+__all__ = ["Repository", "VCSError", "MergeResult", "Conflict", "Change", "TwoVersions", "Review"]
