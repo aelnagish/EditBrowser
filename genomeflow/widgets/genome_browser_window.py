@@ -1,26 +1,51 @@
-"""The browser window: a reference FASTA with annotation and alignment tracks in a
-window of its own (the contig view in browser mode, without the Preview panel)."""
+"""The browser window: reference FASTAs with annotation and alignment tracks.
+
+Several genomes can be open in one window, one tab each (``Csat_v2 | Ccart_v1``);
+every tab is a contig view in browser mode with its own session file. The tabs can be
+split into two sides, left and right, to look at two genomes (or two sessions) at once;
+the two sides can follow each other's place (View > Link navigation).
+
+Tabs that are not in view for a while are unloaded to free memory: their session file
+keeps the tracks, the place and the bookmarks, and the tab loads again when it is
+shown. Unloaded tabs have grey titles."""
 
 from __future__ import annotations
 
+import gc
+import json
+import time
 from pathlib import Path
 
-from PySide6.QtCore import QSettings, Signal
-from PySide6.QtGui import QGuiApplication, QKeySequence
+from PySide6.QtCore import QSettings, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QAction, QColor, QGuiApplication, QKeySequence
 from PySide6.QtWidgets import (
+    QApplication,
     QFileDialog,
+    QLabel,
     QMainWindow,
     QMenu,
     QMessageBox,
+    QSplitter,
+    QTabWidget,
     QToolButton,
+    QVBoxLayout,
     QWidget,
 )
 
 from genomeflow.widgets.contig_view import ContigViewPanel
 
 _GEOMETRY_KEY = "genome_browser/geometry"
-RECENT_KEY = "genome_browser/recent"      # session files, last used first
+RECENT_KEY = "genome_browser/recent"        # session files, last used first
+LAYOUT_KEY = "genome_browser/open_tabs"     # the tabs of each side when last closed
+_LINK_KEY = "genome_browser/link_sides"     # the two sides follow each other
+_UNLOAD_KEY = "genome_browser/unload_hidden"  # unload tabs hidden for a while
 MAX_RECENT = 8
+UNLOAD_AFTER_S = 10 * 60                    # a tab hidden this long is unloaded
+_UNLOAD_CHECK_MS = 60 * 1000
+
+# open a genome / session: in place of the tab in front, in a new tab, or on the
+# other side of the split
+WHERE_REPLACE, WHERE_TAB, WHERE_SIDE = "replace", "tab", "side"
 
 
 def _settings() -> QSettings:
@@ -51,33 +76,116 @@ def session_reference(session: Path) -> Path | None:
     return Path(ref) if ref and Path(ref).is_file() else None
 
 
+def session_for(path: Path) -> tuple[Path, Path]:
+    """``(session, reference)`` for a session file or a reference FASTA (whose own
+    ``<fasta>_browser.rvgb`` is made when there is none yet). Raises TrackError /
+    OSError when it cannot be opened."""
+    from genomeflow.backends import genome_tracks as gt
+
+    path = Path(path).expanduser()
+    if path.suffix.lower() == gt.SESSION_SUFFIX:
+        ref = session_reference(path)
+        if ref is None:
+            raise gt.TrackError(f"The reference of {path.name} cannot be found.")
+        return path, ref
+    gt.fasta_index(path)
+    session = path.with_name(path.name + "_browser" + gt.SESSION_SUFFIX)
+    if not session.is_file():
+        gt.write_session(session, path, [])
+    return session, path
+
+
+def saved_layout() -> dict:
+    """The tabs open when the window was last closed: ``{"sides": [[session, …], …],
+    "current": [index per side], "active": side}`` (existing sessions only)."""
+    raw = _settings().value(LAYOUT_KEY)
+    try:
+        data = json.loads(raw) if isinstance(raw, str) and raw else {}
+    except ValueError:
+        data = {}
+    sides = []
+    current = []
+    for k, side in enumerate(data.get("sides", [])[:2] if isinstance(data, dict) else []):
+        kept = [Path(p) for p in side if p and Path(p).is_file()
+                and session_reference(Path(p)) is not None]
+        if kept:
+            sides.append(kept)
+            cur = (data.get("current") or [0, 0])
+            i = cur[k] if k < len(cur) and isinstance(cur[k], int) else 0
+            current.append(max(0, min(i, len(kept) - 1)))
+    active = data.get("active", 0) if isinstance(data, dict) else 0
+    return {"sides": sides, "current": current,
+            "active": active if isinstance(active, int) and 0 <= active < len(sides) else 0}
+
+
+def _busy(panel: ContigViewPanel) -> bool:
+    """A track loader, indexer or coverage job of the view still running."""
+    for value in vars(panel).values():
+        items = value if isinstance(value, (list, tuple)) else (value,)
+        for item in items:
+            if isinstance(item, QThread):
+                try:
+                    if item.isRunning():
+                        return True
+                except RuntimeError:        # already deleted
+                    continue
+    return False
+
+
+class _GenomeTab:
+    """One genome of the window. ``holder`` stays in the tab bar for the tab's whole
+    life; the view inside it (``panel``) is made when the tab is first shown and
+    dropped again when the tab is unloaded."""
+
+    __slots__ = ("holder", "panel", "placeholder", "session", "reference", "loaded",
+                 "hidden_since")
+
+    def __init__(self, holder: QWidget, session: Path, reference: Path) -> None:
+        self.holder = holder
+        self.panel: ContigViewPanel | None = None
+        self.placeholder: QLabel | None = None
+        self.session = Path(session)
+        self.reference = Path(reference)
+        self.loaded = False
+        self.hidden_since: float | None = time.monotonic()
+
+    @property
+    def asleep(self) -> bool:
+        return self.panel is None
+
+
 class GenomeBrowserWindow(QMainWindow):
-    # another genome: a session file to open, or None to pick a FASTA
+    # another genome: a session file or FASTA to open (a new tab), or None to pick one
     genomeRequested = Signal(object)
+    openRequested = Signal(object)     # a result file to open (report, consensus…)
+    fileWritten = Signal(object)       # a file written from one of the views
 
     def __init__(self, session: Path, reference: Path, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.session = Path(session)
-        self.setWindowTitle(f"GenomeFlow — {Path(reference).name}")
         self.setObjectName("GenomeBrowserWindow")
-        self.panel = ContigViewPanel(None, self)
-        self.setCentralWidget(self.panel)
-        self.openRequested = self.panel.openRequested
-        self.fileWritten = self.panel.fileWritten
-        self.reference = Path(reference)
-        # Genome ▾ next to Tracks ▾, and the same in the menu bar
-        self.genome_btn = QToolButton(self.panel)
-        self.genome_btn.setText("Genome ▾")
-        self.genome_btn.setAutoRaise(True)
-        self.genome_btn.setToolTip("Open another genome, or one used before")
-        self.genome_menu = QMenu(self.genome_btn)
+        self._tabs: dict[int, _GenomeTab] = {}     # id(holder) → tab
+        self._panes: list[QTabWidget] = []        # one per side (1 or 2)
+        self._active = 0                           # the side the menus act on
+        self._closing = False
+        self._linking = False
+
+        # the genome drop-down (the breadcrumb chip of every tab, and File)
+        self.genome_menu = QMenu(self)
         self.genome_menu.aboutToShow.connect(self._fill_genome_menu)
-        self.genome_btn.clicked.connect(lambda: self.genome_menu.exec(
-            self.genome_btn.mapToGlobal(self.genome_btn.rect().bottomLeft())))
-        # the genome sits in the breadcrumb, after Back / Forward and before the
-        # sequence: its name is the drop-down (the old Genome ▾ button stays hidden)
+        # kept for callers of the old Genome ▾ button; the breadcrumb chip replaced it
+        self.genome_btn = QToolButton(self)
+        self.genome_btn.setText("Genome ▾")
         self.genome_btn.setVisible(False)
-        self.panel._crumbs.set_genome(self.reference.name, self.genome_menu)
+
+        self.splitter = QSplitter(Qt.Orientation.Horizontal, self)
+        self.splitter.setObjectName("GenomeSides")
+        self.splitter.setChildrenCollapsible(False)
+        self.setCentralWidget(self.splitter)
+        self._add_pane()
+        QApplication.instance().focusChanged.connect(self._on_focus_changed)
+
+        self.add_genome(session, reference, activate=True)
+
         # the menu bar: File (genomes, the files), Tools, Tracks; the toolbar has neither
         self.file_menu = self.menuBar().addMenu("&File")
         self.file_menu.aboutToShow.connect(self._fill_file_menu)
@@ -101,6 +209,18 @@ class GenomeBrowserWindow(QMainWindow):
         self.bookmarks_menu = self.menuBar().addMenu("&Bookmarks")
         self.bookmarks_menu.aboutToShow.connect(self._fill_bookmarks_menu)
         self._fill_bookmarks_menu()
+        # View: the tabs and the two sides, and freeing the memory of hidden tabs
+        self._make_view_actions()
+        self.view_menu = self.menuBar().addMenu("&View")
+        self.view_menu.aboutToShow.connect(self._fill_view_menu)
+        self._fill_view_menu()
+
+        # unload tabs that have been out of view for a while
+        self._unload_timer = QTimer(self)
+        self._unload_timer.setInterval(_UNLOAD_CHECK_MS)
+        self._unload_timer.timeout.connect(self.unload_idle_tabs)
+        self._unload_timer.start()
+
         geometry = QSettings().value(_GEOMETRY_KEY)
         if geometry is None or not self.restoreGeometry(geometry):
             screen = QGuiApplication.primaryScreen()
@@ -110,6 +230,561 @@ class GenomeBrowserWindow(QMainWindow):
                 self.move(area.center() - self.rect().center())
             else:
                 self.resize(1400, 900)
+
+    # ------------------------------------------------------------------- sides
+
+    def _add_pane(self) -> QTabWidget:
+        pane = QTabWidget(self.splitter)
+        pane.setObjectName("GenomeTabs")
+        pane.setDocumentMode(True)
+        pane.setTabsClosable(True)
+        pane.setMovable(True)
+        pane.setElideMode(Qt.TextElideMode.ElideMiddle)
+        pane.tabCloseRequested.connect(lambda i, p=pane: self.close_tab(i, p))
+        pane.currentChanged.connect(lambda _i, p=pane: self._on_tab_changed(p))
+        pane.tabBarClicked.connect(lambda _i, p=pane: self._set_active(p))
+        bar = pane.tabBar()
+        bar.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        bar.customContextMenuRequested.connect(lambda pos, p=pane: self._tab_menu(p, pos))
+        new_tab = QToolButton(pane)
+        new_tab.setText("+")
+        new_tab.setAutoRaise(True)
+        new_tab.setToolTip("Open another genome in a new tab")
+        new_tab.clicked.connect(lambda _c=False, p=pane: self._new_tab_in(p))
+        pane.setCornerWidget(new_tab, Qt.Corner.TopRightCorner)
+        self.splitter.addWidget(pane)
+        self._panes.append(pane)
+        self._even_sides()
+        QTimer.singleShot(0, self, self._even_sides)     # once the new side is laid out
+        self._style_panes()
+        return pane
+
+    def _even_sides(self) -> None:
+        n = len(self._panes)
+        width = max(self.splitter.width(), 2 * n)
+        self.splitter.setSizes([width // n] * n)
+
+    def _remove_pane(self, pane: QTabWidget) -> None:
+        """An empty side goes; the other one fills the window."""
+        if pane not in self._panes or len(self._panes) == 1:
+            return
+        self._panes.remove(pane)
+        pane.hide()
+        pane.setParent(None)
+        pane.deleteLater()
+        self._active = 0
+        self._style_panes()
+        self._after_switch()
+
+    @property
+    def split(self) -> bool:
+        return len(self._panes) > 1
+
+    def _pane_of(self, widget: QWidget | None) -> QTabWidget | None:
+        while widget is not None:
+            if widget in self._panes:
+                return widget
+            widget = widget.parentWidget()
+        return None
+
+    def _on_focus_changed(self, _old, new) -> None:
+        pane = self._pane_of(new)
+        if pane is not None:
+            self._set_active(pane)
+
+    def _set_active(self, pane: QTabWidget) -> None:
+        if pane not in self._panes:
+            return
+        k = self._panes.index(pane)
+        if k != self._active:
+            self._active = k
+            self._style_panes()
+            self._after_switch()
+
+    def _style_panes(self) -> None:
+        """With two sides, only the side the menus act on keeps the accent line under
+        its tab in front; the other side's tabs are plain."""
+        for k, pane in enumerate(self._panes):
+            if self.split and k != self._active:
+                pane.tabBar().setStyleSheet(
+                    "QTabBar::tab:selected { border-bottom: 2px solid transparent;"
+                    " font-weight: 400; }")
+            else:
+                pane.tabBar().setStyleSheet("")
+
+    @property
+    def active_pane(self) -> QTabWidget:
+        return self._panes[min(self._active, len(self._panes) - 1)]
+
+    def _new_tab_in(self, pane: QTabWidget) -> None:
+        self._set_active(pane)
+        self.genomeRequested.emit(None)
+
+    # -------------------------------------------------------------------- tabs
+
+    def _tab(self, index: int | None = None, pane: QTabWidget | None = None) -> _GenomeTab | None:
+        pane = pane or self.active_pane
+        w = pane.currentWidget() if index is None else pane.widget(index)
+        return self._tabs.get(id(w)) if w is not None else None
+
+    def _tab_place(self, tab: _GenomeTab) -> tuple[QTabWidget, int] | tuple[None, int]:
+        for pane in self._panes:
+            i = pane.indexOf(tab.holder)
+            if i >= 0:
+                return pane, i
+        return None, -1
+
+    def genome_tabs(self, pane: QTabWidget | None = None) -> list[_GenomeTab]:
+        """The genomes of this window in tab order (left side first)."""
+        out = []
+        for p in ([pane] if pane is not None else self._panes):
+            for i in range(p.count()):
+                t = self._tab(i, p)
+                if t is not None:
+                    out.append(t)
+        return out
+
+    def _visible_tabs(self) -> list[_GenomeTab]:
+        return [t for t in (self._tab(None, p) for p in self._panes) if t is not None]
+
+    @property
+    def tab_widget(self) -> QTabWidget:
+        """The tabs of the side in use (the left one when the window is not split)."""
+        return self.active_pane
+
+    @property
+    def panel(self) -> ContigViewPanel:
+        """The view of the genome in front (on the side in use)."""
+        tab = self._tab()
+        if tab.panel is None:
+            self._make_panel(tab)
+        return tab.panel
+
+    @property
+    def session(self) -> Path:
+        return self._tab().session
+
+    @session.setter
+    def session(self, value: Path) -> None:
+        self._tab().session = Path(value)
+
+    @property
+    def reference(self) -> Path:
+        return self._tab().reference
+
+    def index_of_session(self, session: Path) -> int:
+        """Index among :meth:`genome_tabs` of the tab with ``session``, or -1."""
+        session = Path(session)
+        for i, t in enumerate(self.genome_tabs()):
+            if t.session == session:
+                return i
+        return -1
+
+    def _tab_of_session(self, session: Path) -> _GenomeTab | None:
+        session = Path(session)
+        for t in self.genome_tabs():
+            if t.session == session:
+                return t
+        return None
+
+    def activate(self, tab: _GenomeTab) -> None:
+        pane, i = self._tab_place(tab)
+        if pane is not None:
+            pane.setCurrentIndex(i)
+            self._set_active(pane)
+
+    def add_genome(self, session: Path, reference: Path, *, activate: bool = True,
+                   pane: QTabWidget | None = None, index: int = -1) -> _GenomeTab:
+        """Open a genome in a tab of its own (or bring its tab forward). The view is
+        made and loaded when the tab is first shown."""
+        tab = self._tab_of_session(session)
+        if tab is not None:
+            if activate:
+                self.activate(tab)
+            return tab
+        pane = pane or self.active_pane
+        holder = QWidget(pane)
+        box = QVBoxLayout(holder)
+        box.setContentsMargins(0, 0, 0, 0)
+        tab = _GenomeTab(holder, Path(session), Path(reference))
+        self._tabs[id(holder)] = tab
+        self._show_placeholder(tab)
+        index = pane.insertTab(index, holder, tab.reference.name)
+        self._label_tab(tab)
+        if activate:
+            pane.setCurrentIndex(index)
+            self._set_active(pane)
+        return tab
+
+    def _label_tab(self, tab: _GenomeTab) -> None:
+        pane, i = self._tab_place(tab)
+        if pane is None:
+            return
+        pane.setTabText(i, tab.reference.name)
+        tip = str(tab.reference)
+        if tab.session.name != tab.reference.name + "_browser.rvgb":
+            tip += f"\nsession: {tab.session.name}"
+        if tab.asleep and tab.hidden_since is not None:
+            tip += "\n(unloaded to free memory — loads again when shown)"
+        pane.setTabToolTip(i, tip)
+        grey = self.palette().color(self.palette().ColorRole.PlaceholderText)
+        pane.tabBar().setTabTextColor(i, grey if tab.asleep else QColor())
+
+    def _show_placeholder(self, tab: _GenomeTab) -> None:
+        if tab.placeholder is None:
+            tab.placeholder = QLabel(f"{tab.reference.name}\n\nLoading…", tab.holder)
+            tab.placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            tab.placeholder.setEnabled(False)
+            tab.holder.layout().addWidget(tab.placeholder)
+        tab.placeholder.show()
+
+    def _make_panel(self, tab: _GenomeTab) -> ContigViewPanel:
+        panel = ContigViewPanel(None, tab.holder)
+        panel.openRequested.connect(self.openRequested)
+        panel.fileWritten.connect(self.fileWritten)
+        panel._crumbs.set_genome(tab.reference.name, self.genome_menu)
+        holder = tab.holder
+        panel.canvas.viewChanged.connect(lambda h=holder: self._on_view_changed(h))
+        if tab.placeholder is not None:
+            tab.placeholder.hide()
+        holder.layout().addWidget(panel)
+        panel.show()                       # the holder may be on screen already
+        tab.panel = panel
+        tab.loaded = False
+        self._label_tab(tab)
+        return panel
+
+    def _ensure_loaded(self, tab: _GenomeTab | None) -> None:
+        if tab is None or self._closing or tab.holder not in self._holders():
+            return
+        if tab.panel is None:
+            self._make_panel(tab)
+        if tab.loaded:
+            return
+        tab.loaded = True
+        tab.panel.load(tab.session)
+        remember_session(tab.session)
+
+    def _holders(self) -> list[QWidget]:
+        return [t.holder for t in self._tabs.values()]
+
+    def _on_tab_changed(self, pane: QTabWidget) -> None:
+        if self._closing:
+            return
+        now = time.monotonic()
+        shown = self._tab(None, pane)
+        for t in self.genome_tabs(pane):
+            if t is shown:
+                t.hidden_since = None
+            elif t.hidden_since is None:
+                t.hidden_since = now
+        if shown is None:
+            return
+        if self.isVisible() and not shown.loaded:
+            # after the tab has its size, so the first fit uses the real width
+            QTimer.singleShot(0, self, lambda t=shown: self._ensure_loaded(t))
+        elif shown.loaded:
+            remember_session(shown.session)
+        if pane is self.active_pane:
+            self._after_switch()
+
+    def _after_switch(self) -> None:
+        tab = self._tab()
+        if tab is not None:
+            self.setWindowTitle(f"GenomeFlow — {tab.reference.name}")
+
+    def close_tab(self, index: int, pane: QTabWidget | None = None) -> None:
+        """Close one genome; an emptied side goes, and the last tab closes the window."""
+        pane = pane or self.active_pane
+        tab = self._tab(index, pane)
+        if tab is None:
+            return
+        if len(self._tabs) <= 1:
+            self.close()
+            return
+        self._drop_panel(tab)
+        pane.removeTab(pane.indexOf(tab.holder))
+        self._tabs.pop(id(tab.holder), None)
+        tab.holder.hide()
+        tab.holder.deleteLater()
+        if pane.count() == 0:
+            self._remove_pane(pane)
+
+    def _close_others(self, keep: _GenomeTab) -> None:
+        for t in list(self.genome_tabs()):
+            if t is not keep:
+                pane, i = self._tab_place(t)
+                self.close_tab(i, pane)
+
+    def _tab_menu(self, pane: QTabWidget, pos) -> None:
+        bar = pane.tabBar()
+        index = bar.tabAt(pos)
+        if index < 0:
+            return
+        tab = self._tab(index, pane)
+        menu = QMenu(self)
+        menu.addAction("Close", lambda: self.close_tab(pane.indexOf(tab.holder), pane))
+        others = menu.addAction("Close other tabs", lambda: self._close_others(tab))
+        others.setEnabled(len(self._tabs) > 1)
+        menu.addSeparator()
+        if self.split:
+            side = "left" if self._panes.index(pane) == 1 else "right"
+            menu.addAction(f"Move to the {side} side", lambda: self.move_to_other_side(tab))
+        else:
+            act = menu.addAction("Move to a new side (split)",
+                                 lambda: self.move_to_other_side(tab))
+            act.setEnabled(pane.count() > 1)
+        menu.addSeparator()
+        act = menu.addAction("Unload from memory", lambda: self.unload(tab))
+        act.setEnabled(tab.panel is not None and tab not in self._visible_tabs())
+        act.setToolTip("The tab stays; it loads again from its session when shown")
+        menu.exec(bar.mapToGlobal(pos))
+
+    def move_to_other_side(self, tab: _GenomeTab | None = None) -> bool:
+        """Put a tab on the other side, splitting the window when it has one side."""
+        tab = tab or self._tab()
+        pane, i = self._tab_place(tab)
+        if pane is None:
+            return False
+        if not self.split:
+            if pane.count() < 2:
+                return False            # nothing would stay on the left
+            target = self._add_pane()
+        else:
+            target = self._panes[1 - self._panes.index(pane)]
+        pane.removeTab(i)
+        j = target.addTab(tab.holder, tab.reference.name)
+        self._label_tab(tab)
+        target.setCurrentIndex(j)
+        tab.hidden_since = None
+        self._set_active(target)
+        if pane.count() == 0:
+            self._remove_pane(pane)
+        if not tab.loaded and self.isVisible():
+            QTimer.singleShot(0, self, lambda t=tab: self._ensure_loaded(t))
+        return True
+
+    def unsplit(self) -> None:
+        """All tabs back on one side."""
+        if not self.split:
+            return
+        left, right = self._panes
+        front = self._tab(None, right)
+        while right.count():
+            t = self._tab(0, right)
+            right.removeTab(0)
+            left.addTab(t.holder, t.reference.name)
+            self._label_tab(t)
+        self._remove_pane(right)
+        if front is not None:
+            self.activate(front)
+
+    # ------------------------------------------------- opening genomes, sessions
+
+    def open_genome_in(self, path: Path, where: str = WHERE_TAB) -> _GenomeTab | None:
+        """A session file or a reference FASTA, in place of the tab in front
+        (``replace``), in a new tab (``tab``) or on the other side (``side``). A genome
+        that is open already comes forward instead (moved to the other side for
+        ``side``)."""
+        from genomeflow.backends import genome_tracks as gt
+
+        try:
+            session, reference = session_for(Path(path))
+        except (gt.TrackError, OSError) as exc:
+            QMessageBox.warning(self, "GenomeFlow", f"Cannot open {Path(path).name}:\n{exc}")
+            return None
+        open_tab = self._tab_of_session(session)
+        if open_tab is not None:
+            if where == WHERE_SIDE and self._tab_place(open_tab)[0] is self.active_pane:
+                self.move_to_other_side(open_tab)
+            self.activate(open_tab)
+            return open_tab
+        current = self._tab()
+        if where == WHERE_SIDE:
+            if not self.split:
+                self._add_pane()
+            pane = self._panes[1 - self._active]
+            return self.add_genome(session, reference, activate=True, pane=pane)
+        if where == WHERE_REPLACE and current is not None:
+            pane, i = self._tab_place(current)
+            tab = self.add_genome(session, reference, activate=True, pane=pane, index=i)
+            self.close_tab(pane.indexOf(current.holder), pane)
+            return tab
+        return self.add_genome(session, reference, activate=True)
+
+    def restore_layout(self, layout: dict) -> None:
+        """The tabs (and sides) of last time; only the tabs in front load now."""
+        sides = layout.get("sides") or []
+        for k, sessions in enumerate(sides[:2]):
+            if k >= len(self._panes):
+                self._add_pane()
+            pane = self._panes[k]
+            for pos, s in enumerate(sessions):
+                ref = session_reference(s)
+                if ref is None:
+                    continue
+                tab = self._tab_of_session(s)
+                if tab is None:
+                    tab = self.add_genome(s, ref, activate=False, pane=pane)
+                else:
+                    was, i = self._tab_place(tab)
+                    if was is not pane:          # the tab that opened the window
+                        was.removeTab(i)
+                        pane.addTab(tab.holder, tab.reference.name)
+                        self._label_tab(tab)
+                pane.tabBar().moveTab(pane.indexOf(tab.holder), min(pos, pane.count() - 1))
+        for pane in list(self._panes):
+            if pane.count() == 0:
+                self._remove_pane(pane)
+        for k, i in enumerate(layout.get("current") or []):
+            if k < len(self._panes) and 0 <= i < self._panes[k].count():
+                self._panes[k].setCurrentIndex(i)
+        self._set_active(self._panes[min(layout.get("active", 0), len(self._panes) - 1)])
+
+    def _layout(self) -> dict:
+        return {"sides": [[str(t.session) for t in self.genome_tabs(p)] for p in self._panes],
+                "current": [p.currentIndex() for p in self._panes],
+                "active": self._active}
+
+    # ---------------------------------------------------------- linked sides
+
+    def _make_view_actions(self) -> None:
+        self.split_action = QAction("Split into two sides", self)
+        self.split_action.setCheckable(True)
+        self.split_action.setShortcut(QKeySequence("Ctrl+\\"))
+        self.split_action.setToolTip("The tab in front moves to a side of its own")
+        self.split_action.triggered.connect(self._toggle_split)
+        self.addAction(self.split_action)
+        self.link_action = QAction("Link navigation of the two sides", self)
+        self.link_action.setCheckable(True)
+        self.link_action.setChecked(QSettings().value(_LINK_KEY, False, type=bool))
+        self.link_action.setToolTip("Zooming or scrolling one side takes the other to the "
+                                    "same place (same sequence name)")
+        self.link_action.toggled.connect(self._set_link)
+        self.unload_action = QAction("Unload tabs hidden for 10 minutes", self)
+        self.unload_action.setCheckable(True)
+        self.unload_action.setChecked(QSettings().value(_UNLOAD_KEY, True, type=bool))
+        self.unload_action.setToolTip("Frees the memory of genomes not in view; they load "
+                                      "again from their session when shown")
+        self.unload_action.toggled.connect(
+            lambda on: QSettings().setValue(_UNLOAD_KEY, bool(on)))
+
+    def _fill_view_menu(self) -> None:
+        menu = self.view_menu
+        menu.clear()
+        self.split_action.setChecked(self.split)
+        menu.addAction(self.split_action)
+        act = menu.addAction("Move tab to the other side", lambda: self.move_to_other_side())
+        act.setEnabled(self.split)
+        menu.addAction(self.link_action)
+        self.link_action.setEnabled(self.split)
+        menu.addSeparator()
+        menu.addAction(self.unload_action)
+        n = sum(1 for t in self.genome_tabs()
+                if t.panel is not None and t not in self._visible_tabs())
+        act = menu.addAction(f"Unload hidden tabs now ({n})",
+                             lambda: self.unload_idle_tabs(force=True))
+        act.setEnabled(n > 0)
+
+    def _toggle_split(self, on: bool) -> None:
+        if on and not self.split:
+            if not self.move_to_other_side():
+                self.split_action.setChecked(False)
+        elif not on and self.split:
+            self.unsplit()
+
+    def _set_link(self, on: bool) -> None:
+        QSettings().setValue(_LINK_KEY, bool(on))
+        if on:
+            src = self._tab()
+            if src is not None:
+                self._on_view_changed(src.holder)
+
+    def _on_view_changed(self, holder: QWidget) -> None:
+        """One side moved: the other side goes to the same place (when linked)."""
+        if self._linking or self._closing or not self.split \
+                or not self.link_action.isChecked():
+            return
+        src = self._tabs.get(id(holder))
+        visible = self._visible_tabs()
+        if src is None or src not in visible or src.panel is None:
+            return
+        m = src.panel.canvas.model
+        span = src.panel.canvas.visible_span() if m is not None else None
+        if span is None:
+            return
+        self._linking = True
+        try:
+            for dst in visible:
+                if dst is src or dst.panel is None or not dst.loaded:
+                    continue
+                if dst.panel.canvas.model is None:
+                    continue
+                if not dst.panel._nav_select_chrom(m.ref_id):
+                    continue
+                dm = dst.panel.canvas.model
+                if dm is None:
+                    continue
+                a, b = span[0], min(span[1], dm.length)
+                if b > a:
+                    dst.panel.canvas.show_range(a, b)
+        finally:
+            self._linking = False
+
+    # ------------------------------------------------------------ memory
+
+    def unload(self, tab: _GenomeTab) -> bool:
+        """Free the view of a hidden tab: its session file keeps the tracks, the place
+        and the bookmarks, and the tab loads again when it is shown. A tab in view, or
+        one still loading or computing, stays."""
+        if tab.panel is None or tab in self._visible_tabs() or self._closing:
+            return False
+        panel = tab.panel
+        if _busy(panel):
+            return False
+        if tab.loaded:
+            panel._remember_tracks()
+            panel._save_nav()
+        self._drop_panel(tab)
+        self._show_placeholder(tab)
+        self._label_tab(tab)
+        QTimer.singleShot(0, gc.collect)
+        return True
+
+    def unload_idle_tabs(self, force: bool = False) -> int:
+        """Unload hidden tabs (``force``: all of them now, else those hidden longer
+        than :data:`UNLOAD_AFTER_S` when that is switched on)."""
+        if not force and not self.unload_action.isChecked():
+            return 0
+        now = time.monotonic()
+        n = 0
+        for t in self.genome_tabs():
+            if t.panel is None or t.hidden_since is None:
+                continue
+            if force or now - t.hidden_since >= UNLOAD_AFTER_S:
+                n += self.unload(t)
+        return n
+
+    def _drop_panel(self, tab: _GenomeTab) -> None:
+        panel = tab.panel
+        if panel is None:
+            return
+        self._shutdown_panel(panel)
+        tab.panel = None
+        tab.loaded = False
+        panel.hide()
+        tab.holder.layout().removeWidget(panel)
+        panel.setParent(None)
+        panel.deleteLater()
+
+    @staticmethod
+    def _shutdown_panel(panel: ContigViewPanel) -> None:
+        panel.genes.save_all()
+        canvas = getattr(panel, "canvas", None)
+        if canvas is not None and hasattr(canvas, "_shutdown_tile_bake"):
+            canvas._shutdown_tile_bake()
+
+    # -------------------------------------------------------------------- menus
 
     def _fill_file_menu(self) -> None:
         """File: open a genome, the recent ones, then the files of this session."""
@@ -129,6 +804,9 @@ class GenomeBrowserWindow(QMainWindow):
             menu.addSeparator()
             menu.addMenu(files)
         menu.addSeparator()
+        act = menu.addAction("Close tab", lambda: self.close_tab(self.active_pane.currentIndex()))
+        act.setShortcut(QKeySequence("Ctrl+Shift+W"))
+        act.setEnabled(len(self._tabs) > 1)
         menu.addAction("Close window", self.close, QKeySequence.StandardKey.Close)
 
     def _fill_tools_menu(self) -> None:
@@ -172,7 +850,6 @@ class GenomeBrowserWindow(QMainWindow):
 
     def _run_samtools_job(self, title: str, work) -> None:
         """Run a long sort/index/convert off the UI thread with a simple wait dialog."""
-        from PySide6.QtCore import Qt, QThread, Signal
         from PySide6.QtWidgets import QProgressDialog
 
         from genomeflow.backends import genome_tracks as gt
@@ -212,7 +889,8 @@ class GenomeBrowserWindow(QMainWindow):
     _SESSION_FILTER = "Genome browser session (*.rvgb);;All files (*)"
 
     def open_session_file(self, path: str | None = None) -> None:
-        """File > Open Session…: a saved .rvgb (genome, tracks, view, bookmarks)."""
+        """File > Open Session…: a saved .rvgb (genome, tracks, view, bookmarks), in a
+        tab of its own."""
         if path is None:
             path, _ = QFileDialog.getOpenFileName(
                 self, "Open Session", str(self.session.parent), self._SESSION_FILTER)
@@ -254,6 +932,7 @@ class GenomeBrowserWindow(QMainWindow):
         self.session = out
         panel._path = out
         remember_session(out)
+        self._label_tab(self._tab())
         return out
 
     def _fill_bookmarks_menu(self) -> None:
@@ -277,6 +956,15 @@ class GenomeBrowserWindow(QMainWindow):
         menu.clear()
         act = menu.addAction("Open genome…", lambda: self.genomeRequested.emit(None))
         act.setShortcut(QKeySequence.StandardKey.Open)
+        tabs = self.genome_tabs()
+        if len(tabs) > 1:
+            menu.addSeparator()
+            head = menu.addAction("Open in this window")
+            head.setEnabled(False)
+            for t in tabs:
+                a = menu.addAction(t.reference.name, lambda t_=t: self.activate(t_))
+                a.setToolTip(str(t.session))
+        open_sessions = {t.session for t in tabs}
         recent = [p for p in recent_sessions() if session_reference(p) is not None]
         if recent:
             menu.addSeparator()
@@ -287,7 +975,7 @@ class GenomeBrowserWindow(QMainWindow):
                 a = menu.addAction(ref.name, lambda s_=sess: self.genomeRequested.emit(s_))
                 a.setToolTip(str(ref))
                 a.setCheckable(True)
-                a.setChecked(sess == self.session)
+                a.setChecked(sess in open_sessions)
 
     def open_session(self) -> None:
         """Show the window, then load (the first fit uses the real window width)."""
@@ -295,27 +983,34 @@ class GenomeBrowserWindow(QMainWindow):
         self.raise_()
         self.activateWindow()
         self._to_front()
-        self.panel.load(self.session)
-        remember_session(self.session)
+        for t in self._visible_tabs():
+            self._ensure_loaded(t)
 
     def _to_front(self) -> None:
         """Make the app the active one (macOS), once now and once after loading: an app
         left in the background ignores mouse hover, so menus would not open their
         submenus until the window was clicked."""
-        from PySide6.QtCore import QTimer
-
         from genomeflow.ui.platform import bring_app_to_front
 
         bring_app_to_front()
         QTimer.singleShot(400, bring_app_to_front)
 
     def closeEvent(self, event) -> None:
-        self.panel.genes.save_all()
+        self._closing = True
+        self._unload_timer.stop()
+        try:
+            QApplication.instance().focusChanged.disconnect(self._on_focus_changed)
+        except (RuntimeError, TypeError):
+            pass
+        # reopened as tabs (and sides) next time
+        QSettings().setValue(LAYOUT_KEY, json.dumps(self._layout()))
+        current = self._tab()
+        if current is not None:
+            remember_session(current.session)
+        for t in self.genome_tabs():
+            if t.panel is not None:
+                self._shutdown_panel(t.panel)
         QSettings().setValue(_GEOMETRY_KEY, self.saveGeometry())
-        # stop background tile bakers before tearing down the GPU helper
-        canvas = getattr(self.panel, "canvas", None)
-        if canvas is not None and hasattr(canvas, "_shutdown_tile_bake"):
-            canvas._shutdown_tile_bake()
         # offscreen GPU rect widget can otherwise keep the process (and dock icon) alive
         from genomeflow.ui import gpu_rects
 
