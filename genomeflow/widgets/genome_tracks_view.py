@@ -1093,7 +1093,8 @@ class GenomeTracksMixin:
                 p.drawLine(QPointF(self.label_w, top + h - 2), QPointF(w, top + h - 2))
             try:
                 if _is_signal(t):
-                    self._paint_signal_track(p, t, top, h - TRACK_GAP, bp0, bp1, w)
+                    # bars stand on the track's bottom rule: no gap under a coverage track
+                    self._paint_signal_track(p, t, top, h - 1, bp0, bp1, w)
                 elif _is_variant(t):
                     self._paint_variant_track(p, t, top, h - TRACK_GAP, bp0, bp1, w)
                 elif _is_junction(t):
@@ -1116,7 +1117,7 @@ class GenomeTracksMixin:
                     else:
                         draw_ctx = _no_ctx()
                     with draw_ctx:
-                        self._paint_coverage_track(p, t, top, h - TRACK_GAP, bp0, bp1, w)
+                        self._paint_coverage_track(p, t, top, h - 1, bp0, bp1, w)
                 elif t.kind == gt.KIND_ANNOTATION:
                     self._paint_body(p, t, top, h - TRACK_GAP, bp0, bp1)
                 else:
@@ -4436,7 +4437,7 @@ class GenomeTracksMixin:
             b = max(a + 1, int(self.bp_at(pos.x() + 2)))
             cov = t.coverage(m.ref_id, a, b, 1)
             depth = float(cov[0]) if cov is not None and len(cov) else 0.0
-            return i, [], [f"Depth {depth:,.0f}", f"Position {bp + 1:,}"]
+            return i, [], [f"Depth: {depth:,.0f}", f"Position: {bp + 1:,}"]
         if _is_signal(t):
             # the value under the pointer: the highest in its pixel column
             a = self.bp_at(pos.x())
@@ -4446,7 +4447,7 @@ class GenomeTracksMixin:
                 # a BAM's coverage bigWig: Depth / Position, as the coverage track
                 depth = float(got[0]) if got is not None and len(got) and \
                     np.isfinite(got[0]) else 0.0
-                return i, [], [f"Depth {depth:,.0f}", f"Position {bp + 1:,}"]
+                return i, [], [f"Depth: {depth:,.0f}", f"Position: {bp + 1:,}"]
             if got is None or not len(got) or not np.isfinite(got[0]):
                 return i, [], f"Position {bp + 1:,}: no value"
             where = f"{a + 1:,}" if b - a <= 1 else f"{a + 1:,}–{b:,}"
@@ -4464,7 +4465,7 @@ class GenomeTracksMixin:
                 b = max(a + 1, int(self.bp_at(pos.x() + 2)))
                 cov = t.coverage(m.ref_id, a, b, 1)
                 depth = float(cov[0]) if cov is not None and len(cov) else 0.0
-                return i, [], [f"Depth {depth:,.0f}", f"Position {bp + 1:,}"]
+                return i, [], [f"Depth: {depth:,.0f}", f"Position: {bp + 1:,}"]
             # the same test as drawing: when the view is too wide for reads (only the
             # "Zoom in" note is drawn) there is nothing to hover
             span = self.visible_span()

@@ -181,6 +181,20 @@ def _label_text_height(fm: QFontMetrics, text: str, width: int) -> int:
     return max(fm.height(), br.height()) + 4
 
 
+def _key_pads(fm: QFontMetrics, texts: list[str]) -> list[int] | None:
+    """Left indents that line up the colons of short "Key: value" lines
+    ("   Depth: 27" over "Position: 8,353,117"); None when the lines are not all
+    of that kind. The font is proportional, so this is measured, not spaces."""
+    keys = []
+    for t in texts:
+        k, sep, _v = t.partition(": ")
+        if not sep or not k or len(k) > 16 or any(c.isdigit() for c in k):
+            return None
+        keys.append(fm.horizontalAdvance(k + ":"))
+    widest = max(keys, default=0)
+    return [widest - k for k in keys]
+
+
 class HoverCard(QFrame):
     """Hover tip with the same title / subtitle / key–value layout as TrackItemPopup.
 
@@ -235,9 +249,14 @@ class HoverCard(QFrame):
                 len(str(t)) > 48 or "/" in str(t) or "\\" in str(t) for t in self.lines)
             fm = QFontMetrics(self.font())
             raw = [str(t) for t in self.lines]
+            # measured in the labels' font (QLabel#plain: 12px), not the card's
+            plain_font = QFont(self.font())
+            plain_font.setPixelSize(12)
+            pads = _key_pads(QFontMetrics(plain_font), raw) if self.compact else None
             if self.compact or not wide:
                 fig2 = fm.horizontalAdvance(HOVER_LOCUS_SAMPLE)
-                longest = max((fm.horizontalAdvance(t) for t in raw), default=0)
+                longest = max((fm.horizontalAdvance(t) + (pads[i] if pads else 0)
+                               for i, t in enumerate(raw)), default=0)
                 # +8: advance can undershoot, and a tight width wraps at the space in
                 # "Position 4,278,410".
                 max_w = max(40, min(longest + 8, fig2))
@@ -257,6 +276,8 @@ class HoverCard(QFrame):
                 lab.setWordWrap(not self.compact)
                 # Pin every line to the same width so a short title cannot squeeze the card.
                 lab.setFixedWidth(max_w)
+                if pads:
+                    lab.setContentsMargins(pads[i], 0, 0, 0)
                 if wide:
                     lab.setMinimumWidth(min(HOVER_MAX_W, 420))
                 # Coverage tips (Position / Depth): every line stays black. Name+path
@@ -393,8 +414,12 @@ class HoverCard(QFrame):
             return
         fm = labs[0].fontMetrics()
         cap = fm.horizontalAdvance(HOVER_LOCUS_SAMPLE)
-        width = max(40, min(max(fm.horizontalAdvance(t) for t in texts) + 8, cap))
-        for lab, text in zip(labs, texts):
+        pads = _key_pads(fm, texts) if self.compact else None
+        pads = pads or [0] * len(texts)
+        width = max(40, min(max(fm.horizontalAdvance(t) + d for t, d in zip(texts, pads)) + 8,
+                            cap))
+        for lab, text, d in zip(labs, texts, pads):
+            lab.setContentsMargins(d, 0, 0, 0)
             lab.setText(text)
             lab.setWordWrap(False)
             lab.setFixedWidth(width)
