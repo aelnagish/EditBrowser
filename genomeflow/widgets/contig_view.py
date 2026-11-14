@@ -4051,6 +4051,17 @@ class ContigViewPanel(QWidget):
         self.canvas.scroll_reads_pct = max(0, min(100, pct))
         self.layout_panel.set_scroll_reads(self.canvas.scroll_reads_pct)
         self.layout_panel.scrollReadsChanged.connect(self._set_scroll_reads)
+        from genomeflow.widgets.layout_panel import MAX_READS_K_DEFAULT, READ_WINDOW_KB_DEFAULT
+
+        try:
+            win_kb = int(_read_text("read_window_kb", str(READ_WINDOW_KB_DEFAULT)))
+            reads_k = int(_read_text("max_reads_k", str(MAX_READS_K_DEFAULT)))
+        except ValueError:
+            win_kb, reads_k = READ_WINDOW_KB_DEFAULT, MAX_READS_K_DEFAULT
+        gt.set_read_limits(win_kb * 1000, reads_k * 1000)
+        self.layout_panel.set_read_limits(gt.BAM_READ_WINDOW // 1000,
+                                          gt.VIEW_READ_BUDGET // 1000)
+        self.layout_panel.readLimitsChanged.connect(self._set_read_limits)
         cov_scale = str(_read_text("coverage_scale", DEFAULT_COVERAGE_SCALE) or DEFAULT_COVERAGE_SCALE)
         if cov_scale not in ("log", "linear"):
             cov_scale = DEFAULT_COVERAGE_SCALE
@@ -5502,9 +5513,12 @@ class ContigViewPanel(QWidget):
             self._fill_group_menu(menu.addMenu("Group by"), i)
             bp = getattr(self.canvas, "track_menu_bp", None)
             if bp is None:
-                bp = self._view_centre()
-            sort = menu.addMenu(f"Sort reads at {bp + 1:,} by")
-            self._fill_sort_menu(sort, i, bp)
+                # opened on the track's name (or from the Tracks menu): no base was
+                # pointed at, so sorting is only offered from a right-click on reads
+                menu.addAction("Sort reads (right-click on the reads)").setEnabled(False)
+            else:
+                sort = menu.addMenu(f"Sort reads at {bp + 1:,} by")
+                self._fill_sort_menu(sort, i, bp)
             act = menu.addAction("View as pairs")
             act.setCheckable(True)
             act.setChecked(bool(t.settings.get("pairs", False)))
@@ -5907,8 +5921,9 @@ class ContigViewPanel(QWidget):
 
                     QMessageBox.information(
                         self, "Add tracks",
-                        "Those alignments were not added. Sort and index them "
-                        "(Tools → samtools), then try again.")
+                        "Those alignments were not added. GenomeFlow shows "
+                        "sorted, indexed BAM files; convert them (Tools → samtools) "
+                        "or add them again and choose to convert.")
                     # still load any files that do not need prep
                     keep = [i for i in range(len(paths)) if i not in set(need_i)]
                     if not keep:
@@ -5938,22 +5953,33 @@ class ContigViewPanel(QWidget):
             if len(paths) > 8:
                 listed += f"\nand {len(paths) - 8} more"
             who = f"{len(paths)} alignments"
-        sams = any(p.suffix.lower() == ".sam" or p.name.lower().endswith(".sam.gz")
-                   for p in paths)
+        from genomeflow.backends import samtools_cli as st
+
+        convert = any(st.needs_conversion(p) for p in paths)
         box = QMessageBox(self)
-        box.setWindowTitle("Sort and index")
-        box.setText(f"Sort and index {who} before opening?")
-        extra = (
-            "GenomeFlow needs a coordinate-sorted, indexed BAM (.bai / .csi).\n\n"
-            f"{listed}\n\n"
-            "Unsorted files are written as *.sorted.bam beside the original; "
-            "already-sorted BAMs are indexed in place.")
-        if sams:
+        if convert:
+            box.setWindowTitle("Convert to BAM")
+            box.setText(f"Convert {who} to BAM before opening?")
             extra = (
-                "SAM files are converted to BAM, then sorted if needed and indexed.\n\n"
-                + extra)
+                "GenomeFlow reads BAM files with its fast Rust reader, so a BAM scrolls "
+                "and zooms dramatically faster than SAM or CRAM, even at very high "
+                "depth.\n\n"
+                f"{listed}\n\n"
+                "Each file is converted once to a sorted, indexed BAM beside it "
+                "(<name>.sorted.bam with its .bai); the original is not changed. Next "
+                "time, that BAM is opened straight away.")
+            label = "Convert to BAM"
+        else:
+            box.setWindowTitle("Sort and index")
+            box.setText(f"Sort and index {who} before opening?")
+            extra = (
+                "GenomeFlow needs a coordinate-sorted, indexed BAM (.bai / .csi).\n\n"
+                f"{listed}\n\n"
+                "Unsorted files are written as *.sorted.bam beside the original; "
+                "already-sorted BAMs are indexed in place.")
+            label = "Sort and index"
         box.setInformativeText(extra)
-        yes = box.addButton("Sort and index", QMessageBox.ButtonRole.AcceptRole)
+        yes = box.addButton(label, QMessageBox.ButtonRole.AcceptRole)
         box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
         box.exec()
         return box.clickedButton() is yes
@@ -5981,6 +6007,7 @@ class ContigViewPanel(QWidget):
         paths = list(paths)
         settings = list(settings)
         jobs = [(i, paths[i]) for i in need_i]
+        reference = self._reference_fasta()      # a CRAM is decoded against it
         n_jobs = len(jobs)
         dlg = self._index_progress_dialog()
         dlg.show()
@@ -6018,7 +6045,8 @@ class ContigViewPanel(QWidget):
                         self_inner.tick.emit(fname, msg, b + s * step)
 
                     try:
-                        out.append(st.ensure_indexed_bam(src, progress=on_prog))
+                        out.append(st.ensure_indexed_bam(src, progress=on_prog,
+                                                         reference_fasta=reference))
                         self_inner.tick.emit(name, "Done", base + span)
                     except (gt.TrackError, OSError, ValueError) as exc:
                         out.append(None)
@@ -6652,12 +6680,20 @@ class ContigViewPanel(QWidget):
             self._load_tracks(paths, [e.get("settings", {}) for e in entries
                                       if Path(e.get("path", "")).is_file()], remember=False)
 
+    def _set_read_limits(self, window_kb: int, max_reads_k: int) -> None:
+        """Display > Reads up to / Max reads: every BAM track, at once."""
+        gt.set_read_limits(int(window_kb) * 1000, int(max_reads_k) * 1000)
+        _write("read_window_kb", str(gt.BAM_READ_WINDOW // 1000))
+        _write("max_reads_k", str(gt.VIEW_READ_BUDGET // 1000))
+        self.canvas._tracks_changed()
+
     def _set_scroll_reads(self, pct: int) -> None:
         self.canvas.scroll_reads_pct = max(0, min(100, int(pct)))
         _write("scroll_reads_pct", str(self.canvas.scroll_reads_pct))
 
     def _set_coverage_scale(self, scale: str) -> None:
-        """Display > Coverage: apply log/linear to every BAM/CRAM track."""
+        """Display > Coverage: apply log/linear to every BAM/CRAM track and every BAM
+        coverage bigWig (each can still be changed on its own from its menu)."""
         from genomeflow.widgets.genome_tracks_view import DEFAULT_COVERAGE_SCALE
 
         scale = scale if scale in ("log", "linear") else DEFAULT_COVERAGE_SCALE
@@ -6665,7 +6701,8 @@ class ContigViewPanel(QWidget):
         _write("coverage_scale", scale)
         self.layout_panel.set_coverage_scale(scale)
         for t in self.canvas.tracks:
-            if t.kind in (gt.KIND_ALIGNMENT, gt.KIND_COVERAGE):
+            # BAM tracks and the BAM coverage bigWigs (<name>_rv.bw) Show coverage adds
+            if t.kind in (gt.KIND_ALIGNMENT, gt.KIND_COVERAGE) or gt.is_bam_coverage_bigwig(t):
                 t.settings["coverage_scale"] = scale
         self.canvas._tracks_changed()
         self._remember_tracks()

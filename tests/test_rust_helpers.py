@@ -1,9 +1,10 @@
-"""The compiled helpers (``rust/``, module ``genomeflow_rs``) against the Python code
-they stand in for: every result must be the same. Skipped when they are not built."""
+"""The compiled helpers (``rust/``, module ``genomeflow_rs``), which GenomeFlow needs,
+against pysam and plain reference code: every result must be the same."""
 
 from __future__ import annotations
 
 import array
+import heapq
 import random
 
 import numpy as np
@@ -13,9 +14,7 @@ from genomeflow.backends import alignment_style as style
 from genomeflow.backends import genome_tracks as gt
 
 pysam = pytest.importorskip("pysam")
-rs = pytest.importorskip("genomeflow_rs")
-if not gt.rust_active():                     # built, but switched off (GENOMEFLOW_RUST=0)
-    pytest.skip("the compiled helpers are switched off", allow_module_level=True)
+import genomeflow_rs as rs  # GenomeFlow does not run without it
 
 L = 60_000
 RL = 100
@@ -210,12 +209,68 @@ def _python(monkeypatch, fn, *args):
         return fn(*args)
 
 
-def test_rows_are_packed_the_same(monkeypatch):
+# plain reference packing (what GenomeFlow did in Python before Rust was required)
+
+def _ref_pack_rows(starts, ends, gap=2):
+    rows, free, spare, count = [], [], [], 0
+    for s, e in zip(starts.tolist(), ends.tolist()):
+        while free and free[0][0] <= s:
+            heapq.heappush(spare, heapq.heappop(free)[1])
+        if spare:
+            r = heapq.heappop(spare)
+        else:
+            r, count = count, count + 1
+        rows.append(r)
+        heapq.heappush(free, (e + gap, r))
+    return rows, count
+
+
+def _ref_pack_right(starts, ends, last_end, first_start, gap=2):
+    free = [(le + gap, r) for r, le in enumerate(last_end)]
+    heapq.heapify(free)
+    spare, rows = [], []
+    for s_, e_ in zip(starts.tolist(), ends.tolist()):
+        while free and free[0][0] <= s_:
+            heapq.heappush(spare, heapq.heappop(free)[1])
+        if spare:
+            r = heapq.heappop(spare)
+        else:
+            r = len(last_end)
+            last_end.append(e_)
+            first_start.append(s_)
+        last_end[r] = max(last_end[r], e_)
+        rows.append(r)
+        heapq.heappush(free, (e_ + gap, r))
+    return rows
+
+
+def _ref_pack_left(starts, ends, last_end, first_start, gap=2):
+    s_list, e_list = starts.tolist(), ends.tolist()
+    free = [(-(fs - gap), r) for r, fs in enumerate(first_start)]
+    heapq.heapify(free)
+    spare, rows = [], [0] * len(s_list)
+    for i in sorted(range(len(s_list)), key=lambda k: -e_list[k]):
+        s_, e_ = s_list[i], e_list[i]
+        while free and -free[0][0] >= e_:
+            heapq.heappush(spare, heapq.heappop(free)[1])
+        if spare:
+            r = heapq.heappop(spare)
+        else:
+            r = len(first_start)
+            last_end.append(e_)
+            first_start.append(s_)
+        first_start[r] = min(first_start[r], s_)
+        rows[i] = r
+        heapq.heappush(free, (-(first_start[r] - gap), r))
+    return rows
+
+
+def test_rows_are_packed_the_same():
     rng = np.random.default_rng(2)
-    for n in (64, 500, 20_000):
-        starts = np.sort(rng.integers(0, n * 3, n))
+    for n in (0, 1, 5, 64, 500, 20_000):
+        starts = np.sort(rng.integers(0, max(1, n * 3), n))
         ends = starts + rng.integers(1, 400, n)
-        assert gt.pack_rows(starts, ends) == _python(monkeypatch, gt.pack_rows, starts, ends)
+        assert gt.pack_rows(starts, ends) == _ref_pack_rows(starts, ends)
         state = {}
         for name in ("rs", "py"):
             le, fs = [], []
@@ -223,10 +278,11 @@ def test_rows_are_packed_the_same(monkeypatch):
             for lo in (2, 3, 1, 0, 4):        # grow right, then left, then right again
                 sel = (starts >= lo * n * 3 // 5) & (starts < (lo + 1) * n * 3 // 5)
                 s_, e_ = starts[sel], ends[sel]
-                pack = gt._pack_left if lo < 2 else gt._pack_right
-                rows = pack(s_, e_, le, fs) if name == "rs" else \
-                    _python(monkeypatch, pack, s_, e_, le, fs)
-                got.append((rows, list(le), list(fs)))
+                if name == "rs":
+                    pack = gt._pack_left if lo < 2 else gt._pack_right
+                else:
+                    pack = _ref_pack_left if lo < 2 else _ref_pack_right
+                got.append((pack(s_, e_, le, fs), list(le), list(fs)))
             state[name] = got
         assert state["rs"] == state["py"]
         assert all(type(r) is int for r in state["rs"][0][0][:5])
@@ -249,25 +305,32 @@ def test_mismatches_are_the_same(data, monkeypatch):
     assert cut == [gt.mismatches_against(y, ref, 26_000, 31_000, offsets=True) for y in b]
 
 
-def test_the_coverage_cache_is_the_same(data, tmp_path, monkeypatch):
+def test_the_coverage_scan_is_the_same_as_pysam(data):
+    _d, _ref, bam = data
+    shards = gt._rvc_plan_shards([("chrA", L), ("chrB", 5000)], 17_000)
+    fast = gt._rvc_scan_batch(str(bam), "rb", {}, 100, shards)
+    with pysam.AlignmentFile(str(bam), "rb") as f:
+        ref = [gt._rvc_scan_on_bam(f, *sh, 100) for sh in shards]
+    assert len(fast) == len(ref)
+    for (n1, s1, b1, w1), (n2, s2, b2, w2) in zip(fast, ref):
+        assert (n1, w1) == (n2, w2)
+        assert np.asarray(s1).tolist() == np.asarray(s2).tolist()
+        assert {k: list(v) for k, v in b1.items()} == {k: list(v) for k, v in b2.items()}
+    assert any(b for _n, _s, b, _w in fast)
+
+
+def test_the_coverage_files_are_written(data, tmp_path):
     import shutil
 
     _d, _ref, bam = data
-    got = []
-    for name, off in (("r.bam", False), ("p.bam", True)):
-        p = tmp_path / name
-        shutil.copy(bam, p)
-        shutil.copy(str(bam) + ".bai", str(p) + ".bai")
-        with monkeypatch.context() as m:
-            if off:
-                m.setattr(gt, "_RS", None)
-            gt.build_bam_coverage(p, bin_size=100, workers=1, shard_bp=17_000)
-        assert gt.bam_bigwig_path(p).is_file()
-        cov = gt.load_coverage_cache(p)
-        bed = gt.bam_junctions_path(p).read_text().splitlines()[1:]
-        got.append(({k: np.asarray(v).tolist() for k, v in cov.items()}, bed))
-    assert got[0] == got[1]
-    assert len(got[0][1]) > 0 and any(got[0][0]["chrA"])
+    p = tmp_path / "r.bam"
+    shutil.copy(bam, p)
+    shutil.copy(str(bam) + ".bai", str(p) + ".bai")
+    gt.build_bam_coverage(p, bin_size=100, workers=1, shard_bp=17_000)
+    assert gt.bam_bigwig_path(p).is_file()
+    cov = gt.load_coverage_cache(p)
+    assert any(np.asarray(cov["chrA"]))
+    assert len(gt.bam_junctions_path(p).read_text().splitlines()) > 1
 
 
 def test_region_fetch_and_density_probe_are_the_same(data, tmp_path):
@@ -289,7 +352,8 @@ def test_region_fetch_and_density_probe_are_the_same(data, tmp_path):
     assert out[0] == out[1] and len(out[0][0]) > 100
 
 
-def test_a_file_the_helpers_cannot_read_falls_back_to_pysam(data, tmp_path, monkeypatch):
+def test_a_bam_is_never_read_with_pysam(data):
+    """No silent slow path: a read error from the compiled reader is an error."""
     _d, _ref, bam = data
     t = gt.IndexedBamTrack(bam)
 
@@ -298,17 +362,20 @@ def test_a_file_the_helpers_cannot_read_falls_back_to_pysam(data, tmp_path, monk
             raise OSError("no")
 
     t._local.rs = Broken()
-    items, _cut = t._decode_tile(t._bam, "chrA", 0)
-    assert items and not t._rs_ok and type(items[0].seg) is not rs.Record
-    # and a worker without a pysam handle of its own opens one
-    t2 = gt.IndexedBamTrack(bam)
-    t2._local.rs = Broken()
-    items2, _ = t2._decode_tile(None, "chrA", 0)
-    assert len(items2) == len(items)
+    with pytest.raises(OSError):
+        t._decode_tile(t._bam, "chrA", 0)
+    assert t._rs_ok
 
 
-def test_switched_off_by_the_environment(monkeypatch):
-    monkeypatch.setenv("GENOMEFLOW_RUST", "0")
-    assert gt._load_rust() is None
-    monkeypatch.setenv("GENOMEFLOW_RUST", "1")
-    assert gt._load_rust() is rs
+def test_without_the_helpers_bams_cannot_open(data, monkeypatch, capsys):
+    from genomeflow import cli
+
+    _d, _ref, bam = data
+    monkeypatch.setattr(gt, "_RS", None)
+    assert not gt.rust_active()
+    with pytest.raises(gt.TrackError, match="Rust"):
+        gt.IndexedBamTrack(bam)
+    with pytest.raises(gt.TrackError, match="rust/build.sh"):
+        gt.pack_rows(np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64))
+    assert cli.main([]) == 1
+    assert "genomeflow_rs" in capsys.readouterr().err

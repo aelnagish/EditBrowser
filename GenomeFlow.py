@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Launch GenomeFlow: ``./GenomeFlow.py [genome.fa | session.rvgb | result.rvmap]``.
 
-Works from any shell. When this Python lacks the app's libraries, the project's own
-``.venv`` takes over; the first run creates it."""
+Works from any shell. When this Python lacks the app's libraries or its compiled Rust
+helpers (``genomeflow_rs``, which GenomeFlow cannot run without), the project's own
+``.venv`` takes over; the first run creates it and builds the helpers there."""
 
 import os
 import subprocess
@@ -12,11 +13,27 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 _HANDED_OVER = "GENOMEFLOW_LAUNCHED"
 _BUNDLED = "GENOMEFLOW_BUNDLED"           # set inside the app bundle: do not start it again
-_PROBE = "import numpy, PySide6.QtWidgets"
+_LIBS = "import numpy, PySide6.QtWidgets"
+_PROBE = _LIBS + ", genomeflow_rs"
+_RUST_HELP = ("GenomeFlow needs its Rust helpers and could not build them. Install Rust "
+              "from https://rustup.rs, then run rust/build.sh in "
+              f"{ROOT} and start GenomeFlow again.")
 
 
-def _works(command: list[str]) -> bool:
-    return subprocess.run([*command, "-c", _PROBE], capture_output=True).returncode == 0
+def _works(command: list[str], probe: str = _PROBE) -> bool:
+    return subprocess.run([*command, "-c", probe], capture_output=True).returncode == 0
+
+
+def _build_rust(command: list[str]) -> None:
+    """Build and install genomeflow_rs into the .venv (once; needs Rust)."""
+    build = ROOT / "rust" / "build.sh"
+    if os.name == "nt" or not build.exists():
+        raise SystemExit(_RUST_HELP)
+    print("Building GenomeFlow's Rust helpers (first run only, a few minutes)…", flush=True)
+    # [arch -arm64] bash build.sh <python>: the build runs as the venv's Python does
+    if subprocess.call([*command[:-1], "/bin/bash", str(build), command[-1]]) \
+            or not _works(command):
+        raise SystemExit(_RUST_HELP)
 
 
 def _venv_command() -> list[str]:
@@ -27,7 +44,9 @@ def _venv_command() -> list[str]:
         subprocess.check_call([str(python), "-m", "pip", "install", "-q", "-e", str(ROOT)])
     # an Intel Python on an Apple silicon Mac would start the venv's Python as Intel too
     for command in ([str(python)], ["/usr/bin/arch", "-arm64", str(python)]):
-        if _works(command):
+        if _works(command, _LIBS):
+            if not _works(command):
+                _build_rust(command)
             return command
     raise SystemExit(f"GenomeFlow's environment does not work. Delete {ROOT / '.venv'} "
                      "and start again.")
@@ -85,10 +104,13 @@ def _start_as_mac_app() -> None:
 
 if __name__ == "__main__":
     try:
+        import genomeflow_rs  # noqa: F401
         import numpy  # noqa: F401
         import PySide6.QtWidgets  # noqa: F401
-    except ImportError:
+    except ImportError as exc:
         if os.environ.get(_HANDED_OVER):
+            if exc.name == "genomeflow_rs":
+                raise SystemExit(_RUST_HELP) from None
             raise
         os.environ[_HANDED_OVER] = "1"
         command = _venv_command()

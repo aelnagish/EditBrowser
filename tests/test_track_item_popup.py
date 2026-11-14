@@ -223,12 +223,12 @@ def test_coverage_hover_shows_at_once(qapp, tmp_path):
     card = c.track_hover_card(local)
     assert card is not None and card.get("compact")
     assert len(card["lines"]) >= 2
-    assert card["lines"][0].startswith("Position ")
-    assert card["lines"][1].startswith("Depth ")
+    assert card["lines"][0].startswith("Depth ")
+    assert card["lines"][1].startswith("Position ")
     c._request_track_hover(c.viewport().mapToGlobal(local.toPoint()), card)
     assert c._hover_card is not None
-    assert c._hover_card.lines[0].startswith("Position ")
-    assert c._hover_card.lines[1].startswith("Depth ")
+    assert c._hover_card.lines[0].startswith("Depth ")
+    assert c._hover_card.lines[1].startswith("Position ")
     panel.close()
 
 

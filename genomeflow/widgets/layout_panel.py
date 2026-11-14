@@ -7,7 +7,7 @@ setting for every annotation track, kept between sessions."""
 
 from __future__ import annotations
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -28,6 +28,32 @@ from genomeflow.widgets.spin_boxes import NoWheelSpinBox
 LABELS = (("On the gene", "on"), ("Below the gene", "below"), ("Hidden", "off"))
 COVERAGE_SCALES = (("Log", "log"), ("Linear", "linear"))
 SCROLL_READS_DEFAULT = 60     # % of the read columns in view drawn before a scroll goes on
+READ_WINDOW_KB_DEFAULT = 200  # Reads up to: the widest view (kb) that shows reads
+MAX_READS_K_DEFAULT = 1000    # Max reads: thousands of reads one view may hold
+
+DISPLAY_HELP = (
+    "<b>Label</b>: where gene and feature names go: on the gene, below it, or hidden."
+    "<br><b>Label size</b>: the size of those names."
+    "<br><b>Gene height</b>: how tall a gene or feature bar is."
+    "<br><b>Row spacing</b>: the gap between rows of an annotation track."
+    "<br><b>Strand + / −</b>: the colours of genes on the + and − strand in the "
+    "editing track. Click one to change it."
+    "<br><b>Reads drawn</b>: scrolling sideways at read zoom waits until this share "
+    "of the read columns in view is drawn. 100 %: never a column without its reads "
+    "(scrolling slows to the reading speed); 0 %: never waits."
+    "<br><b>Reads up to</b>: the widest view that shows reads and splice junctions "
+    "from reads. Wider views show the coverage only."
+    "<br><b>Max reads</b>: the most reads one view may hold, in thousands, counting "
+    "every read in view (also those in rows below the track's height). Deep places "
+    "reach it sooner and say \u201cToo many reads at this width\u201d: zoom in there."
+    "<br><b>Coverage</b>: Log or Linear for the coverage tracks (the bigWig Show "
+    "coverage adds) and BAM coverage. Log keeps low depth visible next to high "
+    "peaks; the numbers are always real depth. Each track can also be set from its "
+    "own menu (Scale)."
+    "<br><b>Strand arrows</b>: chevrons along features showing their strand."
+    "<br><b>Show details on hover</b>: a card with a feature's or read's details "
+    "when the pointer rests on it."
+    "<br><b>Restore</b>: every Display setting back to its default.")
 
 # Same rounded field look as Find / Density (figure 2).
 _FIELD_QSS = """
@@ -78,6 +104,7 @@ class LayoutPanel(QWidget):
     styleChanged = Signal(dict)
     scrollReadsChanged = Signal(int)   # % (see SCROLL_READS_DEFAULT)
     coverageScaleChanged = Signal(str)  # "log" | "linear"
+    readLimitsChanged = Signal(int, int)   # widest view (kb), max reads (thousands)
 
     def __init__(self, style: dict | None = None, parent=None) -> None:
         super().__init__(parent)
@@ -131,6 +158,34 @@ class LayoutPanel(QWidget):
             "columns in view is drawn. 100 %: never a column without its reads "
             "(scrolling slows to the reading speed); 0 %: never waits.")
         form.addRow("Reads drawn", self.scroll_reads)
+        self.read_window = NoWheelSpinBox(self)
+        self.read_window.setRange(10, 1000)
+        self.read_window.setSingleStep(50)
+        self.read_window.setSuffix(" kb")
+        self.read_window.setFixedHeight(RAIL_FIELD_H)
+        self.read_window.setValue(READ_WINDOW_KB_DEFAULT)
+        self._hints.bind(
+            self.read_window,
+            "The widest view that shows reads and splice junctions from reads. "
+            "Wider views show the coverage only. Wide views of many reads scroll "
+            "more slowly.")
+        form.addRow("Reads up to", self.read_window)
+        self.max_reads = NoWheelSpinBox(self)
+        self.max_reads.setRange(100, 10_000)
+        self.max_reads.setSingleStep(250)
+        self.max_reads.setSuffix(" k")
+        self.max_reads.setFixedHeight(RAIL_FIELD_H)
+        self.max_reads.setValue(MAX_READS_K_DEFAULT)
+        self._hints.bind(
+            self.max_reads,
+            "The most reads one view may hold, in thousands (all reads in view, also "
+            "those in rows below the track's height). Where there are more, zoom in "
+            "to see them: deep places show reads only in narrower views.")
+        form.addRow("Max reads", self.max_reads)
+        for spin in (self.read_window, self.max_reads):
+            spin.valueChanged.connect(
+                lambda _v: None if self._filling else self.readLimitsChanged.emit(
+                    int(self.read_window.value()), int(self.max_reads.value())))
         self.coverage_scale = _ChevronCombo(self)
         self.coverage_scale.setObjectName("displayCombo")
         self.coverage_scale.setFixedHeight(RAIL_FIELD_H)
@@ -144,9 +199,10 @@ class LayoutPanel(QWidget):
                 str(self.coverage_scale.currentData())))
         self._hints.bind(
             self.coverage_scale,
-            "How BAM/CRAM coverage bars are scaled. Log keeps low depth visible "
-            "when peaks are high; Linear matches real depth. The number on the "
-            "strip is always the real maximum.")
+            "How coverage is scaled: the coverage bigWig tracks Show coverage adds "
+            "and the coverage of BAM tracks. Log keeps low depth visible when peaks "
+            "are high; Linear matches real depth. The numbers on the track are always "
+            "real depth. Each track can also be set from its own menu (Scale).")
         form.addRow("Coverage", self.coverage_scale)
         box.addLayout(form)
         self.arrows = QCheckBox("Strand arrows", self)
@@ -165,9 +221,18 @@ class LayoutPanel(QWidget):
         reset.clicked.connect(lambda: (
             self.set_style(ANN_STYLE_DEFAULT), self._emit(),
             self.scroll_reads.setValue(SCROLL_READS_DEFAULT),
+            self.set_read_limits(READ_WINDOW_KB_DEFAULT, MAX_READS_K_DEFAULT),
+            self.readLimitsChanged.emit(READ_WINDOW_KB_DEFAULT, MAX_READS_K_DEFAULT),
             self.set_coverage_scale(DEFAULT_COVERAGE_SCALE),
             self.coverageScaleChanged.emit(DEFAULT_COVERAGE_SCALE)))
         reset_row.addWidget(reset)
+        from genomeflow.widgets import help_button
+
+        self.help = help_button.make_help_popup_button(
+            self, "Display", "What each Display setting does",
+            lambda: help_button.show_help_message(self.window(), "Display", DISPLAY_HELP))
+        reset_row.addSpacing(4)
+        reset_row.addWidget(self.help, 0, Qt.AlignmentFlag.AlignVCenter)
         reset_row.addStretch(1)
         box.addLayout(reset_row)
         self.label.currentIndexChanged.connect(lambda _i: self._emit())
@@ -180,6 +245,14 @@ class LayoutPanel(QWidget):
         self._filling = True
         try:
             self.scroll_reads.setValue(int(pct))
+        finally:
+            self._filling = False
+
+    def set_read_limits(self, window_kb: int, max_reads_k: int) -> None:
+        self._filling = True
+        try:
+            self.read_window.setValue(int(window_kb))
+            self.max_reads.setValue(int(max_reads_k))
         finally:
             self._filling = False
 

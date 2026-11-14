@@ -70,14 +70,63 @@ def _pysam_call(fn_name: str, args: list[str]) -> None:
         raise TrackError(f"pysam {fn_name} failed: {exc}") from exc
 
 
+def _sam_stem(path: Path) -> str:
+    stem = path.name[:-3] if path.name.lower().endswith(".gz") else path.stem
+    return stem[:-4] if stem.lower().endswith(".sam") else stem
+
+
+def needs_conversion(path: Path) -> bool:
+    """SAM and CRAM: shown only after converting to a BAM (read by the Rust reader)."""
+    name = Path(path).name.lower()
+    return name.endswith((*SAM_SUFFIXES, ".cram"))
+
+
+def _converted_stem(path: Path) -> str:
+    name = path.name
+    return name[:-5] if name.lower().endswith(".cram") else _sam_stem(path)
+
+
+def converted_bam(path: Path) -> Path | None:
+    """A BAM already in the folder for this SAM / CRAM (``<name>.sorted.bam``, else
+    ``<name>.bam``), or None. Opened instead of converting again (indexed first if
+    it has no index yet)."""
+    path = Path(path)
+    stem = _converted_stem(path)
+    for cand in (path.with_name(stem + ".sorted.bam"), path.with_name(stem + ".bam")):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def convert_to_sorted_bam(path: Path, reference_fasta: Path | None = None) -> Path:
+    """SAM / CRAM → ``<name>.sorted.bam`` beside it, in one coordinate sort (samtools
+    sort reads SAM and CRAM and writes BAM). A CRAM needs its reference FASTA."""
+    path = Path(path)
+    out = path.with_name(_converted_stem(path) + ".sorted.bam")
+    part = out.with_name(out.name + ".part")
+    args = ["-o", str(part), "-O", "BAM", "-@", str(max(1, min(8, os.cpu_count() or 2)))]
+    if path.name.lower().endswith(".cram") and reference_fasta:
+        args += ["--reference", str(reference_fasta)]
+    try:
+        if sys.platform == "win32":
+            _run_samtools(["sort", *args, str(path)])
+        else:
+            if not pysam_available():
+                raise TrackError("pysam is required to convert to BAM on macOS / Linux.")
+            _pysam_call("sort", [*args, str(path)])
+        if not part.is_file() or part.stat().st_size == 0:
+            raise TrackError(f"No BAM was written for {path.name}.")
+        part.replace(out)
+    finally:
+        part.unlink(missing_ok=True)
+    return out
+
+
 def convert_to_bam(path: Path, out: Path | None = None) -> Path:
     """SAM → BAM. Writes ``out`` or ``<name>.bam`` next to the input."""
     path = Path(path)
     if out is None:
-        stem = path.name[:-3] if path.name.lower().endswith(".gz") else path.stem
-        if stem.lower().endswith(".sam"):
-            stem = stem[:-4]
-        out = path.with_name(stem + ".bam")
+        out = path.with_name(_sam_stem(path) + ".bam")
     out = Path(out)
     if sys.platform == "win32":
         _run_samtools(["view", "-b", "-o", str(out), str(path)])
@@ -171,7 +220,8 @@ def _header_sorted_coordinate(path: Path) -> bool:
     return False
 
 
-def ensure_indexed_bam(path: Path, progress=None) -> Path:
+def ensure_indexed_bam(path: Path, progress=None, reference_fasta: Path | None = None
+                       ) -> Path:
     """Make ``path`` openable as an indexed BAM: convert / sort / index as needed.
 
     Returns the BAM that should be opened (may be a new ``.sorted.bam`` beside the
@@ -185,12 +235,15 @@ def ensure_indexed_bam(path: Path, progress=None) -> Path:
             progress(msg)
 
     path = Path(path)
-    kind = path.suffix.lower()
-    name = path.name.lower()
-    if name.endswith(SAM_SUFFIXES) or kind in {".sam"} or name.endswith(".sam.gz"):
-        tick("Converting SAM to BAM…")
-        bam = convert_to_bam(path)
-        return ensure_indexed_bam(bam, progress=progress)
+    if needs_conversion(path):
+        # SAM / CRAM: the BAM made before (or put there by the user), else a new one
+        made = converted_bam(path)
+        if made is not None:
+            return ensure_indexed_bam(made, progress=progress)
+        tick("Converting to a sorted BAM…")
+        bam = convert_to_sorted_bam(path, reference_fasta)
+        tick("Indexing…")
+        return index_bam(bam)
     if path.suffix.lower() not in BAM_SUFFIXES:
         raise TrackError(f"{path.name}: not a SAM/BAM/CRAM file.")
     if bam_index_path(path) is not None:
@@ -232,9 +285,9 @@ def ensure_indexed_bam(path: Path, progress=None) -> Path:
 def needs_index_prep(path: Path) -> bool:
     """True when opening this alignment will need convert/sort/index first."""
     path = Path(path)
-    name = path.name.lower()
-    if name.endswith(SAM_SUFFIXES) or name.endswith(".sam") or name.endswith(".sam.gz"):
-        return True
+    if needs_conversion(path):
+        made = converted_bam(path)
+        return made is None or needs_index_prep(made)
     if path.suffix.lower() not in BAM_SUFFIXES:
         return False
     if bam_index_path(path) is None:

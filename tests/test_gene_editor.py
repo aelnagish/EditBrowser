@@ -24,6 +24,17 @@ def _wait(qapp, panel, n, timeout=10.0):
     qapp.processEvents()
 
 
+def _add_reads(qapp, c, sam):
+    """Add a SAM (opened as its sorted, indexed BAM, read by Rust) and wait for its
+    reads: they load in the background like any BAM's."""
+    t = gt.open_track(sam)
+    c.add_track(t)
+    for ref in t.chrom_names():
+        t.fetch(ref, 0, 6000)
+    qapp.processEvents()
+    return t
+
+
 @pytest.fixture
 def browser(qapp, tmp_path):
     # exons 1001-1200 and 1401-1600, intron GT…AG, an ORF ATG…TAA across them
@@ -312,7 +323,7 @@ def test_marks_show_a_bad_splice_site_and_a_missing_read(qapp, browser, tmp_path
     sam = tmp_path / "r.sam"
     sam.write_text("@SQ\tSN:chr1\tLN:6000\n"
                    "r1\t0\tchr1\t1151\t60\t50M210N50M\t*\t0\t0\t" + "A" * 100 + "\t*\n")
-    c.add_track(gt.open_track(sam))
+    _add_reads(qapp, c, sam)
     got = c.read_introns(800, 1800)
     assert got == {(1200, 1410): 1}
     browser.grab()
@@ -448,7 +459,7 @@ def test_suggested_fix_from_reads(qapp, browser, tmp_path):
     for k in range(4):        # reads splice 1190-1410, not the model's 1200-1400
         rows.append(f"r{k}\t0\tchr1\t1141\t60\t50M220N50M\t*\t0\t0\t{'A' * 100}\t*")
     sam.write_text("\n".join(rows) + "\n")
-    c.add_track(gt.open_track(sam))
+    _add_reads(qapp, c, sam)
     c.show_range(1000, 1700)
     t.select("t1")
     browser.genes.refresh()
@@ -488,7 +499,7 @@ def test_drag_is_green_only_with_junction_reads(qapp, browser, tmp_path):
     rows += [f"r{k}\t0\tchr1\t1151\t60\t50M200N50M\t*\t0\t0\t{'A' * 100}\t*"
              for k in range(4)]                          # splice ends 1200 and 1400
     sam.write_text("\n".join(rows) + "\n")
-    c.add_track(gt.open_track(sam))
+    _add_reads(qapp, c, sam)
     c.show_range(1000, 1700)
     y = _row_y(browser, t)
     t.select("t1")
@@ -873,7 +884,7 @@ def test_magnet_to_where_the_read_depth_steps(qapp, browser, tmp_path):
     rows = ["@SQ\tSN:chr1\tLN:6000"]
     rows += [f"r{k}\t0\tchr1\t1221\t60\t100M\t*\t0\t0\t{'A' * 100}\t*" for k in range(6)]
     sam.write_text("\n".join(rows) + "\n")
-    c.add_track(gt.open_track(sam))
+    _add_reads(qapp, c, sam)
     c.show_range(1000, 1500)
     qapp.processEvents()
     assert 1220 in c.evidence_edges(*c.visible_span())    # the reads start at 1221
@@ -1179,7 +1190,7 @@ def test_name_is_red_when_rna_does_not_support_an_intron(qapp, browser, tmp_path
     rows += [f"r{k}\t0\tchr1\t2001\t60\t50M100N50M\t*\t0\t0\t{'A' * 100}\t*"
              for k in range(4)]
     sam.write_text("\n".join(rows) + "\n")
-    c.add_track(gt.open_track(sam))
+    _add_reads(qapp, c, sam)
     c.show_range(1000, 1700)
     qapp.processEvents()
     assert c.read_introns(*c.visible_span()) is not None
@@ -1270,7 +1281,7 @@ def test_canonical_edges_are_green_through_the_tracks(qapp, browser, tmp_path, m
     rows += [f"r{k}\t0\tchr1\t1151\t60\t50M200N50M\t*\t0\t0\t{'A' * 100}\t*"
              for k in range(4)]                          # an intron 1200-1400, as the model
     sam.write_text("\n".join(rows) + "\n")
-    c.add_track(gt.open_track(sam))
+    _add_reads(qapp, c, sam)
     c.show_range(1000, 1700)
     t.select("t1")
     qapp.processEvents()
@@ -1430,7 +1441,7 @@ def test_intron_support_is_drawn_on_the_intron(qapp, browser, tmp_path, monkeypa
     rows += [f"r{k}\t0\tchr1\t1151\t60\t50M190N50M\t*\t0\t0\t{'A' * 100}\t*"
              for k in range(4)]
     sam.write_text("\n".join(rows) + "\n")
-    c.add_track(gt.open_track(sam))
+    _add_reads(qapp, c, sam)
     c.show_range(1000, 1700)
     t.select("t1")
     qapp.processEvents()
@@ -1489,7 +1500,7 @@ def test_without_reads_a_canonical_splice_site_is_a_right_edge(qapp, browser, tm
         rows += [f"r{k}\t0\tchr1\t1151\t60\t50M180N50M\t*\t0\t0\t{'A' * 100}\t*"
                  for k in range(4)]
         sam.write_text("\n".join(rows) + "\n")
-        c.add_track(gt.open_track(sam))
+        _add_reads(qapp, c, sam)
         v = c.edge_verdicts(*c.visible_span())
         assert v[1200] is False and v[1380] is False
         assert (1200, 1380) in (c.read_introns(*c.visible_span(), strand="+") or {})
@@ -1577,7 +1588,7 @@ def test_assemble_isoforms_reads_from_the_chosen_mapping_tracks(qapp, browser, t
         rows += [f"r{k}\t0\tchr1\t1151\t60\t{cigar}\t*\t0\t0\t{'A' * 100}\t*"
                  for k in range(10)]
         sam.write_text("\n".join(rows) + "\n")
-        c.add_track(gt.open_track(sam))
+        _add_reads(qapp, c, sam)
     c.show_range(900, 1700)
     t.select_gene("g1")
     qapp.processEvents()
@@ -1652,7 +1663,7 @@ def test_assemble_isoforms_from_the_gene_bar(qapp, browser, tmp_path, monkeypatc
         rows.append(f"r{k}\t0\tchr1\t{1001 + k * 10}\t60\t{200 - k * 10}M240N160M\t*\t0\t0"
                     f"\t{'A' * (360 - k * 10)}\t*")
     sam.write_text("\n".join(rows) + "\n")
-    c.add_track(gt.open_track(sam))
+    _add_reads(qapp, c, sam)
     c.show_range(900, 1700)
     t.select_gene("g1")
     qapp.processEvents()

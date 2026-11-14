@@ -358,7 +358,8 @@ class GenomeTracksMixin:
         if above_reads and track.kind in upper:
             at = next((i for i, t in enumerate(self.tracks) if t.kind not in upper), at)
         # Display > Coverage default when the track has no saved scale of its own.
-        if (track.kind in (gt.KIND_ALIGNMENT, gt.KIND_COVERAGE)
+        if ((track.kind in (gt.KIND_ALIGNMENT, gt.KIND_COVERAGE)
+             or gt.is_bam_coverage_bigwig(track))
                 and "coverage_scale" not in track.settings
                 and getattr(self, "coverage_scale_default", None)):
             track.settings["coverage_scale"] = self.coverage_scale_default
@@ -1119,7 +1120,7 @@ class GenomeTracksMixin:
                 elif t.kind == gt.KIND_ANNOTATION:
                     self._paint_body(p, t, top, h - TRACK_GAP, bp0, bp1)
                 else:
-                    # past 100 kb: do not enter BAM drawing/prefetch at all
+                    # reads hidden here: do not enter BAM drawing/prefetch at all
                     if not self._aln_reads_here(t):
                         self._paint_aln_track(p, t, top, h, bp0, bp1, w, mid)
                     else:
@@ -1271,7 +1272,7 @@ class GenomeTracksMixin:
         b = max(a + 1, self.bp_at(w))
         # Same window as reads: past BAM_READ_WINDOW never draw arcs (cache or live).
         if not t.reads_visible(a, b):
-            return f"Zoom in below {self._read_span_kb(t)} to see the junctions"
+            return self._zoom_note(t, "junctions")
         j = t.junctions(m.ref_id, a, b)
         least = int(t.settings.get("min_junction", 1))
         depth = j[:, 2:].sum(axis=1) if len(j) else np.zeros(0, dtype=np.int64)
@@ -1706,7 +1707,7 @@ class GenomeTracksMixin:
         # fetch reads for every track on every frame and kept the UI lagging.
         cov_band = self._aln_cov_band(t)
         if not self._aln_reads_here(t):
-            note = f"Zoom in below {self._read_span_kb(t)} to see the reads"
+            note = self._zoom_note(t, "reads")
             if cov_band:
                 self._paint_wide_mapping(p, t, top, bp0, bp1, w, mid, note)
             else:
@@ -1850,11 +1851,22 @@ class GenomeTracksMixin:
     NEARBY_ZOOM_LOG = float(np.log(2.5))  # keep tiles within ~2.5× of current zoom longer
 
     def _read_span_kb(self, t) -> str:
-        """'100 kb', or less where the reads are very deep (see reads_visible)."""
+        """'1,000 kb', or less where there are many reads (see reads_visible)."""
         span = self.visible_span()
         fn = getattr(t, "read_span_here", None)
         bp = fn(*span) if fn is not None and span is not None else gt.BAM_READ_WINDOW
         return f"{bp // 1000:,} kb" if bp >= 2000 else f"{bp:,} bp"
+
+    def _zoom_note(self, t, what: str) -> str:
+        """Why ``what`` (reads / junctions) are not shown: too many reads here, or a
+        view wider than any read could be seen in."""
+        span = self.visible_span()
+        fn = getattr(t, "reads_limited_by_depth", None)
+        many = bool(fn(*span)) if fn is not None and span is not None else False
+        if many:
+            return (f"Too many reads at this width: zoom in below "
+                    f"{self._read_span_kb(t)} to see the {what}")
+        return f"Zoom in below {self._read_span_kb(t)} to see the {what}"
 
     def _reads_span(self, t, bp0: int, bp1: int, w: int):
         """(a, b) to draw reads for, or the reason (text) they are not drawn.
@@ -1867,7 +1879,7 @@ class GenomeTracksMixin:
         a = max(0, self.bp_at(max(self.label_w, self.x_of(bp0))))
         b = max(a + 1, self.bp_at(min(w, self.x_of(bp1))))
         if not t.reads_visible(a, b):
-            return f"Zoom in below {self._read_span_kb(t)} to see the reads"
+            return self._zoom_note(t, "reads")
         # Ask whether tiles are ready before count_in (that starts a fetch). A jump
         # from a coverage-only place used to block on the first decode per track.
         loaded = getattr(t, "loaded_near", None)
@@ -1916,7 +1928,9 @@ class GenomeTracksMixin:
                 # already (behind every read in view), so crossing into reads finds
                 # them mostly ready instead of starting then.
                 warm = getattr(t, "prewarm_reads", None)
-                win = getattr(t, "read_window", None)
+                span_fn = getattr(t, "read_span_here", None)
+                win = (span_fn(a, b) if span_fn is not None
+                       else getattr(t, "read_window", None))
                 if warm is not None and win and b - a <= 2.5 * win:
                     mid = (a + b) // 2
                     warm(m.ref_id, mid - int(win * 0.4), mid + int(win * 0.4))
@@ -4422,18 +4436,17 @@ class GenomeTracksMixin:
             b = max(a + 1, int(self.bp_at(pos.x() + 2)))
             cov = t.coverage(m.ref_id, a, b, 1)
             depth = float(cov[0]) if cov is not None and len(cov) else 0.0
-            return i, [], [f"Position {bp + 1:,}", f"Depth {depth:,.0f}"]
+            return i, [], [f"Depth {depth:,.0f}", f"Position {bp + 1:,}"]
         if _is_signal(t):
             # the value under the pointer: the highest in its pixel column
             a = self.bp_at(pos.x())
             b = max(a + 1, self.bp_at(pos.x() + 1))
             got = t.signal(m.ref_id, a, b, 1)
-            name = Path(str(t.path)).name
-            if name.endswith(("_rv.bw", ".bam.bw")):
-                # a BAM's coverage bigWig: Position / Depth, as the coverage track had
+            if gt.is_bam_coverage_bigwig(t):
+                # a BAM's coverage bigWig: Depth / Position, as the coverage track
                 depth = float(got[0]) if got is not None and len(got) and \
                     np.isfinite(got[0]) else 0.0
-                return i, [], [f"Position {bp + 1:,}", f"Depth {depth:,.0f}"]
+                return i, [], [f"Depth {depth:,.0f}", f"Position {bp + 1:,}"]
             if got is None or not len(got) or not np.isfinite(got[0]):
                 return i, [], f"Position {bp + 1:,}: no value"
             where = f"{a + 1:,}" if b - a <= 1 else f"{a + 1:,}–{b:,}"
@@ -4451,7 +4464,7 @@ class GenomeTracksMixin:
                 b = max(a + 1, int(self.bp_at(pos.x() + 2)))
                 cov = t.coverage(m.ref_id, a, b, 1)
                 depth = float(cov[0]) if cov is not None and len(cov) else 0.0
-                return i, [], [f"Position {bp + 1:,}", f"Depth {depth:,.0f}"]
+                return i, [], [f"Depth {depth:,.0f}", f"Position {bp + 1:,}"]
             # the same test as drawing: when the view is too wide for reads (only the
             # "Zoom in" note is drawn) there is nothing to hover
             span = self.visible_span()

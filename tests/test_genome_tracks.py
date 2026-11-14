@@ -883,3 +883,18 @@ def test_early_bam_bw_name_is_still_read_and_replaced(tmp_path):
     cov.close()
     gt.build_bam_coverage(bam, bin_size=100)
     assert gt.bam_bigwig_path(bam).is_file() and not bam.with_name(bam.name + ".bw").exists()
+
+
+def test_reads_are_limited_by_their_number_not_the_width(tmp_path, monkeypatch):
+    t = gt.IndexedBamTrack(_many_reads_bam(tmp_path, n=2000, length=100_000))
+    W = gt.BAM_READ_WINDOW
+    monkeypatch.setattr(t, "_density_near", lambda s, e: 0.2)        # sparse
+    assert t.reads_visible(0, W) and not t.reads_visible(0, W + 1)
+    assert t.read_span_here(0, W) == W and not t.reads_limited_by_depth(0, W)
+    monkeypatch.setattr(t, "_density_near", lambda s, e: 40.0)       # deep
+    span = int(t.VIEW_READ_BUDGET / 40.0)
+    assert t.reads_visible(0, span) and not t.reads_visible(0, span + 100)
+    assert t.read_span_here(0, W) == span and t.reads_limited_by_depth(0, W)
+    monkeypatch.setattr(t, "_density_near", lambda s, e: None)       # not known yet
+    assert t.reads_visible(0, gt.READS_UNKNOWN_DEPTH_SPAN)
+    assert not t.reads_visible(0, gt.READS_UNKNOWN_DEPTH_SPAN + 1)

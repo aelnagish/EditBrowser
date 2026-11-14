@@ -58,7 +58,7 @@ def test_ensure_indexed_from_sam(tmp_path):
     assert gt.bam_index_path(out) is not None
     assert not st.needs_index_prep(out)
     assert any("Convert" in s for s in steps)
-    assert any("Sort" in s for s in steps)
+    assert any("sorted BAM" in s for s in steps)        # converted and sorted in one go
     assert any("Index" in s for s in steps)
 
 
@@ -103,11 +103,19 @@ def test_open_track_requires_index_for_bam(tmp_path):
         gt.open_track(bam)
 
 
-def test_open_track_sam_stays_sam_until_indexed(tmp_path):
+def test_a_sam_opens_as_its_bam_through_rust(tmp_path):
+    """SAM text has no index: it is converted once to a sorted, indexed BAM and read
+    by the Rust reader; the next open reuses that BAM."""
     sam = tmp_path / "a.sam"
     sam.write_text(_unsorted_sam_text())
+    assert st.needs_index_prep(sam)
     t = gt.open_track(sam)
-    assert isinstance(t, gt.SamTrack)
+    assert isinstance(t, gt.IndexedBamTrack) and t._rs_bam() is not None
+    assert t.path == tmp_path / "a.sorted.bam"
+    assert [i.name for i, _r in t.fetch("c1", 0, 200)] == ["r1", "r2"]
+    assert not st.needs_index_prep(sam)
+    made = t.path.stat().st_mtime_ns
+    assert gt.open_track(sam).path == t.path and t.path.stat().st_mtime_ns == made
 
 
 def test_open_track_after_ensure_indexed(tmp_path):
@@ -206,3 +214,44 @@ def test_load_tracks_cancel_index_skips_bam(qapp, tmp_path, monkeypatch):
     assert panel.canvas.tracks == []
     assert infos
     panel.close()
+
+
+def test_an_existing_bam_in_the_folder_is_opened_instead(tmp_path):
+    """A SAM with a BAM of the same name beside it: that BAM opens (indexed first
+    when it has no index), nothing is converted."""
+    sam = tmp_path / "a.sam"
+    sam.write_text(_unsorted_sam_text())
+    bam = st.ensure_indexed_bam(st.convert_to_bam(sam))      # a.bam -> a.sorted.bam
+    for f in (bam, *tmp_path.glob("a.sorted.bam.*")):
+        f.rename(tmp_path / f.name.replace("a.sorted.bam", "a.bam"))
+    (tmp_path / "a.bam.bai").unlink()                      # no index yet
+    assert st.converted_bam(sam) == tmp_path / "a.bam"
+    assert st.needs_index_prep(sam)                        # only indexing
+    got = st.ensure_indexed_bam(sam)
+    assert got == tmp_path / "a.bam" and gt.bam_index_path(got) is not None
+    assert not (tmp_path / "a.sorted.bam").exists()
+    assert not st.needs_index_prep(sam)
+    assert gt.open_track(sam).path == got
+
+
+def test_a_cram_is_converted_to_bam_and_read_by_rust(tmp_path):
+    import random
+
+    pysam = pytest.importorskip("pysam")
+    ref = "".join(random.Random(1).choice("ACGT") for _ in range(5000))
+    fa = tmp_path / "g.fa"
+    fa.write_text(">c1\n" + ref + "\n")
+    pysam.faidx(str(fa))
+    rows = ["@HD\tVN:1.6\tSO:coordinate", "@SQ\tSN:c1\tLN:5000"]
+    rows += [f"r{i}\t0\tc1\t{p + 1}\t60\t50M\t*\t0\t0\t{ref[p:p + 50]}\t*"
+             for i, p in enumerate((100, 300, 2000))]
+    sam = tmp_path / "x.sam"
+    sam.write_text("\n".join(rows) + "\n")
+    cram = tmp_path / "a.cram"
+    pysam.view("-C", "-T", str(fa), "-o", str(cram), str(sam), catch_stdout=False)
+    sam.unlink()
+    assert st.needs_conversion(cram) and st.needs_index_prep(cram)
+    t = gt.open_track(cram, reference_fasta=fa)
+    assert t.path == tmp_path / "a.sorted.bam" and t._rs_bam() is not None
+    assert [i.name for i, _r in t.fetch("c1", 0, 5000)] == ["r0", "r1", "r2"]
+    assert not st.needs_index_prep(cram)

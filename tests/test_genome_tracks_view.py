@@ -597,6 +597,11 @@ def test_group_by_sample_draws_bands(qapp, genome, tmp_path):
     panel._fill_track_menu(menu, 0)
     labels = [a.text() for a in menu.actions()]
     assert "Group by" in labels and "Sort reads at 151 by" in labels
+    menu = QMenu()                       # right-click on the name: no base pointed at
+    c.track_menu_bp = None
+    panel._fill_track_menu(menu, 0)
+    act = next(a for a in menu.actions() if a.text().startswith("Sort reads"))
+    assert not act.isEnabled() and act.menu() is None
 
 
 def test_collapsed_pairs_and_filters_in_the_view(qapp, genome, tmp_path):
@@ -3501,3 +3506,43 @@ def test_show_coverage_builds_the_bigwig_and_bigwig_tracks_scale(qapp, genome, t
     assert c._signal_range[id(c.tracks[i])] == (lo, hi)
     assert c._signal_unfold(float(c._signal_fold([99.0], "log")[0]), "log") == \
         pytest.approx(99.0)
+    # Display > Coverage switches the coverage bigWig too
+    panel._set_coverage_scale("linear")
+    assert c.tracks[i].settings["coverage_scale"] == "linear"
+    panel._set_coverage_scale("log")
+    assert c.tracks[i].settings["coverage_scale"] == "log"
+
+
+def test_display_read_limits_apply_to_every_bam(qapp, genome, tmp_path):
+    """Display > Reads up to (kb) and Max reads (thousands): every BAM at once."""
+    from genomeflow.widgets.layout_panel import MAX_READS_K_DEFAULT, READ_WINDOW_KB_DEFAULT
+
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    t = next(x for x in panel.canvas.tracks if x.kind == gt.KIND_ALIGNMENT)
+    try:
+        panel._set_read_limits(150, 500)
+        assert gt.BAM_READ_WINDOW == 150_000 and t.read_window == 150_000
+        assert t.VIEW_READ_BUDGET == 500_000
+        assert t.reads_visible(0, 1000) and not t.reads_visible(0, 150_001)
+        from PySide6.QtWidgets import QFormLayout, QLabel
+
+        from genomeflow.widgets import help_button, layout_panel
+
+        lp = panel.layout_panel
+        form = lp.findChild(QFormLayout)
+        labels = [form.itemAt(r, QFormLayout.ItemRole.LabelRole).widget().text()
+                  for r in range(form.rowCount())
+                  if isinstance(form.itemAt(r, QFormLayout.ItemRole.LabelRole).widget(),
+                                QLabel)]
+        assert "Max reads" in labels and "Most reads" not in labels
+        shown = []
+        import unittest.mock as um
+
+        with um.patch.object(help_button, "show_help_message",
+                             lambda *a: shown.append(a)):
+            lp.help.click()
+        assert lp.help.text() == "?" and shown and "Max reads" in shown[0][2]
+        assert all(f"<b>{x}</b>" in layout_panel.DISPLAY_HELP for x in labels)
+    finally:
+        panel._set_read_limits(READ_WINDOW_KB_DEFAULT, MAX_READS_K_DEFAULT)
+    assert gt.BAM_READ_WINDOW == 200_000 and t.VIEW_READ_BUDGET == 1_000_000
