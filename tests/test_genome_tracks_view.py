@@ -4,6 +4,7 @@ reference opened on its own (.rvgb session) with annotation, PAF and BAM tracks.
 from __future__ import annotations
 
 import json
+import re
 import time
 from pathlib import Path
 
@@ -2164,7 +2165,7 @@ def test_junction_track_and_saving_images(qapp, genome, tmp_path):
     tip = c.track_tooltip(QPointF(c.x_of(300), top + 10 - v))
     assert tip and "151–550" in tip and "Junction" not in tip
     assert "(400 bp)" in tip
-    assert "5 involved\n5 support\n0 don't support" in tip
+    assert "5 involved\n5 support (100.0%)\n0 not support" in tip
     assert "Strand\t" in tip
     assert "through intron" not in tip
     card = c.track_hover_card(QPointF(c.x_of(300), top + 10 - v))
@@ -2198,7 +2199,7 @@ def test_junction_track_and_saving_images(qapp, genome, tmp_path):
         top + 1, top + h - 1, float(c.label_w), float(c.viewport().width()))
     assert len(red) == 1 and red[0][0].top() >= mid_y - 1
     aln_i = c.tracks.index(aln)
-    # File > Save Image…: PNG at twice the size, SVG as vector, every track
+    # File > Export Image…: PNG at twice the size, PDF / SVG as vector, every track
     png = panel.save_image(tmp_path / "view.png")
     img = QImage(str(png))
     assert img.width() == 2 * c.viewport().width() and img.height() == 2 * c.page_height()
@@ -2206,6 +2207,14 @@ def test_junction_track_and_saving_images(qapp, genome, tmp_path):
     text = svg.read_text()
     assert text.startswith("<?xml") and "<path" in text
     assert "<image" not in text                    # drawn as shapes, not pictures
+    pdf = panel.save_image(tmp_path / "view.pdf")
+    raw = pdf.read_bytes()
+    assert raw.startswith(b"%PDF") and b"/Subtype /Image" not in raw   # vector, no pictures
+    w, h = c.viewport().width(), c.page_height()
+    box = re.search(rb"/MediaBox \[0 0 ([\d.]+) ([\d.]+)\]", raw)
+    from genomeflow.widgets.image_export import pdf_dpi
+    k = 72 / pdf_dpi()
+    assert box and 0 <= float(box[1]) - w * k < 1 and 0 <= float(box[2]) - h * k < 1
     panel._toggle_junction_track(aln_i, False)
     assert all(t.kind != gt.KIND_JUNCTION for t in c.tracks)
 

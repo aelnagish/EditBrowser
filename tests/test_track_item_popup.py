@@ -63,7 +63,7 @@ def test_hover_flags_wrap_with_line_cap(qapp):
 
 
 def test_junction_hover_shrinks_and_left_aligns(qapp):
-    """Junction tip: Strand/Reads left; width fits content, capped at HOVER_JUNCTION_W."""
+    """Junction tip: "Strand:" / "Reads:" right-aligned; width fits content, capped at HOVER_JUNCTION_W."""
     from PySide6.QtCore import Qt
 
     from genomeflow.widgets.track_item_popup import HOVER_JUNCTION_W, HoverCard
@@ -71,7 +71,7 @@ def test_junction_hover_shrinks_and_left_aligns(qapp):
     tip = HoverCard(
         [("Position", "3,170,339–3,170,392 (54 bp)"),
          ("Strand", "+"),
-         ("Reads", "8 involved\n2 support\n6 don't support")],
+         ("Reads", "8 involved\n2 support (25.0%)\n6 not support")],
         footer="Click for details")
     tip.show_at(QPoint(40, 40))
     qapp.processEvents()
@@ -79,11 +79,16 @@ def test_junction_hover_shrinks_and_left_aligns(qapp):
     assert tip.width() <= HOVER_JUNCTION_W
     keys = [l for l in tip.findChildren(QLabel)
             if l.property("class") == "key"]
-    assert [k.text() for k in keys] == ["Strand", "Reads"]
+    assert [k.text() for k in keys] == ["Strand:", "Reads:"]
     for k in keys:
-        assert k.alignment() & Qt.AlignmentFlag.AlignLeft
-    reads = next(v for v in tip.findChildren(QLabel, "hoverValue") if "involved" in v.text())
-    assert reads.text().count("\n") == 2  # intentional lines kept
+        assert k.alignment() & Qt.AlignmentFlag.AlignRight
+    # one row per line, the numbers right-aligned in their own column
+    nums = tip.findChildren(QLabel, "hoverCount")
+    assert [n.text() for n in nums] == ["8", "2", "6"]
+    assert all(n.alignment() & Qt.AlignmentFlag.AlignRight for n in nums)
+    assert nums[0].geometry().right() == nums[2].geometry().right()
+    texts = [t.text() for t in tip.findChildren(QLabel, "hoverCountText")]
+    assert texts == ["involved", "support (25.0%)", "not support"]
     tip.close()
 
 

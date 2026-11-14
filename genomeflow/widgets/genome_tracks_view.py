@@ -1448,11 +1448,12 @@ class GenomeTracksMixin:
         strand_detail = strand
         if (plus and minus) or (unk and (plus or minus)):
             strand_detail = f"{strand}  (+ {plus}, - {minus}, ? {unk})"
-        # Position only (no "Junction"); Reads = involved / support / don't support.
+        # Position only (no "Junction"); Reads = involved / support (%) / not support.
+        pct = f" ({support / total:.1%})" if total else ""
         return [("Position", f"{s0 + 1:,}–{e0:,} ({e0 - s0:,} bp)"),
                 ("Strand", strand_detail),
                 ("Reads",
-                 f"{total:,} involved\n{support:,} support\n{unspliced:,} don't support")]
+                 f"{total:,} involved\n{support:,} support{pct}\n{unspliced:,} not support")]
 
     def _variant_columns(self, t, bp0, bp1, w):
         """(x0, columns, a, b, items, genotypes, first column, end column) of the
@@ -1581,7 +1582,7 @@ class GenomeTracksMixin:
 
     def render_page(self, p: QPainter, w: int, h: int) -> None:
         """The browser view as on screen (same region and zoom), every track at full
-        height and drawn directly, not from cached pictures (for PNG / SVG)."""
+        height and drawn directly, not from cached pictures (for PNG / PDF / SVG)."""
         m = self.model
         pal = self.palette()
         p.fillRect(QRectF(0, 0, w, h), pal.color(pal.ColorRole.Base))

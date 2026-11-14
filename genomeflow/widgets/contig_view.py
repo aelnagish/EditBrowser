@@ -6181,7 +6181,7 @@ class ContigViewPanel(QWidget):
         self._remember_tracks()
 
     def save_image(self, path: str | Path | None = None) -> Path | None:
-        """File > Save Image…: the browser view as PNG or SVG."""
+        """File > Export Image…: the browser view as PNG, PDF or SVG."""
         from genomeflow.widgets.image_export import ask_image_path
 
         c = self.canvas
@@ -6197,7 +6197,7 @@ class ContigViewPanel(QWidget):
         except OSError as exc:
             from PySide6.QtWidgets import QMessageBox
 
-            QMessageBox.warning(self, "Save image", str(exc))
+            QMessageBox.warning(self, "Export image", str(exc))
             return None
 
     def _fill_junction_menu(self, menu: QMenu, i: int) -> None:

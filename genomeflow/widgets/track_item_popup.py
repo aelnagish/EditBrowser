@@ -195,6 +195,21 @@ def _key_pads(fm: QFontMetrics, texts: list[str]) -> list[int] | None:
     return [widest - k for k in keys]
 
 
+def _count_lines(text: str) -> list[tuple[str, str]] | None:
+    """Splits a multi-line value whose every line starts with a count ("75 involved")
+    into (number, rest) pairs; None for any other value."""
+    lines = str(text).split("\n")
+    if len(lines) < 2:
+        return None
+    out = []
+    for line in lines:
+        num, sep, rest = line.partition(" ")
+        if not sep or not num.replace(",", "").isdigit():
+            return None
+        out.append((num, rest))
+    return out
+
+
 class HoverCard(QFrame):
     """Hover tip with the same title / subtitle / key–value layout as TrackItemPopup.
 
@@ -317,6 +332,10 @@ class HoverCard(QFrame):
             outer.setSpacing(3)
             pad_x = 10 * 2
             # Shrink to content; HOVER_JUNCTION_W is only a ceiling (figure 3).
+            # "Strand:" / "Reads:" end in one column (right-aligned, with a colon),
+            # like the coverage tip's "Depth:" / "Position:"
+            body_rows = [(f"{k}:" if k and not k.endswith(":") else k, v)
+                         for k, v in body_rows]
             key_w = max((fm.horizontalAdvance(k) for k, _ in body_rows), default=40)
             val_need = 40
             for _k, v in body_rows:
@@ -325,7 +344,7 @@ class HoverCard(QFrame):
             title_need = min(fm.horizontalAdvance(title_text) + pad_x, max_card_w)
             detail_w = max(title_need, pad_x + key_w + gap + val_need, 160)
             detail_w = min(max_card_w, detail_w)
-            key_align = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop
+            key_align = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop
             # Key column only as wide as the labels — values sit just to the right.
             key_col_w = key_w
             val_w = max(40, detail_w - pad_x - key_col_w - gap)
@@ -384,6 +403,31 @@ class HoverCard(QFrame):
             line_cap = max(8, str(v).count("\n") + 1, HOVER_VALUE_MAX_LINES)
             shown = limit_hover_value(v, max_width=val_w, font=self.font(),
                                       max_lines=line_cap)
+            counts = _count_lines(shown) if is_junction else None
+            if counts:
+                # Reads: the numbers right-aligned in their own column
+                # ("75 involved" / "74 support (98.7%)" / " 1 not support")
+                val = QWidget(body)
+                sub_grid = QGridLayout(val)
+                sub_grid.setContentsMargins(0, 0, 0, 0)
+                sub_grid.setHorizontalSpacing(fm.horizontalAdvance(" "))
+                sub_grid.setVerticalSpacing(0)
+                for n_row, (num, rest) in enumerate(counts):
+                    a = QLabel(num, val)
+                    a.setObjectName("hoverCount")
+                    a.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
+                    b = QLabel(rest, val)
+                    b.setObjectName("hoverCountText")
+                    b.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+                    sub_grid.addWidget(a, n_row, 0)
+                    sub_grid.addWidget(b, n_row, 1)
+                sub_grid.setColumnStretch(1, 1)
+                val.setFixedWidth(val_w)
+                val.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+                val.setProperty("plainText", shown)
+                grid.addWidget(key, r, 0, Qt.AlignmentFlag.AlignTop)
+                grid.addWidget(val, r, 1, Qt.AlignmentFlag.AlignTop)
+                continue
             val = QLabel(shown, body)
             val.setObjectName("hoverValue")
             val.setWordWrap(False)
