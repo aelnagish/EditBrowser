@@ -135,9 +135,10 @@ def test_tools_menu_has_samtools(qapp, tmp_path):
         win.close()
 
 
-def test_load_tracks_asks_then_indexes_then_offers_coverage(
+def test_load_tracks_asks_then_indexes_without_a_coverage_prompt(
         qapp, tmp_path, monkeypatch):
-    """Add BAM without index → confirm → progress → track → coverage prompt."""
+    """Add BAM without index → confirm → progress → track; no coverage question
+    ("Show coverage" builds the bigWig when it is wanted)."""
     import time
 
     from PySide6.QtWidgets import QMessageBox
@@ -157,12 +158,10 @@ def test_load_tracks_asks_then_indexes_then_offers_coverage(
     qapp.processEvents()
 
     asks = []
-    cov_asks = []
     monkeypatch.setattr(panel, "_ask_index_alignments",
                         lambda paths: asks.append([p.name for p in paths]) or True)
-    monkeypatch.setattr(panel, "_offer_coverage_build",
-                        lambda tracks: cov_asks.append(
-                            [type(t).__name__ for t in tracks]))
+    monkeypatch.setattr(QMessageBox, "exec", lambda self: pytest.fail(
+        f"asked: {self.text()}"))
 
     panel._load_tracks([bam], remember=True)
     t0 = time.time()
@@ -175,12 +174,11 @@ def test_load_tracks_asks_then_indexes_then_offers_coverage(
     assert len(panel.canvas.tracks) == 1
     assert isinstance(panel.canvas.tracks[0], gt.IndexedBamTrack)
     assert gt.bam_index_path(panel.canvas.tracks[0].path) is not None
-    # coverage / junction reminder after the track is open
     t0 = time.time()
-    while time.time() - t0 < 5 and not cov_asks:
+    while time.time() - t0 < 1:
         qapp.processEvents()
         time.sleep(0.05)
-    assert cov_asks and cov_asks[0] == ["IndexedBamTrack"]
+    assert not hasattr(panel, "_offer_coverage_build")
     panel.close()
 
 

@@ -5426,10 +5426,6 @@ class ContigViewPanel(QWidget):
                 self._fill_track_menu(sub, i)
                 sub.aboutToShow.connect(lambda k=i: self.canvas.set_menu_track(k))
                 sub.aboutToHide.connect(lambda: self.canvas.set_menu_track(None))
-            aln = [i for i, t in enumerate(self.canvas.tracks) if t.kind == gt.KIND_ALIGNMENT]
-            if aln:
-                menu.addSeparator()
-                menu.addAction("Sashimi plot of the view…", lambda: self.open_sashimi(aln))
             menu.addSeparator()
             menu.addAction("Remove all tracks", self._remove_all_tracks)
         if self._data.get("contigs"):
@@ -5501,8 +5497,7 @@ class ContigViewPanel(QWidget):
                 act.setCheckable(True)
                 act.setChecked(t.genome_side == value)
         if t.kind not in (gt.KIND_ANNOTATION, gt.KIND_VARIANT) and not signal:
-            has_c = any(x.kind == gt.KIND_COVERAGE and x.path == t.path
-                        for x in self.canvas.tracks)
+            has_c = self._has_coverage_track(t)
             self._fill_color_menu(menu.addMenu("Colour by"), i)
             self._fill_group_menu(menu.addMenu("Group by"), i)
             bp = getattr(self.canvas, "track_menu_bp", None)
@@ -5525,8 +5520,6 @@ class ContigViewPanel(QWidget):
             act.setCheckable(True)
             act.setChecked(has_j)
             act.toggled.connect(lambda on: self._toggle_junction_track(i, bool(on)))
-            menu.addAction("Sashimi plot…",
-                           lambda: self.open_sashimi(self._menu_targets(i)))
             for label, key in (("Shade MAPQ 0 reads", "shade_mapq"),
                                ("Fade low-quality bases", "shade_quality"),
                                ("Mark soft clips ≥ 20 bp", "flag_clips")):
@@ -5534,9 +5527,6 @@ class ContigViewPanel(QWidget):
                                      lambda on, k=key: self._set_track_setting(i, k, on))
                 act.setCheckable(True)
                 act.setChecked(bool(t.settings.get(key, True)))
-        if isinstance(t, gt.IndexedBamTrack):
-            menu.addAction("Compute coverage and junctions",
-                           lambda: self._build_coverage(i))
         menu.addSeparator()
         n = len(self.canvas.tracks)
         targets = self._menu_targets(i)
@@ -5893,11 +5883,11 @@ class ContigViewPanel(QWidget):
                      remember: bool = True, offer_coverage: bool | None = None) -> None:
         """Read track files off the UI thread (a large PAF / SAM takes seconds).
 
-        ``offer_coverage``: after a fresh BAM appears, ask whether to build the
-        coverage/junction cache (defaults to ``remember`` — skip on session restore).
+        ``offer_coverage`` is kept for callers; nothing is asked any more: "Show
+        coverage" builds the coverage bigWig (and junction BED) when it is needed.
 
         BAM/SAM without an index: ask to sort·index (with a progress dialog), then
-        open the track and offer coverage / junction prediction.
+        open the track.
         """
         if not paths:
             return
@@ -6110,8 +6100,7 @@ class ContigViewPanel(QWidget):
                 # Session restore already lists coverage entries — do not double-add.
                 if (remember and t.kind == gt.KIND_ALIGNMENT
                         and t.settings.get("show_coverage", True)
-                        and not any(x.kind == gt.KIND_COVERAGE and x.path == t.path
-                                    for x in self.canvas.tracks)):
+                        and not self._has_coverage_track(t)):
                     self._insert_coverage_track(t)
                 custom = t.kind in (gt.KIND_SIGNAL, gt.KIND_VARIANT, gt.KIND_JUNCTION,
                                     gt.KIND_COVERAGE)
@@ -6122,12 +6111,15 @@ class ContigViewPanel(QWidget):
                                       + ", ".join(t.chrom_names()[:5]) + ")")
             # Older sessions: BAMs without a coverage track get one (default on),
             # unless the user turned coverage off (show_coverage: false).
+            # A grey coverage track of an indexed BAM saved earlier becomes its
+            # coverage bigWig (when built; else it goes: "Show coverage" builds it).
             if not remember:
                 for t in list(self.canvas.tracks):
                     if (t.kind == gt.KIND_ALIGNMENT
                             and t.settings.get("show_coverage", True)
-                            and not any(x.kind == gt.KIND_COVERAGE and x.path == t.path
-                                        for x in self.canvas.tracks)):
+                            and (not self._has_coverage_track(t)
+                                 or (isinstance(t, gt.IndexedBamTrack)
+                                     and self._coverage_bw_track(t) is None))):
                         self._insert_coverage_track(t)
                 self.canvas._tracks_changed()
             if remember:
@@ -6137,8 +6129,6 @@ class ContigViewPanel(QWidget):
                 from PySide6.QtWidgets import QMessageBox
 
                 QMessageBox.warning(self, "Add tracks", "\n\n".join(errors))
-            if offer_coverage:
-                self._offer_coverage_build(ok)
 
         loader.done.connect(finished)
         loader.finished.connect(loader.deleteLater)
@@ -6191,8 +6181,6 @@ class ContigViewPanel(QWidget):
                                   lambda n=n: self._set_track_setting(i, "min_junction", n))
             act.setCheckable(True)
             act.setChecked(cur == n)
-        menu.addAction("Sashimi plot…",
-                       lambda: self.open_sashimi(self._menu_targets(i)))
         menu.addSeparator()
 
     def _toggle_junction_track(self, i: int, on: bool) -> None:
@@ -6218,22 +6206,62 @@ class ContigViewPanel(QWidget):
             self.canvas._tracks_changed()
         self._remember_tracks()
 
-    def _insert_coverage_track(self, t) -> None:
-        """Put a standalone coverage track just above alignment track ``t``."""
-        from genomeflow.widgets.genome_tracks_view import DEFAULT_COVERAGE_SCALE
+    def _coverage_bw_track(self, t):
+        """The bigWig track showing indexed BAM ``t``'s coverage (``<name>_rv.bw``)."""
+        names = {gt.bam_bigwig_path(t.path), Path(t.path).with_name(Path(t.path).name + ".bw")}
+        return next((x for x in self.canvas.tracks
+                     if x.kind == gt.KIND_SIGNAL and Path(x.path) in names), None)
+
+    def _has_coverage_track(self, t) -> bool:
+        return (self._coverage_bw_track(t) is not None
+                or any(x.kind == gt.KIND_COVERAGE and x.path == t.path
+                       for x in self.canvas.tracks))
+
+    def _insert_coverage_track(self, t) -> bool:
+        """Show alignment track ``t``'s coverage just above it. An indexed BAM shows
+        its coverage bigWig (``<name>_rv.bw``) as a bigWig track, the height of the
+        old grey coverage track, linear or log; False when that file is not built
+        yet (the caller builds it). A SAM / unindexed BAM keeps the grey track
+        drawn from its reads."""
+        from genomeflow.widgets.genome_tracks_view import COVERAGE_H, DEFAULT_COVERAGE_SCALE
 
         if t.kind != gt.KIND_ALIGNMENT:
-            return
-        if any(x.kind == gt.KIND_COVERAGE and x.path == t.path for x in self.canvas.tracks):
-            return
-        cov = gt.CoverageTrack(t.path, source=t)
-        cov.settings["coverage_scale"] = t.settings.get(
+            return False
+        scale = t.settings.get(
             "coverage_scale",
             getattr(self.canvas, "coverage_scale_default", DEFAULT_COVERAGE_SCALE))
+        if isinstance(t, gt.IndexedBamTrack):
+            for k in reversed(range(len(self.canvas.tracks))):   # no grey track
+                x = self.canvas.tracks[k]
+                if x.kind == gt.KIND_COVERAGE and x.path == t.path:
+                    del self.canvas.tracks[k]
+            if self._coverage_bw_track(t) is not None:
+                t.settings["show_coverage"] = True
+                return True
+            cov = getattr(t, "_cov_cache", None)
+            src = getattr(cov, "source", None)
+            if src is None:
+                return False
+            try:
+                bw = gt.open_track(Path(src))
+            except gt.TrackError:
+                return False
+            bw.settings["height"] = COVERAGE_H
+            bw.settings["coverage_scale"] = scale
+            t.settings["show_coverage"] = True
+            at = next((i for i, x in enumerate(self.canvas.tracks) if x is t),
+                      len(self.canvas.tracks))
+            self.canvas.tracks.insert(at, bw)
+            return True
+        if any(x.kind == gt.KIND_COVERAGE and x.path == t.path for x in self.canvas.tracks):
+            return True
+        cov = gt.CoverageTrack(t.path, source=t)
+        cov.settings["coverage_scale"] = scale
         t.settings["show_coverage"] = True
         at = next((i for i, x in enumerate(self.canvas.tracks) if x is t),
                   len(self.canvas.tracks))
         self.canvas.tracks.insert(at, cov)
+        return True
 
     def _coverage_off_for_paths(self, paths: set) -> None:
         """Remember that coverage was removed for these BAMs (no strip, no auto-add)."""
@@ -6248,14 +6276,23 @@ class ContigViewPanel(QWidget):
         if not targets:
             return
         if on:
-            for j in sorted(targets, reverse=True):
-                self._insert_coverage_track(self.canvas.tracks[j])
+            # the coverage bigWig is loaded; not built yet: built now (progress
+            # dialog), and its track appears when it is done
+            need = []
+            for t in [self.canvas.tracks[j] for j in targets]:
+                if not self._insert_coverage_track(t):
+                    t.settings["show_coverage"] = True
+                    need.append(t)
             self.canvas._tracks_changed()
+            if need:
+                self._build_coverage_indices(
+                    [k for k, x in enumerate(self.canvas.tracks) if x in need])
         else:
             paths = {self.canvas.tracks[j].path for j in targets}
+            bws = {id(self._coverage_bw_track(self.canvas.tracks[j])) for j in targets}
             for k in reversed(range(len(self.canvas.tracks))):
                 x = self.canvas.tracks[k]
-                if x.kind == gt.KIND_COVERAGE and x.path in paths:
+                if (x.kind == gt.KIND_COVERAGE and x.path in paths) or id(x) in bws:
                     del self.canvas.tracks[k]
             self._coverage_off_for_paths(paths)
             self.canvas._tracks_changed()
@@ -6275,33 +6312,6 @@ class ContigViewPanel(QWidget):
             act.setChecked(cur == value)
         menu.addSeparator()
 
-    def open_sashimi(self, indices: list[int]) -> None:
-        """Sashimi plot of the view: read depth and junction arcs with their read
-        counts, one panel per alignment track, over the genes in view."""
-        from genomeflow.widgets.sashimi import SashimiDialog
-
-        m = self.canvas.model
-        span = self.canvas.visible_span()
-        if m is None or span is None:
-            return
-        tracks = []
-        for i in indices:
-            t = self.canvas.tracks[i]
-            if t.kind == gt.KIND_JUNCTION:
-                self.canvas._link_junctions(t)
-                t = t._src()
-            if t not in tracks:
-                tracks.append(t)
-        others = [x for x in self.canvas.tracks if x.kind == gt.KIND_ALIGNMENT
-                  and x not in tracks]
-        genes = [x for x in self.canvas.tracks if x.kind == gt.KIND_ANNOTATION]
-        dlg = SashimiDialog(self, m.ref_id, int(span[0]), int(min(span[1], m.length)),
-                            tracks, others, genes,
-                            min_junction=int(self.canvas.tracks[indices[0]].settings.get(
-                                "min_junction", 1)))
-        self._sashimi = dlg
-        dlg.show()
-
     def _fill_signal_menu(self, menu: QMenu, i: int) -> None:
         """bigWig / bedGraph: the data range (fitted to the view, or fixed) and colour."""
         t = self.canvas.tracks[i]
@@ -6313,6 +6323,13 @@ class ContigViewPanel(QWidget):
         act = rng.addAction("Set range…", lambda: self._ask_signal_range(i))
         act.setCheckable(True)
         act.setChecked(t.settings.get("range_max") is not None)
+        scale = menu.addMenu("Scale")
+        cur = t.settings.get("coverage_scale", "linear")
+        for label, value in (("Linear", "linear"), ("Log", "log")):
+            act = scale.addAction(
+                label, lambda v=value: self._set_track_setting(i, "coverage_scale", v))
+            act.setCheckable(True)
+            act.setChecked(cur == value)
         menu.addAction("Colour…", lambda: self._ask_signal_color(i))
         menu.addSeparator()
 
@@ -6383,6 +6400,9 @@ class ContigViewPanel(QWidget):
         # (do not bring the old embedded strip back onto the reads).
         cov_only = {self.canvas.tracks[i].path for i in idxs
                     if self.canvas.tracks[i].kind == gt.KIND_COVERAGE}
+        gone = {id(self.canvas.tracks[i]) for i in idxs}
+        cov_only |= {x.path for x in self.canvas.tracks if x.kind == gt.KIND_ALIGNMENT
+                     and id(self._coverage_bw_track(x)) in gone}
         bam_also = {self.canvas.tracks[i].path for i in idxs
                     if self.canvas.tracks[i].kind == gt.KIND_ALIGNMENT}
         cov_only -= bam_also
@@ -6400,49 +6420,6 @@ class ContigViewPanel(QWidget):
         self.canvas.selected_tracks = []
         self._remember_tracks()
         self.genes.refresh()
-
-    def _offer_coverage_build(self, tracks: list) -> None:
-        """Ask whether to build ``.rvcov.npz`` for newly added indexed BAMs without a cache."""
-        need = [t for t in tracks if isinstance(t, gt.IndexedBamTrack)
-                and getattr(t, "_cov_cache", None) is None]
-        if not need:
-            return
-        from PySide6.QtWidgets import QMessageBox
-
-        # No leading bullet: long BAM names wrap and left a lone "•" looking like ".".
-        if len(need) == 1:
-            listed = need[0].path.name
-        else:
-            listed = "\n".join(t.path.name for t in need[:8])
-            if len(need) > 8:
-                listed += f"\nand {len(need) - 8} more"
-        box = QMessageBox(self)
-        box.setWindowTitle("Coverage and junctions")
-        box.setText(
-            f"Build a coverage index for "
-            f"{'this BAM' if len(need) == 1 else f'{len(need)} BAM files'}?")
-        box.setInformativeText(
-            f"{listed}\n\n"
-            "The track is already open. An index makes wide-zoom coverage fast, and "
-            "records splice junctions for RNA-seq (DNA / unspliced BAMs get coverage "
-            "only, no junctions). You can also build it later from the track menu.")
-        yes = box.addButton("Build now", QMessageBox.ButtonRole.AcceptRole)
-        box.addButton("Not now", QMessageBox.ButtonRole.RejectRole)
-        box.exec()
-        if box.clickedButton() is not yes:
-            return
-        indices = []
-        for t in need:
-            try:
-                indices.append(self.canvas.tracks.index(t))
-            except ValueError:
-                continue
-        self._build_coverage_indices(indices)
-
-    def _build_coverage(self, i: int) -> None:
-        targets = [j for j in self._menu_targets(i)
-                   if isinstance(self.canvas.tracks[j], gt.IndexedBamTrack)]
-        self._build_coverage_indices(targets)
 
     def _coverage_progress_dialog(self) -> QDialog:
         """Fixed-width modern progress UI (label length must not resize the bar)."""
@@ -6524,7 +6501,8 @@ class ContigViewPanel(QWidget):
         return dlg
 
     def _build_coverage_indices(self, indices: list[int]) -> None:
-        """Build ``.rvcov.npz`` for the given track indices with a progress dialog."""
+        """Build the coverage bigWig (and, for RNA-seq, the junction BED) for the given
+        track indices with a progress dialog."""
         from PySide6.QtCore import QThread
 
         targets = [j for j in indices
@@ -6596,13 +6574,17 @@ class ContigViewPanel(QWidget):
             dlg.close()
             dlg.deleteLater()
 
+        path_of = dict(jobs)
+
         def finished(index: int, err: str) -> None:
             finished_n["n"] += 1
-            if not 0 <= index < len(self.canvas.tracks):
+            # by file: a coverage track put in meanwhile moves the indices
+            t = next((x for x in self.canvas.tracks if x.kind == gt.KIND_ALIGNMENT
+                      and x.path == path_of.get(index)), None)
+            if t is None:
                 if finished_n["n"] >= n_jobs:
                     close_dlg()
                 return
-            t = self.canvas.tracks[index]
             t.warnings[:] = [w for w in t.warnings if not w.startswith("Computing")
                              and not w.startswith("No splice junctions")
                              and not w.startswith("Coverage ready")]
@@ -6621,6 +6603,9 @@ class ContigViewPanel(QWidget):
                     else:
                         t.warnings.append(
                             "No splice junctions in this BAM (unspliced / DNA)")
+                    if t.settings.get("show_coverage") and self._insert_coverage_track(t):
+                        self.canvas._tracks_changed()
+                        self._remember_tracks()
             self.canvas.viewport().update()
             if finished_n["n"] >= n_jobs or err == "Cancelled.":
                 close_dlg()

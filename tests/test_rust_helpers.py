@@ -262,11 +262,12 @@ def test_the_coverage_cache_is_the_same(data, tmp_path, monkeypatch):
             if off:
                 m.setattr(gt, "_RS", None)
             gt.build_bam_coverage(p, bin_size=100, workers=1, shard_bp=17_000)
-        z = np.load(gt.coverage_cache_path(p))
-        got.append({k: z[k].tolist() for k in z.files if k != "__mtime__"})
         assert gt.bam_bigwig_path(p).is_file()
+        cov = gt.load_coverage_cache(p)
+        bed = gt.bam_junctions_path(p).read_text().splitlines()[1:]
+        got.append(({k: np.asarray(v).tolist() for k, v in cov.items()}, bed))
     assert got[0] == got[1]
-    assert got[0]["__junc_count__"][0] > 0 and len(got[0]["__junc__chrA"]) > 0
+    assert len(got[0][1]) > 0 and any(got[0][0]["chrA"])
 
 
 def test_region_fetch_and_density_probe_are_the_same(data, tmp_path):

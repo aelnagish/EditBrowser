@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import time
+from pathlib import Path
 
 import pytest
 from PySide6.QtCore import QPointF
@@ -536,6 +537,22 @@ def _open_bam(qapp, genome, bam):
     panel.show()
     _wait_tracks(qapp, panel, 1)
     return session, panel
+
+
+def _wait_reads(qapp, c, timeout: float = 10.0) -> None:
+    """Reads arrive in the background; a coverage track no longer loads them first."""
+    end = time.time() + timeout
+    while time.time() < end:
+        span = c.visible_span()
+        if span is not None and all(
+                t.loaded_near(c.model.ref_id, int(span[0]), int(span[1]))
+                for t in c.tracks if t.kind == gt.KIND_ALIGNMENT and hasattr(t, "loaded_near")):
+            break
+        c.viewport().repaint()
+        qapp.processEvents()
+        time.sleep(0.01)
+    c.viewport().repaint()
+    qapp.processEvents()
 
 
 def test_sort_by_base_puts_the_variant_reads_on_top(qapp, genome, tmp_path):
@@ -1213,6 +1230,7 @@ def test_live_height_drag_draws_rows_without_wiping_tiles(qapp, genome, tmp_path
     _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
     c = panel.canvas
     c.show_range(100, 400)
+    _wait_reads(qapp, c)
     c.viewport().repaint()
     qapp.processEvents()
     assert c._tile_cache
@@ -1496,6 +1514,7 @@ def test_tile_builds_are_budgeted_like_a_game_frame(
     _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
     c = panel.canvas
     c.show_range(100, 220)
+    _wait_reads(qapp, c)
     c.viewport().grab()
     t = c.tracks[0]
     # force every tile miss so the budget is exercised
@@ -1863,6 +1882,7 @@ def test_pan_bakes_mapping_tiles_off_ui_thread(qapp, genome, tmp_path):
     _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
     c = panel.canvas
     c.show_range(100, 400)
+    _wait_reads(qapp, c)
     t0 = time.monotonic()
     while time.monotonic() - t0 < 8:
         c.viewport().repaint()
@@ -2001,7 +2021,7 @@ def test_bigwig_and_bedgraph_tracks_draw_bars_with_a_range(qapp, genome, tmp_pat
     assert t.kind == gt.KIND_SIGNAL
     c.show_range(0, 1000)
     c.viewport().grab()
-    assert c._signal_range[id(t)] == (-1.0, 2.5)          # autoscaled, zero included
+    assert c._signal_range[id(t)] == (-1.0, 3.0)   # autoscaled to nice numbers, with zero
     assert c._extra_track_h(t) == 60 + 6
     top, h = c._extra_spans[1]
     x = c.x_of(250)
@@ -2063,13 +2083,18 @@ def test_vcf_track_draws_sites_and_sample_genotypes(qapp, genome, tmp_path):
 def test_removing_coverage_track_does_not_restore_embedded_strip(
         qapp, genome, tmp_path):
     """Remove the standalone coverage track: BAM reads stay without a coverage strip."""
-    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    bam = _snp_bam(tmp_path)
+    gt.build_bam_coverage(bam, bin_size=10)
+    _session, panel = _open_bam(qapp, genome, bam)
     c = panel.canvas
     aln = next(x for x in c.tracks if x.kind == gt.KIND_ALIGNMENT)
-    cov = next(x for x in c.tracks if x.kind == gt.KIND_COVERAGE and x.path == aln.path)
+    cov = panel._coverage_bw_track(aln) if isinstance(aln, gt.IndexedBamTrack) else next(
+        x for x in c.tracks if x.kind == gt.KIND_COVERAGE and x.path == aln.path)
+    assert cov is not None
     assert c._aln_cov_band(aln) == 0
     panel._remove_track(c.tracks.index(cov))
     assert all(x.kind != gt.KIND_COVERAGE or x.path != aln.path for x in c.tracks)
+    assert cov not in c.tracks
     assert aln.settings.get("show_coverage") is False
     assert c._aln_cov_band(aln) == 0
     # Session restore must not bring coverage (or the strip) back
@@ -2078,7 +2103,7 @@ def test_removing_coverage_track_does_not_restore_embedded_strip(
 
 
 def test_junction_track_hidden_past_read_window(qapp, genome, tmp_path):
-    """Past BAM_READ_WINDOW: no junction arcs (even with .rvcov) — zoom-in note only."""
+    """Past BAM_READ_WINDOW: no junction arcs (even with a junction cache) — zoom-in note only."""
     from genomeflow.backends import genome_tracks as gt
     from genomeflow.widgets import genome_tracks_view as gtv
     from tests.test_genome_tracks import _spliced_bam
@@ -2104,7 +2129,7 @@ def test_junction_track_hidden_past_read_window(qapp, genome, tmp_path):
     assert isinstance(arcs, tuple) and len(arcs[0]) > 0
 
 
-def test_junction_track_sashimi_and_saving_images(qapp, genome, tmp_path):
+def test_junction_track_and_saving_images(qapp, genome, tmp_path):
     from PySide6.QtCore import QPointF
     from PySide6.QtGui import QImage
     from PySide6.QtWidgets import QMenu
@@ -2115,11 +2140,13 @@ def test_junction_track_sashimi_and_saving_images(qapp, genome, tmp_path):
     _session, panel = _open_bam(qapp, genome, bam)
     c = panel.canvas
     c.show_range(0, 2000)
+    _wait_reads(qapp, c)
     aln_i = next(i for i, x in enumerate(c.tracks) if x.kind == gt.KIND_ALIGNMENT)
     menu = QMenu()
     panel._fill_track_menu(menu, aln_i)
     labels = [a.text() for a in menu.actions()]
-    assert "Show splice junctions" in labels and "Sashimi plot…" in labels
+    assert "Show splice junctions" in labels
+    assert not any("Sashimi" in x for x in labels)
     panel._toggle_junction_track(aln_i, True)
     j = next(x for x in c.tracks if x.kind == gt.KIND_JUNCTION)
     aln = next(x for x in c.tracks if x.kind == gt.KIND_ALIGNMENT)
@@ -2165,14 +2192,7 @@ def test_junction_track_sashimi_and_saving_images(qapp, genome, tmp_path):
           "prefer_y": mid_y + 2, "stack_dir": 1, "text": "45 (92%)"}],
         top + 1, top + h - 1, float(c.label_w), float(c.viewport().width()))
     assert len(red) == 1 and red[0][0].top() >= mid_y - 1
-    # sashimi: depth and the arcs with their read counts
     aln_i = c.tracks.index(aln)
-    panel.open_sashimi([aln_i])
-    dlg = panel._sashimi
-    assert dlg.view.tracks == [aln]
-    dlg.min_box.setValue(3)
-    assert dlg.view.min_junction == 3
-    dlg.view.grab()
     # File > Save Image…: PNG at twice the size, SVG as vector, every track
     png = panel.save_image(tmp_path / "view.png")
     img = QImage(str(png))
@@ -2181,13 +2201,8 @@ def test_junction_track_sashimi_and_saving_images(qapp, genome, tmp_path):
     text = svg.read_text()
     assert text.startswith("<?xml") and "<path" in text
     assert "<image" not in text                    # drawn as shapes, not pictures
-    from genomeflow.widgets.image_export import write_image
-
-    out = write_image(tmp_path / "s.svg", 400, 300, dlg.view.render_to)
-    assert "<svg" in out.read_text()
     panel._toggle_junction_track(aln_i, False)
     assert all(t.kind != gt.KIND_JUNCTION for t in c.tracks)
-    dlg.close()
 
 
 def test_ruler_and_sequence_stay_pinned_while_tracks_scroll(qapp, genome, tmp_path):
@@ -2267,6 +2282,7 @@ def test_mappings_are_not_offered_for_density(qapp, genome, tmp_path):
     assert items == ["", str(genome.parent / "a.gff3"), str(bg)]
     assert combo.currentData() == "" and r.map.density == {}
     assert not bam.with_name(bam.name + ".rvcov.npz").exists()
+    assert not gt.bam_bigwig_path(bam).exists()
     panel._set_density_track(str(bg))
     assert r.map.density["chr1"][-1] == 1.0
     panel.close()
@@ -2667,6 +2683,7 @@ def test_hidden_rows_do_not_flash_before_the_place_is_loaded(
     _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
     c = panel.canvas
     c.show_range(100, 400)
+    _wait_reads(qapp, c)
     t = c.tracks[0]
     ref = c.model.ref_id
     t._hidden_hold = (ref, 100, 400, 40)
@@ -3279,6 +3296,7 @@ def test_bam_zoom_keeps_snapshot_while_reads_reload(qapp, genome, tmp_path, monk
     _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
     c = panel.canvas
     c.show_range(100, 400)
+    _wait_reads(qapp, c)
     import time
 
     t0 = time.time()
@@ -3422,3 +3440,64 @@ def test_double_click_with_a_marked_column_zooms_in_on_that_column(qapp, genome)
     assert abs((b1 - a1) - (b0 - a0) / 2) < (b0 - a0) * 0.05
     assert abs((a1 + b1) / 2 - 3000) < (b0 - a0) * 0.02
     assert c.region_sel == (3000, 3001)                    # still marked
+
+
+def test_show_coverage_builds_the_bigwig_and_bigwig_tracks_scale(qapp, genome, tmp_path):
+    """"Show coverage" shows the BAM's <name>_rv.bw as a bigWig track (made first
+    when missing), no grey coverage track; linear or log, coverage-style numbers."""
+    import time
+
+    from PySide6.QtWidgets import QMenu
+
+    from tests.test_genome_tracks import _spliced_bam
+
+    bam = _spliced_bam(tmp_path)
+    _session, panel = _open_bam(qapp, genome, bam)
+    c = panel.canvas
+    aln_i = next(i for i, x in enumerate(c.tracks) if x.kind == gt.KIND_ALIGNMENT)
+    assert not any(x.kind in (gt.KIND_COVERAGE, gt.KIND_SIGNAL) for x in c.tracks)
+    aln_i = next(i for i, x in enumerate(c.tracks) if x.kind == gt.KIND_ALIGNMENT)
+    menu = QMenu()
+    panel._fill_track_menu(menu, aln_i)
+    labels = [a.text() for a in menu.actions()]
+    assert not any("bigWig" in x for x in labels) and "Show coverage" in labels
+    assert not gt.bam_bigwig_path(bam).exists()
+    panel._toggle_coverage_track(aln_i, True)
+    end = time.time() + 90                     # a separate process scans the BAM
+    while not gt.bam_bigwig_path(bam).exists() and time.time() < end:
+        qapp.processEvents()
+        time.sleep(0.02)
+    assert gt.bam_bigwig_path(bam).is_file() and gt.bam_junctions_path(bam).is_file()
+    end = time.time() + 10
+    while not any(x.kind == gt.KIND_SIGNAL for x in c.tracks) and time.time() < end:
+        qapp.processEvents()
+        time.sleep(0.02)
+    assert not any(x.kind == gt.KIND_COVERAGE for x in c.tracks)
+    i = next(k for k, x in enumerate(c.tracks) if x.kind == gt.KIND_SIGNAL)
+    aln_i = next(k for k, x in enumerate(c.tracks) if x.kind == gt.KIND_ALIGNMENT)
+    assert i == aln_i - 1 and Path(c.tracks[i].path) == gt.bam_bigwig_path(bam)
+    from genomeflow.widgets.genome_tracks_view import COVERAGE_H
+    assert c.rows_height(c.tracks[i]) == COVERAGE_H
+    menu = QMenu()
+    panel._fill_track_menu(menu, aln_i)
+    assert next(a for a in menu.actions() if a.text() == "Show coverage").isChecked()
+    # off and on again: the file is there, so it is just loaded
+    panel._toggle_coverage_track(aln_i, False)
+    assert not any(x.kind == gt.KIND_SIGNAL for x in c.tracks)
+    aln_i = next(k for k, x in enumerate(c.tracks) if x.kind == gt.KIND_ALIGNMENT)
+    panel._toggle_coverage_track(aln_i, True)
+    i = next(k for k, x in enumerate(c.tracks) if x.kind == gt.KIND_SIGNAL)
+    menu = QMenu()
+    panel._fill_track_menu(menu, i)
+    scale = next(a.menu() for a in menu.actions() if a.text() == "Scale")
+    assert [a.text() for a in scale.actions()] == ["Linear", "Log"]
+    assert c._fmt_signal_tick(150000) == "150,000" and c._fmt_signal_tick(0) == "0"
+    c.show_range(0, 2000)
+    c.viewport().grab()
+    lo, hi = c._signal_range[id(c.tracks[i])]
+    panel._set_track_setting(i, "coverage_scale", "log")
+    c.viewport().grab()
+    assert c.tracks[i].settings["coverage_scale"] == "log"
+    assert c._signal_range[id(c.tracks[i])] == (lo, hi)
+    assert c._signal_unfold(float(c._signal_fold([99.0], "log")[0]), "log") == \
+        pytest.approx(99.0)

@@ -1,7 +1,7 @@
 # GenomeFlow
 
 A desktop genome browser. Open a reference FASTA, add annotation, alignment and coverage
-tracks, and move around with the navigator, bookmarks and sashimi plots. GenomeFlow began
+tracks, and move around with the navigator and bookmarks. GenomeFlow began
 as the Genome Browser of [RepeatViewer](https://github.com/qjiangzhao/RepeatViewer).
 
 This is a fork of [qjiangzhao/genomebrowser](https://github.com/qjiangzhao/genomebrowser).

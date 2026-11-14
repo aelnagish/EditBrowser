@@ -3,6 +3,7 @@
 from PySide6.QtCore import QPoint, QPointF
 from PySide6.QtWidgets import QLabel
 
+from genomeflow.backends import genome_tracks as gt
 from genomeflow.widgets.track_item_popup import HoverCard
 from tests.test_genome_tracks_view import _open_bam, _snp_bam
 
@@ -211,7 +212,9 @@ def test_coverage_hover_shows_at_once(qapp, tmp_path):
     """The depth window appears as soon as the pointer is on the coverage strip."""
     fa = tmp_path / "g.fa"
     fa.write_text(">chr1\n" + "ACGT" * 2500 + "\n")
-    _session, panel = _open_bam(qapp, fa, _snp_bam(tmp_path))
+    bam = _snp_bam(tmp_path)
+    gt.build_bam_coverage(bam, bin_size=10)       # "Show coverage" shows this bigWig
+    _session, panel = _open_bam(qapp, fa, bam)
     c = panel.canvas
     c.show_range(100, 220)
     c.viewport().grab()
@@ -233,7 +236,9 @@ def test_coverage_hover_depth_follows_the_pointer(qapp, tmp_path):
     """Moving along the strip refreshes Depth, not only Position."""
     fa = tmp_path / "g.fa"
     fa.write_text(">chr1\n" + "ACGT" * 2500 + "\n")
-    _session, panel = _open_bam(qapp, fa, _snp_bam(tmp_path))
+    bam = _snp_bam(tmp_path)
+    gt.build_bam_coverage(bam, bin_size=10)       # "Show coverage" shows this bigWig
+    _session, panel = _open_bam(qapp, fa, bam)
     c = panel.canvas
     c.show_range(100, 400)
     c.viewport().grab()

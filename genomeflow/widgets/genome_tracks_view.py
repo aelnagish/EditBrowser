@@ -1155,9 +1155,34 @@ class GenomeTracksMixin:
         hi = float(finite.max()) if finite.size else 1.0
         lo = float(finite.min()) if finite.size else 0.0
         hi, lo = max(hi, 0.0), min(lo, 0.0)
+        # a nice number on each side (like the coverage scale), so ticks read well
+        hi = self._round_coverage_peak(hi) if hi > 0 else 0.0
+        lo = -self._round_coverage_peak(-lo) if lo < 0 else 0.0
         if hi == lo:
             hi = lo + 1.0
         return lo, hi
+
+    @staticmethod
+    def _signal_fold(v, scale: str):
+        """Values to bar heights: as they are, or log (log1p of the size, sign kept)."""
+        if scale == "log":
+            v = np.asarray(v, dtype=np.float64)
+            return np.sign(v) * np.log1p(np.abs(v))
+        return np.asarray(v, dtype=np.float64)
+
+    @staticmethod
+    def _signal_unfold(f: float, scale: str) -> float:
+        if scale == "log":
+            return float(np.sign(f) * np.expm1(abs(f)))
+        return float(f)
+
+    def _fmt_signal_tick(self, value: float) -> str:
+        """Axis numbers as on the coverage strip: 150,000 / 75,000 / 0 (and 0.25)."""
+        if value < 0:
+            return "-" + self._fmt_signal_tick(-value)
+        if value >= 100:
+            return f"{value:,.0f}"
+        return self._fmt_cov_tick(value)
 
     def _paint_signal_track(self, p, t, top, h, bp0, bp1, w) -> None:
         """bigWig / bedGraph: one bar per pixel column, the highest value under it,
@@ -1173,15 +1198,20 @@ class GenomeTracksMixin:
         lo, hi = self._signal_scale(t, vals)
         self._signal_range = getattr(self, "_signal_range", {})
         self._signal_range[id(t)] = (lo, hi)
+        scale = str(t.settings.get("coverage_scale", "linear"))
+        flo, fhi = (float(x) for x in self._signal_fold([lo, hi], scale))
+        if fhi <= flo:
+            fhi = flo + 1.0
         pal = self.palette()
         top_y, bot_y = top + 2, top + h - 1
-        zero_y = bot_y - (0 - lo) / (hi - lo) * (bot_y - top_y)
+        zero_y = bot_y - (0 - flo) / (fhi - flo) * (bot_y - top_y)
         p.setPen(QPen(pal.color(pal.ColorRole.Mid), 1))
         p.drawLine(QPointF(x0, zero_y), QPointF(x1, zero_y))
+        self._paint_signal_ticks(p, x0, top, h, lo, hi, flo, fhi, scale)
         if vals is None or not len(vals):
             return
-        v = np.clip(np.nan_to_num(vals, nan=0.0), lo, hi)
-        ys = bot_y - (v - lo) / (hi - lo) * (bot_y - top_y)
+        v = self._signal_fold(np.clip(np.nan_to_num(vals, nan=0.0), lo, hi), scale)
+        ys = bot_y - (v - flo) / (fhi - flo) * (bot_y - top_y)
         has = np.isfinite(vals) & (vals != 0)
         color = QColor(t.settings.get("color", SIGNAL_COLOR))
         # columns with data in runs, each run one filled step outline
@@ -1196,13 +1226,32 @@ class GenomeTracksMixin:
             pts.append(QPointF(x0 + r1, zero_y))
             p.drawPolygon(QPolygonF(pts))
         p.setBrush(Qt.BrushStyle.NoBrush)
-        small = QFont(p.font())
-        small.setPointSize(7)
-        p.setFont(small)
-        p.setPen(pal.color(pal.ColorRole.Mid))
-        p.drawText(QRectF(x0 + 4, top + 1, 160, 12),
-                   Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                   f"[{_fmt_value(lo)} – {_fmt_value(hi)}]")
+        # the numbers again, over the bars (as the coverage strip draws them)
+        self._paint_signal_ticks(p, x0, top, h, lo, hi, flo, fhi, scale)
+
+    def _paint_signal_ticks(self, p, x0, top, h, lo, hi, flo, fhi, scale) -> None:
+        """Top, middle and bottom values of a bigWig / bedGraph track, in the same
+        style as the coverage strip's depth ticks (150,000 / 75,000 / 0)."""
+        if h < 16:
+            return
+        mid = self._signal_unfold((flo + fhi) / 2, scale)
+        if lo < 0 < hi:
+            mid = 0.0
+        ticks = ((self._fmt_signal_tick(hi), top + 1),
+                 (self._fmt_signal_tick(mid), top + (h - 10) * 0.5),
+                 (self._fmt_signal_tick(lo), top + h - 11))
+        font = QFont(p.font())
+        font.setPointSize(7)
+        font.setBold(True)
+        p.setFont(font)
+        fm = QFontMetrics(font)
+        bg = self.palette().color(self.palette().ColorRole.Base)
+        bg.setAlpha(200)
+        p.setPen(QColor("#3a4450"))
+        for text, y in ticks:
+            box = QRectF(float(x0) + 4, y, fm.horizontalAdvance(text) + 6, 10)
+            p.fillRect(box, bg)
+            p.drawText(box, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
 
     def _link_junctions(self, t) -> None:
         """A junction track uses the reads of the alignment track of the same file
@@ -4307,6 +4356,8 @@ class GenomeTracksMixin:
                 note = "bigWig" if t.format == "bigwig" else "bedGraph"
                 if t.settings.get("range_max") is None:
                     note += " · autoscale"
+                if t.settings.get("coverage_scale") == "log":
+                    note += " · log"
             elif _is_coverage(t):
                 peak = getattr(self, "_cov_raw", {}).get(id(t))
                 if not peak:
@@ -4377,6 +4428,12 @@ class GenomeTracksMixin:
             a = self.bp_at(pos.x())
             b = max(a + 1, self.bp_at(pos.x() + 1))
             got = t.signal(m.ref_id, a, b, 1)
+            name = Path(str(t.path)).name
+            if name.endswith(("_rv.bw", ".bam.bw")):
+                # a BAM's coverage bigWig: Position / Depth, as the coverage track had
+                depth = float(got[0]) if got is not None and len(got) and \
+                    np.isfinite(got[0]) else 0.0
+                return i, [], [f"Position {bp + 1:,}", f"Depth {depth:,.0f}"]
             if got is None or not len(got) or not np.isfinite(got[0]):
                 return i, [], f"Position {bp + 1:,}: no value"
             where = f"{a + 1:,}" if b - a <= 1 else f"{a + 1:,}–{b:,}"
