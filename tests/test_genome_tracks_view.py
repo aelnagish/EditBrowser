@@ -348,6 +348,44 @@ def test_multiple_tracks_select_and_delete(qapp, genome, tmp_path):
     panel.close()
 
 
+def test_gap_under_reads_is_the_same_in_every_mode(qapp, genome, tmp_path):
+    """Expanded, Squished and Collapsed leave the same small gap under the last row."""
+    from genomeflow.widgets.genome_tracks_view import (MODE_COLLAPSED, MODE_SQUISHED,
+                                                       ROWS_AIR)
+
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    c = panel.canvas
+    c.show_range(100, 220)
+    t = c.tracks[0]
+    for mode in (None, MODE_SQUISHED, MODE_COLLAPSED):
+        if mode is not None:
+            panel._set_track_mode(0, mode)
+        groups, rows_h = c._layout(t)
+        assert 0 <= rows_h - groups[0][2] * c._row_h(t) <= ROWS_AIR
+    panel.close()
+
+
+def test_plain_click_in_multi_selection_selects_one(qapp, genome):
+    """A click (no Cmd / Shift) on a name inside a multi-selection keeps only that track."""
+    from types import SimpleNamespace
+    from PySide6.QtCore import QPointF, Qt
+
+    _session, panel = _browser(qapp, genome)
+    c = panel.canvas
+    panel.grab()
+    assert len(c.tracks) >= 2
+    c.set_selected_track(0)
+    c.set_selected_track(1, extend=True)
+    assert c.selected_tracks == [0, 1]
+    ev = SimpleNamespace(position=lambda: QPointF(5, 5),
+                         modifiers=lambda: Qt.KeyboardModifier.NoModifier)
+    c._track_drag, c._track_drop = 1, None
+    c._track_drag_mods = Qt.KeyboardModifier.NoModifier
+    assert c.tracks_mouse_release(ev)
+    assert c.selected_tracks == [1]
+    panel.close()
+
+
 def test_multi_select_menu_applies_mode_and_group(qapp, genome, tmp_path):
     """Squished / Group by on one selected track updates every selected track."""
     from genomeflow.backends import alignment_style as style
@@ -391,14 +429,24 @@ def test_rail_folds_hides_and_picks_the_density_track(qapp, genome):
     combo.setCurrentIndex(0)
     assert r.map.density == {}
     assert gt.read_session(_session)["density_track"] == ""
-    # sections fold, and the panel icon hides the whole rail
+    # sections fold; the rail has tabs down its right edge (no panel icon), and
+    # the tab in front, clicked again, folds the rail to its tabs
     r.genome.set_open(False)
-    assert not r.genome.body.isVisible() and r.bm_section.body.isVisible()
+    assert not r.genome.body.isVisible() and r.tracks_section.body.isVisible()
     r.genome.set_open(True)
-    panel._side_btn.setChecked(False)
-    assert not r.isVisible() and not panel._side.isVisible()
-    panel._side_btn.setChecked(True)
-    assert r.isVisible()
+    assert panel._side_btn.isHidden() and r.isVisible() and not panel._side.isVisible()
+    assert r.side_tabs.names == ["Browse", "Bookmarks", "Display", "Find", "Curate"]
+    r.show_page("browse")
+    r.side_tabs.currentClicked.emit()
+    assert r.folded and not r._stack.isVisible() and r.side_tabs.isVisible()
+    # folded, the rail is only its tabs: the tracks get the room
+    assert panel._view_split.sizes()[2] == r.side_tabs.width()
+    assert panel._view_split.handleWidth() == 0      # no drag handle, no gap
+    r.show_page("find")                    # another tab opens the rail on its page
+    assert not r.folded and r.find_section.body.isVisible()
+    assert panel._view_split.handleWidth() > 0
+    assert not r.genome.body.isVisible()   # Browse is behind now
+    r.show_page("browse")
 
 
 def test_sequence_picker_is_a_short_filtered_list(qapp):
@@ -615,8 +663,8 @@ def test_collapsed_pairs_and_filters_in_the_view(qapp, genome, tmp_path):
     expanded = c._extra_track_h(t)
     rows = c._max_rows(t)
     panel._set_track_mode(0, MODE_COLLAPSED)
-    # the track keeps its height; thinner rows fit more of them
-    assert c._extra_track_h(t) == expanded and c._max_rows(t) > rows
+    # the track keeps its height (trimmed to whole rows); thinner rows fit more
+    assert abs(c._extra_track_h(t) - expanded) < c._row_h(t) + 10 and c._max_rows(t) > rows
     # collapsed: thin touching rows (2 px), not one row
     ys = {y for _it, y in c._placed(t, 100, 220) if y is not None}
     assert c._row_h(t) == 2 and len(ys) > 1 and all(y % 2 == 0 for y in ys)
@@ -1489,7 +1537,9 @@ def test_wide_view_mapping_tracks_are_compact_without_read_layout(
     t.read_window = gt.BAM_READ_WINDOW
     c.show_range(100, 220)
     c._update_scrollbars()
-    assert c._extra_track_h(t) == gtv.DEFAULT_ALN_TRACK_H - gtv.ALN_COV_H - 2
+    # the default height, trimmed to whole rows (the same small gap under the last)
+    assert abs(c._extra_track_h(t) - (gtv.DEFAULT_ALN_TRACK_H - gtv.ALN_COV_H - 2)) \
+        < c._row_h(t)
 
 
 def test_wide_view_does_not_fetch_bam_for_subwindow_tiles(
@@ -1569,7 +1619,9 @@ def test_mapping_track_has_a_fixed_height_and_marks_hidden_rows(
     rh = c._row_h(t)
     # the default height, whatever the reads need (no embedded coverage strip)
     assert c._aln_cov_band(t) == 0
-    assert c._extra_track_h(t) == gtv.DEFAULT_ALN_TRACK_H - gtv.ALN_COV_H - 2
+    # the default height, trimmed to whole rows (the same small gap under the last)
+    assert abs(c._extra_track_h(t) - (gtv.DEFAULT_ALN_TRACK_H - gtv.ALN_COV_H - 2)) \
+        < c._row_h(t)
     assert c._hidden_rows(t) == 0
     # a set height is kept exactly; rows that do not fit are counted for the mark
     rows = t.row_count(c.model.ref_id)
@@ -1588,7 +1640,7 @@ def test_mapping_track_has_a_fixed_height_and_marks_hidden_rows(
     assert c._blit_rects == [(top, h - gtv.TRACK_GAP - gtv.GenomeTracksMixin.MORE_H)]
 
 def test_rail_sessions_under_gene_editor(qapp, genome, tmp_path, monkeypatch):
-    """Sessions sits under Gene editor: Store current / Load / recent list."""
+    """Sessions on the Browse page: Save / Load / recent list."""
     from pathlib import Path
 
     from genomeflow.widgets import genome_browser_window as gbw
@@ -1596,19 +1648,31 @@ def test_rail_sessions_under_gene_editor(qapp, genome, tmp_path, monkeypatch):
     session, panel = _browser(qapp, genome)
     gbw.remember_session(session)
     sp = panel.sessions_panel
-    assert sp.store.text() == "Store current…"
+    assert sp.store.text() == "Save"
     assert sp.load.text() == "Load…"
-    # Order in the rail extras: … Gene editor, Sessions, Team
+    # Sessions on the Browse page (below Bookmarks); Gene editor then Team on Curate
+    rail = panel._rail
+    assert rail._pages["browse"]["body"].isAncestorOf(sp)
     gene_h = panel.genes.section.holder
-    sess_h = next(
-        w for w in panel._rail._extra_body.findChildren(type(gene_h))
-        if w is not gene_h and w.isAncestorOf(sp))
     team_h = panel.genes.team_section.holder
-    extras = panel._rail._extra
-    assert extras.indexOf(gene_h) < extras.indexOf(sess_h) < extras.indexOf(team_h)
+    curate = rail._pages["curate"]["extra"]
+    assert -1 < curate.indexOf(gene_h) < curate.indexOf(team_h)
+    assert rail._pages["display"]["body"].isAncestorOf(panel.layout_panel)
     sp.refresh(session)
     assert "Current:" in sp.current.text()
     assert sp._list.count() >= 1
+    # a recent session's info window: name, full path, genome, tracks, saved
+    row = sp._list.itemAt(0).widget()
+    assert row.tip_lines[:2] == [session.name, str(session)]
+    assert f"Genome: {genome.name}" in row.tip_lines
+    assert any(t.startswith("Tracks: ") for t in row.tip_lines)
+    assert row.toolTip() == "" and not row.tip_compact
+    # right-click on the rail: every section open, or every section folded
+    rail = panel._rail
+    rail.set_all_open(False)
+    assert rail.sections() and not any(s.head.isChecked() for s in rail.sections())
+    rail.set_all_open(True)
+    assert all(s.head.isChecked() for s in rail.sections())
     loaded = []
     monkeypatch.setattr(panel, "_load_session", lambda p: loaded.append(Path(p)))
     other = tmp_path / "other.rvgb"
@@ -1619,6 +1683,81 @@ def test_rail_sessions_under_gene_editor(qapp, genome, tmp_path, monkeypatch):
     sp.storeRequested.emit(None)
     assert loaded[-1] == "store"
     panel.close()
+
+
+def test_sessions_list_current_on_top_filter_rename_remove(qapp, genome, tmp_path,
+                                                          monkeypatch):
+    """Sessions: New / Save / Load, the current session tinted on top, a filter,
+    Rename… and Remove from list on the right-click menu."""
+    from genomeflow.widgets import genome_browser_window as gbw
+    from genomeflow.widgets.sessions_panel import SessionsPanel
+
+    monkeypatch.setattr(gbw, "_settings", lambda: _MemSettings())
+    paths = []
+    for k in range(5):
+        p = tmp_path / f"s{k}.rvgb"
+        gt.write_session(p, genome, [])
+        gbw.remember_session(p)
+        paths.append(p)
+    sp = SessionsPanel()
+    sp.resize(300, 600)
+    sp.show()
+    assert [b.text() for b in (sp.new, sp.store, sp.load)] == ["New", "Save", "Load…"]
+    news = []
+    sp.newRequested.connect(lambda: news.append(1))
+    sp.new.click()
+    assert news == [1]
+    sp.refresh(paths[1])
+    rows = [sp._list.itemAt(i).widget() for i in range(sp._list.count())]
+    assert rows[0].title.full_text() == "s1.rvgb" and rows[0].property("current")
+    # only the current session's name is bold
+    assert rows[0].title.font().weight() > rows[1].title.font().weight()
+    assert sp.filter.isVisible() and sp.count.text() == "5"
+    assert "rgba" not in rows[0].styleSheet()       # no tint for the current one
+    # Cmd-click two sessions, then Delete: both off the list, files kept
+    from unittest import mock
+
+    from PySide6.QtCore import Qt as _Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication as _QA
+
+    with mock.patch.object(_QA, "keyboardModifiers",
+                           staticmethod(lambda: _Qt.KeyboardModifier.ControlModifier)):
+        sp._row_clicked(paths[3])
+        sp._row_clicked(paths[4])
+    assert sp._selected == [paths[3], paths[4]]
+    QTest.keyClick(sp, _Qt.Key.Key_Delete)
+    assert paths[3] not in gbw.recent_sessions() and paths[4] not in gbw.recent_sessions()
+    assert paths[3].is_file() and sp._selected == []
+    assert sp.count.text() == "3"
+    sp.filter.setText("s2")
+    assert sp._list.count() == 1 and sp.count.text() == "1 of 3"
+    sp.filter.clear()
+    menu = sp.session_menu(paths[2], more=True)
+    assert [a.text() for a in menu.actions() if a.text()] == [
+        "Open", "Open in new tab", "Open to the side", menu.actions()[4].text(),
+        "Copy file path", "Rename…", "Remove from list"]
+    next(a for a in menu.actions() if a.text() == "Copy file path").trigger()
+    from PySide6.QtWidgets import QApplication
+
+    assert QApplication.clipboard().text() == str(paths[2])
+    got = sp.rename_session(paths[1], "renamed")
+    assert got == tmp_path / "renamed.rvgb" and got.is_file() and not paths[1].exists()
+    assert sp._current_path == got and gbw.recent_sessions()[0] != paths[1]
+    assert got in gbw.recent_sessions()
+    sp.remove_session(paths[2])
+    assert paths[2] not in gbw.recent_sessions() and paths[2].is_file()
+    sp.close()
+
+
+class _MemSettings:
+    _store: dict = {}
+
+    def value(self, key, default=None):
+        return self._store.get(key, default)
+
+    def setValue(self, key, value):  # noqa: N802
+        self._store[key] = value
 
 
 def test_browser_saves_and_opens_sessions_and_has_a_bookmarks_menu(
@@ -1922,7 +2061,7 @@ def test_rail_sorts_sequences_and_finds_features(qapp, genome):
     r.set_density({"chr1": [0.1, 0.9], "chr2": [0.2], "chr10": [0.0]})
     order = lambda: [c for c, _n in r.map.chroms]          # noqa: E731
     assert order() == ["chr10", "chr2", "chr1"]             # file order
-    assert r.sort.text() == "Order"
+    assert r.sort.text() == "Sort: File order ▾"
     assert r._sort_actions["file"].isChecked()
     seen = []
     r.sortChanged.connect(seen.append)
@@ -2341,6 +2480,7 @@ def test_rail_bookmark_tip_uses_hover_card(qapp, monkeypatch):
     r = gn.NavigatorRail()
     r.resize(320, 600)
     r.show()
+    r.show_page("bookmarks")             # Bookmarks has a tab of its own
     r.set_bookmarks([Bookmark(name="TE", chrom="scaffold_9", start=10, end=50,
                               note="check ends")])
     qapp.processEvents()
@@ -2393,6 +2533,7 @@ def test_rail_bookmark_order_and_filter(qapp):
 
     r = gn.NavigatorRail()
     r.show()
+    r.show_page("bookmarks")             # Bookmarks has a tab of its own
     r.set_bookmarks([
         Bookmark(name="zeta", chrom="scaffold_2", start=100, end=200, note="hidden",
                  color=BOOKMARK_COLORS[2]),
@@ -2402,7 +2543,8 @@ def test_rail_bookmark_order_and_filter(qapp):
                  color=BOOKMARK_COLORS[1]),
     ])
     assert r.bm_sort.isVisible() and r.bm_filter.isVisible()
-    assert r.bm_sort.text() == "Order"
+    assert r.bm_sort.text() == "Sort: Added ▾"
+    assert r.bm_count.text() == "3 bookmarks"
     assert "Colour" in [a.text() for a in r._bm_sort_actions.values()]
     assert r._bm_sort_actions[BM_SORT_ADDED].isChecked()
     assert r.bm_box.count() == 3
@@ -2439,6 +2581,7 @@ def test_rail_control_hints_use_hover_card(qapp, monkeypatch):
 
     r = gn.NavigatorRail()
     r.show()
+    r.show_page("bookmarks")             # Bookmarks has a tab of its own
     assert r.bm_more.toolTip() == ""
     assert r.add_btn.toolTip() == ""
     monkeypatch.setattr(QApplication, "widgetAt", staticmethod(lambda _p: r.bm_more))
@@ -2506,19 +2649,24 @@ def test_rail_tracks_bookmarks_find_show_all_rows(qapp):
     from genomeflow.widgets.genome_navigator import Bookmark
 
     r = gn.NavigatorRail()
+    r.resize(320, 1000)
     r.show()
     r.set_tracks([(f"t{i}.bam", True, f"/tmp/t{i}.bam") for i in range(12)])
     assert len(r.track_boxes) == 12
     assert r.tracks_scroll.isVisible()
-    assert r.tracks_scroll.height() == gn.RAIL_LIST_ROWS * gn.TRACK_ROW_H + 6
+    # up to TRACK_LIST_ROWS (50) tracks before the list scrolls
+    assert r.tracks_scroll.height() == 12 * gn.TRACK_ROW_H + 6
     r.set_bookmarks([Bookmark(name=f"b{i}", chrom="chr1", start=i, end=i + 10)
                      for i in range(12)])
+    r.show_page("bookmarks")               # Bookmarks has a tab of its own
     assert r.bm_box.count() == 12 and r.bm_scroll.isVisible()
-    assert r.bm_scroll.height() == gn.RAIL_LIST_ROWS * gn.BOOKMARK_ROW_H + 6
+    # Bookmarks and Find have pages to themselves: their lists take the whole height
+    assert r.bm_scroll.height() > gn.RAIL_LIST_ROWS * gn.BOOKMARK_ROW_H + 6
     r.set_find_results(
         [(f"g{i}", "chr1", i, i + 5, "") for i in range(12)], 12)
+    r.show_page("find")                    # Find has a page (tab) of its own
     assert r.find_results.count() == 12 and r.find_scroll.isVisible()
-    assert r.find_scroll.height() == gn.RAIL_LIST_ROWS * gn.FIND_ROW_H + 6
+    assert r.find_scroll.height() > gn.RAIL_LIST_ROWS * gn.FIND_ROW_H + 6
     # Short lists shrink the viewport (no empty scroll chrome).
     r.set_tracks([("only.bam", True, "/tmp/only.bam")])
     assert r.tracks_scroll.height() == 1 * gn.TRACK_ROW_H + 6
@@ -3107,7 +3255,7 @@ def test_layout_section_changes_annotation_drawing(qapp, genome):
     lp.findChild(type(lp.label.parent()), None)
     from PySide6.QtWidgets import QPushButton
 
-    next(b for b in lp.findChildren(QPushButton) if b.text() == "Restore").click()
+    next(b for b in lp.findChildren(QPushButton) if b.text() == "Restore defaults").click()
     assert c._row_h(t) == before
     assert c.ann_style()["hover_info"] is True
     assert panel._rail.findChild(type(lp)) is lp
@@ -3538,11 +3686,12 @@ def test_display_read_limits_apply_to_every_bam(qapp, genome, tmp_path):
         from genomeflow.widgets import help_button, layout_panel
 
         lp = panel.layout_panel
-        form = lp.findChild(QFormLayout)
-        labels = [form.itemAt(r, QFormLayout.ItemRole.LabelRole).widget().text()
-                  for r in range(form.rowCount())
-                  if isinstance(form.itemAt(r, QFormLayout.ItemRole.LabelRole).widget(),
-                                QLabel)]
+        labels = []
+        for form in lp.findChildren(QFormLayout):      # the Genes / Reads / Hover groups
+            for r in range(form.rowCount()):
+                item = form.itemAt(r, QFormLayout.ItemRole.LabelRole)
+                if item is not None and isinstance(item.widget(), QLabel):
+                    labels.append(item.widget().text())
         assert "Max reads" in labels and "Most reads" not in labels
         shown = []
         import unittest.mock as um
@@ -3555,3 +3704,64 @@ def test_display_read_limits_apply_to_every_bam(qapp, genome, tmp_path):
     finally:
         panel._set_read_limits(READ_WINDOW_KB_DEFAULT, MAX_READS_K_DEFAULT)
     assert gt.BAM_READ_WINDOW == 200_000 and t.VIEW_READ_BUDGET == 1_000_000
+
+
+def test_a_long_track_name_wraps_over_up_to_three_lines(qapp):
+    from PySide6.QtGui import QFont, QFontMetrics
+
+    from genomeflow.widgets.genome_tracks_view import wrap_track_name
+
+    fm = QFontMetrics(QFont())
+    name = "X204SC20113153_18__strand_unique_max_intron_1000_filte_mapped2.bam"
+    w = fm.horizontalAdvance("X204SC20113153_18__strand_un")
+    one = wrap_track_name(fm, name, w, 1)
+    assert len(one) == 1 and "…" in one[0]                # a short track: one line
+    three = wrap_track_name(fm, name, w, 3)
+    assert 1 < len(three) <= 3
+    assert all(fm.horizontalAdvance(x) <= w for x in three)
+    assert three[0].endswith("_")                         # breaks after "_"
+    assert wrap_track_name(fm, "a.bam", w, 3) == ["a.bam"]
+
+
+def test_a_mapping_track_label_lists_group_display_and_height(qapp, genome, tmp_path):
+    from genomeflow.backends import alignment_style as style
+
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    c = panel.canvas
+    t = c.tracks[0]
+    rows = [text for _c, text in c._track_info_rows(t, 206)]
+    assert rows == ["Display: Expanded", "Track height: 200 px"]      # not grouped: no Group
+    t.settings["group_by"] = style.COLOR_STRAND
+    t.settings["mode"] = "squished"
+    rows = [text for _c, text in c._track_info_rows(t, 106)]
+    assert rows == ["Group: Strand", "Display: Squished", "Track height: 100 px"]
+    panel.close()
+
+
+def test_bam_of_another_genome_says_so_not_loading(qapp, genome, tmp_path):
+    """A BAM with no sequence by the name in view (aligned to another genome) says so;
+    it does not sit on "Loading reads…" for ever."""
+    import pysam
+
+    src = _snp_bam(tmp_path)
+    other = tmp_path / "other.bam"
+    with pysam.AlignmentFile(str(src)) as bam:
+        hdr = bam.header.to_dict()
+        old = hdr["SQ"][0]["SN"]
+        for sq in hdr["SQ"]:
+            sq["SN"] = "NC_" + sq["SN"] + "_x"
+        with pysam.AlignmentFile(str(other), "wb", header=hdr) as out:
+            for a in bam:
+                d = a.to_dict()
+                d["ref_name"] = "NC_" + d["ref_name"] + "_x"
+                d["next_ref_name"] = "=" if d["next_ref_name"] in ("=", "*") else \
+                    "NC_" + d["next_ref_name"] + "_x"
+                out.write(pysam.AlignedSegment.from_dict(d, out.header))
+    pysam.index(str(other))
+    _session, panel = _open_bam(qapp, genome, other)
+    c = panel.canvas
+    c.show_range(100, 220)
+    t = next(x for x in c.tracks if x.kind == gt.KIND_ALIGNMENT)
+    got = c._reads_span(t, 100, 220, c.viewport().width())
+    assert isinstance(got, str) and got.startswith("No reads:") and old in got
+    panel.close()

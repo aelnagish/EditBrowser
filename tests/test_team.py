@@ -32,6 +32,7 @@ def _panel(qapp, folder, gff):
     panel = cv.ContigViewPanel(session)
     panel.resize(900, 500)
     panel.show()
+    panel._rail.show_page("curate")        # the Gene editor and Team page in front
     return panel
 
 

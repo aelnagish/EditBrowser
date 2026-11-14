@@ -218,6 +218,14 @@ def run_app(file: Path | None = None) -> int:
     app.setOrganizationName("TEtrimmer")
     app.setOrganizationDomain("github.com/qjiangzhao/TEtrimmer")
     apply_theme()
+    # every tooltip as the rounded info window of the track names (not the system box)
+    from genomeflow.widgets.track_item_popup import install_tooltip_cards
+
+    install_tooltip_cards(app)
+    # message boxes: the question in bold, the explanation in normal weight
+    from genomeflow.ui.message_boxes import install_message_box_style
+
+    install_message_box_style(app)
     manager = WindowManager(app)
     opened = manager.open_path(file) if file is not None else manager.open_last()
     return app.exec() if opened else 0

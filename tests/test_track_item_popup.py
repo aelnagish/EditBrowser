@@ -304,3 +304,23 @@ def test_track_hover_card_for_label(qapp, tmp_path):
     c._on_hscroll(c.horizontalScrollBar().value() + 1)
     assert c._hover_card is None
     panel.close()
+
+
+def test_every_tooltip_shows_as_the_hover_card(qapp):
+    """An ordinary tooltip opens the rounded hover card, not the system box."""
+    from PySide6.QtCore import QEvent, QPoint
+    from PySide6.QtGui import QHelpEvent
+    from PySide6.QtWidgets import QApplication, QPushButton, QWidget
+
+    from genomeflow.widgets.track_item_popup import HoverCard, install_tooltip_cards
+
+    cards = install_tooltip_cards(qapp)
+    w = QWidget(); w.resize(300, 200); w.show()
+    b = QPushButton("x", w); b.setToolTip("Show or hide the navigator (genome and bookmarks)"); b.show()
+    ev = QHelpEvent(QEvent.Type.ToolTip, QPoint(2, 2), b.mapToGlobal(QPoint(2, 2)))
+    assert QApplication.sendEvent(b, ev) or True
+    assert cards._tip is not None and cards._tip.lines == ["Show or hide the navigator (genome and bookmarks)"]
+    assert isinstance(cards._tip, HoverCard)
+    QApplication.sendEvent(b, QEvent(QEvent.Type.Leave))
+    assert cards._tip is None
+    w.close()

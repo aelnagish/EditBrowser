@@ -612,6 +612,112 @@ class HoverTipBinder(QObject):
         tip.show_at(QCursor.pos())
 
 
+def _tooltip_text_at(obj, event) -> str | None:
+    """The tooltip Qt would show for this ToolTip event (None: leave it to the
+    widget, which draws its own hover, e.g. the track view)."""
+    from PySide6.QtWidgets import QAbstractItemView, QAbstractScrollArea, QMenu, QTabBar
+
+    if not isinstance(obj, QWidget) or isinstance(obj.window(), QMenu):
+        return None
+    pos = event.pos()
+    if isinstance(obj, QTabBar):
+        i = obj.tabAt(pos)
+        return obj.tabToolTip(i) if i >= 0 else ""
+    view = obj.parentWidget()
+    if isinstance(view, QAbstractItemView) and obj is view.viewport():
+        index = view.indexAt(pos)
+        tip = index.data(Qt.ItemDataRole.ToolTipRole) if index.isValid() else None
+        return str(tip) if tip else ""
+    w = obj
+    while w is not None:
+        if w.toolTip():
+            return w.toolTip()
+        if w.isWindow() or isinstance(w, QAbstractScrollArea) or (
+                isinstance(w.parentWidget(), QAbstractScrollArea)
+                and w is w.parentWidget().viewport()):
+            return None
+        w = w.parentWidget()
+    return None
+
+
+def tooltip_lines(text: str) -> list[str]:
+    """Tooltip text (plain or rich) as the lines of a hover card."""
+    import re
+
+    from PySide6.QtGui import QTextDocument
+
+    if re.search(r"<(html|br|b|i|p|span|div|font|table|tr|td|ul|li|nobr)\b", str(text), re.I):
+        doc = QTextDocument()
+        doc.setHtml(text)
+        text = doc.toPlainText()
+    return [ln.strip() for ln in str(text).splitlines() if ln.strip()]
+
+
+class ToolTipCards(QObject):
+    """Shows every ordinary tooltip of the app as the rounded hover card (title, then
+    muted lines), the same window as the track names, instead of the system box.
+    Installed once on the application."""
+
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._tip: HoverCard | None = None
+        self._for: QWidget | None = None
+
+    def hide(self) -> None:
+        tip, self._tip, self._for = self._tip, None, None
+        if tip is not None:
+            tip.hide()
+            tip.close()
+            tip.deleteLater()
+
+    def show_text(self, widget: QWidget, global_pos: QPoint, text: str) -> None:
+        lines = tooltip_lines(text)
+        if not lines:
+            self.hide()
+            return
+        if self._tip is not None and self._for is widget and self._tip.lines == lines:
+            return
+        self.hide()
+        tip = HoverCard(lines=lines, parent=widget.window(), compact=False)
+        self._tip, self._for = tip, widget
+        tip.show_at(global_pos)
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        et = event.type()
+        if et == QEvent.Type.ToolTip:
+            text = _tooltip_text_at(obj, event)
+            if text is None:
+                return False
+            if text:
+                self.show_text(obj, event.globalPos(), text)
+            else:
+                self.hide()
+            return True
+        if self._tip is not None and (
+                (et == QEvent.Type.Leave and obj is self._for)
+                or et in (QEvent.Type.MouseButtonPress, QEvent.Type.Wheel,
+                          QEvent.Type.KeyPress, QEvent.Type.WindowDeactivate)
+                or (et == QEvent.Type.Hide and obj is self._for)):
+            self.hide()
+        return False
+
+
+def install_tooltip_cards(app: QApplication | None = None) -> ToolTipCards:
+    """Every tooltip as the rounded hover card (once per application)."""
+    app = app or QApplication.instance()
+    cards = getattr(app, "_genomeflow_tooltip_cards", None)
+    if cards is None:
+        cards = ToolTipCards(app)
+        app.installEventFilter(cards)
+        app._genomeflow_tooltip_cards = cards
+    return cards
+
+
+def show_tooltip_card(widget: QWidget, global_pos: QPoint, text: str) -> None:
+    """In place of QToolTip.showText: a short message in the hover card style."""
+    install_tooltip_cards().show_text(widget, global_pos, text)
+
+
 class TrackItemPopup(QFrame):
     def __init__(self, item, *, track_name: str = "", chrom: str = "", fetch=None,
                  parent: QWidget | None = None) -> None:

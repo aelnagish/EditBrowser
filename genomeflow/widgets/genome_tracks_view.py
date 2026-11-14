@@ -37,6 +37,7 @@ ALN_SQUISH_H = 4
 ALN_COLLAPSE_H = 2          # collapsed: 2 px lines, no gap, a density picture
 NOTE_H = 14
 TRACK_GAP = 6
+ROWS_AIR = 2                # at most this under the last read row, in every display mode
 DEFAULT_ANN_ROWS = 8
 DEFAULT_ALN_ROWS = 20       # rows of an alignment track in the old row-count setting
 SIGNAL_H = 60               # a bigWig / bedGraph track's default height
@@ -143,6 +144,35 @@ def _edge_color(fill: QColor) -> QColor:
     """Outline of a read bar: the fill, darker and a little more saturated."""
     h, s_, v, _a = fill.getHsvF()
     return QColor.fromHsvF(max(0.0, h), min(1.0, s_ * 1.5 + 0.1), v * 0.72)
+
+
+NAME_MAX_LINES = 3      # a track name wraps over at most this many lines
+NAME_LINE_H = 14        # from one line of a wrapped name to the next
+
+
+def wrap_track_name(fm: QFontMetrics, name: str, width: int, max_lines: int) -> list[str]:
+    """A track name over at most ``max_lines`` lines of ``width`` px: breaks after
+    "_", ".", "-" or a space where it can (anywhere if it must); what is left over
+    on the last line gives way to "…" in its middle."""
+    width = max(10, int(width))
+    if max_lines <= 1 or fm.horizontalAdvance(name) <= width:
+        return [fm.elidedText(name, Qt.TextElideMode.ElideMiddle, width)]
+    lines: list[str] = []
+    rest = name
+    while rest and len(lines) < max_lines - 1:
+        if fm.horizontalAdvance(rest) <= width:
+            break
+        n = 1
+        while n < len(rest) and fm.horizontalAdvance(rest[:n + 1]) <= width:
+            n += 1
+        cut = max((rest.rfind(c, 0, n) for c in "_.- "), default=-1) + 1
+        if cut < n // 2:            # no break near the end: cut where it is full
+            cut = n
+        lines.append(rest[:cut].rstrip())
+        rest = rest[cut:].lstrip()
+    if rest:
+        lines.append(fm.elidedText(rest, Qt.TextElideMode.ElideMiddle, width))
+    return lines
 
 
 def _is_signal(t) -> bool:
@@ -870,7 +900,9 @@ class GenomeTracksMixin:
             n = self._shown_rows(t)
             if t.settings.get("show_all"):
                 return [(None, 0, n)], n * rh
-            return [(None, 0, n)], self.rows_height(t)      # a fixed height
+            # a fixed height, trimmed to whole rows: the space under the last row is
+            # the same small gap in Expanded, Squished and Collapsed
+            return [(None, 0, n)], min(self.rows_height(t), n * rh + ROWS_AIR)
         counts = t.group_rows(self.model.ref_id)
         labels = sorted(counts, key=lambda g: (g.startswith(("no ", "unpaired")), g))
         if not labels:
@@ -1870,6 +1902,24 @@ class GenomeTracksMixin:
                     f"{self._read_span_kb(t)} to see the {what}")
         return f"Zoom in below {self._read_span_kb(t)} to see the {what}"
 
+    def _missing_sequence_note(self, t) -> str:
+        """The note for a BAM with no sequence by the name of the one in view (aligned
+        to another genome, or other sequence names); "" when it has it."""
+        m = self.model
+        names_fn = getattr(t, "chrom_names", None)
+        if m is None or names_fn is None or not hasattr(t, "resolve"):
+            return ""
+        try:
+            names = list(names_fn())
+        except Exception:  # noqa: BLE001 - a file still opening: no verdict yet
+            return ""
+        if not names or t.resolve(m.ref_id) is not None:
+            return ""
+        shown = ", ".join(names[:3]) + (f" … ({len(names):,} in all)" if len(names) > 3
+                                         else "")
+        return (f"No reads: this file has no sequence named {m.ref_id} "
+                f"(it has {shown}). Was it aligned to another genome?")
+
     def _reads_span(self, t, bp0: int, bp1: int, w: int):
         """(a, b) to draw reads for, or the reason (text) they are not drawn.
 
@@ -1878,6 +1928,9 @@ class GenomeTracksMixin:
         even at ~50 kb — the track already hides overflow with "⋯ N more rows".
         """
         m = self.model
+        missing = self._missing_sequence_note(t)
+        if missing:
+            return missing          # never "Loading reads…" for a sequence it lacks
         a = max(0, self.bp_at(max(self.label_w, self.x_of(bp0))))
         b = max(a + 1, self.bp_at(min(w, self.x_of(bp1))))
         if not t.reads_visible(a, b):
@@ -4287,9 +4340,27 @@ class GenomeTracksMixin:
                 p.drawRects([QRectF(x, y, w, h) for x, y, w, h in rs])
         p.setBrush(Qt.BrushStyle.NoBrush)
 
+    def _track_info_rows(self, t, h: int) -> list[tuple[str, str]]:
+        """Under the colour key of a mapping track, as room allows: its groups (when
+        grouped), how its reads are drawn and its height."""
+        if t.kind != gt.KIND_ALIGNMENT:
+            return []
+        rows: list[tuple[str, str]] = []
+        group = t.settings.get("group_by", style.GROUP_NONE)
+        if group and group != style.GROUP_NONE:
+            label = dict(style.GROUP_MODES).get(group, str(group))
+            if group == style.COLOR_TAG:
+                label = f"Tag {t.settings.get('group_tag', '')}".strip()
+            rows.append(("", f"Group: {label.rstrip('…')}"))
+        rows.append(("", f"Display: {self._mode(t).capitalize()}"))
+        rows.append(("", "Track height: all rows" if t.settings.get("show_all")
+                     else f"Track height: {max(0, int(h) - TRACK_GAP):,} px"))
+        return rows
+
     def _paint_color_legend(self, p: QPainter, t, y: float, y_end: float,
-                            font: QFont, mid: QColor) -> None:
-        """'Colour by' mode and its key, in the name column under the track name."""
+                            font: QFont, mid: QColor, track_h: int = 0) -> None:
+        """'Colour by' mode and its key, in the name column under the track name; then
+        Group, Display and Height for a mapping track (lines that do not fit go)."""
         mode = t.settings.get("color_by", style.COLOR_STRAND)
         tag_name = t.settings.get("color_tag", "")
         rows = [("", "Colour: " + style.mode_label(mode, tag_name))]
@@ -4297,12 +4368,18 @@ class GenomeTracksMixin:
         if mode in (style.COLOR_READ_GROUP, style.COLOR_SAMPLE, style.COLOR_LIBRARY):
             palette = style.group_colors(getattr(t, "read_groups", {}), mode)
             rows += [(c, v) for v, c in list(palette.items())[:8]]
+        info = self._track_info_rows(t, track_h)
+        if info:
+            rows += [("", "")] + info          # a little air after the colour key
         fm = QFontMetrics(font)
         p.setFont(font)
         line_h = 11
         for color, text in rows:
             if y + line_h > y_end:
                 break
+            if not text:
+                y += 4
+                continue
             x = 6.0
             if color:
                 p.setPen(Qt.PenStyle.NoPen)
@@ -4353,16 +4430,20 @@ class GenomeTracksMixin:
             p.setFont(font)
             p.setPen(fg)
             name = f"Pinned · {t.name}" if t.settings.get("frozen") else t.name
-            p.drawText(QRectF(6, top, self.label_w - 10, 16),
-                       Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                       fm.elidedText(name, Qt.TextElideMode.ElideMiddle, self.label_w - 12))
+            # a tall track shows a long name on up to NAME_MAX_LINES lines
+            fit = 1 + max(0, (h - TRACK_GAP - 16 - 14 - 4) // NAME_LINE_H)
+            name_lines = wrap_track_name(fm, name, self.label_w - 12,
+                                         min(NAME_MAX_LINES, fit))
+            for j, line in enumerate(name_lines):
+                p.drawText(QRectF(6, top + j * NAME_LINE_H, self.label_w - 10, 16),
+                           Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, line)
+            below = (len(name_lines) - 1) * NAME_LINE_H     # the note and legend move down
             note = ""
             if _is_junction(t):
-                peak = getattr(self, "_junction_peak", {}).get(id(t))
-                note = f"most reads {peak:,}" if peak else "splice junctions"
+                # no "most reads" line; only a filter that hides junctions is noted
                 least = int(t.settings.get("min_junction", 1))
                 if least > 1:
-                    note += f" · ≥ {least}"
+                    note = f"junctions with ≥ {least} reads"
             elif _is_variant(t):
                 n_s = len(t.samples)
                 note = f"{n_s:,} samples" if n_s else "sites only"
@@ -4388,10 +4469,11 @@ class GenomeTracksMixin:
             elif self.model is not None:
                 n = t.count(self.model.ref_id)
                 note = f"{n:,} features" if n else "none on this sequence"
-            if note and h > 28:
+            noted = bool(note) and h > 28 + below
+            if noted:
                 p.setFont(small)
                 p.setPen(mid)
-                p.drawText(QRectF(6, top + 14, self.label_w - 10, 12),
+                p.drawText(QRectF(6, top + 14 + below, self.label_w - 10, 12),
                            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, note)
             if _is_variant(t) and t.samples and self._row_h(t) >= 8:
                 # sample names beside their rows
@@ -4406,7 +4488,9 @@ class GenomeTracksMixin:
                                fm_small.elidedText(t.samples[r], Qt.TextElideMode.ElideMiddle,
                                                    self.label_w - 20))
             if t.kind != gt.KIND_ANNOTATION and not _is_custom(t):
-                self._paint_color_legend(p, t, top + 28, top + h - 4, small, mid)
+                # the key sits just under the name, or under the note when there is one
+                key_y = top + (28 if noted else 18) + below
+                self._paint_color_legend(p, t, key_y, top + h - 4, small, mid, h)
             if k < last:
                 p.setPen(QPen(self._track_rule_color(), 1))
                 p.drawLine(QPointF(0, top + h - 2), QPointF(self.label_w, top + h - 2))
@@ -4901,9 +4985,7 @@ class GenomeTracksMixin:
             if dst is None or dst in (src, src + 1):
                 # a click without moving selects the track (its name is highlighted);
                 # Cmd / Ctrl adds to the selection, Shift extends a range; menu on right-click.
-                # A no-op drop on a multi-selection keeps that selection.
-                if multi:
-                    return True
+                # A plain click inside a multi-selection selects only the clicked track.
                 add = bool(mods & (Qt.KeyboardModifier.ControlModifier
                                    | Qt.KeyboardModifier.MetaModifier))
                 extend = bool(mods & Qt.KeyboardModifier.ShiftModifier)

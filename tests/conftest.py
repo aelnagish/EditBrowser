@@ -19,3 +19,16 @@ def qapp():
     if app is None:
         app = QApplication([])
     return app
+
+
+@pytest.fixture(autouse=True)
+def _rail_starts_on_browse():
+    """Every test starts with the rail on its Browse page, unfolded (the page in
+    front is remembered between runs of the app)."""
+    from PySide6.QtCore import QSettings
+
+    from genomeflow.widgets.genome_navigator import RAIL_FOLDED_KEY, RAIL_PAGE_KEY
+
+    for key in (RAIL_PAGE_KEY, RAIL_FOLDED_KEY):
+        QSettings().remove(key)
+    yield

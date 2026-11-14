@@ -10,7 +10,8 @@ import time
 from dataclasses import asdict, dataclass, field
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QActionGroup, QColor, QCursor, QFont, QFontMetrics, QPainter, QPen
+from PySide6.QtGui import (QActionGroup, QColor, QCursor, QFont, QFontMetrics, QIcon, QPainter,
+                           QPen, QPixmap)
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -26,6 +27,8 @@ from PySide6.QtWidgets import (
     QMenu,
     QScrollArea,
     QSizePolicy,
+    QSpacerItem,
+    QStackedWidget,
     QStyle,
     QStyleOptionComboBox,
     QStyleOptionToolButton,
@@ -66,9 +69,11 @@ RAIL_FIELD_H = 22       # combo / filter height (match Display spin boxes)
 # chromosome map — a short inner scroll stays smooth; the outer rail only moves
 # section chrome, not hundreds of rows.
 RAIL_LIST_ROWS = 10
+TRACK_LIST_ROWS = 50     # tracks shown before the Tracks list scrolls
 TRACK_ROW_H = 24
 BOOKMARK_ROW_H = 40
 FIND_ROW_H = 40
+FIND_EMPTY_HINT = "Type a gene name, ID or note. Enter searches right away."
 # Slim pill scrollbars (rail sets its own sheet, so repeat the app look here).
 _SCROLLBAR_QSS = """
 QScrollBar:vertical {
@@ -532,8 +537,8 @@ class _ListRow(QFrame):
                                    else int(tip_delay_ms)))
         _base, text, muted, _line = _palette_colors(self)
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(8, 5, 8, 5)
-        lay.setSpacing(1)
+        lay.setContentsMargins(6, 3, 6, 3)
+        lay.setSpacing(0)
         self.title = _ElidedLabel(title, self)
         tf = QFont(self.font())
         if mono_title:
@@ -564,6 +569,7 @@ class _ListRow(QFrame):
             if color:
                 self.where.setContentsMargins(18, 0, 0, 0)
             lay.addWidget(self.where)
+            self.where.setVisible(bool(where))      # nothing to repeat: one line
         else:
             head = QHBoxLayout()
             head.setSpacing(8)
@@ -796,6 +802,77 @@ def _fit_list_scroll(area: QScrollArea, n: int, row_h: int,
     area.setFixedHeight(min(n, max_rows) * row_h + 6)
 
 
+def rail_button_qss(name: str, cls: str = "QToolButton") -> str:
+    """The side panel's buttons: all alike, a fill a little lighter than the panel
+    and a grey edge (as the window's own Setting button), rounded; none in colour."""
+    pal = QApplication.palette()
+    win = pal.color(pal.ColorRole.Window)
+    dark = win.lightness() < 128
+    fill = win.lighter(125 if dark else 106).name()
+    press = win.darker(105).name()
+    edge = (win.lighter(160) if dark else win.darker(128)).name()
+    return (f"{cls}#{name} {{ background: {fill}; color: palette(button-text);"
+            f" border: 1px solid {edge}; border-radius: 5px; padding: 0px 10px; }}"
+            f"{cls}#{name}:hover {{ border-color: #3d7be0; }}"
+            f"{cls}#{name}:pressed {{ background: {press}; }}"
+            f"{cls}#{name}:disabled {{ color: palette(mid); }}")
+
+
+def _flat_sort_style(btn: QToolButton, muted: str, font: QFont) -> None:
+    """The small grey "Sort: … ▾" text button of a count row (Genome, Bookmarks)."""
+    name = btn.objectName() or "flatSortBtn"
+    btn.setObjectName(name)
+    btn.setFont(font)
+    btn.setFixedHeight(QFontMetrics(font).height() + 4)
+    btn.setMinimumWidth(0)
+    btn.setMaximumWidth(16777215)
+    btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+    btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+    btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    btn.setStyleSheet(
+        f"QToolButton#{name} {{ color: {muted}; border: none; padding: 0px;"
+        " background: transparent; }"
+        f"QToolButton#{name}:hover {{ color: #3d7be0; }}"
+        f"QToolButton#{name}::menu-indicator {{ image: none; width: 0px; }}")
+
+
+def _small_font(font: QFont) -> QFont:
+    f = QFont(font)
+    f.setPointSizeF(max(8.0, (f.pointSizeF() or 12.0) - 1.0))
+    return f
+
+
+def _search_icon(color: str) -> QIcon:
+    """A small magnifier for the left end of a search box."""
+    pm = QPixmap(32, 32)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    pen = QPen(QColor(color), 3.2)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    p.setPen(pen)
+    p.drawEllipse(QRectF(7, 7, 13, 13))
+    p.drawLine(QPointF(18.5, 18.5), QPointF(25, 25))
+    p.end()
+    return QIcon(pm)
+
+
+def _fill_list_scroll(area: QScrollArea, n: int, spacer: QSpacerItem | None = None,
+                      layout=None) -> None:
+    """A list that has a page to itself (Bookmarks, Find): it takes the page's whole
+    height, the rows at its top; hidden while empty, when ``spacer`` takes the height
+    so the controls above stay at the top of the page."""
+    area.setMinimumHeight(0)
+    area.setMaximumHeight(16777215)
+    area.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
+    area.setVisible(n > 0)
+    if spacer is not None:
+        spacer.changeSize(0, 0, QSizePolicy.Policy.Minimum,
+                          QSizePolicy.Policy.Minimum if n > 0 else QSizePolicy.Policy.Expanding)
+        if layout is not None:
+            layout.invalidate()
+
+
 class _ChevronCombo(QComboBox):
     """A combo box whose arrow is a thin painted chevron (the style sheet hides the
     platform arrow). It may be narrower than its longest entry: the shown entry then
@@ -831,6 +908,123 @@ class _ChevronCombo(QComboBox):
         p.setPen(pen)
         cx, cy = self.width() - 13.0, self.height() / 2
         p.drawPolyline([QPointF(cx - 4, cy - 2), QPointF(cx, cy + 2), QPointF(cx + 4, cy - 2)])
+        p.end()
+
+
+# the rail's pages, picked from the tabs on its right edge (as in RepeatViewer)
+RAIL_PAGES = (("browse", "Browse"), ("bookmarks", "Bookmarks"), ("display", "Display"),
+              ("find", "Find"), ("curate", "Curate"))
+RAIL_PAGE_HINTS = {
+    "browse": "Genome, tracks and sessions",
+    "bookmarks": "Places you marked (B), with their notes",
+    "display": "How the tracks are drawn",
+    "find": "Find a gene, ID or note in an annotation track",
+    "curate": "Gene editor and team curation",
+}
+# the page each section added later goes on
+SECTION_PAGE = {"Display": "display", "Sessions": "browse", "Gene editor": "curate",
+                "Team": "curate"}
+RAIL_PAGE_KEY = "genome_browser/rail_page"
+RAIL_FOLDED_KEY = "genome_browser/rail_folded"
+SIDE_TAB_W = 22          # the tabs' width; their height follows the name
+SIDE_TAB_X = 2.0         # the tabs' left edge in the white column
+SIDE_COL_W = 25          # the white column the tabs sit in
+SIDE_TAB_PAD = 2         # panel grey right of the column
+SIDE_TAB_EDGE = "#c8c8c8"       # RepeatViewer's colours
+SIDE_TAB_ON = "#3d6ea8"
+SIDE_TAB_ON_EDGE = "#335c8c"
+SIDE_TAB_TEXT = "#212121"
+
+
+class _SideTabs(QWidget):
+    """Tabs down the right edge of the rail, their names turned on end; the one in
+    front is filled blue."""
+
+    currentChanged = Signal(int)
+    currentClicked = Signal()          # the tab in front clicked again: fold / unfold
+
+    def __init__(self, names: list[str], parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.names = list(names)
+        self.hints: list[str] = [""] * len(self.names)
+        self.current = 0
+        self.setMouseTracking(True)
+        self.setFixedWidth(SIDE_COL_W + SIDE_TAB_PAD)
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
+
+    def _tab_font(self, bold: bool = False, smaller: float = 2.0) -> QFont:
+        """The label font, two points under the default; ``smaller=1`` is the size the
+        tabs are measured with (as in RepeatViewer), so they keep their length."""
+        f = QFont(self.font())
+        f.setPointSizeF(max(7.0, (f.pointSizeF() or 13.0) - smaller))
+        f.setBold(bold)
+        return f
+
+    def _rects(self) -> list[QRectF]:
+        fm = QFontMetrics(self._tab_font(True, smaller=1.0))
+        y, out = 2.0, []                   # close under the line above
+        for name in self.names:
+            h = fm.horizontalAdvance(name) + 12
+            out.append(QRectF(SIDE_TAB_X, y, SIDE_TAB_W, h))
+            y += h + 2.5
+        return out
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        r = self._rects()
+        return QSize(SIDE_TAB_W + 6, int(r[-1].bottom()) + 4 if r else 0)
+
+    def set_current(self, i: int) -> None:
+        i = max(0, min(int(i), len(self.names) - 1))
+        if i != self.current:
+            self.current = i
+            self.update()
+            self.currentChanged.emit(i)
+
+    def tab_at(self, pos) -> int:
+        for i, r in enumerate(self._rects()):
+            if r.contains(QPointF(pos)):
+                return i
+        return -1
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        i = self.tab_at(event.position())
+        if i >= 0 and event.button() == Qt.MouseButton.LeftButton:
+            if i == self.current:
+                self.currentClicked.emit()
+            else:
+                self.set_current(i)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        i = self.tab_at(event.position())
+        tip = self.hints[i] if i >= 0 else ""
+        if tip != self.toolTip():
+            self.setToolTip(tip)       # shown as the rounded hover card
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pal = self.palette()
+        # as RepeatViewer: a white column (a hairline on its left) on the panel grey
+        p.fillRect(self.rect(), pal.color(pal.ColorRole.Window))
+        col = QRectF(0, 0, SIDE_COL_W, self.height())
+        p.fillRect(col, pal.color(pal.ColorRole.Base))
+        p.setPen(QPen(QColor(SIDE_TAB_EDGE), 0.5))
+        p.drawLine(QPointF(0.25, 0), QPointF(0.25, self.height()))
+        for i, (name, r) in enumerate(zip(self.names, self._rects())):
+            on = i == self.current and not getattr(self, "folded", False)
+            # rounded tabs close together; the one in front filled blue
+            p.setPen(QPen(QColor(SIDE_TAB_ON_EDGE if on else SIDE_TAB_EDGE), 1))
+            p.setBrush(QColor(SIDE_TAB_ON) if on else pal.color(pal.ColorRole.Base))
+            radius = 5.0
+            p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
+            p.setFont(self._tab_font(on))
+            p.setPen(QColor("white") if on else QColor(SIDE_TAB_TEXT))
+            p.save()
+            p.translate(r.center())
+            p.rotate(-90)
+            p.drawText(QRectF(-r.height() / 2, -r.width() / 2, r.height(), r.width()),
+                       Qt.AlignmentFlag.AlignCenter, name)
+            p.restore()
         p.end()
 
 
@@ -897,7 +1091,16 @@ class _Section(QWidget):
         self.toggled.emit(on)
 
     def set_open(self, on: bool) -> None:
+        if getattr(self, "pinned", False):
+            on = True               # the only section of its page: always open
         self.head.setChecked(on)
+
+    def pin_open(self) -> None:
+        """The page's only section: the page title names it, so no fold header."""
+        self.pinned = True
+        self.arrow.hide()
+        self.head.hide()
+        self.set_open(True)
 
 
 class NavigatorRail(QWidget):
@@ -927,7 +1130,10 @@ class NavigatorRail(QWidget):
         # as narrow as the content allows (the Bookmarks header with + Add and ⋯),
         # with room for the scroll bar, so dragging never cuts anything off
         sb = self.style().pixelMetric(QStyle.PixelMetric.PM_ScrollBarExtent)
-        w = self._body.minimumSizeHint().width() + sb + 2
+        if getattr(self, "folded", False):
+            return QSize(self.side_tabs.width(), super().minimumSizeHint().height())
+        w = max(pg["body"].minimumSizeHint().width() for pg in self._pages.values())
+        w += sb + 2 + self.side_tabs.width()
         return QSize(max(RAIL_MIN_W, w), super().minimumSizeHint().height())
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -944,21 +1150,25 @@ class NavigatorRail(QWidget):
         from genomeflow.widgets.track_item_popup import HoverTipBinder
 
         self._hints = HoverTipBinder(self, on_arm=self._hide_track_tip)
-        outer = QVBoxLayout(self)
+        outer = QHBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
-        scroll = _PixelScrollArea(self)
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.verticalScrollBar().valueChanged.connect(self._on_rail_scrolled)
-        outer.addWidget(scroll)
-        self._scroll = scroll
-        body = QWidget()
-        body.setObjectName("navigatorBody")
-        scroll.setWidget(body)
-        lay = QVBoxLayout(body)
-        lay.setContentsMargins(12, 8, 12, 8)
-        lay.setSpacing(6)          # a little air between section headers; rules add the break
+        outer.setSpacing(0)
+        # one page per tab on the right edge: Browse, Display, Find, Curate
+        self._stack = QStackedWidget(self)
+        outer.addWidget(self._stack, 1)
+        self.side_tabs = _SideTabs([t for _k, t in RAIL_PAGES], self)
+        self.side_tabs.hints = [RAIL_PAGE_HINTS.get(k, "") for k, _t in RAIL_PAGES]
+        outer.addWidget(self.side_tabs)
+        self._pages: dict[str, dict] = {}
+        for key, title in RAIL_PAGES:
+            self._pages[key] = self._make_page(key, title)
+        self.side_tabs.currentChanged.connect(self._on_page_tab)
+        # the tab in front, clicked again, folds the rail to its tabs (and back)
+        self.side_tabs.currentClicked.connect(lambda: self.set_folded(not self.folded))
+        self.folded = False
+        page = self._pages["browse"]
+        body, lay = page["body"], page["lay"]
+        self._scroll = page["scroll"]
         self._body = body
         muted = _palette_colors(self)[2].name()
 
@@ -966,10 +1176,7 @@ class NavigatorRail(QWidget):
         self.genome = _Section("Genome", body)
         self.genome.toggled.connect(lambda on: self.sectionToggled.emit("genome", on))
         self.genome_count = QLabel("", body)
-        self.genome_count.setFont(self.genome.head.font())
         self.genome_count.setStyleSheet(f"color: {muted};")
-        self.genome_count.setFixedHeight(_Section.HEAD_H)
-        self.genome.right.addWidget(self.genome_count)
         dens = QHBoxLayout()
         dens.setSpacing(6)
         dl = QLabel("Density of", body)
@@ -989,7 +1196,6 @@ class NavigatorRail(QWidget):
         self.density_track.currentIndexChanged.connect(
             lambda _i: self.densityTrackChanged.emit(str(self.density_track.currentData() or "")))
         dens.addWidget(self.density_track, 1)
-        self.genome.content.addLayout(dens)
         # e.g. while a BAM's coverage of every sequence is worked out
         self.map = ChromosomeMap(body)
         self.map.goRequested.connect(
@@ -999,26 +1205,14 @@ class NavigatorRail(QWidget):
         self.map_scroll.setWidgetResizable(True)
         self.map_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.map_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.genome.content.addWidget(self.map_scroll)
-        # Order button (menu with a tick) + filter on the names
+        # Sort (menu with a tick) + filter on the names
         self.sort = QToolButton(body)
         self.sort.setObjectName("orderBtn")
-        self.sort.setText("Order")
-        self.sort.setFont(sf)
-        self.sort.setFixedHeight(RAIL_FIELD_H)
-        self.sort.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        self.sort.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
-        self.sort.setStyleSheet(
-            "QToolButton#orderBtn {"
-            " border: 1px solid palette(midlight); border-radius: 6px;"
-            " padding: 0px 18px 0px 8px; background: palette(base);"
-            " text-align: left; }"
-            "QToolButton#orderBtn:hover { border-color: #3d7be0; }"
-            "QToolButton#orderBtn:pressed { border-color: #3d7be0; }"
-            "QToolButton#orderBtn::menu-indicator {"
-            " subcontrol-origin: padding; subcontrol-position: center right;"
-            " width: 12px; right: 4px; }")
-        self.sort.setFixedWidth(QFontMetrics(sf).horizontalAdvance("Order") + 36)
+        self.sort.setText("Sort: File order ▾")
+        small = _small_font(sf)
+        _flat_sort_style(self.sort, muted, small)
+        self.genome_count.setFont(small)
+        self._hints.bind(self.sort, "Order of the sequences")
         sort_menu = QMenu(self.sort)
         self._sort_group = QActionGroup(sort_menu)
         self._sort_group.setExclusive(True)
@@ -1040,11 +1234,18 @@ class NavigatorRail(QWidget):
         self.filter.setFont(sf)
         self.filter.setClearButtonEnabled(True)
         self.filter.textChanged.connect(self._apply_filter)
-        row = QHBoxLayout()
-        row.setSpacing(6)
-        row.addWidget(self.sort)
-        row.addWidget(self.filter, 1)
-        self.genome.content.addLayout(row)
+        self.filter.addAction(_search_icon(muted), QLineEdit.ActionPosition.LeadingPosition)
+        # top: the filter (many sequences only); the count with the sort on its right;
+        # what shades the bars; then the sequences
+        self.genome.content.addWidget(self.filter)
+        count_row = QHBoxLayout()
+        count_row.setContentsMargins(0, 0, 0, 0)
+        count_row.addWidget(self.genome_count)
+        count_row.addStretch(1)
+        count_row.addWidget(self.sort)
+        self.genome.content.addLayout(count_row)
+        self.genome.content.addLayout(dens)
+        self.genome.content.addWidget(self.map_scroll)
         self._all_chroms: list[tuple[str, int]] = []
         lay.addWidget(self.genome)
         lay.addWidget(self._rule(body))
@@ -1083,21 +1284,20 @@ class NavigatorRail(QWidget):
         self.bm_section = _Section("Bookmarks", body)
         self.bm_section.toggled.connect(lambda on: self.sectionToggled.emit("bookmarks", on))
         self.add_btn = QToolButton(body)
-        self.add_btn.setText("+ Add (B)")
-        self.add_btn.setAutoRaise(True)
-        self.add_btn.setFont(self.bm_section.head.font())
-        self.add_btn.setFixedHeight(_Section.HEAD_H)
-        self.add_btn.setStyleSheet(
-            "QToolButton { color: #3d7be0; border: none; padding: 0px; margin: 0px; }")
+        self.add_btn.setObjectName("bmAddBtn")
+        self.add_btn.setText("+ Add")
+        self.add_btn.setFont(sf)
+        self.add_btn.setFixedHeight(RAIL_FIELD_H)
+        self.add_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.add_btn.setStyleSheet(rail_button_qss("bmAddBtn"))
         self.add_btn.clicked.connect(self.addBookmarkRequested)
         self._hints.bind(
             self.add_btn,
             "Bookmark the selected region or the middle of the view (B)")
-        self.bm_section.right.addWidget(self.add_btn)
         self.bm_more = QToolButton(body)
         self.bm_more.setText("⋯")
         self.bm_more.setAutoRaise(True)
-        self.bm_more.setFixedHeight(_Section.HEAD_H)
+        self.bm_more.setFixedSize(22, RAIL_FIELD_H)
         self._hints.bind(
             self.bm_more,
             "Import from BED file…",
@@ -1112,26 +1312,13 @@ class NavigatorRail(QWidget):
         self.export_action = more.addAction("Export as BED file…")
         self.export_action.triggered.connect(self.exportBookmarksRequested)
         self.bm_more.setMenu(more)
-        self.bm_section.right.addWidget(self.bm_more)
         # Order button (menu with a tick) + filter field.
         self.bm_sort = QToolButton(body)
         self.bm_sort.setObjectName("bmOrderBtn")
-        self.bm_sort.setText("Order")
-        self.bm_sort.setFont(sf)
-        self.bm_sort.setFixedHeight(RAIL_FIELD_H)
-        self.bm_sort.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        self.bm_sort.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
-        self.bm_sort.setStyleSheet(
-            "QToolButton#bmOrderBtn {"
-            " border: 1px solid palette(midlight); border-radius: 6px;"
-            " padding: 0px 18px 0px 8px; background: palette(base);"
-            " text-align: left; }"
-            "QToolButton#bmOrderBtn:hover { border-color: #3d7be0; }"
-            "QToolButton#bmOrderBtn:pressed { border-color: #3d7be0; }"
-            "QToolButton#bmOrderBtn::menu-indicator {"
-            " subcontrol-origin: padding; subcontrol-position: center right;"
-            " width: 12px; right: 4px; }")
-        self.bm_sort.setFixedWidth(QFontMetrics(sf).horizontalAdvance("Order") + 36)
+        self.bm_sort.setText("Sort: Added ▾")
+        bsf = _small_font(sf)
+        _flat_sort_style(self.bm_sort, muted, bsf)
+        self._hints.bind(self.bm_sort, "Order of the list")
         bm_menu = QMenu(self.bm_sort)
         self._bm_sort_group = QActionGroup(bm_menu)
         self._bm_sort_group.setExclusive(True)
@@ -1153,37 +1340,62 @@ class NavigatorRail(QWidget):
         self.bm_filter.setFont(sf)
         self.bm_filter.setClearButtonEnabled(True)
         self.bm_filter.textChanged.connect(lambda _t: self._rebuild_bookmarks())
+        self.bm_filter.addAction(_search_icon(muted),
+                                 QLineEdit.ActionPosition.LeadingPosition)
+        # top: the filter (full width, as Find's search box), + Add and ⋯ beside it;
+        # then the count with the sort on its right; then the list
         bm_tools = QHBoxLayout()
-        bm_tools.setSpacing(6)
-        bm_tools.addWidget(self.bm_sort)
+        bm_tools.setContentsMargins(0, 0, 0, 0)
+        bm_tools.setSpacing(4)
         bm_tools.addWidget(self.bm_filter, 1)
+        bm_tools.addWidget(self.add_btn)
+        bm_tools.addWidget(self.bm_more)
         self.bm_section.content.addLayout(bm_tools)
+        self.bm_count = QLabel("", body)
+        self.bm_count.setFont(bsf)
+        self.bm_count.setStyleSheet(f"color: {muted};")
+        count_row = QHBoxLayout()
+        count_row.setContentsMargins(0, 0, 0, 0)
+        count_row.addWidget(self.bm_count)
+        count_row.addStretch(1)
+        count_row.addWidget(self.bm_sort)
+        self.bm_section.content.addLayout(count_row)
+        self.bm_count.hide()
         self.bm_sort.hide()
-        self.bm_filter.hide()
         bm_body = QWidget(body)
         self.bm_box = QVBoxLayout(bm_body)
         self.bm_box.setContentsMargins(0, 0, 0, 0)
         self.bm_box.setSpacing(2)
+        self.bm_box.setAlignment(Qt.AlignmentFlag.AlignTop)
         self.bm_scroll = _PixelScrollArea(body)
         self.bm_scroll.setWidget(bm_body)
         self.bm_scroll.setWidgetResizable(True)
         self.bm_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.bm_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.bm_section.content.addWidget(self.bm_scroll)
-        _fit_list_scroll(self.bm_scroll, 0, BOOKMARK_ROW_H)
+        _fill_list_scroll(self.bm_scroll, 0)
         self.bm_empty = QLabel("Press B to bookmark the place in view, with a note, or import a BED file from ⋯.", body)
         self.bm_empty.setWordWrap(True)
         self.bm_empty.setStyleSheet(f"color: {muted};")
         self.bm_section.content.addWidget(self.bm_empty)
-        lay.addWidget(self.bm_section)
-        lay.addWidget(self._rule(body))
+        self._bm_fill = QSpacerItem(0, 0, QSizePolicy.Policy.Minimum,
+                                    QSizePolicy.Policy.Expanding)
+        self.bm_section.content.addItem(self._bm_fill)
+        # Bookmarks has a tab (page) of its own
+        bm_page = self._pages["bookmarks"]
+        bm_page["lay"].addWidget(self.bm_section, 1)      # the list fills the page
+        self.bm_section.pin_open()
+        lay.addLayout(page["extra"])
+        lay.addStretch(1)
 
         # Find: features of one annotation track (or all of them) by name, ID or note
         self.find_section = _Section("Find", body)
         self.find_section.toggled.connect(lambda on: self.sectionToggled.emit("find", on))
         self.find_count = QLabel("", body)
         self.find_count.setStyleSheet(f"color: {muted};")
-        self.find_section.right.addWidget(self.find_count)
+        cf = QFont(self.find_count.font())
+        cf.setPointSizeF(max(8.0, (cf.pointSizeF() or 12.0) - 1.0))
+        self.find_count.setFont(cf)
         self.find_track = _ChevronCombo(body)
         self.find_track.setObjectName("densityCombo")
         self.find_track.setFixedHeight(RAIL_FIELD_H)
@@ -1194,10 +1406,12 @@ class NavigatorRail(QWidget):
             "mapped reads are not searched")
         self.find_track.currentIndexChanged.connect(lambda _i: self._find_now())
         self.find_box = QLineEdit(body)
-        self.find_box.setPlaceholderText("Find a gene, ID or note…")
+        self.find_box.setPlaceholderText("Gene name, ID or note…")
         self.find_box.setFixedHeight(RAIL_FIELD_H)
         self.find_box.setFont(sf)
         self.find_box.setClearButtonEnabled(True)
+        self.find_box.addAction(_search_icon(muted),
+                                QLineEdit.ActionPosition.LeadingPosition)
         self._find_timer = QTimer(self)
         self._find_timer.setSingleShot(True)
         self._find_timer.setInterval(FIND_DEBOUNCE_MS)
@@ -1205,50 +1419,59 @@ class NavigatorRail(QWidget):
         self.find_box.textChanged.connect(lambda _t: self._find_timer.start())
         # Enter searches even with one character; typing waits for FIND_MIN_CHARS.
         self.find_box.returnPressed.connect(lambda: self._find_now(force=True))
-        # Tracks + Find fields share a left edge (label column for "Tracks").
-        find_form = QFormLayout()
-        find_form.setContentsMargins(0, 0, 0, 0)
-        find_form.setHorizontalSpacing(6)
-        find_form.setVerticalSpacing(4)
-        find_form.setFieldGrowthPolicy(
-            QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
-        fl = QLabel("Tracks", body)
+        # the search box on top, full width; under it the track searched ("In"),
+        # then the count and the results, which fill the rest of the page
+        self.find_section.content.addWidget(self.find_box)
+        in_row = QHBoxLayout()
+        in_row.setContentsMargins(0, 0, 0, 0)
+        in_row.setSpacing(6)
+        fl = QLabel("In", body)
         fl.setStyleSheet(f"color: {muted};")
-        find_form.addRow(fl, self.find_track)
-        find_form.addRow("", self.find_box)
-        self.find_section.content.addLayout(find_form)
+        in_row.addWidget(fl)
+        in_row.addWidget(self.find_track, 1)
+        self.find_section.content.addLayout(in_row)
+        self.find_section.content.addSpacing(2)
+        self.find_section.content.addWidget(self.find_count)
         find_body = QWidget(body)
         self.find_results = QVBoxLayout(find_body)
         self.find_results.setContentsMargins(0, 0, 0, 0)
         self.find_results.setSpacing(2)
+        self.find_results.setAlignment(Qt.AlignmentFlag.AlignTop)
         self.find_scroll = _PixelScrollArea(body)
         self.find_scroll.setWidget(find_body)
         self.find_scroll.setWidgetResizable(True)
         self.find_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.find_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.find_section.content.addWidget(self.find_scroll)
-        _fit_list_scroll(self.find_scroll, 0, FIND_ROW_H)
         self.find_note = QLabel("Add a GFF, GTF or BED track to search its features.", body)
         self.find_note.setWordWrap(True)
         self.find_note.setStyleSheet(f"color: {muted};")
         self.find_section.content.addWidget(self.find_note)
+        # with no results the controls stay at the top (the spacer takes the height)
+        self._find_fill = QSpacerItem(0, 0, QSizePolicy.Policy.Minimum,
+                                      QSizePolicy.Policy.Expanding)
+        self.find_section.content.addItem(self._find_fill)
+        _fill_list_scroll(self.find_scroll, 0, self._find_fill, self.find_section.content)
         self._find_last = ("", "")
-        lay.addWidget(self.find_section)
-        lay.addWidget(self._rule(body))
-        # sections other parts add below Find (the gene editor)
-        self._extra = QVBoxLayout()
-        self._extra.setContentsMargins(0, 0, 0, 0)
-        self._extra.setSpacing(lay.spacing())
-        lay.addLayout(self._extra)
-        self._extra_body = body
-        lay.addStretch(1)
+        find_page = self._pages["find"]
+        find_page["lay"].addWidget(self.find_section, 1)   # the results fill the page
+        self.find_section.pin_open()
+        for key in ("bookmarks", "find", "display", "curate"):
+            pg = self._pages[key]
+            pg["lay"].addLayout(pg["extra"])
+            if key not in ("bookmarks", "find"):      # those lists take the height
+                pg["lay"].addStretch(1)
+        # kept for callers that add sections (each goes on its own page now)
+        self._extra = self._pages["curate"]["extra"]
+        self._extra_body = self._pages["curate"]["body"]
         for sec in (self.genome, self.tracks_section, self.bm_section, self.find_section):
             self._hints.bind(sec.head, sec.hint)
         # one flat panel background, like the main window's side panels: the
         # sequence list sits on it with no box of its own
         self.map_scroll.viewport().setAutoFillBackground(False)
         self.map.setAutoFillBackground(False)
-        scroll.viewport().setAutoFillBackground(False)
+        for pg in self._pages.values():
+            pg["scroll"].viewport().setAutoFillBackground(False)
         for area in (self.tracks_scroll, self.bm_scroll, self.find_scroll,
                      self.map_scroll):
             area.viewport().setAutoFillBackground(False)
@@ -1267,19 +1490,121 @@ class NavigatorRail(QWidget):
         self._hide_track_tip()
 
     def add_section(self, title: str) -> "_Section":
-        """A section of the rail's own style below Find, hidden until shown."""
-        holder = QWidget(self._extra_body)
+        """A section of the rail's own style on its page (``SECTION_PAGE``), hidden
+        until shown. The only section of a page shows without a fold header."""
+        key = SECTION_PAGE.get(title, "curate")
+        page = self._pages[key]
+        holder = QWidget(page["body"])
         box = QVBoxLayout(holder)
         box.setContentsMargins(0, 0, 0, 0)
-        box.setSpacing(self._extra.spacing())
+        box.setSpacing(page["extra"].spacing())
         sec = _Section(title, holder)
         self._hints.bind(sec.head, sec.hint)
         box.addWidget(sec)
-        box.addWidget(self._rule(holder))
-        self._extra.addWidget(holder)
+        rule = self._rule(holder)
+        box.addWidget(rule)
+        page["extra"].addWidget(holder)
         sec.holder = holder
+        sec.page = key
+        if key == "display":
+            sec.pin_open()
+            rule.hide()
         holder.hide()
         return sec
+
+    pageChanged = Signal(str)                      # "browse" / "display" / …
+
+    def _make_page(self, key: str, title: str) -> dict:
+        """One page of the rail: its sections, straight from the top (no title line)."""
+        scroll = _PixelScrollArea(self._stack)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.verticalScrollBar().valueChanged.connect(self._on_rail_scrolled)
+        body = QWidget()
+        body.setObjectName("navigatorBody")
+        scroll.setWidget(body)
+        lay = QVBoxLayout(body)
+        lay.setContentsMargins(6, 6, 4, 6)     # close to the edge and the tab strip
+        lay.setSpacing(6)          # a little air between section headers; rules add the break
+        head = QLabel(title, body)
+        head.setObjectName("railPageTitle")
+        hf = QFont(head.font())
+        hf.setBold(True)
+        hf.setPointSizeF((hf.pointSizeF() or 12.0) + 1.5)
+        head.setFont(hf)
+        head.hide()                # the tab names the page: the sections start at the top
+        extra = QVBoxLayout()
+        extra.setContentsMargins(0, 0, 0, 0)
+        extra.setSpacing(lay.spacing())
+        self._stack.addWidget(scroll)
+        return {"key": key, "title": head, "scroll": scroll, "body": body, "lay": lay,
+                "extra": extra}
+
+    def page_keys(self) -> list[str]:
+        return [k for k, _t in RAIL_PAGES]
+
+    def current_page(self) -> str:
+        return self.page_keys()[self.side_tabs.current]
+
+    def show_page(self, key: str) -> None:
+        """Bring a page to the front (its tab turns blue)."""
+        if key in self._pages:
+            self.side_tabs.set_current(self.page_keys().index(key))
+
+    def show_section(self, sec: "_Section") -> None:
+        """The page holding ``sec`` to the front, the section open."""
+        for key, pg in self._pages.items():
+            if pg["body"].isAncestorOf(sec):
+                self.show_page(key)
+                break
+        sec.set_open(True)
+
+    foldedChanged = Signal(bool)
+
+    def set_folded(self, on: bool) -> None:
+        """Only the tabs (the pages folded away), or the page in front again."""
+        on = bool(on)
+        if on == self.folded:
+            return
+        self.folded = on
+        self._hints.hide()
+        self._hide_track_tip()
+        self._stack.setVisible(not on)
+        self.side_tabs.folded = on          # no tab is blue while the pages are away
+        self.side_tabs.update()
+        self.setMaximumWidth(self.side_tabs.width() if on else 16777215)
+        self.setMinimumWidth(self.side_tabs.width() if on else 0)
+        try:
+            from PySide6.QtCore import QSettings
+
+            QSettings().setValue(RAIL_FOLDED_KEY, on)
+        except Exception:  # noqa: BLE001 - only a remembered state
+            pass
+        self.foldedChanged.emit(on)
+
+    def _on_page_tab(self, i: int) -> None:
+        self.set_folded(False)
+        self._hints.hide()
+        self._hide_track_tip()
+        key = self.page_keys()[i]
+        self._stack.setCurrentWidget(self._pages[key]["scroll"])
+        try:
+            from PySide6.QtCore import QSettings
+
+            QSettings().setValue(RAIL_PAGE_KEY, key)
+        except Exception:  # noqa: BLE001 - only a remembered tab
+            pass
+        self.pageChanged.emit(key)
+
+    def restore_page(self) -> None:
+        """The page that was in front last time."""
+        from PySide6.QtCore import QSettings
+
+        key = str(QSettings().value(RAIL_PAGE_KEY, "browse") or "browse")
+        self.show_page(key if key in self._pages else "browse")
+        folded = QSettings().value(RAIL_FOLDED_KEY, False)
+        self.set_folded(str(folded).lower() in ("1", "true"))
 
     @staticmethod
     def _rule(parent: QWidget) -> QFrame:
@@ -1289,12 +1614,34 @@ class NavigatorRail(QWidget):
         r.setFixedHeight(1)
         return r
 
+    def sections(self, page: str | None = None) -> list["_Section"]:
+        """Every foldable section of the rail (or of one page), top to bottom."""
+        keys = [page] if page else self.page_keys()
+        return [s for k in keys for s in self._pages[k]["body"].findChildren(_Section)
+                if not getattr(s, "pinned", False)]
+
+    def set_all_open(self, on: bool, page: str | None = None) -> None:
+        for sec in self.sections(page):
+            sec.set_open(on)
+
+    def contextMenuEvent(self, event) -> None:  # noqa: N802
+        """Right-click on the rail (a header or empty space): open or fold every
+        section at once. Rows and lists with menus of their own keep those."""
+        self._hints.hide()
+        menu = QMenu(self)
+        page = self.current_page()
+        menu.addAction("Expand all", lambda: self.set_all_open(True, page))
+        menu.addAction("Collapse all", lambda: self.set_all_open(False, page))
+        menu.exec(event.globalPos())
+        event.accept()
+
     # ------------------------------------------------ genome
 
     def set_chroms(self, chroms: list[tuple[str, int]]) -> None:
         self._all_chroms = list(chroms)
         n = len(chroms)
         self.genome_count.setText(f"{n:,} sequences" if n > 1 else "")
+        self.genome_count.setVisible(n > 1)
         self.filter.setVisible(n > 12)
         self.sort.setVisible(n > 1)
         self._apply_filter()
@@ -1304,13 +1651,19 @@ class NavigatorRail(QWidget):
         if act is not None:
             act.setChecked(True)
         self._sort_key = key if key in self._sort_actions else SORT_FILE
+        self._show_sort()
         self._apply_filter()
 
     def _sort_picked(self, action) -> None:
         key = str(action.data() or SORT_FILE)
         self._sort_key = key
+        self._show_sort()
         self._apply_filter()
         self.sortChanged.emit(key)
+
+    def _show_sort(self) -> None:
+        label = dict((k, t) for t, k in SORT_CHOICES).get(self._sort_key, "File order")
+        self.sort.setText(f"Sort: {label} ▾")
 
     def _sorted(self, chroms: list[tuple[str, int]]) -> list[tuple[str, int]]:
         key = self._sort_key or SORT_FILE
@@ -1378,7 +1731,8 @@ class NavigatorRail(QWidget):
         self.find_track.setEnabled(has)
         self.find_box.setEnabled(has)
         if has and self.find_note.text().startswith("Add a GFF"):
-            self.find_note.setVisible(False)     # a feature track was added since
+            self.find_note.setText(FIND_EMPTY_HINT)     # a feature track was added since
+            self.find_note.setVisible(not self.find_box.text().strip())
         if not has:
             self.set_find_results([], 0)
             self.find_note.setText("Add a GFF, GTF or BED track to search its features.")
@@ -1391,7 +1745,6 @@ class NavigatorRail(QWidget):
         if not text:
             self._find_last = ("", "")
             self.set_find_results([], 0)
-            self.find_note.setVisible(False)
             return
         # While typing, wait for a couple of characters so each keystroke is not a search.
         if not force and len(text) < FIND_MIN_CHARS:
@@ -1414,14 +1767,18 @@ class NavigatorRail(QWidget):
         for name, chrom, a, b, detail in hits:
             where = f"{chrom}:{a + 1:,}-{b:,}"
             tip = [name, where] + ([detail] if detail else [])
-            row = _ListRow(name, f"{chrom}:{a + 1:,}", detail,
-                           parent=self.find_scroll.widget(), tip_lines=tip)
+            # the name on a line of its own (the full width), place and kind under it
+            under = f"{chrom}:{a + 1:,}" + (f"  ·  {detail}" if detail else "")
+            row = _ListRow(name, under, parent=self.find_scroll.widget(),
+                           tip_lines=tip, name_first=True,
+                           tip_delay_ms=TRACK_HOVER_DELAY_MS)
             row.clicked.connect(lambda c=chrom, a_=a, b_=b, n=name:
                                 self.goRequested.emit(c, a_, b_, n))
             row.hoverText.connect(self._arm_track_tip)
             row.hoverLeft.connect(self._hide_track_tip)
             self.find_results.addWidget(row)
-        _fit_list_scroll(self.find_scroll, len(hits), FIND_ROW_H)
+        _fill_list_scroll(self.find_scroll, len(hits), self._find_fill,
+                          self.find_section.content)
         text = self.find_box.text().strip()
         if not text:
             self.find_count.setText("")
@@ -1429,8 +1786,18 @@ class NavigatorRail(QWidget):
             self.find_count.setText(f"first {len(hits):,} of {total:,}")
         else:
             self.find_count.setText(f"{total:,} found" if total else "")
-        self.find_note.setText("Nothing matches." if text and not hits else "")
-        self.find_note.setVisible(bool(text) and not hits)
+        if not self.find_box.isEnabled():
+            pass                                  # "Add a GFF, GTF or BED track…" stays
+        elif text and not hits:
+            self.find_note.setText("Nothing matches.")
+            self.find_note.setVisible(True)
+        elif not text:
+            self.find_note.setText(FIND_EMPTY_HINT)
+            self.find_note.setVisible(True)
+        else:
+            self.find_note.setVisible(False)
+        self.find_count.setVisible(bool(self.find_count.text()))
+
 
     def set_density_tracks(self, tracks: list[tuple[str, str]], current: str) -> None:
         """The tracks that can shade the bars: (path, name)."""
@@ -1472,7 +1839,8 @@ class NavigatorRail(QWidget):
                 lambda pos, i=i: self.trackMenuRequested.emit(i, pos))
             self.tracks_box.addWidget(box)
             self.track_boxes.append(box)
-        _fit_list_scroll(self.tracks_scroll, len(tracks), TRACK_ROW_H)
+        _fit_list_scroll(self.tracks_scroll, len(tracks), TRACK_ROW_H,
+                         max_rows=TRACK_LIST_ROWS)
         n_on = sum(1 for _n, on, _t in tracks if on)
         self.tracks_count.setText(f"{n_on} of {len(tracks)} shown" if n_on < len(tracks)
                                   else (f"{len(tracks)}" if tracks else ""))
@@ -1618,7 +1986,8 @@ class NavigatorRail(QWidget):
         self.export_action.setEnabled(bool(self.bookmarks))
         has = bool(self.bookmarks)
         self.bm_sort.setVisible(has)
-        self.bm_filter.setVisible(has)
+        self.bm_count.setVisible(has)
+        self.bm_filter.setEnabled(has)
         self.map.marks = [(b.chrom, (b.start + b.end) // 2, b.color) for b in self.bookmarks]
         self.map.update()
         self._rebuild_bookmarks()
@@ -1628,7 +1997,12 @@ class NavigatorRail(QWidget):
         if key == self._bm_sort_key:
             return
         self._bm_sort_key = key
+        self._show_bm_sort()
         self._rebuild_bookmarks()
+
+    def _show_bm_sort(self) -> None:
+        label = dict((k, t) for t, k in BM_SORT_CHOICES).get(self._bm_sort_key, "")
+        self.bm_sort.setText(f"Sort: {label.replace(' order', '')} ▾")
 
     def _set_bm_sort(self, key: str) -> None:
         """Select an Order-menu option (and tick it)."""
@@ -1637,6 +2011,7 @@ class NavigatorRail(QWidget):
             return
         act.setChecked(True)
         self._bm_sort_key = key
+        self._show_bm_sort()
         self._rebuild_bookmarks()
 
     def _bookmark_rows(self) -> list[tuple[int, Bookmark]]:
@@ -1673,7 +2048,8 @@ class NavigatorRail(QWidget):
             title = bm.name or bm.locus()
             # Tip: name, then chromosome, then position (each on its own line).
             tip = [title, bm.chrom, bm.position()]
-            row = _ListRow(title, bm.locus(), "", bm.color,
+            # a bookmark with no name is its place: shown once, on one line
+            row = _ListRow(title, bm.locus() if bm.name else "", "", bm.color,
                            parent=self.bm_scroll.widget(),
                            tip_lines=tip, name_first=True, show_note=False,
                            tip_delay_ms=0)
@@ -1683,7 +2059,12 @@ class NavigatorRail(QWidget):
             row.hoverText.connect(self._arm_track_tip)
             row.hoverLeft.connect(self._hide_track_tip)
             self.bm_box.addWidget(row)
-        _fit_list_scroll(self.bm_scroll, len(shown), BOOKMARK_ROW_H)
+        _fill_list_scroll(self.bm_scroll, len(shown), self._bm_fill,
+                          self.bm_section.content)
+        n = len(self.bookmarks)
+        word = "bookmark" if n == 1 else "bookmarks"
+        self.bm_count.setText(f"{len(shown):,} of {n:,} {word}" if len(shown) != n
+                              else f"{n:,} {word}")
         if not self.bookmarks:
             self.bm_empty.setText(
                 "Press B to bookmark the place in view, with a note, or import a BED file from ⋯.")

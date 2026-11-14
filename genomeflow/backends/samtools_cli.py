@@ -98,13 +98,18 @@ def converted_bam(path: Path) -> Path | None:
     return None
 
 
+def sort_threads() -> int:
+    """Threads for samtools sort / index: up to 8, one per core."""
+    return max(1, min(8, os.cpu_count() or 2))
+
+
 def convert_to_sorted_bam(path: Path, reference_fasta: Path | None = None) -> Path:
     """SAM / CRAM → ``<name>.sorted.bam`` beside it, in one coordinate sort (samtools
     sort reads SAM and CRAM and writes BAM). A CRAM needs its reference FASTA."""
     path = Path(path)
     out = path.with_name(_converted_stem(path) + ".sorted.bam")
     part = out.with_name(out.name + ".part")
-    args = ["-o", str(part), "-O", "BAM", "-@", str(max(1, min(8, os.cpu_count() or 2)))]
+    args = ["-o", str(part), "-O", "BAM", "-@", str(sort_threads())]
     if path.name.lower().endswith(".cram") and reference_fasta:
         args += ["--reference", str(reference_fasta)]
     try:
@@ -161,12 +166,13 @@ def sort_bam(path: Path, out: Path | None = None) -> Path:
                 break
         out = path.with_name(stem + ".sorted.bam")
     out = Path(out)
+    threads = ["-@", str(sort_threads())]     # as many cores as convert_to_sorted_bam
     if sys.platform == "win32":
-        _run_samtools(["sort", "-o", str(out), str(path)])
+        _run_samtools(["sort", *threads, "-o", str(out), str(path)])
     else:
         if not pysam_available():
             raise TrackError("pysam is required to sort alignments on macOS / Linux.")
-        _pysam_call("sort", ["-o", str(out), str(path)])
+        _pysam_call("sort", [*threads, "-o", str(out), str(path)])
     return out
 
 
@@ -176,14 +182,14 @@ def index_bam(path: Path) -> Path:
     if path.suffix.lower() not in (".bam", ".cram"):
         raise TrackError(f"{path.name}: index needs a BAM or CRAM file.")
     if sys.platform == "win32":
-        _run_samtools(["index", str(path)])
+        _run_samtools(["index", "-@", str(sort_threads()), str(path)])
     else:
         if not pysam_available():
             raise TrackError("pysam is required to index BAM on macOS / Linux.")
         try:
             import pysam
 
-            pysam.index(str(path))
+            pysam.index("-@", str(sort_threads()), str(path))
         except Exception as exc:  # noqa: BLE001
             raise TrackError(f"pysam index failed: {exc}") from exc
     if bam_index_path(path) is None:

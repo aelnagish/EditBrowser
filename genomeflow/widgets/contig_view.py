@@ -4080,8 +4080,15 @@ class ContigViewPanel(QWidget):
         self.sessions_panel.loadRequested.connect(self._sessions_load)
         self.sessions_panel.storeRequested.connect(self._sessions_store)
         self.sessions_panel.openInRequested.connect(self._sessions_open_in)
+        self.sessions_panel.newRequested.connect(self._sessions_new)
+        self.sessions_panel.renamed.connect(self._sessions_renamed)
         team_sec = self._rail.add_section("Team")
         self.genes.attach_team(team_sec)
+        # Curate in front: the gene editor and team panels catch up
+        self._rail.pageChanged.connect(
+            lambda key: self.genes.refresh() if key == "curate" else None)
+        self._rail.foldedChanged.connect(self._rail_folded)
+        self._rail.restore_page()
         team_sec.toggled.connect(lambda on: self.genes.refresh() if on else None)
         self._view_split.addWidget(self._rail)
         self._view_split.setStretchFactor(0, 1)
@@ -4432,9 +4439,10 @@ class ContigViewPanel(QWidget):
         self._side_btn.setChecked(_read_bool("rail_panel", True) if browser
                                   else _read_bool("side_panel", True))
         self._side_btn.blockSignals(False)
-        self._side_btn.setToolTip("Show or hide the navigator (genome and bookmarks)"
-                                  if browser else "Show or hide the options panel")
-        self._rail.setVisible(browser and self._side_btn.isChecked())
+        self._side_btn.setToolTip("Show or hide the options panel")
+        # the browser's rail folds from its own tabs (click the one in front)
+        self._side_btn.setVisible(not browser)
+        self._rail.setVisible(browser)
         if browser:
             self._side.setVisible(False)
             goto.setFixedWidth(300)
@@ -4442,7 +4450,9 @@ class ContigViewPanel(QWidget):
             goto.setToolTip("Type a gene or feature name, a position (1,204,800) or a region "
                             "(chr4:2,100,000-2,180,000) and press Enter.")
             sizes = self._view_split.sizes()
-            if len(sizes) == 3 and sizes[2] < 200:
+            if self._rail.folded:
+                self._rail_folded(True)          # only the tabs, the tracks take the room
+            elif len(sizes) == 3 and sizes[2] < 200:
                 from genomeflow.widgets.genome_navigator import RAIL_W
 
                 total = sum(sizes) or self.width()
@@ -4514,6 +4524,29 @@ class ContigViewPanel(QWidget):
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
         self._queue_nav_sync()
+
+    def _rail_folded(self, folded: bool) -> None:
+        """Folded, the rail is only its tabs and the tracks take the room; opened
+        again, it gets back the width it had."""
+        from genomeflow.widgets.genome_navigator import RAIL_W
+
+        sizes = self._view_split.sizes()
+        if len(sizes) != 3:
+            return
+        total = sum(sizes) or self.width()
+        if folded:
+            if sizes[2] > self._rail.side_tabs.width():
+                self._rail_open_w = sizes[2]
+            w = self._rail.side_tabs.width()
+            # no drag handle (its dots and its gap): the tabs sit against the tracks
+            if not hasattr(self, "_split_handle_w"):
+                self._split_handle_w = self._view_split.handleWidth()
+            self._view_split.setHandleWidth(0)
+        else:
+            w = max(200, int(getattr(self, "_rail_open_w", RAIL_W) or RAIL_W))
+            if hasattr(self, "_split_handle_w"):
+                self._view_split.setHandleWidth(self._split_handle_w)
+        self._view_split.setSizes([max(0, total - w), 0, w])
 
     def _set_side_visible(self, on: bool) -> None:
         if getattr(self, "_nav_mode", False):
@@ -5562,7 +5595,9 @@ class ContigViewPanel(QWidget):
                 act = menu.addAction(label, lambda d=dst: self.canvas.move_track(i, d))
                 act.setEnabled(ok)
         frozen = bool(t.settings.get("frozen"))
-        act = menu.addAction("Unfreeze track" if frozen else "Freeze at top")
+        act = menu.addAction("Freeze at top")      # ticked while the track is frozen
+        act.setCheckable(True)
+        act.setChecked(frozen)
         act.setToolTip("Keep this track under the ruler when you scroll; tracks below "
                        "pass beneath it")
         act.triggered.connect(lambda: self._set_track_setting(
@@ -6410,7 +6445,9 @@ class ContigViewPanel(QWidget):
         try:
             new = gt.BlastTrack(old.path, genome_side=side)
         except gt.TrackError as exc:
-            QToolTip.showText(self.mapToGlobal(self.rect().center()), str(exc), self)
+            from genomeflow.widgets.track_item_popup import show_tooltip_card
+
+            show_tooltip_card(self, self.mapToGlobal(self.rect().center()), str(exc))
             return
         new.settings = dict(old.settings, genome_side=side)
         self.canvas.tracks[i] = new
@@ -6750,6 +6787,21 @@ class ContigViewPanel(QWidget):
             win.open_genome_in(Path(path), where)
             return
         self._sessions_load(path)
+
+    def _sessions_new(self) -> None:
+        """Sessions rail, New: a new genome tab (pick the genome, then add files); a
+        window without tabs asks for a genome to open."""
+        win = self.window()
+        if hasattr(win, "_new_tab_in") and hasattr(win, "active_pane"):
+            win._new_tab_in(win.active_pane)
+            return
+        if hasattr(win, "genomeRequested"):
+            win.genomeRequested.emit(None)
+
+    def _sessions_renamed(self, old, new) -> None:
+        """A session file was renamed from the Sessions list: follow it if it is ours."""
+        if self._path and Path(self._path) == Path(old):
+            self._path = Path(new)
 
     def _sessions_load(self, path=None) -> None:
         """Sessions rail: Load… or a recent .rvgb row."""
@@ -7372,7 +7424,7 @@ class ContigViewPanel(QWidget):
         dup = len(new) - len(added)
         self._bookmarks.extend(added)
         if added:
-            self._rail.bm_section.set_open(True)
+            self._rail.show_section(self._rail.bm_section)
             self._nav_bookmarks_changed()
         msg = f"Added {len(added):,} bookmark{'s' if len(added) != 1 else ''}."
         if dup:

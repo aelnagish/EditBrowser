@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QColorDialog,
     QFormLayout,
     QHBoxLayout,
+    QLabel,
     QPushButton,
     QSizePolicy,
     QToolButton,
@@ -21,7 +22,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from genomeflow.widgets.genome_navigator import RAIL_FIELD_H, _ChevronCombo
+from genomeflow.widgets.genome_navigator import (RAIL_FIELD_H, _ChevronCombo, _palette_colors,
+                                                 _small_font)
 from genomeflow.widgets.genome_tracks_view import ANN_STYLE_DEFAULT, DEFAULT_COVERAGE_SCALE
 from genomeflow.widgets.spin_boxes import NoWheelSpinBox
 
@@ -111,11 +113,17 @@ class LayoutPanel(QWidget):
         self._filling = False
         box = QVBoxLayout(self)
         box.setContentsMargins(0, 0, 0, 0)
-        box.setSpacing(6)
-        form = QFormLayout()
-        form.setContentsMargins(0, 0, 0, 0)
-        form.setHorizontalSpacing(8)
-        form.setVerticalSpacing(6)
+        box.setSpacing(4)
+        muted = _palette_colors(self)[2].name()
+        self._muted = muted
+        # top: Restore defaults and ? on the right (like Sort on Bookmarks); then the
+        # settings in small groups: Genes, Reads, Hover
+        self._top_row = QHBoxLayout()
+        self._top_row.setContentsMargins(0, 0, 0, 0)
+        box.addLayout(self._top_row)
+        genes, form_g = self._group(box, "Genes")
+        reads, form_r = self._group(box, "Reads")
+        form = form_g
         self.label = _ChevronCombo(self)
         self.label.setObjectName("displayCombo")
         self.label.setFixedHeight(RAIL_FIELD_H)
@@ -144,6 +152,10 @@ class LayoutPanel(QWidget):
             colors.addWidget(b)
         colors.addStretch(1)
         form.addRow("Strand + / −", colors)
+        self.arrows = QCheckBox("Strand arrows", self)
+        self.arrows.toggled.connect(lambda _on: self._emit())
+        form.addRow("", self.arrows)
+        form = form_r
         self.scroll_reads = NoWheelSpinBox(self)
         self.scroll_reads.setRange(0, 100)
         self.scroll_reads.setSingleStep(10)
@@ -204,20 +216,23 @@ class LayoutPanel(QWidget):
             "are high; Linear matches real depth. The numbers on the track are always "
             "real depth. Each track can also be set from its own menu (Scale).")
         form.addRow("Coverage", self.coverage_scale)
-        box.addLayout(form)
-        self.arrows = QCheckBox("Strand arrows", self)
-        self.arrows.toggled.connect(lambda _on: self._emit())
-        box.addWidget(self.arrows)
+        _hover, form_h = self._group(box, "Hover")
         self.hover_info = QCheckBox("Show details on hover", self)
         self.hover_info.toggled.connect(lambda _on: self._emit())
-        box.addWidget(self.hover_info)
-        reset_row = QHBoxLayout()
-        reset_row.setContentsMargins(0, 0, 0, 0)
-        # Same native Fusion button as gene-editor Undo (not the compact toolbar style).
-        reset = QPushButton("Restore", self)
+        form_h.addRow(self.hover_info)
+        del genes, reads
+        reset_row = self._top_row
+        # a small grey text button, as Sort on Bookmarks and Genome
+        reset = QPushButton("Restore defaults", self)
         reset.setObjectName("displayRestore")
         reset.setAutoDefault(False)
         reset.setDefault(False)
+        reset.setFont(_small_font(reset.font()))
+        reset.setCursor(Qt.CursorShape.PointingHandCursor)
+        reset.setStyleSheet(
+            f"QPushButton#displayRestore {{ color: {muted}; border: none; padding: 0px;"
+            " background: transparent; }"
+            "QPushButton#displayRestore:hover { color: #3d7be0; }")
         reset.clicked.connect(lambda: (
             self.set_style(ANN_STYLE_DEFAULT), self._emit(),
             self.scroll_reads.setValue(SCROLL_READS_DEFAULT),
@@ -225,21 +240,46 @@ class LayoutPanel(QWidget):
             self.readLimitsChanged.emit(READ_WINDOW_KB_DEFAULT, MAX_READS_K_DEFAULT),
             self.set_coverage_scale(DEFAULT_COVERAGE_SCALE),
             self.coverageScaleChanged.emit(DEFAULT_COVERAGE_SCALE)))
-        reset_row.addWidget(reset)
         from genomeflow.widgets import help_button
 
         self.help = help_button.make_help_popup_button(
             self, "Display", "What each Display setting does",
             lambda: help_button.show_help_message(self.window(), "Display", DISPLAY_HELP))
-        reset_row.addSpacing(4)
-        reset_row.addWidget(self.help, 0, Qt.AlignmentFlag.AlignVCenter)
         reset_row.addStretch(1)
-        box.addLayout(reset_row)
+        reset_row.addWidget(reset, 0, Qt.AlignmentFlag.AlignVCenter)
+        reset_row.addSpacing(6)
+        reset_row.addWidget(self.help, 0, Qt.AlignmentFlag.AlignVCenter)
         self.label.currentIndexChanged.connect(lambda _i: self._emit())
         for w in (self, self.label):
             w.setSizePolicy(QSizePolicy.Policy.Ignored, w.sizePolicy().verticalPolicy())
+        for form in self._forms:
+            for r in range(form.rowCount()):
+                item = form.itemAt(r, QFormLayout.ItemRole.LabelRole)
+                lab = item.widget() if item is not None else None
+                if isinstance(lab, QLabel):
+                    lab.setStyleSheet(f"color: {muted};")
         self.setStyleSheet(_FIELD_QSS)
         self.set_style(style or ANN_STYLE_DEFAULT)
+
+    def _group(self, box: QVBoxLayout, title: str) -> tuple[QLabel, QFormLayout]:
+        """A small grey group title, then its settings: muted labels on the left."""
+        head = QLabel(title, self)
+        hf = _small_font(head.font())
+        hf.setWeight(QFont.Weight.DemiBold)
+        head.setFont(hf)
+        head.setStyleSheet(f"color: {self._muted};")
+        if box.count() > 1:
+            box.addSpacing(6)
+        box.addWidget(head)
+        form = QFormLayout()
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setHorizontalSpacing(8)
+        form.setVerticalSpacing(4)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        box.addLayout(form)
+        self._forms = getattr(self, "_forms", []) + [form]
+        return head, form
 
     def set_scroll_reads(self, pct: int) -> None:
         self._filling = True
