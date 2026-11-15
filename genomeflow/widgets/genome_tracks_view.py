@@ -79,8 +79,7 @@ _CLIP = QColor("#d6452f")
 _MATE_LINE = QColor("#9aa0a8")
 _INTRON_LINE = QColor(61, 123, 224, 150)    # splice (N) gaps: a thin blue line
 _DEL_LINE = QColor(34, 34, 34)              # deletion (D) gaps: a dark, thicker line
-_GAP_FAINT = QColor(150, 155, 165, 150)     # a splice not highlighted: a light line
-_GAP_SPLIT = QColor(255, 255, 255, 190)     # a short deletion inside the bar: light split
+_GAP_FAINT = QColor(150, 155, 165, 150)     # a gap not highlighted: a thin light line
 _INTRON_FILL = QColor(40, 110, 215, 190)    # collapsed reads: splice gaps, deeper than any read colour
 INTRON_MIN_GAP = 20         # a gap this long between aligned blocks is a splice, not a deletion
 _SEL_FILL = QColor(31, 95, 191, 22)
@@ -149,11 +148,32 @@ def _keep_on(it, name: str, value) -> None:
         pass
 
 
+def _new_label_sink(top) -> dict:
+    return {"top": top, "i": [], "d": [], "body": 0}
+
+
+def _pack_label_sink(sink):
+    """A baked tile's read labels as arrays in bases (y from the track top), or None."""
+    if not sink["i"] and not sink["d"]:
+        return None
+
+    def cat(parts, n):
+        if not parts:
+            return None
+        return tuple(np.concatenate([q[j] for q in parts]) for j in range(n))
+
+    d = cat(sink["d"], 3)
+    return {"i": cat(sink["i"], 3), "d": d, "body": sink["body"],
+            "dmax": int((d[1] - d[0]).max()) if d is not None else 0}
+
+
 def _gap_plan(it, gap_over):
     """(bars, gaps) of a read for Display > Gaps, worked out once per read and size:
-    bars are its aligned blocks with short deletions joined in; gaps are arrays
-    (start, end, kind): 0 deletion and 1 splice highlighted, 2 a short splice (light
-    line), 3 a short deletion inside the bar (light split). ``gap_over`` None: none
+    bars are its aligned blocks with short deletions joined in (fewer bars to draw:
+    long reads hold hundreds of small deletions); gaps are arrays (start, end, kind):
+    0 deletion and 1 splice highlighted, 2 a short splice, 3 a short deletion inside
+    the joined bar. Short ones are drawn open with a thin light line where they are a
+    pixel wide or more (see _paint_alignment_rows). ``gap_over`` None: none
     highlighted. Scrolling redraws the same reads in tile after tile."""
     got = getattr(it, "_gp", None)
     if got is not None and got[0] == gap_over:
@@ -479,6 +499,10 @@ class GenomeTracksMixin:
     # a tile worker draws at the scroll position the tile was asked for: the scrollbar
     # moves on while it draws, and the reads came out shifted against their coverage
     _hval_pin = _per_thread("hval_pin")
+    # a tile being baked: the read labels it would draw (insertion lengths, deletion
+    # lengths), kept in bases and drawn over the tiles at screen size instead (see
+    # _paint_read_labels), so zooming never stretches their text
+    _label_sink = _per_thread("label_sink")
 
     def _init_tracks(self) -> None:
         self.tracks: list[gt.Track] = []
@@ -596,6 +620,8 @@ class GenomeTracksMixin:
             pending.clear()
         if getattr(self, "_tile_cache", None):
             self._tile_cache.clear()
+        if getattr(self, "_tile_labels", None):
+            self._tile_labels.clear()
         if getattr(self, "_wide_map_cache", None):
             self._wide_map_cache.clear()
         # Vertical layout changed: old strips must not be stretched to a new height
@@ -1905,6 +1931,7 @@ class GenomeTracksMixin:
                                         t.settings.get("coverage_scale",
                                                        DEFAULT_COVERAGE_SCALE),
                                         cov_band))
+            self._paint_read_labels(p, t, top, body_h)
             if cov_band:
                 self._paint_coverage_peak_label(p, t, top, raw_peak, cov_h=ALN_COV_H)
             if t.grouped:
@@ -2418,7 +2445,7 @@ class GenomeTracksMixin:
                     near = getattr(t, "loaded_near", None)
                     if near is not None and near(m.ref_id, a, b) and track_builds < 1:
                         pm = self._bake_tile_pixmap(
-                            t, a, b, x, top, tile_h, tw, dpr, peak, p.font())
+                            t, a, b, x, top, tile_h, tw, dpr, peak, p.font(), key)
                         builds += 1
                         track_builds += 1
                         self._tile_builds = builds
@@ -2432,7 +2459,7 @@ class GenomeTracksMixin:
                         continue
                 else:
                     pm = self._bake_tile_pixmap(
-                        t, a, b, x, top, tile_h, tw, dpr, peak, p.font())
+                        t, a, b, x, top, tile_h, tw, dpr, peak, p.font(), key)
                     builds += 1
                     track_builds += 1
                     self._tile_builds = builds
@@ -2519,7 +2546,7 @@ class GenomeTracksMixin:
         from PySide6.QtCore import QObject, Signal
 
         class _BakeBridge(QObject):
-            ready = Signal(object, object, int)   # key, QImage, epoch
+            ready = Signal(object, object, int, object)   # key, QImage, epoch, labels
 
         bridge = _BakeBridge(self)
         bridge.ready.connect(self._on_tile_baked)
@@ -2560,6 +2587,9 @@ class GenomeTracksMixin:
             else:
                 old = cache.pop(victim)
             used -= old.width() * old.height() * 4
+            labels = getattr(self, "_tile_labels", None)
+            if labels:
+                labels.pop(victim, None)
 
     def _preserve_nearby_zoom_tiles(self) -> None:
         """Keep tiles within ~2.5× of the current zoom hotter in the LRU."""
@@ -2573,8 +2603,9 @@ class GenomeTracksMixin:
             if abs(np.log(ppb / cur)) <= lim:
                 cache.move_to_end(key)
 
-    def _bake_tile_pixmap(self, t, a, b, x, top, tile_h, tw, dpr, peak, font):
-        """UI-thread bake into a QPixmap (settled / idle prerender path)."""
+    def _bake_tile_pixmap(self, t, a, b, x, top, tile_h, tw, dpr, peak, font, key=None):
+        """UI-thread bake into a QPixmap (settled / idle prerender path); ``key``: keep
+        the tile's read labels under it."""
         from PySide6.QtGui import QPixmap
 
         self._ensure_tile_bake()
@@ -2588,12 +2619,16 @@ class GenomeTracksMixin:
         tp.setFont(font)
         tp.translate(-x, -top)
         self._cx0, self._cx1 = float(x), float(x + tw)
+        sink = self._label_sink = _new_label_sink(top)
         try:
             self._draw_body(tp, t, top, a, b, labels=False)
         finally:
             tp.end()
             self._tile_peak = old_peak
             self._cx0, self._cx1 = old_cx
+            self._label_sink = None
+        if key is not None:
+            self._keep_tile_labels(key, _pack_label_sink(sink))
         return pm
 
     def _enqueue_tile_range(self, t, base_key, top, tile_h, tw, dpr, hval,
@@ -2665,23 +2700,25 @@ class GenomeTracksMixin:
             tp = QPainter(img)
             tp.setFont(font)
             tp.translate(-x, -top)
+            sink = self._label_sink = _new_label_sink(top)
             try:
                 self._draw_body(tp, t, top, a, b, labels=False)
             finally:
                 tp.end()
             if bridge is not None:
-                bridge.ready.emit(key, img, epoch)
+                bridge.ready.emit(key, img, epoch, _pack_label_sink(sink))
                 delivered = True
         except Exception:
             pass
         finally:
             self._hval_pin = None
+            self._label_sink = None
             if not delivered:
                 pending = getattr(self, "_tile_bake_pending", None)
                 if pending is not None:
                     pending.discard(key)
 
-    def _on_tile_baked(self, key, image, epoch: int) -> None:
+    def _on_tile_baked(self, key, image, epoch: int, labels=None) -> None:
         pending = getattr(self, "_tile_bake_pending", None)
         if pending is not None:
             pending.discard(key)
@@ -2702,8 +2739,125 @@ class GenomeTracksMixin:
         if pm.isNull():
             return
         cache[key] = pm
+        self._keep_tile_labels(key, labels)
         self._trim_tile_cache(cache)
         self.viewport().update()
+
+    def _keep_tile_labels(self, key, labels) -> None:
+        store = getattr(self, "_tile_labels", None)
+        if store is None:
+            store = self._tile_labels = {}
+        if labels is None:
+            store.pop(key, None)
+        else:
+            store[key] = labels
+
+    def _label_tiles(self, t) -> list:
+        """The read labels to draw over a read track: those of its tiles in view, and
+        while some are missing (a zoom stretches the old ones, a scroll waits for new
+        ones) those of the nearest scale drawn, as that picture is what is shown."""
+        store = getattr(self, "_tile_labels", None)
+        bk = getattr(self, "_col_keys", {}).get(id(t))
+        cache = getattr(self, "_tile_cache", None)
+        if not store or bk is None or cache is None:
+            return []
+        tw = self.TILE_PX
+        hval = self.horizontalScrollBar().value()
+        ks = range(int(hval // tw), int((hval + self._data_w()) // tw) + 1)
+        picked = [store[(*bk, k)] for k in ks if (*bk, k) in store]
+        if all((*bk, k) in cache for k in ks):
+            return picked
+        cur = max(float(self.ppb or 1.0), 1e-12)
+        best = None
+        for key in reversed(store):
+            if (key[0] != bk[0] or key[1] != bk[1] or key[3:8] != bk[3:8]
+                    or key[9] != bk[9] or key[11] != bk[11] or key[:-1] == bk):
+                continue
+            d = abs(np.log(max(float(key[2] or 0.0), 1e-12) / cur))
+            if best is None or d < best[0]:
+                best = (d, key[2], key[8])
+        if best is not None:
+            picked += [v for key, v in store.items()
+                       if key[2] == best[1] and key[8] == best[2] and key[0] == bk[0]
+                       and key[1] == bk[1] and key[3:8] == bk[3:8] and key[9] == bk[9]
+                       and key[11] == bk[11]]
+        return picked
+
+    def _paint_read_labels(self, p, t, top: int, height: int) -> None:
+        """Insertion and deletion lengths on a read track, drawn at screen size over
+        its tiles each frame (like gene names), so a zoom never stretches the text.
+        The tiles keep the marks themselves; only the few labels that fit are drawn."""
+        if self._wrap_origin is not None or getattr(self, "_exporting", False):
+            return
+        ppb = self.ppb
+        picked = self._label_tiles(t)
+        if ppb < MISMATCH_MIN_PPB:
+            # no insertion boxes here; only deletions long enough for a tag
+            picked = [v for v in picked if v["d"] is not None and v["dmax"] * ppb >= 18]
+        if not picked:
+            return
+        body = max(v["body"] for v in picked)
+        if body < 7:
+            return
+        x_base = self.x_of(0)
+        w = self.viewport().width()
+        lo, hi = float(self.label_w), float(w)
+        if p.hasClipping():
+            c = p.clipBoundingRect()
+            lo, hi = max(lo, c.left()), min(hi, c.right())
+        font = QFont(p.font())
+        font.setPointSize(7)
+        fm = QFontMetrics(font)
+
+        def joined(kind):
+            parts = [v[kind] for v in picked if v[kind] is not None]
+            if not parts:
+                return None
+            return [np.concatenate([q[j] for q in parts]) for j in range(3)]
+
+        def unique(pos, y):
+            # tiles overlap by a base or two, and a stretched scale adds its own
+            key = pos.astype(np.int64) * 1_000_003 + np.rint(y).astype(np.int64)
+            return np.unique(key, return_index=True)[1]
+
+        p.save()
+        p.setClipRect(QRectF(self.label_w, top, w - self.label_w, height),
+                      Qt.ClipOperation.IntersectClip)
+        p.setFont(font)
+        white = QColor("#ffffff")
+        ins = joined("i") if ppb >= MISMATCH_MIN_PPB else None
+        if ins is not None:
+            ip, iy, il = ins
+            xs = x_base + ip * ppb
+            ok = (xs >= lo - 40) & (xs <= hi + 40)
+            if ppb < 2:
+                ok &= il >= 20
+            ip, iy, il, xs = ip[ok], iy[ok], il[ok], xs[ok]
+            for j in unique(ip, iy).tolist():
+                label = f"{int(il[j]):,}"
+                tw = fm.horizontalAdvance(label) + 4
+                box = QRectF(float(xs[j]) - tw / 2, top + float(iy[j]), tw, body)
+                p.fillRect(box, _INS)
+                p.setPen(white)
+                p.drawText(box, Qt.AlignmentFlag.AlignCenter, label)
+        dels = joined("d")
+        if dels is not None:
+            ds, de, dy = dels
+            x0 = x_base + ds * ppb
+            x1 = x_base + de * ppb
+            ok = (x1 - x0 >= 18) & (x1 >= lo) & (x0 <= hi)
+            ds, de, dy, x0, x1 = ds[ok], de[ok], dy[ok], x0[ok], x1[ok]
+            for j in unique(ds, dy).tolist():
+                gw = float(x1[j] - x0[j])
+                label = f"{int(de[j] - ds[j]):,}"
+                tw = fm.horizontalAdvance(label) + 4
+                if tw + 4 > gw:
+                    continue
+                box = QRectF(float(x0[j]) + (gw - tw) / 2, top + float(dy[j]), tw, body)
+                p.fillRect(box, white)
+                p.setPen(_DEL_LINE)
+                p.drawText(box, Qt.AlignmentFlag.AlignCenter, label)
+        p.restore()
 
     # ---------------------------------------------------------------- zoom / pan previews
 
@@ -4215,16 +4369,16 @@ class GenomeTracksMixin:
         ins_over = max(0, int(getattr(self, "ins_over", INDEL_OVER) or 0))
         # Display > Gaps: gaps longer than the set size are highlighted wherever reads
         # are drawn: deletions (dark line, length when it fits), splices (thin blue
-        # line; a blue block in collapsed mode). The others keep the read connected:
-        # a short deletion is drawn as part of the bar with a light split, a splice
-        # as a light line, each inside its own row.
+        # line; a blue block in collapsed mode). The others stay open, joined by a
+        # thin light grey line inside the read's own row.
         show_gaps = bool(getattr(self, "show_gaps", True))
         gap_over = max(0, int(getattr(self, "gap_over", INDEL_OVER) or 0)) \
             if show_gaps else None
         del_lines: list = []
         del_labels: list = []
         faint_lines: list = []
-        split_lines: list = []
+        open_rects: list = []     # short deletions a pixel wide or more: cut open
+        open_lines: list = []
         gap_arrays: list = []
         gap_ys: list = []
         mis_parts: list = []      # per read: (positions, base codes, opacity, y)
@@ -4363,22 +4517,34 @@ class GenomeTracksMixin:
                 sel = gk == 1
                 intron_rects.extend(zip(x0[sel].tolist(), gy[sel].tolist(),
                                         (x1 - x0)[sel].tolist(), [body] * int(sel.sum())))
-            else:
-                for kind, out in ((1, intron_lines), (2, faint_lines)):
-                    sel = gk == kind
-                    out.extend(QLineF(u, v, w_, v) for u, w_, v in
-                               zip(x0[sel].tolist(), x1[sel].tolist(), ym[sel].tolist()))
+            line_kinds = ((2, faint_lines),) if collapsed else \
+                ((1, intron_lines), (2, faint_lines))
+            for kind, out in line_kinds:
+                sel = gk == kind
+                out.extend(QLineF(u, v, w_, v) for u, w_, v in
+                           zip(x0[sel].tolist(), x1[sel].tolist(), ym[sel].tolist()))
+            sel = (gk == 3) & (x1 - x0 >= 1.0)
+            if sel.any():
+                ox0, ox1, oy = x0[sel].tolist(), x1[sel].tolist(), gy[sel].tolist()
+                open_rects.extend(QRectF(u, v, w_ - u, body) for u, w_, v in
+                                  zip(ox0, ox1, oy))
+                open_lines.extend(QLineF(u, v + body / 2, w_, v + body / 2) for u, w_, v in
+                                  zip(ox0, ox1, oy))
             sel = gk == 0
             del_lines.extend(QLineF(u, v, w_, v) for u, w_, v in
                              zip(x0[sel].tolist(), x1[sel].tolist(), ym[sel].tolist()))
-            if not squished:
+            sink = getattr(self, "_label_sink", None)
+            if sink is not None:
+                # those a tag could fit on after a zoom in (18 px at 9x): at wide zoom
+                # most deletions never could, and each frame looks at these
+                big = sel & (x1 - x0 >= 2.0)
+                if not squished and big.any():
+                    sink["d"].append((gs[big], ge[big], gy[big] - sink["top"]))
+                    sink["body"] = body
+            elif not squished:
                 lab = sel & (x1 - x0 >= 18)
                 del_labels.extend(zip(x0[lab].tolist(), gy[lab].tolist(),
                                       (x1 - x0)[lab].tolist(), (ge - gs)[lab].tolist()))
-            sel = (gk == 3) & (x1 - x0 >= 1.0)
-            xm = ((x0 + x1) / 2)[sel].tolist()
-            split_lines.extend(QLineF(u, v, u, v + body)
-                               for u, v in zip(xm, gy[sel].tolist()))
         if mate_lines:
             p.setPen(QPen(_MATE_LINE, 1))
             p.drawLines(mate_lines)
@@ -4427,9 +4593,21 @@ class GenomeTracksMixin:
                     path.addPolygon(poly)
                 p.drawPath(path)
         p.setBrush(Qt.BrushStyle.NoBrush)
-        if split_lines:
-            p.setPen(QPen(_GAP_SPLIT, 1))
-            p.drawLines(split_lines)
+        if open_rects:
+            # short deletions: the joined bar is cut open where they show (a pixel or
+            # more) and a thin light line joins the two sides; one call each
+            if getattr(self, "_label_sink", None) is not None:      # a tile: clear
+                p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
+                p.setBrush(QColor(0, 0, 0))
+                p.drawRects(open_rects)
+                p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+            else:
+                pal = self.viewport().palette()
+                p.setBrush(pal.color(pal.ColorRole.Base))
+                p.drawRects(open_rects)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(_GAP_FAINT, 1))
+            p.drawLines(open_lines)
         if del_labels and body >= 7:
             # the deletion's length on a white tag over its line, where it fits
             p.setFont(font)
@@ -4529,6 +4707,26 @@ class GenomeTracksMixin:
             return
         ip, il, iy = ip[keep], il[keep], iy[keep]
         ix = x_base + ip * ppb
+        sink = getattr(self, "_label_sink", None)
+        if sink is not None:
+            # a tile: lines only; the boxes with their lengths are drawn over the
+            # tiles at screen size, and kept a little wider out so a zoom in has them
+            if body >= 7 and ppb >= MISMATCH_MIN_PPB / 2:
+                big = il > 1
+                if big.any():
+                    sink["i"].append((ip[big], iy[big] - sink["top"], il[big]))
+                    sink["body"] = body
+            # where a box will cover it, the line stays inside the box (a square cap
+            # stuck out above and below it); a stretched zoom still shows a mark
+            boxed = (il > 1) & ((il >= 20) if ppb < 2 else True) \
+                if ppb >= MISMATCH_MIN_PPB and body >= 7 else np.zeros(len(ip), dtype=bool)
+            inset = np.where(boxed, 2.0, 0.0)
+            pen = QPen(_INS, 2 if ppb > 2 else 1)
+            pen.setCapStyle(Qt.PenCapStyle.FlatCap)
+            p.setPen(pen)
+            p.drawLines([QLineF(x, y + d, x, y + body - d)
+                         for x, y, d in zip(ix.tolist(), iy.tolist(), inset.tolist())])
+            return
         labelled = ppb >= MISMATCH_MIN_PPB and body >= 7
         boxed = (il > 1) & ((il >= 20) if ppb < 2 else True) if labelled \
             else np.zeros(len(ip), dtype=bool)

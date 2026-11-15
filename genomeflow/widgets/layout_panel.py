@@ -61,8 +61,8 @@ DISPLAY_HELP = (
     "<br><b>Gaps</b>: where a read skips part of the genome. Those longer than the "
     "size set next to it are highlighted wherever reads are drawn: deletions (a dark "
     "line with its length when there is room) and splice junctions from RNA-seq (a "
-    "thin blue line; a blue block in Collapsed). Shorter ones keep the read in one "
-    "piece: a deletion with a light split, a splice with a light line."
+    "thin blue line; a blue block in Collapsed). Shorter ones stay open, joined by a "
+    "thin light grey line."
     "<br>Each BAM track can also turn mismatches and insertions off from its "
     "right-click menu."
     "<br><b>Coverage</b>: Log or Linear for the coverage tracks (the bigWig Show "
@@ -282,7 +282,7 @@ class LayoutPanel(QWidget):
             "Gaps", self.gap_over,
             "Deletions and splice junctions longer than this are highlighted: a "
             "deletion as a dark line with its length, a splice as a thin blue line. "
-            "Shorter ones keep the read in one piece (a light split or light line).")
+            "Shorter ones stay open, joined by a thin light grey line.")
         _hover, form_h = self._group(box, "Hover")
         self.hover_info = QCheckBox("Show details on hover", self)
         self.hover_info.toggled.connect(lambda _on: self._emit())

@@ -3970,14 +3970,13 @@ def test_gap_lines_are_drawn_only_in_the_gaps(qapp, genome, tmp_path):
     try:
         got = lines_by_colour()
         assert gtv._DEL_LINE.name() not in got and gtv._INTRON_LINE.name() not in got
-        assert got[gtv._GAP_FAINT.name()] == [(x(150), x(170))]  # splice: light line
-        mid = round((c.x_of(120) + c.x_of(140)) / 2)
-        assert got[gtv._GAP_SPLIT.name()] == [(mid, mid)]    # deletion: light split
+        # both stay open (never filled with the read's colour), joined by a light line
+        assert sorted(got[gtv._GAP_FAINT.name()]) == [(x(120), x(140)), (x(150), x(170))]
         c.gap_over = 5
         c.show_gaps = False                          # nothing highlighted
         got = lines_by_colour()
         assert gtv._DEL_LINE.name() not in got and gtv._INTRON_LINE.name() not in got
-        assert gtv._GAP_SPLIT.name() in got and gtv._GAP_FAINT.name() in got
+        assert len(got[gtv._GAP_FAINT.name()]) == 2
     finally:
         c.show_gaps, c.gap_over = True, 5
     panel.close()
@@ -4034,3 +4033,49 @@ def test_repeatmasker_out_and_its_table_open_as_repeat_tracks(tmp_path):
     blast = tmp_path / "hits.tsv"
     blast.write_text("q1\tchr1\t99.0\t100\t1\t0\t1\t100\t201\t300\t1e-50\t180\n")
     assert gt.track_kind_for(blast) == "blast"          # BLAST tables stay BLAST
+
+
+def test_read_labels_are_drawn_over_the_tiles_at_screen_size(qapp, genome, tmp_path):
+    """Insertion and deletion lengths are not baked into the tiles: they are kept in
+    bases and drawn over them each frame (like gene names), so a zoom that stretches
+    the tiles keeps the text's shape; the nearest scale's labels stand in meanwhile."""
+    import unittest.mock as um
+
+    import numpy as np
+    from PySide6.QtGui import QImage, QPainter
+
+    from genomeflow.widgets import genome_tracks_view as gtv
+
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    c = panel.canvas
+    t = next(x for x in c.tracks if x.kind == gt.KIND_ALIGNMENT)
+    c.show_range(100, 220)
+    _wait_reads(qapp, c)
+    bk = c._col_keys[id(t)]
+    sink = gtv._new_label_sink(0)
+    sink["i"].append((np.array([150]), np.array([10.0]), np.array([33])))
+    sink["d"].append((np.array([120]), np.array([140]), np.array([30.0])))
+    sink["body"] = 9
+    labels = gtv._pack_label_sink(sink)
+    other = (*bk[:2], bk[2] * 0.8, *bk[3:], 0)            # a tile of the scale before
+    c._tile_labels = {other: labels}
+
+    def texts() -> list:
+        got: list = []
+        img = QImage(1000, 600, QImage.Format.Format_ARGB32_Premultiplied)
+        p = QPainter(img)
+        orig = QPainter.drawText
+
+        def grab(self, *a):
+            got.append(a[-1])
+            return orig(self, *a)
+
+        with um.patch.object(QPainter, "drawText", grab):
+            c._paint_read_labels(p, t, 0, 400)
+        p.end()
+        return got
+
+    with um.patch.object(c, "_tile_cache", {}):              # tiles still missing
+        assert sorted(texts()) == ["20", "33"]
+    assert gtv._pack_label_sink(gtv._new_label_sink(0)) is None
+    panel.close()
