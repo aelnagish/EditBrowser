@@ -886,8 +886,13 @@ class RepeatMaskerTrack(AnnotationTrack):
                     TrackItem(s, e, strand, repeat, family, info=info))
         if not by_chrom:
             raise TrackError(f"No RepeatMasker hits found in {self.path.name}.")
+        counts: dict[str, int] = {}
         for v in by_chrom.values():
             v.sort(key=lambda it: (it.start, it.end))
+            for it in v:
+                counts[it.kind] = counts.get(it.kind, 0) + 1
+        # repeat class/family -> hits in the file (for the track's colour key)
+        self.kind_counts = counts
         self._chroms = {c: ChromIndex(v) for c, v in by_chrom.items()}
 
 # ---------------------------------------------------------------- PAF

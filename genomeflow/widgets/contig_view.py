@@ -2433,8 +2433,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             try:
                 self._paint_extra_tracks(p, bp0, bp1, w)
                 fg = self.palette().color(self.palette().ColorRole.Text)
-                mid = self.palette().color(self.palette().ColorRole.Mid)
-                self._paint_extra_labels(p, fg, mid)
+                self._paint_extra_labels(p, fg, fg)   # notes and keys in the text colour
                 self._paint_menu_track(p)
             finally:
                 self._frozen_pin_i = None
@@ -2632,13 +2631,13 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
                 small.setPointSize(8)
                 p.setFont(small)
                 for k, (strand, frame) in enumerate(self.translation_frames()):
-                    p.setPen(mid)
+                    p.setPen(fg)
                     p.drawText(QRectF(6, ys["frames"] + k * FRAME_H, self.label_w - 10, FRAME_H),
                                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
                                f"translation {strand}{frame + 1}")
                 p.setFont(label_font)
                 p.setPen(fg)
-        self._paint_extra_labels(p, fg, mid)
+        self._paint_extra_labels(p, fg, fg)   # notes and keys in the text colour
         p.setFont(label_font)
         if "logo" in ys:
             label(ys["logo"], "Logo", LOGO_H)
@@ -5583,6 +5582,15 @@ class ContigViewPanel(QWidget):
                 # with no argument, so these never turned off)
                 act.toggled.connect(
                     lambda on, k=key: self._set_track_setting(i, k, bool(on)))
+            if self.canvas.model is not None and self.canvas.model.browser:
+                sel = getattr(self.canvas, "region_sel", None)
+                act = menu.addAction("Extract insertion sequences…",
+                                     lambda: self._extract_insertions(i))
+                act.setEnabled(sel is not None)
+                act.setToolTip("The inserted bases of this track's reads in the selected "
+                               "region, as FASTA next to the BAM" if sel else
+                               "Select a region first (drag on the ruler)")
+                menu.setToolTipsVisible(True)
         menu.addSeparator()
         n = len(self.canvas.tracks)
         targets = self._menu_targets(i)
@@ -5632,6 +5640,62 @@ class ContigViewPanel(QWidget):
             # a long note is cut, so the menu keeps its usual width
             act = menu.addAction(w if len(w) <= 60 else w[:57].rstrip() + "…")
             act.setEnabled(False)
+
+    def _extract_insertions(self, i: int) -> None:
+        """The inserted sequences of one read track's reads in the selected region (the
+        Display > Insertions size applies) into <bam>_<chrom>_<start>-<end>_insertions.fa
+        beside the BAM; then where it went, with a button to show it."""
+        from PySide6.QtWidgets import QMessageBox, QPushButton
+
+        from genomeflow.ui.platform import reveal_in_file_manager
+        from genomeflow.widgets.file_conflict import confirm_existing_file_path
+        from genomeflow.widgets.genome_tracks_view import INDEL_OVER, insertions_fasta
+
+        c = self.canvas
+        m = c.model
+        sel = getattr(c, "region_sel", None)
+        if m is None or sel is None or not 0 <= i < len(c.tracks):
+            return
+        t = c.tracks[i]
+        a, b = int(sel[0]), int(sel[1])
+        title = "Extract insertion sequences"
+        if not t.tile_complete(m.ref_id, a, b):
+            QMessageBox.information(self, title, "The reads of the selected region are "
+                                    "still loading. Try again in a moment.")
+            return
+        over = max(0, int(getattr(c, "ins_over", INDEL_OVER) or 0)) \
+            if getattr(c, "show_insertions", True) else 0
+        items = [it for it, _y in c._placed(t, a, b)]
+        text, n = insertions_fasta(items, m.ref_id, a, b, over)
+        size = f" longer than {over} bp" if over else ""
+        if not n:
+            QMessageBox.information(self, title, f"No insertions{size} in the reads of "
+                                    f"{t.name} in {m.ref_id}:{a + 1:,}-{b:,}.")
+            return
+        src = Path(t.path)
+        safe = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in m.ref_id)
+        proposed = src.with_name(f"{src.stem}_{safe}_{a + 1}-{b}_insertions.fa")
+        target = confirm_existing_file_path(self, proposed, title=title,
+                                            required_suffix=".fa")
+        if target is None:
+            return
+        try:
+            target.write_text(text, encoding="utf-8")
+        except OSError as exc:
+            QMessageBox.warning(self, title, f"Could not write {target.name}: {exc}")
+            return
+        self.fileWritten.emit(target)
+        box = QMessageBox(QMessageBox.Icon.Information, title,
+                          f"{n:,} insertion{'s' if n != 1 else ''}{size} saved to\n{target}",
+                          QMessageBox.StandardButton.Ok, self)
+        import platform as _platform
+
+        reveal = QPushButton("Reveal in Finder" if _platform.system() == "Darwin"
+                             else "Show in folder")
+        box.addButton(reveal, QMessageBox.ButtonRole.ActionRole)
+        box.exec()
+        if box.clickedButton() is reveal:
+            reveal_in_file_manager(target)
 
     def _fill_color_menu(self, menu: QMenu, i: int) -> None:
         from PySide6.QtGui import QActionGroup

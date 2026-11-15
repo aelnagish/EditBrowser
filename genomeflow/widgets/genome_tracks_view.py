@@ -254,6 +254,45 @@ def _insertion_arrays(it):
     return arr
 
 
+def inserted_sequences(it, a: int, b: int, over: int = 0) -> list[tuple[int, str]]:
+    """(reference position, inserted bases) of a read's insertions at positions in
+    [a, b] longer than ``over`` bases, read from its CIGAR and sequence."""
+    seg = getattr(it, "seg", None)
+    cig = getattr(seg, "cigartuples", None) if seg is not None else None
+    seq = getattr(seg, "query_sequence", None) if seg is not None else None
+    if not cig or not seq:
+        return []
+    out = []
+    r, q = int(it.start), 0
+    for op, n in cig:
+        if op in (0, 7, 8):          # M = X: both move on
+            r += n
+            q += n
+        elif op == 1:                # I: bases in the read only
+            if n > over and a <= r <= b:
+                out.append((r, seq[q:q + n]))
+            q += n
+        elif op in (2, 3):           # D N: the genome only
+            r += n
+        elif op == 4:                # S
+            q += n
+        if r > b and op != 1:
+            break
+    return out
+
+
+def insertions_fasta(items, chrom: str, a: int, b: int, over: int = 0) -> tuple[str, int]:
+    """FASTA of the insertions of these reads in [a, b] (longer than ``over``): each
+    headed by read, position, length and strand. (text, how many)."""
+    out = []
+    for it in items:
+        for pos, bases in inserted_sequences(it, a, b, over):
+            name = getattr(it, "name", "") or "read"
+            out.append(f">{name} {chrom}:{pos} length={len(bases)} strand={it.strand}\n"
+                       + "\n".join(bases[k:k + 70] for k in range(0, len(bases), 70)))
+    return ("\n".join(out) + "\n") if out else "", len(out)
+
+
 class _no_ctx:
     def __enter__(self):
         return self
@@ -4828,6 +4867,34 @@ class GenomeTracksMixin:
         info = self._track_info_rows(t, track_h)
         if info:
             rows += [("", "")] + info          # a little air after the colour key
+        self._paint_legend_rows(p, rows, y, y_end, font, mid)
+
+    def _repeat_legend(self, t) -> list[tuple[str, str]]:
+        """A RepeatMasker track's colour key: one row per colour used in the file, named
+        by the repeat types drawn in it (most hits first); types without a colour of
+        their own share one grey "Other" row."""
+        counts = getattr(t, "kind_counts", None) or {}
+        custom = getattr(self, "type_colors", {}) or {}
+        groups: dict[str, list] = {}
+        grey = _type_color("", {}).name()
+        for kind, n in sorted(counts.items(), key=lambda kv: -kv[1]):
+            c = _type_color(kind, custom).name()
+            parts = kind.split("/")
+            # Class_I/LINE, Class_II/Subclass_2/Helitron: the class alone says little
+            name = parts[-1] if parts[0].lower() in (
+                "class_i", "class_ii", "repeat", "unknown") else parts[0]
+            g = groups.setdefault(c, [0, []])
+            g[0] += n
+            if name not in g[1]:
+                g[1].append(name)
+        rows = []
+        for c, (_n, names) in sorted(groups.items(), key=lambda kv: (kv[0] == grey, -kv[1][0])):
+            rows.append((c, "Other" if c == grey and len(groups) > 1 else ", ".join(names)))
+        return rows
+
+    def _paint_legend_rows(self, p: QPainter, rows, y: float, y_end: float,
+                           font: QFont, mid: QColor) -> None:
+        """Colour swatch + text rows in the name column; rows that do not fit go."""
         fm = QFontMetrics(font)
         p.setFont(font)
         line_h = 11
@@ -4863,6 +4930,23 @@ class GenomeTracksMixin:
             kw["insert_range"] = t.insert_range(chrom)
         return lambda it: style.read_color(it, mode, **kw)
 
+    def _sample_label_rows(self, t, top: int, h: int, fm) -> list:
+        """A VCF track's sample names beside their rows: (y0, y1, text, width). Names
+        beside the track name or note are kept to under half the column."""
+        if not (_is_variant(t) and t.samples and self._row_h(t) >= 8):
+            return []
+        rh = self._row_h(t)
+        rows = min(len(t.samples), max(0, (h - TRACK_GAP - VAR_SITE_H - 2) // rh))
+        y0 = top + VAR_SITE_H + 2
+        out = []
+        for r in range(rows):
+            ya = y0 + r * rh - 1
+            limit = self.label_w - 20 if ya > top + 3 * NAME_LINE_H + 12 \
+                else int(self.label_w * 0.45)
+            text = fm.elidedText(t.samples[r], Qt.TextElideMode.ElideMiddle, limit)
+            out.append((ya, ya + rh + 1, text, fm.horizontalAdvance(text)))
+        return out
+
     def _paint_extra_labels(self, p: QPainter, fg: QColor, mid: QColor) -> None:
         font = QFont(p.font())
         fm = QFontMetrics(font)
@@ -4889,10 +4973,25 @@ class GenomeTracksMixin:
             name = f"Pinned · {t.name}" if t.settings.get("frozen") else t.name
             # a tall track shows a long name on up to NAME_MAX_LINES lines
             fit = 1 + max(0, (h - TRACK_GAP - 16 - 14 - 4) // NAME_LINE_H)
-            name_lines = wrap_track_name(fm, name, self.label_w - 12,
-                                         min(NAME_MAX_LINES, fit))
+            # a VCF's sample names sit right-aligned beside their rows, which start
+            # under the variant band: the name and note lines beside them stop short
+            # (the name wraps in the room left, the note goes on two lines)
+            samples = self._sample_label_rows(t, top, h, fm_small)
+
+            def room(y0: float, y1: float) -> float:
+                taken = [w_ for ya, yb, _s, w_ in samples if ya < y1 and yb > y0]
+                return self.label_w - 10 - (max(taken) + 8 if taken else 0)
+
+            name_w = self.label_w - 12
+            if samples:
+                name_w = min(name_w, int(room(top + NAME_LINE_H, top + 3 * NAME_LINE_H)))
+            name_lines = wrap_track_name(fm, name, name_w, min(NAME_MAX_LINES, fit))
+
             for j, line in enumerate(name_lines):
-                p.drawText(QRectF(6, top + j * NAME_LINE_H, self.label_w - 10, 16),
+                y_ = top + j * NAME_LINE_H
+                line = fm.elidedText(line, Qt.TextElideMode.ElideRight,
+                                     int(min(self.label_w - 10, room(y_ + 2, y_ + 14))))
+                p.drawText(QRectF(6, y_, self.label_w - 10, 16),
                            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, line)
             below = (len(name_lines) - 1) * NAME_LINE_H     # the note and legend move down
             note = ""
@@ -4930,24 +5029,33 @@ class GenomeTracksMixin:
             if noted:
                 p.setFont(small)
                 p.setPen(mid)
-                p.drawText(QRectF(6, top + 14 + below, self.label_w - 10, 12),
-                           Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, note)
-            if _is_variant(t) and t.samples and self._row_h(t) >= 8:
+                y_ = top + 14 + below
+                lines = [note]
+                if fm_small.horizontalAdvance(note) > room(y_ + 1, y_ + 11) \
+                        and " · " in note and h > 40 + below:
+                    lines = note.split(" · ", 1)
+                for j, text in enumerate(lines):
+                    yy = y_ + 11 * j
+                    text = fm_small.elidedText(text, Qt.TextElideMode.ElideRight,
+                                               int(room(yy + 1, yy + 11)))
+                    p.drawText(QRectF(6, yy, self.label_w - 10, 12),
+                               Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
+            if samples:
                 # sample names beside their rows
                 p.setFont(small)
                 p.setPen(fg)
-                rh = self._row_h(t)
-                rows = min(len(t.samples), max(0, (h - TRACK_GAP - VAR_SITE_H - 2) // rh))
-                y0 = top + VAR_SITE_H + 2
-                for r in range(rows):
-                    p.drawText(QRectF(14, y0 + r * rh - 1, self.label_w - 18, rh + 1),
-                               Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
-                               fm_small.elidedText(t.samples[r], Qt.TextElideMode.ElideMiddle,
-                                                   self.label_w - 20))
+                for ya, yb, text, _w in samples:
+                    p.drawText(QRectF(14, ya, self.label_w - 18, yb - ya),
+                               Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, text)
             if t.kind != gt.KIND_ANNOTATION and not _is_custom(t):
                 # the key sits just under the name, or under the note when there is one
                 key_y = top + (28 if noted else 18) + below
                 self._paint_color_legend(p, t, key_y, top + h - 4, small, mid, h)
+            elif getattr(t, "format", "") == "repeatmasker":
+                # the repeat types' colours, as many as the track's height holds
+                key_y = top + (28 if noted else 18) + below
+                self._paint_legend_rows(p, self._repeat_legend(t), key_y, top + h - 4,
+                                        small, mid)
             if k < last:
                 p.setPen(QPen(self._track_rule_color(), 1))
                 p.drawLine(QPointF(0, top + h - 2), QPointF(self.label_w, top + h - 2))

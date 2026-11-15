@@ -4035,6 +4035,29 @@ def test_repeatmasker_out_and_its_table_open_as_repeat_tracks(tmp_path):
     assert gt.track_kind_for(blast) == "blast"          # BLAST tables stay BLAST
 
 
+
+def test_repeat_track_shows_its_types_colours_under_its_name(qapp, genome, tmp_path):
+    """A RepeatMasker track's name column keys the colours of the repeat types in the
+    file (one row per colour, most hits first; unknown types share a grey "Other")."""
+    from genomeflow.widgets.genome_tracks_view import GenomeTracksMixin, _type_color
+
+    out = tmp_path / "genome.fa.out"
+    out.write_text(RM_OUT + RM_OUT.splitlines()[3].replace("LTR/TRIM", "Class_II/Subclass_2/"
+                                                           "Helitron") + "\n"
+                   + RM_OUT.splitlines()[3].replace("LTR/TRIM", "45S_rDNA/18S_rDNA") + "\n")
+    t = gt.open_track(out)
+    assert t.kind_counts["LTR/TRIM"] == 1
+
+    class V:
+        type_colors: dict = {}
+        _repeat_legend = GenomeTracksMixin._repeat_legend
+
+    rows = V()._repeat_legend(t)
+    names = [n for _c, n in rows]
+    assert set(names) == {"LTR", "Ty3_gypsy", "Helitron", "Other"} and names[-1] == "Other"
+    assert dict((n, c) for c, n in rows)["Helitron"] == _type_color("helitron", {}).name()
+
+
 def test_read_labels_are_drawn_over_the_tiles_at_screen_size(qapp, genome, tmp_path):
     """Insertion and deletion lengths are not baked into the tiles: they are kept in
     bases and drawn over them each frame (like gene names), so a zoom that stretches
@@ -4078,4 +4101,55 @@ def test_read_labels_are_drawn_over_the_tiles_at_screen_size(qapp, genome, tmp_p
     with um.patch.object(c, "_tile_cache", {}):              # tiles still missing
         assert sorted(texts()) == ["20", "33"]
     assert gtv._pack_label_sink(gtv._new_label_sink(0)) is None
+    panel.close()
+
+
+def test_extract_insertion_sequences_of_one_track_in_the_selected_region(
+        qapp, genome, tmp_path, monkeypatch):
+    """Right-click a read track > Extract insertion sequences: the inserted bases of
+    that track's reads in the selected region (longer than the Insertions size) go
+    to <bam>_<chrom>_<start>-<end>_insertions.fa beside the BAM."""
+    pysam = pytest.importorskip("pysam")
+    from PySide6.QtWidgets import QMessageBox
+
+    seq = "ACGT" * 2500
+    lines = ["@SQ\tSN:chr1\tLN:10000"]
+    for i in range(4):
+        p = 100 + i * 5                        # 40 matched, then the insertion, then 40
+        ins = ("GGGGCCCCAA" if i < 3 else "TT")
+        read = seq[p:p + 40] + ins + seq[p + 40:p + 80]
+        lines.append(f"r{i}\t{16 if i == 1 else 0}\tchr1\t{p + 1}\t60\t40M{len(ins)}I40M\t"
+                     f"*\t0\t0\t{read}\t*")
+    sam = tmp_path / "ins.sam"
+    sam.write_text("\n".join(lines) + "\n")
+    bam = tmp_path / "ins.bam"
+    pysam.sort("-o", str(bam), str(sam))
+    pysam.index(str(bam))
+    _session, panel = _open_bam(qapp, genome, bam)
+    c = panel.canvas
+    c.show_range(80, 260)
+    _wait_reads(qapp, c)
+    i = next(k for k, x in enumerate(c.tracks) if x.kind == gt.KIND_ALIGNMENT)
+    c.set_region_selection(139, 148)        # insertions after 140, 145 (150, 155 out)
+    monkeypatch.setattr(QMessageBox, "exec", lambda self: 0)
+    panel._extract_insertions(i)
+    out = tmp_path / "ins_chr1_140-148_insertions.fa"
+    text = out.read_text()
+    assert text.count(">") == 2 and "GGGGCCCCAA" in text
+    assert ">r0 chr1:140 length=10 strand=+" in text and ">r1 chr1:145 length=10 strand=-" in text
+    c.set_region_selection(100, 300)        # the 2 bp one stays under the size (5)
+    panel._extract_insertions(i)
+    text = (tmp_path / "ins_chr1_101-300_insertions.fa").read_text()
+    assert text.count(">") == 3 and "TT\n" not in text
+    from PySide6.QtWidgets import QMenu
+
+    menu = QMenu()
+    panel._fill_track_menu(menu, i)
+    act = next(x for x in menu.actions() if x.text() == "Extract insertion sequences…")
+    assert act.isEnabled()
+    c.set_region_selection(None)
+    menu = QMenu()
+    panel._fill_track_menu(menu, i)
+    act = next(x for x in menu.actions() if x.text() == "Extract insertion sequences…")
+    assert not act.isEnabled()
     panel.close()

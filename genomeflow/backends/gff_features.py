@@ -435,6 +435,11 @@ def _feature_color(feature_type: str) -> str:
     for prefix, color in _TYPE_COLORS.items():
         if key.startswith(prefix):
             return color
+    # a RepeatMasker class path (Class_II/Subclass_2/Helitron): its deeper parts
+    for part in key.split("/")[1:]:
+        for prefix, color in _TYPE_COLORS.items():
+            if part.startswith(prefix):
+                return color
     return "#7f8c8d"
 
 
