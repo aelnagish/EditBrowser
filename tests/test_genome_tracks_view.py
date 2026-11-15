@@ -1730,6 +1730,24 @@ def test_sessions_list_current_on_top_filter_rename_remove(qapp, genome, tmp_pat
     assert paths[3] not in gbw.recent_sessions() and paths[4] not in gbw.recent_sessions()
     assert paths[3].is_file() and sp._selected == []
     assert sp.count.text() == "3"
+    # every window's list is the same: a second list follows the first one's change
+    other = SessionsPanel()
+    other.refresh(None)
+    assert other.count.text() == "3"
+    gbw.forget_session(paths[0])
+    assert sp.count.text() == "2" and other.count.text() == "2"
+    gbw.remember_session(paths[0])
+    assert other.count.text() == "3"
+    other.close()
+    # Shift-click picks the range from the last clicked session
+    with mock.patch.object(_QA, "keyboardModifiers",
+                           staticmethod(lambda: _Qt.KeyboardModifier.NoModifier)):
+        sp._row_clicked(sp._shown_paths()[0])
+    with mock.patch.object(_QA, "keyboardModifiers",
+                           staticmethod(lambda: _Qt.KeyboardModifier.ShiftModifier)):
+        sp._row_clicked(sp._shown_paths()[2])
+    assert sp._selected == sp._shown_paths()[:3]
+    sp.select_sessions([])
     sp.filter.setText("s2")
     assert sp._list.count() == 1 and sp.count.text() == "1 of 3"
     sp.filter.clear()
@@ -3764,4 +3782,79 @@ def test_bam_of_another_genome_says_so_not_loading(qapp, genome, tmp_path):
     t = next(x for x in c.tracks if x.kind == gt.KIND_ALIGNMENT)
     got = c._reads_span(t, 100, 220, c.viewport().width())
     assert isinstance(got, str) and got.startswith("No reads:") and old in got
+    # zoomed out past the read window: the same warning, never "Zoom in below …"
+    note = c._zoom_note(t, "reads")
+    assert note.startswith("No reads:") and "Zoom in" not in note
+    panel.close()
+
+
+def test_track_menu_ticks_turn_off_and_on(qapp, genome, tmp_path):
+    """Shade MAPQ 0 / Fade low-quality / Mark soft clips and the Hide items toggle."""
+    from PySide6.QtWidgets import QMenu
+
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    c = panel.canvas
+    i = next(k for k, x in enumerate(c.tracks) if x.kind == gt.KIND_ALIGNMENT)
+    t = c.tracks[i]
+    for key, label, fill in (
+            ("shade_mapq", "Shade MAPQ 0 reads", panel._fill_track_menu),
+            ("flag_clips", "Mark soft clips ≥ 20 bp", panel._fill_track_menu),
+            ("hide_duplicates", "Duplicates", panel._fill_filter_menu)):
+        from genomeflow.backends import alignment_style as style
+
+        before = bool(t.settings.get(key, style.FILTER_DEFAULTS.get(key, True)))
+        menu = QMenu()
+        fill(menu, i)
+        acts = [a for a in menu.actions() if a.text() == label]
+        for sub in menu.findChildren(QMenu):
+            acts += [a for a in sub.actions() if a.text() == label]
+        acts[0].trigger()
+        assert bool(t.settings[key]) is (not before)
+        menu.deleteLater()
+    panel.close()
+
+
+def test_mismatches_show_at_wide_zoom_up_to_the_display_setting(qapp, genome, tmp_path):
+    """Display > Mismatches up to: mismatches (and insertions) are marked on the reads
+    in wide views and in squished mode too (IGV); 0 = close zoom only, as before."""
+    import unittest.mock as um
+
+    from PySide6.QtGui import QImage, QPainter
+
+    from genomeflow.widgets import genome_tracks_view as gtv
+    from genomeflow.widgets.layout_panel import MISMATCH_KB_DEFAULT
+
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    c = panel.canvas
+    t = next(x for x in c.tracks if x.kind == gt.KIND_ALIGNMENT)
+    c.show_range(0, 8000)                           # far below 2 bp per pixel
+    _wait_reads(qapp, c)
+    assert c.ppb < gtv.MISMATCH_MIN_PPB
+    lp = panel.layout_panel
+    assert lp.mismatch_window.value() == MISMATCH_KB_DEFAULT
+
+    def marked(mode: str) -> set:
+        t.settings["mode"] = mode
+        got: set = set()
+        img = QImage(1000, 600, QImage.Format.Format_ARGB32_Premultiplied)
+        p = QPainter(img)
+        with um.patch.object(type(c), "_paint_read_details",
+                             lambda self, p_, t_, later, *a: got.update(
+                                 pos for _it, _y, mm in later for pos, *_r in mm)):
+            c._paint_alignment_rows(p, t, 0, 0, 8000)
+        p.end()
+        return got
+
+    try:
+        lp.mismatch_window.setValue(100)             # the setting reaches the canvas
+        assert c.mismatch_window_bp == 100_000 and c._mismatches_wide()
+        assert 150 in marked(gtv.MODE_EXPANDED) and 150 in marked(gtv.MODE_SQUISHED)
+        lp.mismatch_window.setValue(0)               # close zoom only
+        assert not c._mismatches_wide() and not marked(gtv.MODE_EXPANDED)
+        assert lp.mismatch_window.text() == "Close zoom only"
+        lp.mismatch_window.setValue(5)               # narrower than this view
+        assert not c._mismatches_wide()
+    finally:
+        panel._set_mismatch_window(MISMATCH_KB_DEFAULT)
+        t.settings["mode"] = gtv.MODE_EXPANDED
     panel.close()

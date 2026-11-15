@@ -37,6 +37,7 @@ ALN_SQUISH_H = 4
 ALN_COLLAPSE_H = 2          # collapsed: 2 px lines, no gap, a density picture
 NOTE_H = 14
 TRACK_GAP = 6
+MISSING_SEQ_NOTE = "No reads:"   # a BAM with no sequence by the name in view
 ROWS_AIR = 2                # at most this under the last read row, in every display mode
 DEFAULT_ANN_ROWS = 8
 DEFAULT_ALN_ROWS = 20       # rows of an alignment track in the old row-count setting
@@ -59,6 +60,7 @@ MIN_ROWS_H = 12           # a track dragged shorter still keeps one row
 RESIZE_GRAB = 4           # px either side of a track's bottom line that resize it
 MAX_DRAWN = 30_000        # above this, paint only the rows on screen (not every read)
 MISMATCH_MIN_PPB = 0.5    # draw mismatches from 2 bp per pixel
+MISMATCH_WINDOW_BP = 200_000  # and in views up to this wide (Display > Mismatches up to)
 # past BAM_READ_WINDOW: coverage graph + note (no empty read-row stack)
 WIDE_ALN_H = ALN_COV_H + 2 + NOTE_H
 WIDE_JUNCTION_H = NOTE_H + 8
@@ -1746,7 +1748,7 @@ class GenomeTracksMixin:
                 self._paint_wide_mapping(p, t, top, bp0, bp1, w, mid, note)
             else:
                 # Coverage is its own track: only the zoom note on the BAM row stack.
-                p.setPen(mid)
+                p.setPen(self._note_pen(note, mid))
                 p.drawText(QRectF(self.label_w + 6, top + 2, w - self.label_w - 12, NOTE_H),
                            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, note)
             return
@@ -1791,14 +1793,14 @@ class GenomeTracksMixin:
             if not self._view_busy() and cov_band:
                 self._paint_alignment_head(p, t, top, bp0, bp1, w, mid, note=span)
             elif not self._view_busy() and isinstance(span, str):
-                p.setPen(mid)
+                p.setPen(self._note_pen(span, mid))
                 p.drawText(QRectF(self.label_w + 6, top + 2, w - self.label_w - 12, NOTE_H),
                            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, span)
             return
         if cov_band:
             self._paint_alignment_head(p, t, top, bp0, bp1, w, mid, note=span)
         elif isinstance(span, str):
-            p.setPen(mid)
+            p.setPen(self._note_pen(span, mid))
             p.drawText(QRectF(self.label_w + 6, top + 2, w - self.label_w - 12, NOTE_H),
                        Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, span)
 
@@ -1893,7 +1895,11 @@ class GenomeTracksMixin:
 
     def _zoom_note(self, t, what: str) -> str:
         """Why ``what`` (reads / junctions) are not shown: too many reads here, or a
-        view wider than any read could be seen in."""
+        view wider than any read could be seen in. A file with no sequence by this
+        name says so at every zoom: zooming in would not help."""
+        missing = self._missing_sequence_note(t)
+        if missing:
+            return missing
         span = self.visible_span()
         fn = getattr(t, "reads_limited_by_depth", None)
         many = bool(fn(*span)) if fn is not None and span is not None else False
@@ -1901,6 +1907,13 @@ class GenomeTracksMixin:
             return (f"Too many reads at this width: zoom in below "
                     f"{self._read_span_kb(t)} to see the {what}")
         return f"Zoom in below {self._read_span_kb(t)} to see the {what}"
+
+    def _note_pen(self, note: str, mid):
+        """Grey for the usual notes; the text colour (black) for a file that cannot
+        show anything here, which needs the user's attention."""
+        if note.startswith(MISSING_SEQ_NOTE):
+            return self.palette().color(self.palette().ColorRole.Text)
+        return mid
 
     def _missing_sequence_note(self, t) -> str:
         """The note for a BAM with no sequence by the name of the one in view (aligned
@@ -1917,7 +1930,7 @@ class GenomeTracksMixin:
             return ""
         shown = ", ".join(names[:3]) + (f" … ({len(names):,} in all)" if len(names) > 3
                                          else "")
-        return (f"No reads: this file has no sequence named {m.ref_id} "
+        return (f"{MISSING_SEQ_NOTE} this file has no sequence named {m.ref_id} "
                 f"(it has {shown}). Was it aligned to another genome?")
 
     def _reads_span(self, t, bp0: int, bp1: int, w: int):
@@ -4041,19 +4054,31 @@ class GenomeTracksMixin:
         else:
             self._cov_max[id(t)] = 0.0
         if note:
-            if cov is None and isinstance(t, gt.IndexedBamTrack):
+            pen = self._note_pen(note, mid)
+            if cov is None and isinstance(t, gt.IndexedBamTrack) and not note.startswith(
+                    MISSING_SEQ_NOTE):
                 note += " · right-click the track name to compute whole-genome coverage"
-            p.setPen(mid)
+            p.setPen(pen)
             p.drawText(QRectF(self.label_w + 6, top + ALN_COV_H + 2, w - self.label_w - 12,
                               NOTE_H),
                        Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, note)
+
+    def _mismatches_wide(self) -> bool:
+        """True when the view is no wider than Display > Mismatches up to: mismatches
+        and insertions are marked at any zoom and in every mode (IGV), as 1 px ticks."""
+        window = int(getattr(self, "mismatch_window_bp", MISMATCH_WINDOW_BP) or 0)
+        if window <= 0 or self.ppb <= 0:
+            return False
+        view_bp = max(1.0, self.viewport().width() - self.label_w) / self.ppb
+        return view_bp <= window * 1.001
 
     def _paint_alignment_rows(self, p, t, rows_top, a, b) -> None:
         m = self.model
         rh = self._row_h(t)
         collapsed = self._mode(t) == MODE_COLLAPSED
         squished = self._mode(t) == MODE_SQUISHED or collapsed
-        show_mism = self.ppb >= MISMATCH_MIN_PPB and not squished
+        close = self.ppb >= MISMATCH_MIN_PPB and not squished
+        show_mism = close or self._mismatches_wide()
         letters = self.ppb >= 7.0 and not squished
         ref = m.reference or ""
         font = QFont(p.font())
@@ -4072,7 +4097,8 @@ class GenomeTracksMixin:
         shade = bool(t.settings.get("shade_mapq", True))
         clip_min = int(t.settings.get("clip_min", DEFAULT_CLIP_MIN)) \
             if t.settings.get("flag_clips", True) else 0
-        alleles = {} if show_mism else None     # position -> {base: reads}
+        # allele bars need every read here: close zoom only (wide views stay cheap)
+        alleles = {} if close else None     # position -> {base: reads}
         pairs = t.pairs and not squished and not collapsed
         chrom = t.resolve(m.ref_id)
         mate_lines: list = []
@@ -4084,16 +4110,18 @@ class GenomeTracksMixin:
         n_here = count_fn(m.ref_id, a, b + 1) if count_fn is not None else 0
         shown_only = alleles is None or n_here > MAX_DRAWN
         placed = self._placed(t, a, b + 1, shown_only=shown_only)
-        if alleles is not None and ref:
-            gt.prime_mismatches([it for it, _y in placed], ref)   # all at once
+        if show_mism and ref:
+            gt.prime_mismatches([it for it, y_ in placed
+                                 if alleles is not None or y_ is not None], ref)
         for it, yoff in placed:
-            if alleles is not None and ref:
+            if show_mism and ref and (alleles is not None or yoff is not None):
                 if it.cs:
                     gt.cs_details(it)
                 mm = gt.mismatches_against(it, ref, a, b + 1, offsets=True)
-                for pos, base, _k in mm:
-                    d = alleles.setdefault(pos, {})
-                    d[base] = d.get(base, 0) + 1
+                if alleles is not None:
+                    for pos, base, _k in mm:
+                        d = alleles.setdefault(pos, {})
+                        d[base] = d.get(base, 0) + 1
             else:
                 mm = ()
             if yoff is None:
@@ -4272,21 +4300,32 @@ class GenomeTracksMixin:
         for rect, base in texts:
             p.setPen(self._colors.get(base, (None, QColor("#000000")))[1])
             p.drawText(rect, Qt.AlignmentFlag.AlignCenter, base)
+        # insertions: plain lines in one call (wide views hold thousands); a box with
+        # the length where there is room
+        ins_lines = []
+        boxes_ins = []
+        labelled = ppb >= 2 or ppb >= MISMATCH_MIN_PPB
         for it, y, _mm in later:
             for pos, n in style.insertions(it):
                 if not a <= pos <= b:
                     continue
                 x = x_base + pos * ppb
+                if labelled and n > 1 and (ppb >= 2 or n >= 20) and body >= 7:
+                    boxes_ins.append((x, y, n))
+                else:
+                    ins_lines.append(QLineF(x, y, x, y + body))
+        if ins_lines:
+            p.setPen(QPen(_INS, 2 if ppb > 2 else 1))
+            p.drawLines(ins_lines)
+        if boxes_ins:
+            white = QColor("#ffffff")
+            for x, y, n in boxes_ins:
                 label = f"{n:,}"
                 tw = fm.horizontalAdvance(label) + 4
-                if n > 1 and (ppb >= 2 or n >= 20) and body >= 7:
-                    box = QRectF(x - tw / 2, y, tw, body)
-                    p.fillRect(box, _INS)
-                    p.setPen(QColor("#ffffff"))
-                    p.drawText(box, Qt.AlignmentFlag.AlignCenter, label)
-                else:
-                    p.setPen(QPen(_INS, 2 if ppb > 2 else 1))
-                    p.drawLine(QPointF(x, y), QPointF(x, y + body))
+                box = QRectF(x - tw / 2, y, tw, body)
+                p.fillRect(box, _INS)
+                p.setPen(white)
+                p.drawText(box, Qt.AlignmentFlag.AlignCenter, label)
 
     def _paint_allele_bars(self, p, t, cov_top, a, b, alleles) -> None:
         """Coverage bars split by base where enough reads differ from the reference

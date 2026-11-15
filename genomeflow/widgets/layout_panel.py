@@ -32,6 +32,7 @@ COVERAGE_SCALES = (("Log", "log"), ("Linear", "linear"))
 SCROLL_READS_DEFAULT = 60     # % of the read columns in view drawn before a scroll goes on
 READ_WINDOW_KB_DEFAULT = 200  # Reads up to: the widest view (kb) that shows reads
 MAX_READS_K_DEFAULT = 1000    # Max reads: thousands of reads one view may hold
+MISMATCH_KB_DEFAULT = 200     # Mismatches up to: widest view (kb) marking mismatches
 
 DISPLAY_HELP = (
     "<b>Label</b>: where gene and feature names go: on the gene, below it, or hidden."
@@ -48,6 +49,9 @@ DISPLAY_HELP = (
     "<br><b>Max reads</b>: the most reads one view may hold, in thousands, counting "
     "every read in view (also those in rows below the track's height). Deep places "
     "reach it sooner and say \u201cToo many reads at this width\u201d: zoom in there."
+    "<br><b>Mismatches up to</b>: the widest view that marks mismatches (one pixel, "
+    "coloured by base) and insertions (purple lines) on the reads, in every display "
+    "mode. Close zoom only: as before, from 2 bp per pixel on expanded reads."
     "<br><b>Coverage</b>: Log or Linear for the coverage tracks (the bigWig Show "
     "coverage adds) and BAM coverage. Log keeps low depth visible next to high "
     "peaks; the numbers are always real depth. Each track can also be set from its "
@@ -107,6 +111,7 @@ class LayoutPanel(QWidget):
     scrollReadsChanged = Signal(int)   # % (see SCROLL_READS_DEFAULT)
     coverageScaleChanged = Signal(str)  # "log" | "linear"
     readLimitsChanged = Signal(int, int)   # widest view (kb), max reads (thousands)
+    mismatchWindowChanged = Signal(int)    # widest view (kb) marking mismatches; 0 = close
 
     def __init__(self, style: dict | None = None, parent=None) -> None:
         super().__init__(parent)
@@ -194,6 +199,21 @@ class LayoutPanel(QWidget):
             "those in rows below the track's height). Where there are more, zoom in "
             "to see them: deep places show reads only in narrower views.")
         form.addRow("Max reads", self.max_reads)
+        self.mismatch_window = NoWheelSpinBox(self)
+        self.mismatch_window.setRange(0, 1000)
+        self.mismatch_window.setSingleStep(50)
+        self.mismatch_window.setSuffix(" kb")
+        self.mismatch_window.setSpecialValueText("Close zoom only")
+        self.mismatch_window.setFixedHeight(RAIL_FIELD_H)
+        self.mismatch_window.setValue(MISMATCH_KB_DEFAULT)
+        self._hints.bind(
+            self.mismatch_window,
+            "The widest view that marks mismatches and insertions on the reads, as "
+            "IGV does: a pixel coloured by base for a mismatch, a purple line for an "
+            "insertion. Set it to 0 to see them only at close zoom.")
+        form.addRow("Mismatches up to", self.mismatch_window)
+        self.mismatch_window.valueChanged.connect(
+            lambda v: None if self._filling else self.mismatchWindowChanged.emit(int(v)))
         for spin in (self.read_window, self.max_reads):
             spin.valueChanged.connect(
                 lambda _v: None if self._filling else self.readLimitsChanged.emit(
@@ -238,6 +258,8 @@ class LayoutPanel(QWidget):
             self.scroll_reads.setValue(SCROLL_READS_DEFAULT),
             self.set_read_limits(READ_WINDOW_KB_DEFAULT, MAX_READS_K_DEFAULT),
             self.readLimitsChanged.emit(READ_WINDOW_KB_DEFAULT, MAX_READS_K_DEFAULT),
+            self.set_mismatch_window(MISMATCH_KB_DEFAULT),
+            self.mismatchWindowChanged.emit(MISMATCH_KB_DEFAULT),
             self.set_coverage_scale(DEFAULT_COVERAGE_SCALE),
             self.coverageScaleChanged.emit(DEFAULT_COVERAGE_SCALE)))
         from genomeflow.widgets import help_button
@@ -293,6 +315,13 @@ class LayoutPanel(QWidget):
         try:
             self.read_window.setValue(int(window_kb))
             self.max_reads.setValue(int(max_reads_k))
+        finally:
+            self._filling = False
+
+    def set_mismatch_window(self, kb: int) -> None:
+        self._filling = True
+        try:
+            self.mismatch_window.setValue(int(kb))
         finally:
             self._filling = False
 

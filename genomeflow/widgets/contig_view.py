@@ -4062,6 +4062,15 @@ class ContigViewPanel(QWidget):
         self.layout_panel.set_read_limits(gt.BAM_READ_WINDOW // 1000,
                                           gt.VIEW_READ_BUDGET // 1000)
         self.layout_panel.readLimitsChanged.connect(self._set_read_limits)
+        from genomeflow.widgets.layout_panel import MISMATCH_KB_DEFAULT
+
+        try:
+            mm_kb = int(_read_text("mismatch_kb", str(MISMATCH_KB_DEFAULT)))
+        except ValueError:
+            mm_kb = MISMATCH_KB_DEFAULT
+        self.canvas.mismatch_window_bp = max(0, min(1000, mm_kb)) * 1000
+        self.layout_panel.set_mismatch_window(self.canvas.mismatch_window_bp // 1000)
+        self.layout_panel.mismatchWindowChanged.connect(self._set_mismatch_window)
         cov_scale = str(_read_text("coverage_scale", DEFAULT_COVERAGE_SCALE) or DEFAULT_COVERAGE_SCALE)
         if cov_scale not in ("log", "linear"):
             cov_scale = DEFAULT_COVERAGE_SCALE
@@ -5571,10 +5580,13 @@ class ContigViewPanel(QWidget):
             for label, key in (("Shade MAPQ 0 reads", "shade_mapq"),
                                ("Fade low-quality bases", "shade_quality"),
                                ("Mark soft clips ≥ 20 bp", "flag_clips")):
-                act = menu.addAction(label,
-                                     lambda on, k=key: self._set_track_setting(i, k, on))
+                act = menu.addAction(label)
                 act.setCheckable(True)
                 act.setChecked(bool(t.settings.get(key, True)))
+                # toggled carries the new state (addAction(text, slot) calls the slot
+                # with no argument, so these never turned off)
+                act.toggled.connect(
+                    lambda on, k=key: self._set_track_setting(i, k, bool(on)))
         menu.addSeparator()
         n = len(self.canvas.tracks)
         targets = self._menu_targets(i)
@@ -5619,7 +5631,10 @@ class ContigViewPanel(QWidget):
         else:
             menu.addAction("Remove track", lambda: self._remove_track(i))
         for w in t.warnings:
-            act = menu.addAction(w)
+            if w.startswith("Nothing on "):
+                continue          # the track itself says so; a long line widened the menu
+            # a long note is cut, so the menu keeps its usual width
+            act = menu.addAction(w if len(w) <= 60 else w[:57].rstrip() + "…")
             act.setEnabled(False)
 
     def _fill_color_menu(self, menu: QMenu, i: int) -> None:
@@ -5656,9 +5671,10 @@ class ContigViewPanel(QWidget):
         for label, key in (("Duplicates", "hide_duplicates"), ("QC-failed", "hide_qcfail"),
                            ("Secondary", "hide_secondary"),
                            ("Supplementary", "hide_supplementary")):
-            act = menu.addAction(label, lambda on, k=key: self._set_track_setting(i, k, on))
+            act = menu.addAction(label)
             act.setCheckable(True)
             act.setChecked(bool(t.settings.get(key, style.FILTER_DEFAULTS[key])))
+            act.toggled.connect(lambda on, k=key: self._set_track_setting(i, k, bool(on)))
         menu.addSeparator()
         mq = int(t.settings.get("min_mapq", 0) or 0)
         menu.addAction(f"Below MAPQ {mq}…" if mq else "Below a MAPQ…",
@@ -6723,6 +6739,12 @@ class ContigViewPanel(QWidget):
         gt.set_read_limits(int(window_kb) * 1000, int(max_reads_k) * 1000)
         _write("read_window_kb", str(gt.BAM_READ_WINDOW // 1000))
         _write("max_reads_k", str(gt.VIEW_READ_BUDGET // 1000))
+        self.canvas._tracks_changed()
+
+    def _set_mismatch_window(self, kb: int) -> None:
+        """Display > Mismatches up to: every BAM track, at once."""
+        self.canvas.mismatch_window_bp = max(0, min(1000, int(kb))) * 1000
+        _write("mismatch_kb", str(self.canvas.mismatch_window_bp // 1000))
         self.canvas._tracks_changed()
 
     def _set_scroll_reads(self, pct: int) -> None:

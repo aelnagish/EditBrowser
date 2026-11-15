@@ -161,6 +161,11 @@ class SessionsPanel(QWidget):
         self._paths: list[Path] = []
         self._selected: list[Path] = []
         self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)   # Delete removes the picked
+        # the same list in every window and tab: any change to the recent sessions
+        # (saved, opened, renamed, removed anywhere) refreshes this one too
+        from genomeflow.widgets import genome_browser_window as gbw
+
+        gbw.recent_sessions_hub().changed.connect(self._recent_changed)
 
     def refresh(self, current: Path | None = None,
                 recent: list[Path] | None = None) -> None:
@@ -184,6 +189,10 @@ class SessionsPanel(QWidget):
         self._paths = shown
         self._selected = [p for p in getattr(self, "_selected", []) if p in shown]
         self._rebuild()
+
+    def _recent_changed(self) -> None:
+        if not getattr(self, "_refreshing", False):
+            self.refresh(self._current_path)
 
     def _rebuild(self) -> None:
         while self._list.count():
@@ -235,8 +244,12 @@ class SessionsPanel(QWidget):
                                  if path in self._selected else self._selected + [path])
             self._anchor = path
         elif mods & Qt.KeyboardModifier.ShiftModifier and path in rows:
+            # the range from the last picked (or clicked) session, else from the top
             anchor = getattr(self, "_anchor", None)
-            a = rows.index(anchor) if anchor in rows else rows.index(path)
+            if anchor not in rows:
+                anchor = self._selected[-1] if self._selected else rows[0]
+                self._anchor = anchor
+            a = rows.index(anchor)
             b = rows.index(path)
             self.select_sessions(rows[min(a, b):max(a, b) + 1])
         else:

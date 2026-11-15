@@ -16,7 +16,7 @@ import json
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QSettings, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QObject, QSettings, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QGuiApplication, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
@@ -52,6 +52,28 @@ def _settings() -> QSettings:
     return QSettings()
 
 
+class _RecentSessions(QObject):
+    """Tells every window's Sessions list when the recent sessions change, so the
+    lists stay the same in all windows and tabs."""
+
+    changed = Signal()
+
+
+_recent_hub: _RecentSessions | None = None
+
+
+def recent_sessions_hub() -> _RecentSessions:
+    global _recent_hub
+    if _recent_hub is None:
+        _recent_hub = _RecentSessions()
+    return _recent_hub
+
+
+def _set_recent(keep: list[str]) -> None:
+    _settings().setValue(RECENT_KEY, keep)
+    recent_sessions_hub().changed.emit()
+
+
 def recent_sessions() -> list[Path]:
     """Genome browser sessions opened before, last used first (existing ones only)."""
     raw = _settings().value(RECENT_KEY) or []
@@ -62,13 +84,13 @@ def recent_sessions() -> list[Path]:
 
 def remember_session(session: Path) -> None:
     keep = [str(session)] + [str(p) for p in recent_sessions() if p != Path(session)]
-    _settings().setValue(RECENT_KEY, keep[:MAX_RECENT])
+    _set_recent(keep[:MAX_RECENT])
 
 
 def forget_session(session: Path) -> None:
     """Off the recent list (the file is left alone)."""
     keep = [str(p) for p in recent_sessions() if p != Path(session)]
-    _settings().setValue(RECENT_KEY, keep)
+    _set_recent(keep)
 
 
 def rename_recent_session(old: Path, new: Path) -> None:
@@ -79,7 +101,7 @@ def rename_recent_session(old: Path, new: Path) -> None:
     keep = [str(new) if Path(p) == Path(old) else str(p) for p in raw if p]
     if str(new) not in keep:
         keep.insert(0, str(new))
-    _settings().setValue(RECENT_KEY, keep[:MAX_RECENT])
+    _set_recent(keep[:MAX_RECENT])
 
 
 def session_reference(session: Path) -> Path | None:
