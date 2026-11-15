@@ -306,14 +306,22 @@ class LayoutPanel(QWidget):
         reset_row.addSpacing(6)
         reset_row.addWidget(self.help, 0, Qt.AlignmentFlag.AlignVCenter)
         self.label.currentIndexChanged.connect(lambda _i: self._emit())
-        for w in (self, self.label):
-            w.setSizePolicy(QSizePolicy.Policy.Ignored, w.sizePolicy().verticalPolicy())
+        # Prefer shrinking the fields, not the labels (Ignored clipped "Mismatches"
+        # and the other left-hand names when the rail was tight).
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        self.label.setSizePolicy(QSizePolicy.Policy.Ignored,
+                                 self.label.sizePolicy().verticalPolicy())
+        label_w = 0
         for form in self._forms:
             for r in range(form.rowCount()):
                 item = form.itemAt(r, QFormLayout.ItemRole.LabelRole)
                 lab = item.widget() if item is not None else None
                 if isinstance(lab, QLabel):
                     lab.setStyleSheet(f"color: {muted};")
+                    lab.setMinimumWidth(lab.sizeHint().width())
+                    label_w = max(label_w, lab.minimumWidth())
+        if label_w:
+            self.setMinimumWidth(label_w + 120)
         self.setStyleSheet(_FIELD_QSS)
         self.set_style(style or ANN_STYLE_DEFAULT)
 

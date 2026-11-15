@@ -139,6 +139,26 @@ def test_compact_hover_card_sizes_to_short_hint(qapp):
     tip.close()
 
 
+def test_compact_long_hint_wraps_instead_of_clipping(qapp):
+    """Display/rail help longer than the locus sample wraps; full text stays visible."""
+    from PySide6.QtWidgets import QLabel
+
+    from genomeflow.widgets.track_item_popup import HOVER_DETAIL_W, HoverCard
+
+    text = ("Deletions and splice junctions longer than this are highlighted: a "
+            "deletion as a dark line with its length, a splice as a thin blue line. "
+            "On/off is on the track menu.")
+    tip = HoverCard(lines=[text], compact=True)
+    tip.show_at(QPoint(20, 20))
+    qapp.processEvents()
+    plains = tip.findChildren(QLabel, "plain")
+    assert plains and plains[0].wordWrap()
+    assert text in plains[0].text()
+    assert tip.width() <= HOVER_DETAIL_W + 40
+    assert plains[0].height() > plains[0].fontMetrics().lineSpacing() + 6
+    tip.close()
+
+
 def test_compact_bookmark_tip_width_follows_locus_not_name(qapp):
     """Width is the longest line capped at figure-2 locus; chrom/position stay one line."""
     from PySide6.QtWidgets import QLabel

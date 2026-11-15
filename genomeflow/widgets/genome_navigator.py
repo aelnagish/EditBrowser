@@ -1525,7 +1525,7 @@ class NavigatorRail(QWidget):
         body.setObjectName("navigatorBody")
         scroll.setWidget(body)
         lay = QVBoxLayout(body)
-        lay.setContentsMargins(6, 6, 4, 6)     # close to the edge and the tab strip
+        lay.setContentsMargins(10, 6, 6, 6)    # left pad so form labels are not clipped
         lay.setSpacing(6)          # a little air between section headers; rules add the break
         head = QLabel(title, body)
         head.setObjectName("railPageTitle")

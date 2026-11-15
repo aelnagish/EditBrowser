@@ -267,18 +267,27 @@ class HoverCard(QFrame):
             # measured in the labels' font (QLabel#plain: 12px), not the card's
             plain_font = QFont(self.font())
             plain_font.setPixelSize(12)
-            pads = _key_pads(QFontMetrics(plain_font), raw) if self.compact else None
+            plain_fm = QFontMetrics(plain_font)
+            pads = _key_pads(plain_fm, raw) if self.compact else None
+            fig2 = plain_fm.horizontalAdvance(HOVER_LOCUS_SAMPLE)
+            longest = max((plain_fm.horizontalAdvance(t) + (pads[i] if pads else 0)
+                           for i, t in enumerate(raw)), default=0)
+            # Compact short tips (bookmarks, coverage): one line, width = longest,
+            # capped at the figure-2 locus. Longer Display/rail hints wrap inside
+            # HOVER_DETAIL_W so the reminding card never clips mid-word.
+            wrap_compact = False
             if self.compact or not wide:
-                fig2 = fm.horizontalAdvance(HOVER_LOCUS_SAMPLE)
-                longest = max((fm.horizontalAdvance(t) + (pads[i] if pads else 0)
-                               for i, t in enumerate(raw)), default=0)
-                # +8: advance can undershoot, and a tight width wraps at the space in
-                # "Position 4,278,410".
-                max_w = max(40, min(longest + 8, fig2))
-                soft_break = False
+                if self.compact and longest + 8 > fig2:
+                    max_w = min(max(fig2, HOVER_DETAIL_W), HOVER_MAX_W)
+                    wrap_compact = True
+                    soft_break = False
+                else:
+                    max_w = max(40, min(longest + 8, fig2))
+                    soft_break = False
             else:
                 max_w = HOVER_MAX_W
                 soft_break = True
+            do_wrap = (not self.compact) or wrap_compact
             for i, text in enumerate(raw):
                 wrapable = text
                 if soft_break:
@@ -287,14 +296,13 @@ class HoverCard(QFrame):
                 lab = QLabel(wrapable, self)
                 lab.setObjectName("plain")
                 lab.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-                # Compact coverage tips stay one line each; name/path tips still wrap.
-                lab.setWordWrap(not self.compact)
+                lab.setWordWrap(do_wrap)
                 # Pin every line to the same width so a short title cannot squeeze the card.
                 lab.setFixedWidth(max_w)
                 if pads:
                     lab.setContentsMargins(pads[i], 0, 0, 0)
-                if wide:
-                    lab.setMinimumWidth(min(HOVER_MAX_W, 420))
+                if wide or wrap_compact:
+                    lab.setMinimumWidth(min(max_w, HOVER_DETAIL_W))
                 # Coverage tips (Position / Depth): every line stays black. Name+path
                 # and similar wide tips still mute the secondary line.
                 if i > 0 and not self.compact:
