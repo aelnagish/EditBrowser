@@ -60,7 +60,8 @@ MIN_ROWS_H = 12           # a track dragged shorter still keeps one row
 RESIZE_GRAB = 4           # px either side of a track's bottom line that resize it
 MAX_DRAWN = 30_000        # above this, paint only the rows on screen (not every read)
 MISMATCH_MIN_PPB = 0.5    # draw mismatches from 2 bp per pixel
-MISMATCH_WINDOW_BP = 200_000  # and in views up to this wide (Display > Mismatches up to)
+MISMATCH_WINDOW_BP = 200_000  # and in views up to this wide (Display > Mismatches)
+INDEL_OVER = 5            # insertions / deletions drawn when longer than this (Display)
 # past BAM_READ_WINDOW: coverage graph + note (no empty read-row stack)
 WIDE_ALN_H = ALN_COV_H + 2 + NOTE_H
 WIDE_JUNCTION_H = NOTE_H + 8
@@ -76,7 +77,10 @@ _COV_FILL = QColor("#a9a9a9")
 _INS = QColor("#8e44ad")
 _CLIP = QColor("#d6452f")
 _MATE_LINE = QColor("#9aa0a8")
-_INTRON_LINE = QColor(110, 118, 130, 170)   # spliced gaps: one neutral colour (IGV-like)
+_INTRON_LINE = QColor(61, 123, 224, 150)    # splice (N) gaps: a thin blue line
+_DEL_LINE = QColor(34, 34, 34)              # deletion (D) gaps: a dark, thicker line
+_GAP_FAINT = QColor(150, 155, 165, 150)     # a splice not highlighted: a light line
+_GAP_SPLIT = QColor(255, 255, 255, 190)     # a short deletion inside the bar: light split
 _INTRON_FILL = QColor(40, 110, 215, 190)    # collapsed reads: splice gaps, deeper than any read colour
 INTRON_MIN_GAP = 20         # a gap this long between aligned blocks is a splice, not a deletion
 _SEL_FILL = QColor(31, 95, 191, 22)
@@ -106,6 +110,128 @@ MATCH_SPAN = 100_000      # the green edge-match marks show in views up to this 
 COVERAGE_EDGE_SPAN = 100_000    # coverage steps count as edges in views up to this wide
 COVERAGE_EDGE_MIN = 5           # ... where the mean depth on the high side is at least this
 COVERAGE_EDGE_W = 10            # ... over this many bases on each side
+
+
+def _splice_starts(it) -> frozenset:
+    """Reference positions where the read's splice (CIGAR N) gaps start; other gaps
+    are deletions. Reads without a CIGAR: gaps of INTRON_MIN_GAP or more."""
+    got = getattr(it, "_nst", None)
+    if got is not None:
+        return got
+    seg = getattr(it, "seg", None)
+    cig = getattr(seg, "cigartuples", None) if seg is not None else None
+    if cig is None:
+        parts = it.ref_blocks
+        got = frozenset(e0 for (_s0, e0, _q), (s1, _e, _q1) in zip(parts, parts[1:])
+                        if s1 - e0 >= INTRON_MIN_GAP)
+    else:
+        pos, starts = it.start, []
+        for op, n in cig:
+            if op == 3:                  # N
+                starts.append(pos)
+            if op in (0, 2, 3, 7, 8):    # M D N = X move along the reference
+                pos += n
+        got = frozenset(starts)
+    try:
+        it._nst = got
+    except AttributeError:
+        pass
+    return got
+
+
+_MARK_BASES = "ACGTN"    # mismatch base codes 0-4; 5 = any other letter
+
+
+def _keep_on(it, name: str, value) -> None:
+    try:
+        setattr(it, name, value)
+    except AttributeError:
+        pass
+
+
+def _gap_plan(it, gap_over):
+    """(bars, gaps) of a read for Display > Gaps, worked out once per read and size:
+    bars are its aligned blocks with short deletions joined in; gaps are arrays
+    (start, end, kind): 0 deletion and 1 splice highlighted, 2 a short splice (light
+    line), 3 a short deletion inside the bar (light split). ``gap_over`` None: none
+    highlighted. Scrolling redraws the same reads in tile after tile."""
+    got = getattr(it, "_gp", None)
+    if got is not None and got[0] == gap_over:
+        return got[1], got[2]
+    parts = it.ref_blocks
+    if len(parts) < 2:
+        plan = (parts, None)
+    else:
+        splices = _splice_starts(it)
+        joined = [list(parts[0])]
+        gs: list = []
+        ge: list = []
+        gk: list = []
+        for (_s0, e0, _q0), (s1, e1, q1) in zip(parts, parts[1:]):
+            if s1 <= e0:
+                joined.append([s1, e1, q1])
+                continue
+            big = gap_over is not None and s1 - e0 > gap_over
+            if e0 in splices:
+                kind = 1 if big else 2
+                joined.append([s1, e1, q1])
+            elif big:
+                kind = 0
+                joined.append([s1, e1, q1])
+            else:
+                kind = 3
+                joined[-1][1] = e1
+            gs.append(e0)
+            ge.append(s1)
+            gk.append(kind)
+        bars = tuple(tuple(j) for j in joined) if len(joined) != len(parts) else parts
+        gaps = (np.asarray(gs, dtype=np.int64), np.asarray(ge, dtype=np.int64),
+                np.asarray(gk, dtype=np.int8)) if gs else None
+        plan = (bars, gaps)
+    _keep_on(it, "_gp", (gap_over, plan[0], plan[1]))
+    return plan
+
+
+def _mismatch_arrays(it, ref: str, by_quality: bool):
+    """A read's mismatches as arrays (position, base code, opacity step 0-8), worked
+    out once per read and reference; None when it has none."""
+    got = getattr(it, "_mk", None)
+    if got is not None and got[0] is ref and got[1] == by_quality:
+        return got[2]
+    mm = gt.mismatches_against(it, ref, 0, 1 << 60, offsets=True)
+    arr = None
+    if mm:
+        pos = np.fromiter((m[0] for m in mm), dtype=np.int64, count=len(mm))
+        code = np.fromiter((_MARK_BASES.find(m[1]) % 6 if m[1] in _MARK_BASES else 5
+                            for m in mm), dtype=np.int8, count=len(mm))
+        step = np.full(len(mm), 8, dtype=np.int8)
+        quals = style.qualities(it) if by_quality else None
+        if quals is not None and len(quals):
+            ks = np.fromiter((m[2] for m in mm), dtype=np.int64, count=len(mm))
+            ok = (ks >= 0) & (ks < len(quals))
+            if ok.any():
+                qa = np.frombuffer(bytes(quals), dtype=np.uint8) \
+                    if isinstance(quals, (bytes, bytearray, memoryview)) else np.asarray(quals)
+                q = qa[ks[ok]].astype(np.float64)
+                alpha = np.where(q >= 20, 1.0,
+                                 np.where(q < 5, 0.15, 0.15 + 0.85 * (q - 5) / 15.0))
+                step[ok] = np.rint(alpha * 8).astype(np.int8)
+        arr = (pos, code, step)
+    _keep_on(it, "_mk", (ref, by_quality, arr))
+    return arr
+
+
+def _insertion_arrays(it):
+    """A read's insertions as arrays (position, length), once per read; or None."""
+    got = getattr(it, "_ia", None)
+    if got is not None:
+        return got[0]
+    ins = style.insertions(it)
+    arr = (np.fromiter((i[0] for i in ins), dtype=np.int64, count=len(ins)),
+           np.fromiter((i[1] for i in ins), dtype=np.int64, count=len(ins))) \
+        if ins else None
+    _keep_on(it, "_ia", (arr,))
+    return arr
 
 
 class _no_ctx:
@@ -4078,7 +4204,32 @@ class GenomeTracksMixin:
         collapsed = self._mode(t) == MODE_COLLAPSED
         squished = self._mode(t) == MODE_SQUISHED or collapsed
         close = self.ppb >= MISMATCH_MIN_PPB and not squished
-        show_mism = close or self._mismatches_wide()
+        marks = close or self._mismatches_wide()
+        # Display > Show mismatches / insertions, and the track's own menu ticks
+        st = t.settings
+        show_mism = marks and bool(getattr(self, "show_mismatches", True)) \
+            and bool(st.get("show_mismatches", True))
+        show_ins = marks and bool(getattr(self, "show_insertions", True)) \
+            and bool(st.get("show_insertions", True))
+        # Display > Insertions: only those longer than the set size
+        ins_over = max(0, int(getattr(self, "ins_over", INDEL_OVER) or 0))
+        # Display > Gaps: gaps longer than the set size are highlighted wherever reads
+        # are drawn: deletions (dark line, length when it fits), splices (thin blue
+        # line; a blue block in collapsed mode). The others keep the read connected:
+        # a short deletion is drawn as part of the bar with a light split, a splice
+        # as a light line, each inside its own row.
+        show_gaps = bool(getattr(self, "show_gaps", True))
+        gap_over = max(0, int(getattr(self, "gap_over", INDEL_OVER) or 0)) \
+            if show_gaps else None
+        del_lines: list = []
+        del_labels: list = []
+        faint_lines: list = []
+        split_lines: list = []
+        gap_arrays: list = []
+        gap_ys: list = []
+        mis_parts: list = []      # per read: (positions, base codes, opacity, y)
+        ins_parts: list = []      # per read: (positions, lengths, y)
+        by_quality = bool(t.settings.get("shade_quality", True))
         letters = self.ppb >= 7.0 and not squished
         ref = m.reference or ""
         font = QFont(p.font())
@@ -4091,7 +4242,6 @@ class GenomeTracksMixin:
         rects: dict = {}      # style -> bars, drawn with one call per colour
         polys: dict = {}      # style -> read ends drawn pointed (strand)
         tips: dict = {}       # (point length, height, reverse) -> triangle at 0, 0
-        later = []            # reads whose mismatches are drawn on top
         clip_marks: list = []
         color_of = self._read_colorer(t)
         shade = bool(t.settings.get("shade_mapq", True))
@@ -4110,23 +4260,32 @@ class GenomeTracksMixin:
         n_here = count_fn(m.ref_id, a, b + 1) if count_fn is not None else 0
         shown_only = alleles is None or n_here > MAX_DRAWN
         placed = self._placed(t, a, b + 1, shown_only=shown_only)
-        if show_mism and ref:
+        if (show_mism or alleles is not None) and ref:
             gt.prime_mismatches([it for it, y_ in placed
                                  if alleles is not None or y_ is not None], ref)
         for it, yoff in placed:
-            if show_mism and ref and (alleles is not None or yoff is not None):
+            if ref and alleles is not None:
                 if it.cs:
                     gt.cs_details(it)
-                mm = gt.mismatches_against(it, ref, a, b + 1, offsets=True)
-                if alleles is not None:
-                    for pos, base, _k in mm:
-                        d = alleles.setdefault(pos, {})
-                        d[base] = d.get(base, 0) + 1
-            else:
-                mm = ()
+                for pos, base, _k in gt.mismatches_against(it, ref, a, b + 1, offsets=True):
+                    d = alleles.setdefault(pos, {})
+                    d[base] = d.get(base, 0) + 1
             if yoff is None:
                 continue
             y = rows_top + yoff
+            if show_mism and ref:
+                if it.cs:
+                    gt.cs_details(it)
+                arr = _mismatch_arrays(it, ref, by_quality)
+                if arr is not None:
+                    pos = arr[0]
+                    i0, i1 = np.searchsorted(pos, (a, b + 1))
+                    if i1 > i0:
+                        mis_parts.append((pos[i0:i1], arr[1][i0:i1], arr[2][i0:i1], y))
+            if show_ins:
+                arr = _insertion_arrays(it)
+                if arr is not None:
+                    ins_parts.append((arr[0], arr[1], y))
             rev = it.strand == "-"
             faint = it.secondary or (shade and it.mapq is not None and it.mapq == 0)
             key = (color_of(it), faint)
@@ -4149,14 +4308,13 @@ class GenomeTracksMixin:
                     if x1 > x0:
                         mate_lines.append(QLineF(x0, y + body / 2, x1, y + body / 2))
             if len(parts) > 1:
-                if collapsed:
-                    for (_s0, e0, _q0), (s1, _e1, _q1) in zip(parts, parts[1:]):
-                        if s1 - e0 >= INTRON_MIN_GAP:
-                            intron_rects.append((x_base + e0 * ppb, y,
-                                                 (s1 - e0) * ppb, body))
-                else:
-                    intron_lines.append(QLineF(x_base + parts[0][1] * ppb, y + body / 2,
-                                               x_base + parts[-1][0] * ppb, y + body / 2))
+                # one line per gap (a line from first to last block showed through
+                # faded MAPQ 0 / secondary bars as a line over the read); the plan
+                # is kept on the read, the pixels are worked out per tile below
+                parts, gaps = _gap_plan(it, gap_over)
+                if gaps is not None:
+                    gap_arrays.append(gaps)
+                    gap_ys.append(y)
             rc = rects[key]
             pointed = not squished and not collapsed and ppb * (it.end - it.start) > 10
             end_i = (0 if rev else len(parts) - 1) if pointed else -1
@@ -4191,15 +4349,49 @@ class GenomeTracksMixin:
                 if right >= clip_min:
                     x = x_base + it.end * ppb
                     clip_marks.append(QLineF(x, y - 0.5, x, y + body + 0.5))
-            if show_mism:
-                later.append((it, y, mm))
+        if gap_arrays:
+            # every gap of the tile at once (vectorised): pixels, then lines by kind
+            gs = np.concatenate([g[0] for g in gap_arrays])
+            ge = np.concatenate([g[1] for g in gap_arrays])
+            gk = np.concatenate([g[2] for g in gap_arrays])
+            gy = np.repeat(np.asarray(gap_ys, dtype=np.float64),
+                           [len(g[0]) for g in gap_arrays])
+            x0 = x_base + gs * ppb
+            x1 = x_base + ge * ppb
+            ym = gy + body / 2
+            if collapsed:
+                sel = gk == 1
+                intron_rects.extend(zip(x0[sel].tolist(), gy[sel].tolist(),
+                                        (x1 - x0)[sel].tolist(), [body] * int(sel.sum())))
+            else:
+                for kind, out in ((1, intron_lines), (2, faint_lines)):
+                    sel = gk == kind
+                    out.extend(QLineF(u, v, w_, v) for u, w_, v in
+                               zip(x0[sel].tolist(), x1[sel].tolist(), ym[sel].tolist()))
+            sel = gk == 0
+            del_lines.extend(QLineF(u, v, w_, v) for u, w_, v in
+                             zip(x0[sel].tolist(), x1[sel].tolist(), ym[sel].tolist()))
+            if not squished:
+                lab = sel & (x1 - x0 >= 18)
+                del_labels.extend(zip(x0[lab].tolist(), gy[lab].tolist(),
+                                      (x1 - x0)[lab].tolist(), (ge - gs)[lab].tolist()))
+            sel = (gk == 3) & (x1 - x0 >= 1.0)
+            xm = ((x0 + x1) / 2)[sel].tolist()
+            split_lines.extend(QLineF(u, v, u, v + body)
+                               for u, v in zip(xm, gy[sel].tolist()))
         if mate_lines:
             p.setPen(QPen(_MATE_LINE, 1))
             p.drawLines(mate_lines)
         if intron_lines:
-            # whatever the reads' colour, so a splice reads as one grey band
+            # whatever the reads' colour, so a splice reads as one blue band
             p.setPen(QPen(_INTRON_LINE, 1))
             p.drawLines(intron_lines)
+        if faint_lines:
+            p.setPen(QPen(_GAP_FAINT, 1))
+            p.drawLines(faint_lines)
+        if del_lines:
+            p.setPen(QPen(_DEL_LINE, 2 if body >= 6 else 1))
+            p.drawLines(del_lines)
         p.setPen(Qt.PenStyle.NoPen)
         # One instanced draw for splice gaps and read bars (a game batches by
         # pipeline, not by colour). Two GPU passes here used to stall twice per tile.
@@ -4235,8 +4427,25 @@ class GenomeTracksMixin:
                     path.addPolygon(poly)
                 p.drawPath(path)
         p.setBrush(Qt.BrushStyle.NoBrush)
-        if later:
-            self._paint_read_details(p, t, later, a, b, body, font, letters)
+        if split_lines:
+            p.setPen(QPen(_GAP_SPLIT, 1))
+            p.drawLines(split_lines)
+        if del_labels and body >= 7:
+            # the deletion's length on a white tag over its line, where it fits
+            p.setFont(font)
+            fm = QFontMetrics(font)
+            for x0, y_, gw, n in del_labels:
+                label = f"{n:,}"
+                tw = fm.horizontalAdvance(label) + 4
+                if tw + 4 > gw:
+                    continue
+                box = QRectF(x0 + (gw - tw) / 2, y_, tw, body)
+                p.fillRect(box, QColor("#ffffff"))
+                p.setPen(_DEL_LINE)
+                p.drawText(box, Qt.AlignmentFlag.AlignCenter, label)
+        if mis_parts or ins_parts:
+            self._paint_read_details(p, t, mis_parts, ins_parts, a, b, body, font,
+                                     letters, min_ins=ins_over + 1)
         if clip_marks:
             # clips at a canonical splice edge of the selected transcript: green, like
             # that edge; every other clip stays red (RNA support is the intron line)
@@ -4256,70 +4465,81 @@ class GenomeTracksMixin:
         if alleles:
             self._paint_allele_bars(p, t, rows_top - 2 - ALN_COV_H, a, b, alleles)
 
-    def _paint_read_details(self, p, t, later, a, b, body, font, letters) -> None:
+    def _paint_read_details(self, p, t, mis_parts, ins_parts, a, b, body, font,
+                            letters, *, min_ins: int = 1) -> None:
         """Mismatches (faded by base quality) and insertions (with their length when
-        there is room) over the read bars."""
+        there is room) over the read bars: every mark of the tile at once (vectorised;
+        each read's marks are worked out once and kept on the read)."""
         ppb = self.ppb
         x_base = self.x_of(0)
-        by_quality = bool(t.settings.get("shade_quality", True))
         fm = QFontMetrics(font)
         p.setFont(font)
-        boxes: dict = {}          # (base, opacity step) -> rects, one call per colour
-        texts = []
         w = max(1.0, ppb)
-        for it, y, mm in later:
-            quals = style.qualities(it) if by_quality and mm else None
-            nq = len(quals) if quals is not None else 0
-            for pos, base, k in mm:
-                step = 8
-                if nq and 0 <= k < nq:
-                    step = round(style.quality_alpha(quals[k]) * 8)
-                rect = (x_base + pos * ppb, y, w, body)
-                boxes.setdefault((base, step), []).append(rect)
-                if letters:
-                    texts.append((QRectF(*rect), base))
         p.setPen(Qt.PenStyle.NoPen)
-        from genomeflow.ui import gpu_rects
+        if mis_parts:
+            pos = np.concatenate([m[0] for m in mis_parts])
+            code = np.concatenate([m[1] for m in mis_parts]).astype(np.int64)
+            step = np.concatenate([m[2] for m in mis_parts]).astype(np.int64)
+            ys = np.repeat(np.asarray([m[3] for m in mis_parts], dtype=np.float64),
+                           [len(m[0]) for m in mis_parts])
+            xs = x_base + pos * ppb
+            group = code * 9 + step
+            order = np.argsort(group, kind="stable")
+            group, xs, ys = group[order], xs[order], ys[order]
+            keys, starts = np.unique(group, return_index=True)
+            ends = list(starts[1:].tolist()) + [len(group)]
+            from genomeflow.ui import gpu_rects
 
-        gpu = gpu_rects.wanted(sum(len(rs) for rs in boxes.values()))
-        mis_batch: list[tuple] = []
-        styled: list[tuple] = []
-        for (base, step), rs in boxes.items():
-            c = QColor(self._colors.get(base, (QColor("#888888"), None))[0])
-            if step < 8:
-                c.setAlphaF(step / 8)
-            styled.append((c, rs))
-            if gpu:
-                cr, cg, cb, ca = c.redF(), c.greenF(), c.blueF(), c.alphaF()
-                mis_batch.extend((x, y, ww, hh, cr, cg, cb, ca) for x, y, ww, hh in rs)
-        if not (gpu and gpu_rects.paint_colored_rects(p, mis_batch)):
-            for c, rs in styled:
-                p.setBrush(c)
-                p.drawRects([QRectF(x, y, w, h) for x, y, w, h in rs])
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        for rect, base in texts:
-            p.setPen(self._colors.get(base, (None, QColor("#000000")))[1])
-            p.drawText(rect, Qt.AlignmentFlag.AlignCenter, base)
+            gpu = gpu_rects.wanted(len(group))
+            mis_batch: list[tuple] = []
+            styled: list[tuple] = []
+            for k, s0, s1 in zip(keys.tolist(), starts.tolist(), ends):
+                c_, st_ = divmod(k, 9)
+                base = _MARK_BASES[c_] if c_ < 5 else "?"
+                c = QColor(self._colors.get(base, (QColor("#888888"), None))[0])
+                if st_ < 8:
+                    c.setAlphaF(st_ / 8)
+                xx, yy = xs[s0:s1].tolist(), ys[s0:s1].tolist()
+                styled.append((c, xx, yy))
+                if gpu:
+                    cr, cg, cb, ca = c.redF(), c.greenF(), c.blueF(), c.alphaF()
+                    mis_batch.extend((x, y, w, body, cr, cg, cb, ca) for x, y in zip(xx, yy))
+            if not (gpu and gpu_rects.paint_colored_rects(p, mis_batch)):
+                for c, xx, yy in styled:
+                    p.setBrush(c)
+                    p.drawRects([QRectF(x, y, w, body) for x, y in zip(xx, yy)])
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            if letters:
+                for k, s0, s1 in zip(keys.tolist(), starts.tolist(), ends):
+                    c_ = k // 9
+                    base = _MARK_BASES[c_] if c_ < 5 else "?"
+                    p.setPen(self._colors.get(base, (None, QColor("#000000")))[1])
+                    for x, y in zip(xs[s0:s1].tolist(), ys[s0:s1].tolist()):
+                        p.drawText(QRectF(x, y, w, body), Qt.AlignmentFlag.AlignCenter, base)
+        if not ins_parts:
+            return
         # insertions: plain lines in one call (wide views hold thousands); a box with
         # the length where there is room
-        ins_lines = []
-        boxes_ins = []
-        labelled = ppb >= 2 or ppb >= MISMATCH_MIN_PPB
-        for it, y, _mm in later:
-            for pos, n in style.insertions(it):
-                if not a <= pos <= b:
-                    continue
-                x = x_base + pos * ppb
-                if labelled and n > 1 and (ppb >= 2 or n >= 20) and body >= 7:
-                    boxes_ins.append((x, y, n))
-                else:
-                    ins_lines.append(QLineF(x, y, x, y + body))
-        if ins_lines:
+        ip = np.concatenate([m[0] for m in ins_parts])
+        il = np.concatenate([m[1] for m in ins_parts])
+        iy = np.repeat(np.asarray([m[2] for m in ins_parts], dtype=np.float64),
+                       [len(m[0]) for m in ins_parts])
+        keep = (il >= min_ins) & (ip >= a) & (ip <= b)
+        if not keep.any():
+            return
+        ip, il, iy = ip[keep], il[keep], iy[keep]
+        ix = x_base + ip * ppb
+        labelled = ppb >= MISMATCH_MIN_PPB and body >= 7
+        boxed = (il > 1) & ((il >= 20) if ppb < 2 else True) if labelled \
+            else np.zeros(len(ip), dtype=bool)
+        line = ~boxed
+        if line.any():
             p.setPen(QPen(_INS, 2 if ppb > 2 else 1))
-            p.drawLines(ins_lines)
-        if boxes_ins:
+            p.drawLines([QLineF(x, y, x, y + body)
+                         for x, y in zip(ix[line].tolist(), iy[line].tolist())])
+        if boxed.any():
             white = QColor("#ffffff")
-            for x, y, n in boxes_ins:
+            for x, y, n in zip(ix[boxed].tolist(), iy[boxed].tolist(), il[boxed].tolist()):
                 label = f"{n:,}"
                 tw = fm.horizontalAdvance(label) + 4
                 box = QRectF(x - tw / 2, y, tw, body)

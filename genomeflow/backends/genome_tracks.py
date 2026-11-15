@@ -74,6 +74,7 @@ BAM_SUFFIXES = (".bam", ".cram")
 BIGWIG_SUFFIXES = (".bw", ".bigwig")
 BEDGRAPH_SUFFIXES = (".bedgraph", ".bdg", ".bedgraph.gz", ".bdg.gz")
 BLAST_SUFFIXES = (".blast", ".blastn", ".outfmt6", ".m8", ".tsv", ".txt", ".tab")
+REPEATMASKER_SUFFIXES = (".out", ".out.gz")    # RepeatMasker output (also found by content)
 
 
 
@@ -802,6 +803,92 @@ def _merge_blocks(blocks: list[tuple[int, int, int]]) -> list[tuple[int, int, in
             merged.append([s, e, q])
     return [tuple(b) for b in merged]
 
+
+
+# ---------------------------------------------------------------- RepeatMasker
+
+
+def _rm_fields(line: str) -> tuple | None:
+    """One RepeatMasker hit (.out, or its tab-separated table) as (sequence, start0,
+    end, strand, repeat, class/family, info), or None for headers and blank lines.
+    The strand column is "+" or "C" in .out; tables often leave it out for "+"."""
+    cols = line.split()
+    if len(cols) < 13 or not cols[0].replace(".", "", 1).isdigit():
+        return None
+    try:
+        sw = int(float(cols[0]))
+        div, dele, ins = float(cols[1]), float(cols[2]), float(cols[3])
+        start, end = int(cols[5]), int(cols[6])
+    except ValueError:
+        return None
+    rest = cols[8:]
+    strand = "+"
+    if rest[0] in ("+", "C"):
+        strand = "-" if rest[0] == "C" else "+"
+        rest = rest[1:]
+    if len(rest) < 4:
+        return None
+    repeat, family = rest[0], rest[1]
+    p1, p2, p3 = (rest[2:5] + ["", "", ""])[:3]
+    if strand == "-":      # complement: (left) begin end in the repeat's coordinates
+        r_from, r_to, r_left = p3, p2, p1
+    else:
+        r_from, r_to, r_left = p1, p2, p3
+    info = {"Divergence": f"{div:g} %",
+            "Deleted": f"{dele:g} %", "Inserted": f"{ins:g} %",
+            "In repeat": f"{r_from}–{r_to} {r_left.strip()}".strip(),
+            "SW score": str(sw)}
+    if len(rest) > 5 and rest[5].isdigit():
+        info["RepeatMasker ID"] = rest[5]
+    if rest[-1] == "*":
+        info["Overlaps a higher-scoring hit"] = "yes"
+    return cols[4], start - 1, end, strand, repeat, family, info
+
+
+def looks_like_repeatmasker(path: Path, lines: int = 20) -> bool:
+    """A RepeatMasker .out (or the same table, tab-separated: "SW score  % div. …")."""
+    try:
+        with _open_text(path) as fh:
+            for _ in range(lines):
+                line = fh.readline()
+                if not line:
+                    break
+                head = line.strip().lower()
+                if not head:
+                    continue
+                if head.startswith(("sw", "score")) and "div" in head:
+                    return True
+                return _rm_fields(line) is not None
+    except OSError:
+        return False
+    return False
+
+
+class RepeatMaskerTrack(AnnotationTrack):
+    """RepeatMasker output (.out, or the same table tab-separated): each hit a feature
+    named after the repeat, typed by its class/family (coloured by class), with
+    divergence, indels, position in the repeat and score on hover."""
+
+    format = "repeatmasker"
+
+    def __init__(self, path: Path, name: str | None = None) -> None:
+        Track.__init__(self, path, name)
+        by_chrom: dict[str, list[TrackItem]] = {}
+        with _open_text(self.path) as fh:
+            for line in fh:
+                hit = _rm_fields(line)
+                if hit is None:
+                    continue
+                chrom, s, e, strand, repeat, family, info = hit
+                if e <= s:
+                    continue
+                by_chrom.setdefault(chrom, []).append(
+                    TrackItem(s, e, strand, repeat, family, info=info))
+        if not by_chrom:
+            raise TrackError(f"No RepeatMasker hits found in {self.path.name}.")
+        for v in by_chrom.values():
+            v.sort(key=lambda it: (it.start, it.end))
+        self._chroms = {c: ChromIndex(v) for c, v in by_chrom.items()}
 
 # ---------------------------------------------------------------- PAF
 
@@ -2977,7 +3064,8 @@ class BamItem:
     when the tile is decoded; blocks, identity, bases and tags come from the record
     when first needed, so a tile of 10,000 reads decodes in a few milliseconds."""
 
-    __slots__ = ("_clip", "_ins", "_layout", "_mm", "_rb", "end", "mapq", "secondary",
+    __slots__ = ("_clip", "_gp", "_ia", "_ins", "_layout", "_mk", "_mm", "_nst", "_rb", "end",
+                 "mapq", "secondary",
                  "seg", "start", "strand")
     kind = "alignment"
     cs = ""
@@ -4184,8 +4272,8 @@ class VariantTrack(Track):
 
 
 def track_kind_for(path: Path) -> str | None:
-    """'annotation' / 'paf' / 'sam' / 'bam' / 'bigwig' / 'bedgraph' / 'blast', or None
-    for an unknown file."""
+    """'annotation' / 'paf' / 'sam' / 'bam' / 'bigwig' / 'bedgraph' / 'repeatmasker' /
+    'blast', or None for an unknown file."""
     name = Path(path).name.lower()
     if name.endswith(VCF_SUFFIXES):
         return "vcf"
@@ -4201,6 +4289,8 @@ def track_kind_for(path: Path) -> str | None:
         return "sam"
     if name.endswith(BAM_SUFFIXES):
         return "bam"
+    if name.endswith(REPEATMASKER_SUFFIXES) or looks_like_repeatmasker(Path(path)):
+        return "repeatmasker"
     if looks_like_blast_table(Path(path)):
         return "blast"
     return None
@@ -4263,12 +4353,15 @@ def open_track(path: Path, *, reference_names: Iterable[str] = (),
         track = BigWigTrack(path)
     elif kind == "bedgraph":
         track = BedGraphTrack(path)
+    elif kind == "repeatmasker":
+        track = RepeatMaskerTrack(path)
     elif kind == "blast":
         track = BlastTrack(path, genome_side=(settings or {}).get("genome_side", "auto"),
                            reference_names=reference_names)
     else:
         raise TrackError(f"{path.name}: unknown track format. Use GFF/GTF/BED/VCF, PAF, SAM, "
-                         "BAM, bigWig, bedGraph or BLAST tabular output (-outfmt 6).")
+                         "BAM, bigWig, bedGraph, RepeatMasker (.out) or BLAST tabular "
+                         "output (-outfmt 6).")
     if settings:
         track.settings.update(settings)
     return track

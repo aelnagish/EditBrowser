@@ -32,7 +32,11 @@ COVERAGE_SCALES = (("Log", "log"), ("Linear", "linear"))
 SCROLL_READS_DEFAULT = 60     # % of the read columns in view drawn before a scroll goes on
 READ_WINDOW_KB_DEFAULT = 200  # Reads up to: the widest view (kb) that shows reads
 MAX_READS_K_DEFAULT = 1000    # Max reads: thousands of reads one view may hold
-MISMATCH_KB_DEFAULT = 200     # Mismatches up to: widest view (kb) marking mismatches
+MISMATCH_KB_DEFAULT = 200     # Mismatches: widest view (kb) marking mismatches
+INDEL_OVER_DEFAULT = 5        # Insertions / Deletions: drawn when longer than this (bp)
+READ_MARKS_DEFAULT = {"mismatches": True, "window_kb": MISMATCH_KB_DEFAULT,
+                      "insertions": True, "ins_over": INDEL_OVER_DEFAULT,
+                      "gaps": True, "gap_over": INDEL_OVER_DEFAULT}
 
 DISPLAY_HELP = (
     "<b>Label</b>: where gene and feature names go: on the gene, below it, or hidden."
@@ -49,9 +53,18 @@ DISPLAY_HELP = (
     "<br><b>Max reads</b>: the most reads one view may hold, in thousands, counting "
     "every read in view (also those in rows below the track's height). Deep places "
     "reach it sooner and say \u201cToo many reads at this width\u201d: zoom in there."
-    "<br><b>Mismatches up to</b>: the widest view that marks mismatches (one pixel, "
-    "coloured by base) and insertions (purple lines) on the reads, in every display "
-    "mode. Close zoom only: as before, from 2 bp per pixel on expanded reads."
+    "<br><b>Mismatches</b>: tick to mark them on the reads (one pixel, coloured by "
+    "base), in views up to the width set next to it, in every display mode. "
+    "Close: only from 2 bp per pixel on expanded reads."
+    "<br><b>Insertions</b>: tick to mark them (purple); only those longer than the "
+    "size set next to it."
+    "<br><b>Gaps</b>: where a read skips part of the genome. Those longer than the "
+    "size set next to it are highlighted wherever reads are drawn: deletions (a dark "
+    "line with its length when there is room) and splice junctions from RNA-seq (a "
+    "thin blue line; a blue block in Collapsed). Shorter ones keep the read in one "
+    "piece: a deletion with a light split, a splice with a light line."
+    "<br>Each BAM track can also turn mismatches and insertions off from its "
+    "right-click menu."
     "<br><b>Coverage</b>: Log or Linear for the coverage tracks (the bigWig Show "
     "coverage adds) and BAM coverage. Log keeps low depth visible next to high "
     "peaks; the numbers are always real depth. Each track can also be set from its "
@@ -111,7 +124,7 @@ class LayoutPanel(QWidget):
     scrollReadsChanged = Signal(int)   # % (see SCROLL_READS_DEFAULT)
     coverageScaleChanged = Signal(str)  # "log" | "linear"
     readLimitsChanged = Signal(int, int)   # widest view (kb), max reads (thousands)
-    mismatchWindowChanged = Signal(int)    # widest view (kb) marking mismatches; 0 = close
+    marksChanged = Signal(dict)   # Show mismatches / insertions, Mismatches kb, Min indel
 
     def __init__(self, style: dict | None = None, parent=None) -> None:
         super().__init__(parent)
@@ -199,21 +212,6 @@ class LayoutPanel(QWidget):
             "those in rows below the track's height). Where there are more, zoom in "
             "to see them: deep places show reads only in narrower views.")
         form.addRow("Max reads", self.max_reads)
-        self.mismatch_window = NoWheelSpinBox(self)
-        self.mismatch_window.setRange(0, 1000)
-        self.mismatch_window.setSingleStep(50)
-        self.mismatch_window.setSuffix(" kb")
-        self.mismatch_window.setSpecialValueText("Close zoom only")
-        self.mismatch_window.setFixedHeight(RAIL_FIELD_H)
-        self.mismatch_window.setValue(MISMATCH_KB_DEFAULT)
-        self._hints.bind(
-            self.mismatch_window,
-            "The widest view that marks mismatches and insertions on the reads, as "
-            "IGV does: a pixel coloured by base for a mismatch, a purple line for an "
-            "insertion. Set it to 0 to see them only at close zoom.")
-        form.addRow("Mismatches up to", self.mismatch_window)
-        self.mismatch_window.valueChanged.connect(
-            lambda v: None if self._filling else self.mismatchWindowChanged.emit(int(v)))
         for spin in (self.read_window, self.max_reads):
             spin.valueChanged.connect(
                 lambda _v: None if self._filling else self.readLimitsChanged.emit(
@@ -236,6 +234,55 @@ class LayoutPanel(QWidget):
             "are high; Linear matches real depth. The numbers on the track are always "
             "real depth. Each track can also be set from its own menu (Scale).")
         form.addRow("Coverage", self.coverage_scale)
+        # marks on the reads: one row each, a tick (on/off) and its size beside it
+        _marks, form_m = self._group(box, "Marks on reads")
+
+        def mark_row(label: str, spin, hint: str) -> QCheckBox:
+            tick = QCheckBox(self)
+            tick.setChecked(True)
+            tick.setToolTip(f"Show {label.lower()}")
+            spin.setFixedHeight(RAIL_FIELD_H)
+            self._hints.bind(spin, hint)
+            row = QHBoxLayout()
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(6)
+            row.addWidget(tick)
+            row.addWidget(spin, 1)
+            tick.toggled.connect(spin.setEnabled)
+            tick.toggled.connect(lambda _on: self._emit_marks())
+            spin.valueChanged.connect(lambda _v: self._emit_marks())
+            form_m.addRow(label, row)
+            return tick
+
+        self.mismatch_window = NoWheelSpinBox(self)
+        self.mismatch_window.setRange(0, 1000)
+        self.mismatch_window.setSingleStep(50)
+        self.mismatch_window.setPrefix("up to ")
+        self.mismatch_window.setSuffix(" kb")
+        self.mismatch_window.setSpecialValueText("Close zoom")
+        self.mismatch_window.setValue(MISMATCH_KB_DEFAULT)
+        self.show_mismatches = mark_row(
+            "Mismatches", self.mismatch_window,
+            "Mismatches (and insertions) are marked in views up to this wide, as IGV "
+            "does: a pixel coloured by base. 0: only at close zoom.")
+        self.ins_over = NoWheelSpinBox(self)
+        self.ins_over.setRange(0, 10_000)
+        self.ins_over.setPrefix("> ")
+        self.ins_over.setSuffix(" bp")
+        self.ins_over.setValue(INDEL_OVER_DEFAULT)
+        self.show_insertions = mark_row(
+            "Insertions", self.ins_over,
+            "Only insertions longer than this are marked (purple). 0: every one.")
+        self.gap_over = NoWheelSpinBox(self)
+        self.gap_over.setRange(0, 100_000)
+        self.gap_over.setPrefix("> ")
+        self.gap_over.setSuffix(" bp")
+        self.gap_over.setValue(INDEL_OVER_DEFAULT)
+        self.show_gaps = mark_row(
+            "Gaps", self.gap_over,
+            "Deletions and splice junctions longer than this are highlighted: a "
+            "deletion as a dark line with its length, a splice as a thin blue line. "
+            "Shorter ones keep the read in one piece (a light split or light line).")
         _hover, form_h = self._group(box, "Hover")
         self.hover_info = QCheckBox("Show details on hover", self)
         self.hover_info.toggled.connect(lambda _on: self._emit())
@@ -258,8 +305,8 @@ class LayoutPanel(QWidget):
             self.scroll_reads.setValue(SCROLL_READS_DEFAULT),
             self.set_read_limits(READ_WINDOW_KB_DEFAULT, MAX_READS_K_DEFAULT),
             self.readLimitsChanged.emit(READ_WINDOW_KB_DEFAULT, MAX_READS_K_DEFAULT),
-            self.set_mismatch_window(MISMATCH_KB_DEFAULT),
-            self.mismatchWindowChanged.emit(MISMATCH_KB_DEFAULT),
+            self.set_marks(READ_MARKS_DEFAULT),
+            self.marksChanged.emit(dict(READ_MARKS_DEFAULT)),
             self.set_coverage_scale(DEFAULT_COVERAGE_SCALE),
             self.coverageScaleChanged.emit(DEFAULT_COVERAGE_SCALE)))
         from genomeflow.widgets import help_button
@@ -318,10 +365,30 @@ class LayoutPanel(QWidget):
         finally:
             self._filling = False
 
-    def set_mismatch_window(self, kb: int) -> None:
+    def marks(self) -> dict:
+        """The Marks on reads group: each mark on/off and its size."""
+        return {"mismatches": self.show_mismatches.isChecked(),
+                "window_kb": int(self.mismatch_window.value()),
+                "insertions": self.show_insertions.isChecked(),
+                "ins_over": int(self.ins_over.value()),
+                "gaps": self.show_gaps.isChecked(),
+                "gap_over": int(self.gap_over.value())}
+
+    def _emit_marks(self) -> None:
+        if not self._filling:
+            self.marksChanged.emit(self.marks())
+
+    def set_marks(self, marks: dict) -> None:
+        m = {**READ_MARKS_DEFAULT, **(marks or {})}
         self._filling = True
         try:
-            self.mismatch_window.setValue(int(kb))
+            for tick, key in ((self.show_mismatches, "mismatches"),
+                              (self.show_insertions, "insertions"),
+                              (self.show_gaps, "gaps")):
+                tick.setChecked(bool(m[key]))
+            self.mismatch_window.setValue(int(m["window_kb"]))
+            self.ins_over.setValue(int(m["ins_over"]))
+            self.gap_over.setValue(int(m["gap_over"]))
         finally:
             self._filling = False
 

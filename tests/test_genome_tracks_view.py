@@ -3815,14 +3815,16 @@ def test_track_menu_ticks_turn_off_and_on(qapp, genome, tmp_path):
 
 
 def test_mismatches_show_at_wide_zoom_up_to_the_display_setting(qapp, genome, tmp_path):
-    """Display > Mismatches up to: mismatches (and insertions) are marked on the reads
-    in wide views and in squished mode too (IGV); 0 = close zoom only, as before."""
+    """Display > Mismatches (kb): mismatches (and insertions) are marked on the reads
+    in wide views and in squished mode too (IGV); 0 = close zoom only, as before.
+    The ticks turn them off for every track, the track menu for one track; the sizes
+    hide shorter insertions and deletions (> 5 bp by default)."""
     import unittest.mock as um
 
     from PySide6.QtGui import QImage, QPainter
 
     from genomeflow.widgets import genome_tracks_view as gtv
-    from genomeflow.widgets.layout_panel import MISMATCH_KB_DEFAULT
+    from genomeflow.widgets.layout_panel import READ_MARKS_DEFAULT
 
     _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
     c = panel.canvas
@@ -3831,30 +3833,204 @@ def test_mismatches_show_at_wide_zoom_up_to_the_display_setting(qapp, genome, tm
     _wait_reads(qapp, c)
     assert c.ppb < gtv.MISMATCH_MIN_PPB
     lp = panel.layout_panel
-    assert lp.mismatch_window.value() == MISMATCH_KB_DEFAULT
+    assert lp.marks() == READ_MARKS_DEFAULT
 
-    def marked(mode: str) -> set:
+    def drawn(mode: str = gtv.MODE_EXPANDED) -> tuple[set, dict]:
         t.settings["mode"] = mode
         got: set = set()
+        kw: dict = {}
+
+        def details(self, p_, t_, mis_parts, ins_parts, *a, **k):
+            got.update(int(x) for m in mis_parts for x in m[0])
+            kw.update(k, insertions=bool(ins_parts), reads=len(mis_parts))
+
         img = QImage(1000, 600, QImage.Format.Format_ARGB32_Premultiplied)
         p = QPainter(img)
-        with um.patch.object(type(c), "_paint_read_details",
-                             lambda self, p_, t_, later, *a: got.update(
-                                 pos for _it, _y, mm in later for pos, *_r in mm)):
+        import numpy as np
+
+        # every read carries one 8 bp insertion, so the insertion side shows too
+        with um.patch.object(type(c), "_paint_read_details", details), \
+                um.patch.object(gtv, "_insertion_arrays",
+                                lambda it: (np.array([130]), np.array([8]))):
             c._paint_alignment_rows(p, t, 0, 0, 8000)
         p.end()
-        return got
+        return got, kw
 
     try:
         lp.mismatch_window.setValue(100)             # the setting reaches the canvas
         assert c.mismatch_window_bp == 100_000 and c._mismatches_wide()
-        assert 150 in marked(gtv.MODE_EXPANDED) and 150 in marked(gtv.MODE_SQUISHED)
+        assert 150 in drawn()[0] and 150 in drawn(gtv.MODE_SQUISHED)[0]
+        lp.show_mismatches.setChecked(False)         # every track
+        got, kw = drawn()
+        assert not got and kw["insertions"] is True
+        lp.show_mismatches.setChecked(True)
+        lp.show_insertions.setChecked(False)
+        got, kw = drawn()
+        assert 150 in got and kw["insertions"] is False
+        lp.show_insertions.setChecked(True)
+        t.settings["show_mismatches"] = False        # this track only (its menu)
+        t.settings["show_insertions"] = False
+        assert drawn() == (set(), {})
+        t.settings.pop("show_mismatches")
+        t.settings.pop("show_insertions")
+        assert drawn()[1]["min_ins"] == 6            # by default only insertions > 5 bp
+        lp.ins_over.setValue(0)
+        assert c.ins_over == 0 and drawn()[1]["min_ins"] == 1
+        assert lp.ins_over.text() == "> 0 bp" and lp.mismatch_window.text() == "up to 100 kb"
+        lp.show_insertions.setChecked(False)         # its size greys out with it
+        assert not lp.ins_over.isEnabled()
+        lp.show_insertions.setChecked(True)
+        assert lp.ins_over.isEnabled()
+        lp.show_gaps.setChecked(False)               # Gaps: deletions and splices
+        assert c.show_gaps is False and lp.marks()["gaps"] is False
+        assert not lp.gap_over.isEnabled()
+        lp.show_gaps.setChecked(True)
+        assert lp.gap_over.text() == "> 5 bp" and c.gap_over == 5
+        lp.gap_over.setValue(12)
+        assert c.gap_over == 12 and lp.marks()["gap_over"] == 12
         lp.mismatch_window.setValue(0)               # close zoom only
-        assert not c._mismatches_wide() and not marked(gtv.MODE_EXPANDED)
-        assert lp.mismatch_window.text() == "Close zoom only"
+        assert not c._mismatches_wide() and drawn() == (set(), {})
+        assert lp.mismatch_window.text() == "Close zoom"
         lp.mismatch_window.setValue(5)               # narrower than this view
         assert not c._mismatches_wide()
     finally:
-        panel._set_mismatch_window(MISMATCH_KB_DEFAULT)
+        panel._apply_marks(READ_MARKS_DEFAULT)
         t.settings["mode"] = gtv.MODE_EXPANDED
     panel.close()
+
+
+def test_track_menu_can_hide_mismatches_and_insertions(qapp, genome, tmp_path):
+    from PySide6.QtWidgets import QMenu
+
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    i = next(k for k, x in enumerate(panel.canvas.tracks) if x.kind == gt.KIND_ALIGNMENT)
+    t = panel.canvas.tracks[i]
+    for label, key in (("Show mismatches", "show_mismatches"),
+                       ("Show insertions", "show_insertions")):
+        menu = QMenu()
+        panel._fill_track_menu(menu, i)
+        act = next(a for a in menu.actions() if a.text() == label)
+        assert act.isCheckable() and act.isChecked()
+        act.toggle()
+        assert t.settings.get(key) is False
+        menu = QMenu()
+        panel._fill_track_menu(menu, i)
+        act = next(a for a in menu.actions() if a.text() == label)
+        assert not act.isChecked()
+        act.toggle()
+        assert t.settings.get(key) is True
+    panel.close()
+
+
+def test_gap_lines_are_drawn_only_in_the_gaps(qapp, genome, tmp_path):
+    """Gaps: a read's deletions (dark line) and splices (thin blue line) are drawn per
+    gap, never across its blocks (that showed through faded MAPQ 0 bars as a line
+    over the read); the Gaps tick turns them off."""
+    import unittest.mock as um
+
+    from PySide6.QtCore import QLineF
+    from PySide6.QtGui import QImage, QPainter
+
+    from genomeflow.widgets import genome_tracks_view as gtv
+
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    c = panel.canvas
+    t = next(x for x in c.tracks if x.kind == gt.KIND_ALIGNMENT)
+    c.show_range(100, 220)
+    _wait_reads(qapp, c)
+    it = c._placed(t, 100, 221, shown_only=True)[0][0]
+    blocks = ((100, 120, 0), (140, 150, 20), (170, 190, 30))
+
+    def lines_by_colour() -> dict:
+        got: dict = {}
+        img = QImage(1000, 600, QImage.Format.Format_ARGB32_Premultiplied)
+        p = QPainter(img)
+        orig = QPainter.drawLines
+
+        def grab(self, ls, *a):
+            if isinstance(ls, list) and ls and isinstance(ls[0], QLineF):
+                got.setdefault(self.pen().color().name(), []).extend(
+                    (round(ln.x1()), round(ln.x2())) for ln in ls)
+            return orig(self, ls, *a)
+
+        it._nst = frozenset({150})                   # 150-170 is a splice (N)
+        with um.patch.object(type(it), "ref_blocks", blocks), \
+                um.patch.object(c, "_placed", lambda *a, **k: [(it, 0)]), \
+                um.patch.object(QPainter, "drawLines", grab):
+            c._paint_alignment_rows(p, t, 0, 100, 220)
+        p.end()
+        it._nst = None
+        return got
+
+    x = lambda bp: round(c.x_of(bp))  # noqa: E731
+    got = lines_by_colour()
+    assert got[gtv._DEL_LINE.name()] == [(x(120), x(140))]
+    assert got[gtv._INTRON_LINE.name()] == [(x(150), x(170))]
+    c.gap_over = 30                                  # both gaps (20 bp) are short now
+    try:
+        got = lines_by_colour()
+        assert gtv._DEL_LINE.name() not in got and gtv._INTRON_LINE.name() not in got
+        assert got[gtv._GAP_FAINT.name()] == [(x(150), x(170))]  # splice: light line
+        mid = round((c.x_of(120) + c.x_of(140)) / 2)
+        assert got[gtv._GAP_SPLIT.name()] == [(mid, mid)]    # deletion: light split
+        c.gap_over = 5
+        c.show_gaps = False                          # nothing highlighted
+        got = lines_by_colour()
+        assert gtv._DEL_LINE.name() not in got and gtv._INTRON_LINE.name() not in got
+        assert gtv._GAP_SPLIT.name() in got and gtv._GAP_FAINT.name() in got
+    finally:
+        c.show_gaps, c.gap_over = True, 5
+    panel.close()
+
+
+def test_splice_starts_come_from_the_cigar():
+    from genomeflow.widgets.genome_tracks_view import _splice_starts
+
+    class Seg:
+        cigartuples = [(0, 10), (2, 3), (0, 5), (3, 100), (0, 10)]   # 10M3D5M100N10M
+
+    class It:
+        start, seg, _nst = 1000, Seg(), None
+
+    assert _splice_starts(It()) == frozenset({1018})
+
+
+RM_OUT = """   SW   perc perc perc  query      position in query           matching       repeat              position in  repeat
+score   div. del. ins.  sequence    begin     end    (left)    repeat         class/family         begin  end (left)   ID
+
+  781   20.6  9.6  3.4  chr1          101      400 (9600) C TRIM24-00463   LTR/TRIM              (2052)    320      1    1
+  539   21.4  6.9  5.0  chr1         1001     1216 (8784) + Elbe3-2        Ty3_gypsy/OTA/Athila     363    582  (6976)   2 *
+"""
+
+
+def test_repeatmasker_out_and_its_table_open_as_repeat_tracks(tmp_path):
+    """RepeatMasker .out (and the same table tab-separated, as Galaxy writes it,
+    with no "+" column) open as repeat tracks: name, class/family as the type,
+    strand, and divergence / position in the repeat for the hover card."""
+    from genomeflow.backends import alignment_style as style
+
+    out = tmp_path / "genome.fa.out"
+    out.write_text(RM_OUT)
+    tab = tmp_path / "hits.tabular"
+    tab.write_text(
+        "SW score\t% div.\t% del.\t% ins.\tquery sequence\tpos in  query: begin\tend\t"
+        "(left)\trepeat\tclass/family\tpos in repeat: begin\tend\t(left)\tID\n\n"
+        "781\t20.6\t9.6\t3.4\tchr1\t101\t400\t(9600)\tC\tTRIM24-00463\tLTR/TRIM\t(2052)\t"
+        "320\t1\t1\n"
+        "539\t21.4\t6.9\t5.0\tchr1\t1001\t1216\t(8784)\tElbe3-2\tTy3_gypsy/OTA/Athila\t363\t"
+        "582\t(6976)\t2\t*\n")
+    for path in (out, tab):
+        assert gt.track_kind_for(path) == "repeatmasker"
+        t = gt.open_track(path)
+        assert isinstance(t, gt.RepeatMaskerTrack) and t.kind == gt.KIND_ANNOTATION
+        a, b = t._chroms["chr1"].items
+        assert (a.start, a.end, a.strand, a.name, a.kind) == (100, 400, "-", "TRIM24-00463",
+                                                              "LTR/TRIM")
+        assert (b.start, b.end, b.strand, b.kind) == (1000, 1216, "+", "Ty3_gypsy/OTA/Athila")
+        rows = dict(style.details(b, chrom="chr1"))
+        assert rows["Divergence"] == "21.4 %" and rows["In repeat"] == "363–582 (6976)"
+        assert rows["Overlaps a higher-scoring hit"] == "yes"
+        assert dict(style.details(a))["In repeat"] == "1–320 (2052)"
+    blast = tmp_path / "hits.tsv"
+    blast.write_text("q1\tchr1\t99.0\t100\t1\t0\t1\t100\t201\t300\t1e-50\t180\n")
+    assert gt.track_kind_for(blast) == "blast"          # BLAST tables stay BLAST

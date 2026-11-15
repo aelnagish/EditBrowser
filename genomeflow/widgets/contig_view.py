@@ -4062,15 +4062,9 @@ class ContigViewPanel(QWidget):
         self.layout_panel.set_read_limits(gt.BAM_READ_WINDOW // 1000,
                                           gt.VIEW_READ_BUDGET // 1000)
         self.layout_panel.readLimitsChanged.connect(self._set_read_limits)
-        from genomeflow.widgets.layout_panel import MISMATCH_KB_DEFAULT
-
-        try:
-            mm_kb = int(_read_text("mismatch_kb", str(MISMATCH_KB_DEFAULT)))
-        except ValueError:
-            mm_kb = MISMATCH_KB_DEFAULT
-        self.canvas.mismatch_window_bp = max(0, min(1000, mm_kb)) * 1000
-        self.layout_panel.set_mismatch_window(self.canvas.mismatch_window_bp // 1000)
-        self.layout_panel.mismatchWindowChanged.connect(self._set_mismatch_window)
+        self._apply_marks(_read_json("read_marks", {}) or {}, save=False)
+        self.layout_panel.set_marks(self.canvas.read_marks)
+        self.layout_panel.marksChanged.connect(self._apply_marks)
         cov_scale = str(_read_text("coverage_scale", DEFAULT_COVERAGE_SCALE) or DEFAULT_COVERAGE_SCALE)
         if cov_scale not in ("log", "linear"):
             cov_scale = DEFAULT_COVERAGE_SCALE
@@ -5577,7 +5571,9 @@ class ContigViewPanel(QWidget):
             act.setCheckable(True)
             act.setChecked(has_j)
             act.toggled.connect(lambda on: self._toggle_junction_track(i, bool(on)))
-            for label, key in (("Shade MAPQ 0 reads", "shade_mapq"),
+            for label, key in (("Show mismatches", "show_mismatches"),
+                               ("Show insertions", "show_insertions"),
+                               ("Shade MAPQ 0 reads", "shade_mapq"),
                                ("Fade low-quality bases", "shade_quality"),
                                ("Mark soft clips ≥ 20 bp", "flag_clips")):
                 act = menu.addAction(label)
@@ -5941,7 +5937,8 @@ class ContigViewPanel(QWidget):
             self, "Add tracks", start,
             "Track files (*.gff *.gff3 *.gtf *.bed *.vcf *.gz *.paf *.sam *.bam *.cram "
             "*.bw *.bigwig *.bedgraph *.bdg "
-            "*.outfmt6 *.m8 *.blast *.blastn *.tsv *.txt *.tab);;All files (*)")
+            "*.out *.tabular *.outfmt6 *.m8 *.blast *.blastn *.tsv *.txt *.tab);;"
+            "RepeatMasker (*.out *.out.gz *.tabular);;All files (*)")
         if files:
             self.genes.add_files([Path(f) for f in files])
 
@@ -6741,11 +6738,34 @@ class ContigViewPanel(QWidget):
         _write("max_reads_k", str(gt.VIEW_READ_BUDGET // 1000))
         self.canvas._tracks_changed()
 
-    def _set_mismatch_window(self, kb: int) -> None:
-        """Display > Mismatches up to: every BAM track, at once."""
-        self.canvas.mismatch_window_bp = max(0, min(1000, int(kb))) * 1000
-        _write("mismatch_kb", str(self.canvas.mismatch_window_bp // 1000))
-        self.canvas._tracks_changed()
+    def _apply_marks(self, marks: dict, save: bool = True) -> None:
+        """Display > Marks on reads (Mismatches / Insertions / Gaps): every BAM
+        track, at once."""
+        from genomeflow.widgets.layout_panel import READ_MARKS_DEFAULT
+
+        d = READ_MARKS_DEFAULT
+        m = {**d, **(marks if isinstance(marks, dict) else {})}
+
+        def num(key: str, hi: int) -> int:
+            try:
+                return max(0, min(hi, int(m[key])))
+            except (TypeError, ValueError):
+                return d[key]
+
+        m = {"mismatches": bool(m["mismatches"]), "window_kb": num("window_kb", 1000),
+             "insertions": bool(m["insertions"]), "ins_over": num("ins_over", 10_000),
+             "gaps": bool(m["gaps"]), "gap_over": num("gap_over", 100_000)}
+        c = self.canvas
+        c.read_marks = m
+        c.mismatch_window_bp = m["window_kb"] * 1000
+        c.show_mismatches = m["mismatches"]
+        c.show_insertions = m["insertions"]
+        c.show_gaps = m["gaps"]
+        c.gap_over = m["gap_over"]
+        c.ins_over = m["ins_over"]
+        if save:
+            _write_json("read_marks", m)
+            c._tracks_changed()
 
     def _set_scroll_reads(self, pct: int) -> None:
         self.canvas.scroll_reads_pct = max(0, min(100, int(pct)))
