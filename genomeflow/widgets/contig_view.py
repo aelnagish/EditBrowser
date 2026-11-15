@@ -5572,7 +5572,9 @@ class ContigViewPanel(QWidget):
             act.toggled.connect(lambda on: self._toggle_junction_track(i, bool(on)))
             for label, key in (("Show mismatches", "show_mismatches"),
                                ("Show insertions", "show_insertions"),
+                               ("Show gaps", "show_gaps"),
                                ("Shade MAPQ 0 reads", "shade_mapq"),
+                               ("Shade secondary alignments", "shade_secondary"),
                                ("Fade low-quality bases", "shade_quality"),
                                ("Mark soft clips ≥ 20 bp", "flag_clips")):
                 act = menu.addAction(label)
@@ -6803,8 +6805,8 @@ class ContigViewPanel(QWidget):
         self.canvas._tracks_changed()
 
     def _apply_marks(self, marks: dict, save: bool = True) -> None:
-        """Display > Marks on reads (Mismatches / Insertions / Gaps): every BAM
-        track, at once."""
+        """Display > Marks on reads: size thresholds only. On/off is each BAM
+        track's right-click menu."""
         from genomeflow.widgets.layout_panel import READ_MARKS_DEFAULT
 
         d = READ_MARKS_DEFAULT
@@ -6816,15 +6818,16 @@ class ContigViewPanel(QWidget):
             except (TypeError, ValueError):
                 return d[key]
 
-        m = {"mismatches": bool(m["mismatches"]), "window_kb": num("window_kb", 1000),
-             "insertions": bool(m["insertions"]), "ins_over": num("ins_over", 10_000),
-             "gaps": bool(m["gaps"]), "gap_over": num("gap_over", 100_000)}
+        # thresholds from Display; on/off always allowed here (track menu gates draw)
+        m = {"mismatches": True, "window_kb": num("window_kb", 1000),
+             "insertions": True, "ins_over": num("ins_over", 10_000),
+             "gaps": True, "gap_over": num("gap_over", 100_000)}
         c = self.canvas
         c.read_marks = m
         c.mismatch_window_bp = m["window_kb"] * 1000
-        c.show_mismatches = m["mismatches"]
-        c.show_insertions = m["insertions"]
-        c.show_gaps = m["gaps"]
+        c.show_mismatches = True
+        c.show_insertions = True
+        c.show_gaps = True
         c.gap_over = m["gap_over"]
         c.ins_over = m["ins_over"]
         if save:

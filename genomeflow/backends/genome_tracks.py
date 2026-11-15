@@ -185,10 +185,11 @@ class ChromIndex:
                                  count=len(items))
             ends = np.fromiter((it.end for it in items), dtype=np.int64, count=len(items))
         if len(items) > 1:
-            # by start, then end; reads from a sorted BAM are usually in order already,
-            # so the list is only rebuilt when it is not
-            order = np.lexsort((ends, starts))
-            if (order[1:] < order[:-1]).any():
+            # by start, then longer first (matches row packing: long ONT reads on top);
+            # reads from a sorted BAM are usually in start order already, so the list
+            # is only rebuilt when it is not
+            order = np.lexsort((-ends, starts))
+            if (order != np.arange(len(order))).any():
                 items[:] = [items[i] for i in order.tolist()]
                 starts, ends = starts[order], ends[order]
                 if cols is not None:
@@ -299,7 +300,7 @@ def _max_per_point(values: np.ndarray, n: int) -> np.ndarray:
 
 
 def pack_rows(starts: np.ndarray, ends: np.ndarray, gap: int = 2) -> tuple[list[int], int]:
-    """Greedy first-fit rows for intervals sorted by start (genome-browser 'expanded')."""
+    """IGV-style rows: at each start take the longest read, fill left-to-right."""
     return require_rust().pack_rows(_i64(starts), _i64(ends), gap)
 
 
@@ -1541,8 +1542,7 @@ class _WindowCache:
 
 def _pack_right(starts, ends, last_end: list[int], first_start: list[int],
                 gap: int = 2) -> list[int]:
-    """Rows for reads sorted by start that all start right of the rows already used:
-    the earlier rows keep their reads (so drawn tiles stay valid)."""
+    """IGV pack into existing rows from each row's end, then new rows."""
     rows, le, fs = require_rust().pack_right(_i64(starts), _i64(ends), last_end,
                                              first_start, gap)
     last_end[:] = le
@@ -1633,8 +1633,9 @@ def _pack_left_pairs(items, starts, ends, last_end: list[int], first_start: list
 
 
 class _BamRegion:
-    """Reads of consecutive BAM tiles with stable rows. It grows tile by tile at
-    either end while panning, so rows already drawn never move."""
+    """Reads of consecutive BAM tiles. Rows use IGV's packer (longest at each
+    start, rows filled left-to-right) over every loaded tile together, so long
+    ONT reads that begin left of the view sit on top like in IGV."""
 
     MAX_TILES = 32
 
@@ -1642,6 +1643,7 @@ class _BamRegion:
                  pairs: bool = False) -> None:
         self.key = key
         self.serial = serial
+        self.pack_id = 0                  # bumps when IGV-repack changes rows
         self.tile = tile
         self.group_fn = group_fn
         self.pairs = pairs
@@ -1668,27 +1670,96 @@ class _BamRegion:
         ix = self._chunk(items)
         if not self.chunks:
             self.lo = t
+        self.chunks[t] = ix
+        self.hi = t + 1
         if self.pairs:
             ix._lanes = _pack_right_pairs(ix.items, ix.starts, ix.ends, self.last_end,
                                           self.first_start, self.placed, self.key)
+            self._pack_groups(ix, _pack_right_pairs)
         else:
-            ix._lanes = _pack_right(ix.starts, ix.ends, self.last_end, self.first_start)
-        self._pack_groups(ix, _pack_right_pairs if self.pairs else _pack_right)
-        self.chunks[t] = ix
-        self.hi = t + 1
+            self._repack_all()
 
     def add_left(self, t: int, items: list[TrackItem]) -> None:
         ix = self._chunk(items)
+        self.chunks[t] = ix
+        self.lo = t
         if self.pairs:
             ix._lanes = _pack_left_pairs(ix.items, ix.starts, ix.ends, self.last_end,
                                          self.first_start, self.placed, self.key)
+            self._pack_groups(ix, _pack_left_pairs)
         else:
-            ix._lanes = _pack_left(ix.starts, ix.ends, self.last_end, self.first_start)
-        self._pack_groups(ix, _pack_left_pairs if self.pairs else _pack_left)
-        self.chunks[t] = ix
-        self.lo = t
+            self._repack_all()
+
+    def _repack_all(self) -> None:
+        """IGV pack over every loaded tile (and each group, when grouping)."""
+        self.pack_id += 1
+        self.last_end = []
+        self.first_start = []
+        self.groups = {}
+        self.group_placed = {}
+        tiles = [self.chunks[t] for t in range(self.lo, self.hi) if t in self.chunks]
+        if not tiles:
+            return
+        if self.group_fn is None:
+            starts = np.concatenate([ix.starts for ix in tiles])
+            ends = np.concatenate([ix.ends for ix in tiles])
+            rows, _n = pack_rows(starts, ends)
+            if rows:
+                n_rows = max(rows) + 1
+                self.last_end = [-(10 ** 18)] * n_rows
+                self.first_start = [10 ** 18] * n_rows
+                for s, e, r in zip(starts.tolist(), ends.tolist(), rows):
+                    if s < self.first_start[r]:
+                        self.first_start[r] = s
+                    if e > self.last_end[r]:
+                        self.last_end[r] = e
+            off = 0
+            for ix in tiles:
+                n = len(ix)
+                ix._lanes = list(rows[off:off + n])
+                off += n
+            return
+        # group by label across all tiles, IGV-pack each group, map back
+        labels_per: list[list] = []
+        all_labels: list = []
+        for ix in tiles:
+            labs = [self.group_fn(it) for it in ix.items]
+            labels_per.append(labs)
+            all_labels.extend(labs)
+        by: dict = {}
+        flat_i = 0
+        for ix, labs in zip(tiles, labels_per):
+            for j, g in enumerate(labs):
+                by.setdefault(g, []).append((ix, j, flat_i))
+                flat_i += 1
+        group_rows_flat = [0] * flat_i
+        for g, members in by.items():
+            s = np.fromiter((m[0].starts[m[1]] for m in members), dtype=np.int64,
+                            count=len(members))
+            e = np.fromiter((m[0].ends[m[1]] for m in members), dtype=np.int64,
+                            count=len(members))
+            got, _n = pack_rows(s, e)
+            n_rows = (max(got) + 1) if got else 0
+            le = [-(10 ** 18)] * n_rows
+            fs = [10 ** 18] * n_rows
+            for (_ix, _j, fi), r, s_, e_ in zip(members, got, s.tolist(), e.tolist()):
+                group_rows_flat[fi] = r
+                if s_ < fs[r]:
+                    fs[r] = s_
+                if e_ > le[r]:
+                    le[r] = e_
+            self.groups[g] = (le, fs)
+        # also assign overall lanes (row within the track = group-local for paint)
+        off = 0
+        for ix, labs in zip(tiles, labels_per):
+            n = len(ix)
+            ix._labels = labs
+            ix._group_rows = group_rows_flat[off:off + n]
+            ix._lanes = list(ix._group_rows)
+            off += n
 
     def _pack_groups(self, ix: ChromIndex, pack) -> None:
+        """Incremental group pack (paired-read path only)."""
         if self.group_fn is None:
             return
         labels = [self.group_fn(it) for it in ix.items]
@@ -1699,12 +1770,9 @@ class _BamRegion:
         for g, idx in by.items():
             last_end, first_start = self.groups.setdefault(g, ([], []))
             arr = np.asarray(idx)
-            if self.pairs:
-                got = pack([ix.items[i] for i in idx], ix.starts[arr], ix.ends[arr],
-                           last_end, first_start, self.group_placed.setdefault(g, {}),
-                           self.key)
-            else:
-                got = pack(ix.starts[arr], ix.ends[arr], last_end, first_start)
+            got = pack([ix.items[i] for i in idx], ix.starts[arr], ix.ends[arr],
+                       last_end, first_start, self.group_placed.setdefault(g, {}),
+                       self.key)
             for i, r in zip(idx, got):
                 rows[i] = r
         ix._labels, ix._group_rows = labels, rows
@@ -2912,7 +2980,9 @@ class IndexedBamTrack(Track):
         # version from 0 → serial and wipe every painted column, so later BAM
         # tracks (and the left of the view) showed coverage with no reads until
         # the bake budget caught up.
-        return (r.serial, tuple(sorted(r.groups))) if self.grouped else r.serial
+        # pack_id changes when IGV-repack reshuffles rows (new tiles loaded)
+        ver = (r.serial, r.pack_id)
+        return (*ver, tuple(sorted(r.groups))) if self.grouped else ver
 
     def _grouping_changed(self) -> None:
         self._region = None              # rows are packed again (groups, pairs, filter)

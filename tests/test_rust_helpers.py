@@ -209,59 +209,128 @@ def _python(monkeypatch, fn, *args):
         return fn(*args)
 
 
-# plain reference packing (what GenomeFlow did in Python before Rust was required)
+# IGV AlignmentPacker reference: buckets by start, longest first, rows L→R
 
 def _ref_pack_rows(starts, ends, gap=2):
-    rows, free, spare, count = [], [], [], 0
-    for s, e in zip(starts.tolist(), ends.tolist()):
-        while free and free[0][0] <= s:
-            heapq.heappush(spare, heapq.heappop(free)[1])
-        if spare:
-            r = heapq.heappop(spare)
-        else:
-            r, count = count, count + 1
-        rows.append(r)
-        heapq.heappush(free, (e + gap, r))
-    return rows, count
+    last_end, first_start = [], []
+    rows = _ref_pack_right(starts, ends, last_end, first_start, gap)
+    return rows, len(last_end)
 
 
 def _ref_pack_right(starts, ends, last_end, first_start, gap=2):
-    free = [(le + gap, r) for r, le in enumerate(last_end)]
-    heapq.heapify(free)
-    spare, rows = [], []
-    for s_, e_ in zip(starts.tolist(), ends.tolist()):
-        while free and free[0][0] <= s_:
-            heapq.heappush(spare, heapq.heappop(free)[1])
-        if spare:
-            r = heapq.heappop(spare)
-        else:
-            r = len(last_end)
-            last_end.append(e_)
-            first_start.append(s_)
-        last_end[r] = max(last_end[r], e_)
-        rows.append(r)
-        heapq.heappush(free, (e_ + gap, r))
+    import collections
+
+    s_list, e_list = starts.tolist(), ends.tolist()
+    rows = [0] * len(s_list)
+    buckets = collections.defaultdict(list)
+    for i, (s_, e_) in enumerate(zip(s_list, e_list)):
+        buckets[s_].append((-(e_ - s_), i))
+    for s_ in list(buckets):
+        buckets[s_].sort()
+
+    def pop_next(next_start):
+        keys = sorted(k for k in buckets if k >= next_start and buckets[k])
+        if not keys:
+            return None
+        k = keys[0]
+        _neg_len, idx = buckets[k].pop(0)
+        if not buckets[k]:
+            del buckets[k]
+        return idx
+
+    left = len(s_list)
+    for r in range(len(last_end)):
+        if left == 0:
+            break
+        next_start = last_end[r] + gap
+        while True:
+            i = pop_next(next_start)
+            if i is None:
+                break
+            rows[i] = r
+            left -= 1
+            last_end[r] = max(last_end[r], e_list[i])
+            first_start[r] = min(first_start[r], s_list[i])
+            next_start = e_list[i] + gap
+
+    while left > 0 and buckets:
+        r = len(last_end)
+        next_start = min(buckets)
+        placed = False
+        row_end = row_start = None
+        while True:
+            i = pop_next(next_start)
+            if i is None:
+                break
+            rows[i] = r
+            left -= 1
+            placed = True
+            row_end = e_list[i] if row_end is None else max(row_end, e_list[i])
+            row_start = s_list[i] if row_start is None else min(row_start, s_list[i])
+            next_start = e_list[i] + gap
+        if not placed:
+            break
+        last_end.append(row_end)
+        first_start.append(row_start)
     return rows
 
 
 def _ref_pack_left(starts, ends, last_end, first_start, gap=2):
+    import collections
+
     s_list, e_list = starts.tolist(), ends.tolist()
-    free = [(-(fs - gap), r) for r, fs in enumerate(first_start)]
-    heapq.heapify(free)
-    spare, rows = [], [0] * len(s_list)
-    for i in sorted(range(len(s_list)), key=lambda k: -e_list[k]):
-        s_, e_ = s_list[i], e_list[i]
-        while free and -free[0][0] >= e_:
-            heapq.heappush(spare, heapq.heappop(free)[1])
-        if spare:
-            r = heapq.heappop(spare)
-        else:
-            r = len(first_start)
-            last_end.append(e_)
-            first_start.append(s_)
-        first_start[r] = min(first_start[r], s_)
-        rows[i] = r
-        heapq.heappush(free, (-(first_start[r] - gap), r))
+    rows = [0] * len(s_list)
+    buckets = collections.defaultdict(list)
+    for i, (s_, e_) in enumerate(zip(s_list, e_list)):
+        buckets[e_].append((-(e_ - s_), i))
+    for e_ in list(buckets):
+        buckets[e_].sort()
+
+    def pop_prev(next_end):
+        keys = sorted((k for k in buckets if k <= next_end and buckets[k]),
+                      reverse=True)
+        if not keys:
+            return None
+        k = keys[0]
+        _neg_len, idx = buckets[k].pop(0)
+        if not buckets[k]:
+            del buckets[k]
+        return idx
+
+    left = len(s_list)
+    for r in range(len(first_start)):
+        if left == 0:
+            break
+        next_end = first_start[r] - gap
+        while True:
+            i = pop_prev(next_end)
+            if i is None:
+                break
+            rows[i] = r
+            left -= 1
+            first_start[r] = min(first_start[r], s_list[i])
+            last_end[r] = max(last_end[r], e_list[i])
+            next_end = s_list[i] - gap
+
+    while left > 0 and buckets:
+        r = len(first_start)
+        next_end = max(buckets)
+        placed = False
+        row_end = row_start = None
+        while True:
+            i = pop_prev(next_end)
+            if i is None:
+                break
+            rows[i] = r
+            left -= 1
+            placed = True
+            row_end = e_list[i] if row_end is None else max(row_end, e_list[i])
+            row_start = s_list[i] if row_start is None else min(row_start, s_list[i])
+            next_end = s_list[i] - gap
+        if not placed:
+            break
+        last_end.append(row_end)
+        first_start.append(row_start)
     return rows
 
 

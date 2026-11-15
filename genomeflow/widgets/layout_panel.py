@@ -53,18 +53,14 @@ DISPLAY_HELP = (
     "<br><b>Max reads</b>: the most reads one view may hold, in thousands, counting "
     "every read in view (also those in rows below the track's height). Deep places "
     "reach it sooner and say \u201cToo many reads at this width\u201d: zoom in there."
-    "<br><b>Mismatches</b>: tick to mark them on the reads (one pixel, coloured by "
-    "base), in views up to the width set next to it, in every display mode. "
-    "Close: only from 2 bp per pixel on expanded reads."
-    "<br><b>Insertions</b>: tick to mark them (purple); only those longer than the "
-    "size set next to it."
-    "<br><b>Gaps</b>: where a read skips part of the genome. Those longer than the "
-    "size set next to it are highlighted wherever reads are drawn: deletions (a dark "
-    "line with its length when there is room) and splice junctions from RNA-seq (a "
-    "thin blue line; a blue block in Collapsed). Shorter ones stay open, joined by a "
-    "thin light grey line."
-    "<br>Each BAM track can also turn mismatches and insertions off from its "
-    "right-click menu."
+    "<br><b>Mismatches</b>: how wide a view may be and still mark mismatches on the "
+    "reads (one pixel, coloured by base). Close: only from 2 bp per pixel on expanded "
+    "reads. Turn marks on or off from the BAM track's right-click menu."
+    "<br><b>Insertions</b>: only insertions longer than this size are marked (purple). "
+    "On/off is on the track menu."
+    "<br><b>Gaps</b>: deletions and splice junctions longer than this size are "
+    "highlighted (dark line / blue splice). Shorter ones stay open. On/off is on the "
+    "track menu."
     "<br><b>Coverage</b>: Log or Linear for the coverage tracks (the bigWig Show "
     "coverage adds) and BAM coverage. Log keeps low depth visible next to high "
     "peaks; the numbers are always real depth. Each track can also be set from its "
@@ -234,25 +230,14 @@ class LayoutPanel(QWidget):
             "are high; Linear matches real depth. The numbers on the track are always "
             "real depth. Each track can also be set from its own menu (Scale).")
         form.addRow("Coverage", self.coverage_scale)
-        # marks on the reads: one row each, a tick (on/off) and its size beside it
+        # marks on the reads: thresholds only (on/off is the BAM track's right-click)
         _marks, form_m = self._group(box, "Marks on reads")
 
-        def mark_row(label: str, spin, hint: str) -> QCheckBox:
-            tick = QCheckBox(self)
-            tick.setChecked(True)
-            tick.setToolTip(f"Show {label.lower()}")
+        def threshold_row(label: str, spin, hint: str) -> None:
             spin.setFixedHeight(RAIL_FIELD_H)
             self._hints.bind(spin, hint)
-            row = QHBoxLayout()
-            row.setContentsMargins(0, 0, 0, 0)
-            row.setSpacing(6)
-            row.addWidget(tick)
-            row.addWidget(spin, 1)
-            tick.toggled.connect(spin.setEnabled)
-            tick.toggled.connect(lambda _on: self._emit_marks())
             spin.valueChanged.connect(lambda _v: self._emit_marks())
-            form_m.addRow(label, row)
-            return tick
+            form_m.addRow(label, spin)
 
         self.mismatch_window = NoWheelSpinBox(self)
         self.mismatch_window.setRange(0, 1000)
@@ -261,28 +246,30 @@ class LayoutPanel(QWidget):
         self.mismatch_window.setSuffix(" kb")
         self.mismatch_window.setSpecialValueText("Close zoom")
         self.mismatch_window.setValue(MISMATCH_KB_DEFAULT)
-        self.show_mismatches = mark_row(
+        threshold_row(
             "Mismatches", self.mismatch_window,
-            "Mismatches (and insertions) are marked in views up to this wide, as IGV "
-            "does: a pixel coloured by base. 0: only at close zoom.")
+            "Mismatches are marked in views up to this wide (a pixel coloured by "
+            "base). 0: only at close zoom. Turn marks on or off from the BAM track's "
+            "right-click menu.")
         self.ins_over = NoWheelSpinBox(self)
         self.ins_over.setRange(0, 10_000)
         self.ins_over.setPrefix("> ")
         self.ins_over.setSuffix(" bp")
         self.ins_over.setValue(INDEL_OVER_DEFAULT)
-        self.show_insertions = mark_row(
+        threshold_row(
             "Insertions", self.ins_over,
-            "Only insertions longer than this are marked (purple). 0: every one.")
+            "Only insertions longer than this are marked (purple). 0: every one. "
+            "On/off is on the track menu.")
         self.gap_over = NoWheelSpinBox(self)
         self.gap_over.setRange(0, 100_000)
         self.gap_over.setPrefix("> ")
         self.gap_over.setSuffix(" bp")
         self.gap_over.setValue(INDEL_OVER_DEFAULT)
-        self.show_gaps = mark_row(
+        threshold_row(
             "Gaps", self.gap_over,
             "Deletions and splice junctions longer than this are highlighted: a "
             "deletion as a dark line with its length, a splice as a thin blue line. "
-            "Shorter ones stay open, joined by a thin light grey line.")
+            "On/off is on the track menu.")
         _hover, form_h = self._group(box, "Hover")
         self.hover_info = QCheckBox("Show details on hover", self)
         self.hover_info.toggled.connect(lambda _on: self._emit())
@@ -366,12 +353,12 @@ class LayoutPanel(QWidget):
             self._filling = False
 
     def marks(self) -> dict:
-        """The Marks on reads group: each mark on/off and its size."""
-        return {"mismatches": self.show_mismatches.isChecked(),
+        """Display thresholds for marks; on/off lives on each BAM track's menu."""
+        return {"mismatches": True,
                 "window_kb": int(self.mismatch_window.value()),
-                "insertions": self.show_insertions.isChecked(),
+                "insertions": True,
                 "ins_over": int(self.ins_over.value()),
-                "gaps": self.show_gaps.isChecked(),
+                "gaps": True,
                 "gap_over": int(self.gap_over.value())}
 
     def _emit_marks(self) -> None:
@@ -382,10 +369,6 @@ class LayoutPanel(QWidget):
         m = {**READ_MARKS_DEFAULT, **(marks or {})}
         self._filling = True
         try:
-            for tick, key in ((self.show_mismatches, "mismatches"),
-                              (self.show_insertions, "insertions"),
-                              (self.show_gaps, "gaps")):
-                tick.setChecked(bool(m[key]))
             self.mismatch_window.setValue(int(m["window_kb"]))
             self.ins_over.setValue(int(m["ins_over"]))
             self.gap_over.setValue(int(m["gap_over"]))

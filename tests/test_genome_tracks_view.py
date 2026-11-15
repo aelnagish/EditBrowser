@@ -3817,8 +3817,7 @@ def test_track_menu_ticks_turn_off_and_on(qapp, genome, tmp_path):
 def test_mismatches_show_at_wide_zoom_up_to_the_display_setting(qapp, genome, tmp_path):
     """Display > Mismatches (kb): mismatches (and insertions) are marked on the reads
     in wide views and in squished mode too (IGV); 0 = close zoom only, as before.
-    The ticks turn them off for every track, the track menu for one track; the sizes
-    hide shorter insertions and deletions (> 5 bp by default)."""
+    Display sets the sizes; the track menu turns marks on or off for one track."""
     import unittest.mock as um
 
     from PySide6.QtGui import QImage, QPainter
@@ -3834,6 +3833,7 @@ def test_mismatches_show_at_wide_zoom_up_to_the_display_setting(qapp, genome, tm
     assert c.ppb < gtv.MISMATCH_MIN_PPB
     lp = panel.layout_panel
     assert lp.marks() == READ_MARKS_DEFAULT
+    assert not hasattr(lp, "show_mismatches")       # on/off is the track menu only
 
     def drawn(mode: str = gtv.MODE_EXPANDED) -> tuple[set, dict]:
         t.settings["mode"] = mode
@@ -3860,34 +3860,28 @@ def test_mismatches_show_at_wide_zoom_up_to_the_display_setting(qapp, genome, tm
         lp.mismatch_window.setValue(100)             # the setting reaches the canvas
         assert c.mismatch_window_bp == 100_000 and c._mismatches_wide()
         assert 150 in drawn()[0] and 150 in drawn(gtv.MODE_SQUISHED)[0]
-        lp.show_mismatches.setChecked(False)         # every track
+        t.settings["show_mismatches"] = False        # track menu
         got, kw = drawn()
         assert not got and kw["insertions"] is True
-        lp.show_mismatches.setChecked(True)
-        lp.show_insertions.setChecked(False)
+        t.settings["show_mismatches"] = True
+        t.settings["show_insertions"] = False
         got, kw = drawn()
         assert 150 in got and kw["insertions"] is False
-        lp.show_insertions.setChecked(True)
-        t.settings["show_mismatches"] = False        # this track only (its menu)
+        t.settings["show_mismatches"] = False
         t.settings["show_insertions"] = False
         assert drawn() == (set(), {})
-        t.settings.pop("show_mismatches")
-        t.settings.pop("show_insertions")
+        t.settings.pop("show_mismatches", None)
+        t.settings.pop("show_insertions", None)
         assert drawn()[1]["min_ins"] == 6            # by default only insertions > 5 bp
         lp.ins_over.setValue(0)
         assert c.ins_over == 0 and drawn()[1]["min_ins"] == 1
         assert lp.ins_over.text() == "> 0 bp" and lp.mismatch_window.text() == "up to 100 kb"
-        lp.show_insertions.setChecked(False)         # its size greys out with it
-        assert not lp.ins_over.isEnabled()
-        lp.show_insertions.setChecked(True)
-        assert lp.ins_over.isEnabled()
-        lp.show_gaps.setChecked(False)               # Gaps: deletions and splices
-        assert c.show_gaps is False and lp.marks()["gaps"] is False
-        assert not lp.gap_over.isEnabled()
-        lp.show_gaps.setChecked(True)
         assert lp.gap_over.text() == "> 5 bp" and c.gap_over == 5
         lp.gap_over.setValue(12)
         assert c.gap_over == 12 and lp.marks()["gap_over"] == 12
+        t.settings["show_gaps"] = False
+        assert t.settings["show_gaps"] is False
+        t.settings.pop("show_gaps", None)
         lp.mismatch_window.setValue(0)               # close zoom only
         assert not c._mismatches_wide() and drawn() == (set(), {})
         assert lp.mismatch_window.text() == "Close zoom"
@@ -3906,7 +3900,9 @@ def test_track_menu_can_hide_mismatches_and_insertions(qapp, genome, tmp_path):
     i = next(k for k, x in enumerate(panel.canvas.tracks) if x.kind == gt.KIND_ALIGNMENT)
     t = panel.canvas.tracks[i]
     for label, key in (("Show mismatches", "show_mismatches"),
-                       ("Show insertions", "show_insertions")):
+                       ("Show insertions", "show_insertions"),
+                       ("Show gaps", "show_gaps"),
+                       ("Shade secondary alignments", "shade_secondary")):
         menu = QMenu()
         panel._fill_track_menu(menu, i)
         act = next(a for a in menu.actions() if a.text() == label)
@@ -3925,7 +3921,7 @@ def test_track_menu_can_hide_mismatches_and_insertions(qapp, genome, tmp_path):
 def test_gap_lines_are_drawn_only_in_the_gaps(qapp, genome, tmp_path):
     """Gaps: a read's deletions (dark line) and splices (thin blue line) are drawn per
     gap, never across its blocks (that showed through faded MAPQ 0 bars as a line
-    over the read); the Gaps tick turns them off."""
+    over the read); the track menu Show gaps turns them off."""
     import unittest.mock as um
 
     from PySide6.QtCore import QLineF
@@ -3973,12 +3969,13 @@ def test_gap_lines_are_drawn_only_in_the_gaps(qapp, genome, tmp_path):
         # both stay open (never filled with the read's colour), joined by a light line
         assert sorted(got[gtv._GAP_FAINT.name()]) == [(x(120), x(140)), (x(150), x(170))]
         c.gap_over = 5
-        c.show_gaps = False                          # nothing highlighted
+        t.settings["show_gaps"] = False              # track menu: nothing highlighted
         got = lines_by_colour()
         assert gtv._DEL_LINE.name() not in got and gtv._INTRON_LINE.name() not in got
         assert len(got[gtv._GAP_FAINT.name()]) == 2
     finally:
-        c.show_gaps, c.gap_over = True, 5
+        t.settings.pop("show_gaps", None)
+        c.gap_over = 5
     panel.close()
 
 

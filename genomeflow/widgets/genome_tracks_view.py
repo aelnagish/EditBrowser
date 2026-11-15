@@ -4400,17 +4400,13 @@ class GenomeTracksMixin:
         marks = close or self._mismatches_wide()
         # Display > Show mismatches / insertions, and the track's own menu ticks
         st = t.settings
-        show_mism = marks and bool(getattr(self, "show_mismatches", True)) \
-            and bool(st.get("show_mismatches", True))
-        show_ins = marks and bool(getattr(self, "show_insertions", True)) \
-            and bool(st.get("show_insertions", True))
-        # Display > Insertions: only those longer than the set size
+        # on/off from the track menu; Display only sets the size thresholds
+        show_mism = marks and bool(st.get("show_mismatches", True))
+        show_ins = marks and bool(st.get("show_insertions", True))
         ins_over = max(0, int(getattr(self, "ins_over", INDEL_OVER) or 0))
-        # Display > Gaps: gaps longer than the set size are highlighted wherever reads
-        # are drawn: deletions (dark line, length when it fits), splices (thin blue
-        # line; a blue block in collapsed mode). The others stay open, joined by a
-        # thin light grey line inside the read's own row.
-        show_gaps = bool(getattr(self, "show_gaps", True))
+        # Gaps longer than the size are highlighted: deletions (dark line), splices
+        # (thin blue line; a blue block in collapsed mode). Shorter ones stay open.
+        show_gaps = bool(st.get("show_gaps", True))
         gap_over = max(0, int(getattr(self, "gap_over", INDEL_OVER) or 0)) \
             if show_gaps else None
         del_lines: list = []
@@ -4438,6 +4434,7 @@ class GenomeTracksMixin:
         clip_marks: list = []
         color_of = self._read_colorer(t)
         shade = bool(t.settings.get("shade_mapq", True))
+        shade_sec = bool(t.settings.get("shade_secondary", True))
         clip_min = int(t.settings.get("clip_min", DEFAULT_CLIP_MIN)) \
             if t.settings.get("flag_clips", True) else 0
         # allele bars need every read here: close zoom only (wide views stay cheap)
@@ -4480,7 +4477,8 @@ class GenomeTracksMixin:
                 if arr is not None:
                     ins_parts.append((arr[0], arr[1], y))
             rev = it.strand == "-"
-            faint = it.secondary or (shade and it.mapq is not None and it.mapq == 0)
+            faint = (shade_sec and it.secondary) or (
+                shade and it.mapq is not None and it.mapq == 0)
             key = (color_of(it), faint)
             if key not in fills:
                 fill = QColor(key[0])
