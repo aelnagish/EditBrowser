@@ -2305,7 +2305,7 @@ class GenomeTracksMixin:
         if cache is None:
             cache = self._tile_cache = OrderedDict()
         tw = self.TILE_PX
-        hval = self.horizontalScrollBar().value()
+        hval = self._hpx()
         dpr = self.viewport().devicePixelRatioF()
         extra = getattr(self, "_extra_tiles", 0)   # idle: the tiles beside the view too
         # Prefetch neighbours while panning (not during live zoom — that stretch path
@@ -2801,7 +2801,7 @@ class GenomeTracksMixin:
         if not store or bk is None or cache is None:
             return []
         tw = self.TILE_PX
-        hval = self.horizontalScrollBar().value()
+        hval = self._hpx()
         ks = range(int(hval // tw), int((hval + self._data_w()) // tw) + 1)
         picked = [store[(*bk, k)] for k in ks if (*bk, k) in store]
         if all((*bk, k) in cache for k in ks):
@@ -2923,7 +2923,7 @@ class GenomeTracksMixin:
 
     def _keep_mapping_preview(self, p, t, top: int, height: int) -> bool:
         """Stretch last-good mapping pixels while BAM reloads for the new camera."""
-        hval = self.horizontalScrollBar().value()
+        hval = self._hpx()
         if self._paint_zoom_snapshot(p, t, top, height, hval):
             return True
         cache = getattr(self, "_tile_cache", None)
@@ -3088,7 +3088,7 @@ class GenomeTracksMixin:
         snaps = getattr(self, "_zoom_snaps", None)
         if snaps is None:
             snaps = self._zoom_snaps = {}
-        hval = self.horizontalScrollBar().value()
+        hval = self._hpx()
         tw = self.TILE_PX
         dpr = self.viewport().devicePixelRatioF()
         k0 = max(0, int(hval // tw))
@@ -5278,7 +5278,7 @@ class GenomeTracksMixin:
                 # opens the item under the pointer. Clicking the data clears the
                 # name-column selection (same idea as Esc).
                 self.set_selected_track(None)
-                self._body_press = (pos.x(), self.horizontalScrollBar().value(), False)
+                self._body_press = (pos.x(), self._hpx(), False)
                 return True
         if browser and pos.x() < self.label_w and self._in_sequence_rows(pos):
             # the names of the sequence rows: highlighted like a track's
@@ -5325,7 +5325,7 @@ class GenomeTracksMixin:
                 if not moved:
                     self.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)
                     self._body_press = (x0, h0, True)
-                self.horizontalScrollBar().setValue(int(h0 - dx))
+                self._set_hpx(h0 - dx)
             return True
         if self._ruler_drag is not None:
             x = max(float(self.label_w), min(pos.x(), float(self.viewport().width())))
