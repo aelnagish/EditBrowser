@@ -2394,6 +2394,8 @@ class GeneEditTrack(gt.Track):
                     "predicted", info={"ID": f"prediction {k + 1}", "Parent": g.id,
                                        "_preview": k},
                     blocks=[(s, e, 0) for s, e in exons], thick=list(c.cds)))
+            # earlier versions of the gene (Show history models), under all of that
+            items += self.__dict__.get("history_models", {}).get(g.id, ())
         self._gene_rows = {}
         if items:
             self._chroms[seqid] = gt.ChromIndex(items)
@@ -2453,9 +2455,24 @@ class GeneEditTrack(gt.Track):
             memory[gid] = r
         order: dict[str, int] = {}
         rows: list[int] = []
+        # earlier versions (history models) go under everything else of their gene,
+        # the newest first
+        plain: dict[str, int] = {}
+        old: dict[str, list] = {}
+        for it in ix.items:
+            if "_history" in it.info:
+                old.setdefault(it.info["Parent"], []).append(it)
+            elif "_gid" not in it.info:
+                plain[it.info["Parent"]] = plain.get(it.info["Parent"], 0) + 1
+        old_row = {id(it): k for its in old.values()
+                   for k, it in enumerate(sorted(its, key=lambda x: (x.info["_history"],
+                                                                      x.start, x.end)))}
         for it in ix.items:
             if "_gid" in it.info:
                 rows.append(base[it.info["_gid"]])
+            elif "_history" in it.info:
+                gid = it.info["Parent"]
+                rows.append(base.get(gid, 0) + 1 + plain.get(gid, 0) + old_row[id(it)])
             else:
                 gid = it.info["Parent"]
                 k = order.get(gid, 0)
@@ -2482,6 +2499,24 @@ class GeneEditTrack(gt.Track):
             self._rebuild(seqid)
         self.revision += 1
 
+    def set_history_models(self, gene_id: str | None, items=None) -> None:
+        """Show earlier versions of a gene under its transcripts, as grey models (the
+        items carry ``_history`` and a ``_preview`` key that is never ticked). None, or
+        no items: the gene's are hidden; ``gene_id`` None hides all."""
+        shown = self.__dict__.setdefault("history_models", {})
+        seqids = {self.doc.genes[g].seqid for g in shown if g in self.doc.genes}
+        if gene_id is None:
+            shown.clear()
+        elif items:
+            shown[gene_id] = list(items)
+        else:
+            shown.pop(gene_id, None)
+        if gene_id in self.doc.genes:
+            seqids.add(self.doc.genes[gene_id].seqid)
+        for seqid in seqids:
+            self._rebuild(seqid)
+        self.revision += 1
+
     def layout_version(self, ref_id: str, start: int, end: int):
         """Changes with every edit, so the drawn tiles of this track are redrawn."""
         return self.revision
@@ -2495,6 +2530,7 @@ class GeneEditTrack(gt.Track):
         self.warnings = list(self.doc.warnings)
         self._chroms = {}
         self.__dict__.pop("_gene_base", None)
+        self.__dict__.pop("history_models", None)
         self.selected, self.genes_sel, self.exon = [], [], None
         for seqid in self.doc.seqids():
             self._rebuild(seqid)

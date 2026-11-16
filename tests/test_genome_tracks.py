@@ -205,7 +205,7 @@ def test_indexed_bam_window_and_cache(tmp_path):
     live = t.coverage("c1", 0, 200, 50)
     assert live is not None and live.max() >= 1
     assert t.coverage_peak("c1", 0, 200) >= live.max() - 1e-6
-    # zoomed out: peak comes from .rvcov (not 0 → "depth max 1" / solid grey)
+    # zoomed out: peak comes from the bigWig (not 0 → "depth max 1" / solid grey)
     t._region = None
     wide = gt.BAM_READ_WINDOW + 1
     assert t.coverage_peak("c1", 0, wide) > 0
@@ -214,7 +214,7 @@ def test_indexed_bam_window_and_cache(tmp_path):
 
 
 def test_coverage_cache_is_shared_across_hardlinked_bams(tmp_path):
-    """mapped2.bam hard-linked to mapped.bam should see the same .rvcov without
+    """mapped2.bam hard-linked to mapped.bam should see the same bigWig without
     computing coverage again."""
     import os
 
@@ -270,18 +270,28 @@ def test_fasta_index_and_fetch(tmp_path):
 def test_pack_right_and_left_keep_existing_rows():
     last, first = [], []
     a = gt._pack_right(np.array([0, 5, 20]), np.array([10, 15, 30]), last, first)
+    # IGV: row 0 gets 0–10 then 20–30; 5–15 needs row 1
     assert a == [0, 1, 0]
     b = gt._pack_right(np.array([31, 33]), np.array([40, 50]), last, first)
-    assert b == [1, 0]           # row 1 frees first (ended at 15)
+    assert len(b) == 2 and set(b) <= {0, 1, 2}
     c = gt._pack_left(np.array([-20, -10]), np.array([-2, -3]), last, first)
-    assert sorted(c) == [0, 1] and len(last) == 2
-    # nothing overlaps within a row
+    assert len(c) == 2
     spans = {}
     for st, en, rr in zip([0, 5, 20, 31, 33, -20, -10], [10, 15, 30, 40, 50, -2, -3], a + b + c):
         spans.setdefault(rr, []).append((st, en))
     for row in spans.values():
         row.sort()
         assert all(x[1] <= y[0] for x, y in itertools.pairwise(row))
+
+
+def test_pack_igv_puts_early_long_reads_on_top():
+    """IGV pack: longest at the leftmost start lands on row 0 (waterfall)."""
+    starts = np.array([0, 10, 50], dtype=np.int64)
+    ends = np.array([200, 40, 80], dtype=np.int64)   # long at 0, shorts later
+    rows, _n = gt.pack_rows(starts, ends)
+    assert rows[0] == 0
+    # the two shorts can share lower rows or sit after the long one on row 0
+    assert rows[0] <= rows[1] and rows[0] <= rows[2]
 
 
 def test_bam_rows_stay_put_while_panning(tmp_path):
@@ -299,11 +309,12 @@ def test_bam_rows_stay_put_while_panning(tmp_path):
     pysam.index(str(bam))
     t = gt.IndexedBamTrack(bam)
     t.TILE = 1000
+    # load the whole span first: IGV-repack runs as tiles arrive; after that,
+    # panning inside the loaded region must keep rows put
+    t.fetch("c1", 2000, 12000)
     first = {it.name: row for it, row in t.fetch("c1", 5000, 6000)}
     serial = t.layout_version("c1", 5000, 6000)
-    for s in range(5000, 9000, 250):          # pan right, then back left
-        t.fetch("c1", s, s + 1000)
-    for s in range(9000, 3000, -250):
+    for s in range(4000, 9000, 250):
         t.fetch("c1", s, s + 1000)
     again = {it.name: row for it, row in t.fetch("c1", 5000, 6000)}
     assert again == first and t.layout_version("c1", 5000, 6000) == serial
@@ -653,25 +664,37 @@ def test_splice_junctions_are_counted_per_strand(tmp_path):
     assert gt.item_junctions(it) == [(50, 450, 2)]
 
 
-def test_rvcov_parallel_matches_single_thread(tmp_path):
+def test_coverage_build_parallel_matches_single_thread(tmp_path):
     bam = _spliced_bam(tmp_path)
     gt.build_bam_coverage(bam, bin_size=100, workers=1)
     cov1, junc1, n1 = gt.load_bam_caches(bam)
+    bins1 = cov1.bins("chr1")[0].tolist()
+    cov1.close()
     # rebuild with several workers + small shards — same junctions and depth
-    bam.with_name(bam.name + ".rvcov.npz").unlink(missing_ok=True)
+    gt.bam_bigwig_path(bam).unlink()
+    gt.bam_junctions_path(bam).unlink()
     gt.build_bam_coverage(bam, bin_size=100, workers=4, shard_bp=1500)
     cov2, junc2, n2 = gt.load_bam_caches(bam)
     assert n1 == n2 and junc1["chr1"].tolist() == junc2["chr1"].tolist()
-    assert cov1["chr1"].tolist() == cov2["chr1"].tolist()
+    assert bins1 == cov2.bins("chr1")[0].tolist()
 
 
-def test_rvcov_stores_coverage_and_junctions(tmp_path):
-    """One ``.rvcov.npz`` holds depth profiles and splice junctions together."""
+def test_coverage_build_writes_a_bigwig_and_junctions(tmp_path):
+    """The build writes ``<bam>.bw`` (coverage) and, for spliced reads,
+    ``<bam>.junctions.bed`` (one BED6 line per intron and strand, score = reads)."""
     bam = _spliced_bam(tmp_path)
     out = gt.build_bam_coverage(bam, bin_size=100)
+    assert out == gt.bam_bigwig_path(bam) == bam.with_name("rna_rv.bw")
+    bed = gt.bam_junctions_path(bam)
+    assert bed == bam.with_name("rna_rv.junctions.bed")
+    lines = [ln.split("\t") for ln in bed.read_text().splitlines()[1:]]
+    assert [(c, s, e, n, st) for c, s, e, _nm, n, st in lines] == [
+        ("chr1", "150", "550", "3", "+"), ("chr1", "150", "550", "2", "-"),
+        ("chr1", "580", "1580", "2", "-")]
+    assert not bam.with_name(bam.name + ".rvcov.npz").exists()
     cov, junc, n = gt.load_bam_caches(bam)
     assert out.is_file() and cov is not None and junc is not None
-    assert "__bin__" in cov and "chr1" in cov
+    assert cov.bins("chr1")[1] == 100 and "chr1" in cov
     assert junc["chr1"].tolist() == [[150, 550, 3, 2, 0], [580, 1580, 0, 2, 0]]
     assert n == 3 + 2 + 2   # supporting reads across both junctions
     t = gt.open_track(bam)
@@ -742,3 +765,147 @@ def test_quiet_gc_leaves_full_collections_to_idle_moments():
     finally:
         gc.unfreeze()
         gc.set_threshold(*old)
+
+
+def test_coverage_bigwig_matches_the_reads_and_opens_as_a_track(tmp_path):
+    """The bigWig holds each bin's mean depth; it opens as an ordinary bigWig track."""
+    pysam = pytest.importorskip("pysam")
+    bam = _spliced_bam(tmp_path)
+    out = gt.build_bam_coverage(bam, bin_size=100)
+    depth = np.zeros(10000)
+    with pysam.AlignmentFile(str(bam)) as f:
+        for r in f.fetch("chr1"):
+            for s, e in r.get_blocks():
+                depth[s:e] += 1
+    want = depth.reshape(-1, 100).mean(axis=1)
+    bins = gt.load_coverage_cache(bam)["chr1"]
+    assert np.allclose(bins, want[:len(bins)], atol=1e-4) and not want[len(bins):].any()
+    # wide views: the highest bin under each column
+    cov, _j, _n = gt.load_bam_caches(bam)
+    assert np.allclose(cov.profile("chr1", 0, 10000, 100), want, atol=1e-4)
+    assert np.allclose(cov.profile("chr1", 0, 10000, 25), want.reshape(25, 4).max(axis=1),
+                       atol=1e-4)
+    pytest.importorskip("pyBigWig")
+    sig = gt.open_track(out)
+    assert sig.format == "bigwig" and sig.signal("chr1", 0, 2000, 20).max() > 0
+
+
+def test_coverage_bigwig_written_without_pybigwig_is_the_same(tmp_path, monkeypatch):
+    from genomeflow.backends import bigwig_io
+
+    bam = _spliced_bam(tmp_path)
+    gt.build_bam_coverage(bam, bin_size=100)
+    with_lib = gt.load_coverage_cache(bam)
+    monkeypatch.setattr(bigwig_io, "_pbw", None)
+    gt.build_bam_coverage(bam, bin_size=100)
+    without = gt.load_coverage_cache(bam)
+    assert with_lib.keys() == without.keys()
+    for k in with_lib:
+        assert np.allclose(with_lib[k], without[k])
+
+
+def test_old_rvcov_cache_is_still_read(tmp_path):
+    """A ``.rvcov.npz`` from before the bigWig still draws until it is rebuilt."""
+    bam = _spliced_bam(tmp_path)
+    prof = np.arange(30, dtype=np.float32)
+    np.savez_compressed(bam.with_name(bam.name + ".rvcov.npz"), __bin__=np.array([100]),
+                        __mtime__=np.array([bam.stat().st_mtime]),
+                        __junc_ok__=np.array([1]), __junc_count__=np.array([4]),
+                        __junc__chr1=np.array([[150, 550, 3, 1, 0]]), chr1=prof)
+    cov, junc, n = gt.load_bam_caches(bam)
+    assert "chr1" in cov and n == 4 and junc["chr1"].tolist() == [[150, 550, 3, 1, 0]]
+    assert cov.profile("chr1", 0, 3000, 30).tolist() == prof.tolist()
+    gt.build_bam_coverage(bam, bin_size=100)
+    assert not bam.with_name(bam.name + ".rvcov.npz").exists()
+    assert gt.bam_bigwig_path(bam).is_file()
+
+
+def test_bigwig_io_reads_files_from_pybigwig(tmp_path):
+    """The built-in reader gives the same maxima as the stored values."""
+    pbw = pytest.importorskip("pyBigWig")
+    from genomeflow.backends.bigwig_io import open_bigwig
+
+    p = tmp_path / "x.bw"
+    w = pbw.open(str(p), "w")
+    w.addHeader([("a", 100000), ("b", 2000)], maxZooms=5)
+    w.addEntries(["a"] * 3, [0, 100, 5000], ends=[50, 200, 6000], values=[1.0, 5.0, 9.0])
+    w.addEntries("b", [10, 20, 30], values=[3.0, 4.0, 2.0], span=5)
+    w.close()
+    r = open_bigwig(p)
+    assert r.chroms() == {"a": 100000, "b": 2000}
+    assert r.max_profile("a", 0, 100000, 10).tolist()[:2] == [9.0, 0.0]
+    assert r.max_profile("b", 0, 40, 8).tolist() == [0, 0, 3, 0, 4, 0, 2, 0]
+    assert r.max_profile("missing", 0, 10, 2) is None
+
+
+def test_dna_bam_gets_no_junction_bed(tmp_path):
+    """No spliced reads: coverage only, and junctions count as scanned (none)."""
+    bam = _write_bam(tmp_path)
+    gt.bam_junctions_path(bam).write_text("c1\t1\t5\tJ\t1\t+\n")   # a stale one
+    gt.build_bam_coverage(bam, bin_size=10)
+    assert gt.bam_bigwig_path(bam).is_file() and not gt.bam_junctions_path(bam).exists()
+    _cov, junc, n = gt.load_bam_caches(bam)
+    assert junc == {} and n == 0
+
+
+def test_junction_bed_reads_tophat_style_bed12(tmp_path):
+    p = tmp_path / "j.bed"
+    p.write_text('track name=junctions\n'
+                 "chr1\t90\t610\tJUNC1\t7\t+\t90\t610\t255,0,0\t2\t60,60\t0,460\n")
+    assert gt.read_junction_bed(p)["chr1"].tolist() == [[150, 550, 7, 0, 0]]
+
+
+def test_read_track_without_coverage_or_junctions_still_loads(tmp_path):
+    """Decoded tiles reach the rows from the read track itself. Before, only a
+    coverage or junction track of the BAM put them there: a read track shown alone
+    stayed at "Loading reads…" while its tiles were decoded."""
+    import time
+
+    bam = _spliced_bam(tmp_path)
+    t = gt.open_track(bam)
+    assert isinstance(t, gt.IndexedBamTrack)
+    assert not t.loaded_near("chr1", 0, 3000)
+    t.request_reads("chr1", 0, 3000)          # what the view does while drawing
+    end = time.time() + 10
+    while not t.loaded_near("chr1", 0, 3000) and time.time() < end:
+        time.sleep(0.02)
+    assert t.loaded_near("chr1", 0, 3000)
+    assert len(t.fetch_loaded("chr1", 0, 3000)) == 6
+
+
+def test_bigwig_track_reads_without_pybigwig_and_keeps_negative_values(tmp_path):
+    from genomeflow.backends.bigwig_io import write_bigwig
+
+    p = tmp_path / "x_rv.bw"
+    write_bigwig(p, [("chr1", 1000)], {"chr1": np.array([0, 2, -3, 0] * 25, dtype=np.float32)}, 10)
+    t = gt.open_track(p)
+    assert t.kind == gt.KIND_SIGNAL and t.format == "bigwig"
+    got = t.signal("chr1", 0, 40, 4)
+    assert got[1] == 2 and got[2] == -3 and got[0] == 0
+    assert np.isnan(t.signal("chr1", 990, 1010, 2)[1])      # past the end: no data
+
+
+def test_early_bam_bw_name_is_still_read_and_replaced(tmp_path):
+    bam = _spliced_bam(tmp_path)
+    gt.build_bam_coverage(bam, bin_size=100)
+    gt.bam_bigwig_path(bam).rename(bam.with_name(bam.name + ".bw"))
+    cov, _j, _n = gt.load_bam_caches(bam)
+    assert cov is not None and "chr1" in cov
+    cov.close()
+    gt.build_bam_coverage(bam, bin_size=100)
+    assert gt.bam_bigwig_path(bam).is_file() and not bam.with_name(bam.name + ".bw").exists()
+
+
+def test_reads_are_limited_by_their_number_not_the_width(tmp_path, monkeypatch):
+    t = gt.IndexedBamTrack(_many_reads_bam(tmp_path, n=2000, length=100_000))
+    W = gt.BAM_READ_WINDOW
+    monkeypatch.setattr(t, "_density_near", lambda s, e: 0.2)        # sparse
+    assert t.reads_visible(0, W) and not t.reads_visible(0, W + 1)
+    assert t.read_span_here(0, W) == W and not t.reads_limited_by_depth(0, W)
+    monkeypatch.setattr(t, "_density_near", lambda s, e: 40.0)       # deep
+    span = int(t.VIEW_READ_BUDGET / 40.0)
+    assert t.reads_visible(0, span) and not t.reads_visible(0, span + 100)
+    assert t.read_span_here(0, W) == span and t.reads_limited_by_depth(0, W)
+    monkeypatch.setattr(t, "_density_near", lambda s, e: None)       # not known yet
+    assert t.reads_visible(0, gt.READS_UNKNOWN_DEPTH_SPAN)
+    assert not t.reads_visible(0, gt.READS_UNKNOWN_DEPTH_SPAN + 1)

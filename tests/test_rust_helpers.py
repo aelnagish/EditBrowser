@@ -1,9 +1,10 @@
-"""The compiled helpers (``rust/``, module ``genomeflow_rs``) against the Python code
-they stand in for: every result must be the same. Skipped when they are not built."""
+"""The compiled helpers (``rust/``, module ``genomeflow_rs``), which GenomeFlow needs,
+against pysam and plain reference code: every result must be the same."""
 
 from __future__ import annotations
 
 import array
+import heapq
 import random
 
 import numpy as np
@@ -13,9 +14,7 @@ from genomeflow.backends import alignment_style as style
 from genomeflow.backends import genome_tracks as gt
 
 pysam = pytest.importorskip("pysam")
-rs = pytest.importorskip("genomeflow_rs")
-if not gt.rust_active():                     # built, but switched off (GENOMEFLOW_RUST=0)
-    pytest.skip("the compiled helpers are switched off", allow_module_level=True)
+import genomeflow_rs as rs  # GenomeFlow does not run without it
 
 L = 60_000
 RL = 100
@@ -210,12 +209,137 @@ def _python(monkeypatch, fn, *args):
         return fn(*args)
 
 
-def test_rows_are_packed_the_same(monkeypatch):
+# IGV AlignmentPacker reference: buckets by start, longest first, rows L→R
+
+def _ref_pack_rows(starts, ends, gap=2):
+    last_end, first_start = [], []
+    rows = _ref_pack_right(starts, ends, last_end, first_start, gap)
+    return rows, len(last_end)
+
+
+def _ref_pack_right(starts, ends, last_end, first_start, gap=2):
+    import collections
+
+    s_list, e_list = starts.tolist(), ends.tolist()
+    rows = [0] * len(s_list)
+    buckets = collections.defaultdict(list)
+    for i, (s_, e_) in enumerate(zip(s_list, e_list)):
+        buckets[s_].append((-(e_ - s_), i))
+    for s_ in list(buckets):
+        buckets[s_].sort()
+
+    def pop_next(next_start):
+        keys = sorted(k for k in buckets if k >= next_start and buckets[k])
+        if not keys:
+            return None
+        k = keys[0]
+        _neg_len, idx = buckets[k].pop(0)
+        if not buckets[k]:
+            del buckets[k]
+        return idx
+
+    left = len(s_list)
+    for r in range(len(last_end)):
+        if left == 0:
+            break
+        next_start = last_end[r] + gap
+        while True:
+            i = pop_next(next_start)
+            if i is None:
+                break
+            rows[i] = r
+            left -= 1
+            last_end[r] = max(last_end[r], e_list[i])
+            first_start[r] = min(first_start[r], s_list[i])
+            next_start = e_list[i] + gap
+
+    while left > 0 and buckets:
+        r = len(last_end)
+        next_start = min(buckets)
+        placed = False
+        row_end = row_start = None
+        while True:
+            i = pop_next(next_start)
+            if i is None:
+                break
+            rows[i] = r
+            left -= 1
+            placed = True
+            row_end = e_list[i] if row_end is None else max(row_end, e_list[i])
+            row_start = s_list[i] if row_start is None else min(row_start, s_list[i])
+            next_start = e_list[i] + gap
+        if not placed:
+            break
+        last_end.append(row_end)
+        first_start.append(row_start)
+    return rows
+
+
+def _ref_pack_left(starts, ends, last_end, first_start, gap=2):
+    import collections
+
+    s_list, e_list = starts.tolist(), ends.tolist()
+    rows = [0] * len(s_list)
+    buckets = collections.defaultdict(list)
+    for i, (s_, e_) in enumerate(zip(s_list, e_list)):
+        buckets[e_].append((-(e_ - s_), i))
+    for e_ in list(buckets):
+        buckets[e_].sort()
+
+    def pop_prev(next_end):
+        keys = sorted((k for k in buckets if k <= next_end and buckets[k]),
+                      reverse=True)
+        if not keys:
+            return None
+        k = keys[0]
+        _neg_len, idx = buckets[k].pop(0)
+        if not buckets[k]:
+            del buckets[k]
+        return idx
+
+    left = len(s_list)
+    for r in range(len(first_start)):
+        if left == 0:
+            break
+        next_end = first_start[r] - gap
+        while True:
+            i = pop_prev(next_end)
+            if i is None:
+                break
+            rows[i] = r
+            left -= 1
+            first_start[r] = min(first_start[r], s_list[i])
+            last_end[r] = max(last_end[r], e_list[i])
+            next_end = s_list[i] - gap
+
+    while left > 0 and buckets:
+        r = len(first_start)
+        next_end = max(buckets)
+        placed = False
+        row_end = row_start = None
+        while True:
+            i = pop_prev(next_end)
+            if i is None:
+                break
+            rows[i] = r
+            left -= 1
+            placed = True
+            row_end = e_list[i] if row_end is None else max(row_end, e_list[i])
+            row_start = s_list[i] if row_start is None else min(row_start, s_list[i])
+            next_end = s_list[i] - gap
+        if not placed:
+            break
+        last_end.append(row_end)
+        first_start.append(row_start)
+    return rows
+
+
+def test_rows_are_packed_the_same():
     rng = np.random.default_rng(2)
-    for n in (64, 500, 20_000):
-        starts = np.sort(rng.integers(0, n * 3, n))
+    for n in (0, 1, 5, 64, 500, 20_000):
+        starts = np.sort(rng.integers(0, max(1, n * 3), n))
         ends = starts + rng.integers(1, 400, n)
-        assert gt.pack_rows(starts, ends) == _python(monkeypatch, gt.pack_rows, starts, ends)
+        assert gt.pack_rows(starts, ends) == _ref_pack_rows(starts, ends)
         state = {}
         for name in ("rs", "py"):
             le, fs = [], []
@@ -223,10 +347,11 @@ def test_rows_are_packed_the_same(monkeypatch):
             for lo in (2, 3, 1, 0, 4):        # grow right, then left, then right again
                 sel = (starts >= lo * n * 3 // 5) & (starts < (lo + 1) * n * 3 // 5)
                 s_, e_ = starts[sel], ends[sel]
-                pack = gt._pack_left if lo < 2 else gt._pack_right
-                rows = pack(s_, e_, le, fs) if name == "rs" else \
-                    _python(monkeypatch, pack, s_, e_, le, fs)
-                got.append((rows, list(le), list(fs)))
+                if name == "rs":
+                    pack = gt._pack_left if lo < 2 else gt._pack_right
+                else:
+                    pack = _ref_pack_left if lo < 2 else _ref_pack_right
+                got.append((pack(s_, e_, le, fs), list(le), list(fs)))
             state[name] = got
         assert state["rs"] == state["py"]
         assert all(type(r) is int for r in state["rs"][0][0][:5])
@@ -249,37 +374,55 @@ def test_mismatches_are_the_same(data, monkeypatch):
     assert cut == [gt.mismatches_against(y, ref, 26_000, 31_000, offsets=True) for y in b]
 
 
-def test_the_coverage_cache_is_the_same(data, tmp_path, monkeypatch):
+def test_the_coverage_scan_is_the_same_as_pysam(data):
+    _d, _ref, bam = data
+    shards = gt._rvc_plan_shards([("chrA", L), ("chrB", 5000)], 17_000)
+    fast = gt._rvc_scan_batch(str(bam), "rb", {}, 100, shards)
+    with pysam.AlignmentFile(str(bam), "rb") as f:
+        ref = [gt._rvc_scan_on_bam(f, *sh, 100) for sh in shards]
+    assert len(fast) == len(ref)
+    for (n1, s1, b1, w1), (n2, s2, b2, w2) in zip(fast, ref):
+        assert (n1, w1) == (n2, w2)
+        assert np.asarray(s1).tolist() == np.asarray(s2).tolist()
+        assert {k: list(v) for k, v in b1.items()} == {k: list(v) for k, v in b2.items()}
+    assert any(b for _n, _s, b, _w in fast)
+
+
+def test_the_coverage_files_are_written(data, tmp_path):
     import shutil
 
     _d, _ref, bam = data
-    got = []
-    for name, off in (("r.bam", False), ("p.bam", True)):
-        p = tmp_path / name
-        shutil.copy(bam, p)
-        shutil.copy(str(bam) + ".bai", str(p) + ".bai")
-        with monkeypatch.context() as m:
-            if off:
-                m.setattr(gt, "_RS", None)
-            gt.build_bam_coverage(p, bin_size=100, workers=1, shard_bp=17_000)
-        z = np.load(gt.coverage_cache_path(p))
-        got.append({k: z[k].tolist() for k in z.files if k != "__mtime__"})
-    assert got[0] == got[1]
-    assert got[0]["__junc_count__"][0] > 0 and len(got[0]["__junc__chrA"]) > 0
+    p = tmp_path / "r.bam"
+    shutil.copy(bam, p)
+    shutil.copy(str(bam) + ".bai", str(p) + ".bai")
+    gt.build_bam_coverage(p, bin_size=100, workers=1, shard_bp=17_000)
+    assert gt.bam_bigwig_path(p).is_file()
+    cov = gt.load_coverage_cache(p)
+    assert any(np.asarray(cov["chrA"]))
+    assert len(gt.bam_junctions_path(p).read_text().splitlines()) > 1
 
 
-def test_region_fetch_and_density_probe_are_the_same(data):
+def test_region_fetch_and_density_probe_are_the_same(data, tmp_path):
+    import shutil
+
     _d, _ref, bam = data
+    p = tmp_path / "probe.bam"
+    shutil.copy(bam, p)
+    shutil.copy(str(bam) + ".bai", str(p) + ".bai")
+    gt.build_bam_coverage(p, bin_size=100, workers=1)
     out = []
-    for t in (gt.IndexedBamTrack(bam), _python_track(bam)):
+    for t in (gt.IndexedBamTrack(p), _python_track(p)):
         rows = t.fetch("chrA", 24_000, 31_000)
         t._probe_job("chrA", 1)
+        cov = t.coverage("chrA", 20_000, 40_000, 500)
+        assert cov is not None
         out.append((sorted((it.start, it.end, it.name, r) for it, r in rows),
-                    t._probes[("chrA", 1)], t.coverage("chrA", 20_000, 40_000, 500).tolist()))
+                    t._probes[("chrA", 1)], cov.tolist()))
     assert out[0] == out[1] and len(out[0][0]) > 100
 
 
-def test_a_file_the_helpers_cannot_read_falls_back_to_pysam(data, tmp_path, monkeypatch):
+def test_a_bam_is_never_read_with_pysam(data):
+    """No silent slow path: a read error from the compiled reader is an error."""
     _d, _ref, bam = data
     t = gt.IndexedBamTrack(bam)
 
@@ -288,17 +431,20 @@ def test_a_file_the_helpers_cannot_read_falls_back_to_pysam(data, tmp_path, monk
             raise OSError("no")
 
     t._local.rs = Broken()
-    items, _cut = t._decode_tile(t._bam, "chrA", 0)
-    assert items and not t._rs_ok and type(items[0].seg) is not rs.Record
-    # and a worker without a pysam handle of its own opens one
-    t2 = gt.IndexedBamTrack(bam)
-    t2._local.rs = Broken()
-    items2, _ = t2._decode_tile(None, "chrA", 0)
-    assert len(items2) == len(items)
+    with pytest.raises(OSError):
+        t._decode_tile(t._bam, "chrA", 0)
+    assert t._rs_ok
 
 
-def test_switched_off_by_the_environment(monkeypatch):
-    monkeypatch.setenv("GENOMEFLOW_RUST", "0")
-    assert gt._load_rust() is None
-    monkeypatch.setenv("GENOMEFLOW_RUST", "1")
-    assert gt._load_rust() is rs
+def test_without_the_helpers_bams_cannot_open(data, monkeypatch, capsys):
+    from genomeflow import cli
+
+    _d, _ref, bam = data
+    monkeypatch.setattr(gt, "_RS", None)
+    assert not gt.rust_active()
+    with pytest.raises(gt.TrackError, match="Rust"):
+        gt.IndexedBamTrack(bam)
+    with pytest.raises(gt.TrackError, match="rust/build.sh"):
+        gt.pack_rows(np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64))
+    assert cli.main([]) == 1
+    assert "genomeflow_rs" in capsys.readouterr().err

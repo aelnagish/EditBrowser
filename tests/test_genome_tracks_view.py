@@ -4,7 +4,9 @@ reference opened on its own (.rvgb session) with annotation, PAF and BAM tracks.
 from __future__ import annotations
 
 import json
+import re
 import time
+from pathlib import Path
 
 import pytest
 from PySide6.QtCore import QPointF
@@ -346,6 +348,44 @@ def test_multiple_tracks_select_and_delete(qapp, genome, tmp_path):
     panel.close()
 
 
+def test_gap_under_reads_is_the_same_in_every_mode(qapp, genome, tmp_path):
+    """Expanded, Squished and Collapsed leave the same small gap under the last row."""
+    from genomeflow.widgets.genome_tracks_view import (MODE_COLLAPSED, MODE_SQUISHED,
+                                                       ROWS_AIR)
+
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    c = panel.canvas
+    c.show_range(100, 220)
+    t = c.tracks[0]
+    for mode in (None, MODE_SQUISHED, MODE_COLLAPSED):
+        if mode is not None:
+            panel._set_track_mode(0, mode)
+        groups, rows_h = c._layout(t)
+        assert 0 <= rows_h - groups[0][2] * c._row_h(t) <= ROWS_AIR
+    panel.close()
+
+
+def test_plain_click_in_multi_selection_selects_one(qapp, genome):
+    """A click (no Cmd / Shift) on a name inside a multi-selection keeps only that track."""
+    from types import SimpleNamespace
+    from PySide6.QtCore import QPointF, Qt
+
+    _session, panel = _browser(qapp, genome)
+    c = panel.canvas
+    panel.grab()
+    assert len(c.tracks) >= 2
+    c.set_selected_track(0)
+    c.set_selected_track(1, extend=True)
+    assert c.selected_tracks == [0, 1]
+    ev = SimpleNamespace(position=lambda: QPointF(5, 5),
+                         modifiers=lambda: Qt.KeyboardModifier.NoModifier)
+    c._track_drag, c._track_drop = 1, None
+    c._track_drag_mods = Qt.KeyboardModifier.NoModifier
+    assert c.tracks_mouse_release(ev)
+    assert c.selected_tracks == [1]
+    panel.close()
+
+
 def test_multi_select_menu_applies_mode_and_group(qapp, genome, tmp_path):
     """Squished / Group by on one selected track updates every selected track."""
     from genomeflow.backends import alignment_style as style
@@ -389,14 +429,24 @@ def test_rail_folds_hides_and_picks_the_density_track(qapp, genome):
     combo.setCurrentIndex(0)
     assert r.map.density == {}
     assert gt.read_session(_session)["density_track"] == ""
-    # sections fold, and the panel icon hides the whole rail
+    # sections fold; the rail has tabs down its right edge (no panel icon), and
+    # the tab in front, clicked again, folds the rail to its tabs
     r.genome.set_open(False)
-    assert not r.genome.body.isVisible() and r.bm_section.body.isVisible()
+    assert not r.genome.body.isVisible() and r.tracks_section.body.isVisible()
     r.genome.set_open(True)
-    panel._side_btn.setChecked(False)
-    assert not r.isVisible() and not panel._side.isVisible()
-    panel._side_btn.setChecked(True)
-    assert r.isVisible()
+    assert panel._side_btn.isHidden() and r.isVisible() and not panel._side.isVisible()
+    assert r.side_tabs.names == ["Browse", "Bookmarks", "Display", "Find", "Curate"]
+    r.show_page("browse")
+    r.side_tabs.currentClicked.emit()
+    assert r.folded and not r._stack.isVisible() and r.side_tabs.isVisible()
+    # folded, the rail is only its tabs: the tracks get the room
+    assert panel._view_split.sizes()[2] == r.side_tabs.width()
+    assert panel._view_split.handleWidth() == 0      # no drag handle, no gap
+    r.show_page("find")                    # another tab opens the rail on its page
+    assert not r.folded and r.find_section.body.isVisible()
+    assert panel._view_split.handleWidth() > 0
+    assert not r.genome.body.isVisible()   # Browse is behind now
+    r.show_page("browse")
 
 
 def test_sequence_picker_is_a_short_filtered_list(qapp):
@@ -538,6 +588,22 @@ def _open_bam(qapp, genome, bam):
     return session, panel
 
 
+def _wait_reads(qapp, c, timeout: float = 10.0) -> None:
+    """Reads arrive in the background; a coverage track no longer loads them first."""
+    end = time.time() + timeout
+    while time.time() < end:
+        span = c.visible_span()
+        if span is not None and all(
+                t.loaded_near(c.model.ref_id, int(span[0]), int(span[1]))
+                for t in c.tracks if t.kind == gt.KIND_ALIGNMENT and hasattr(t, "loaded_near")):
+            break
+        c.viewport().repaint()
+        qapp.processEvents()
+        time.sleep(0.01)
+    c.viewport().repaint()
+    qapp.processEvents()
+
+
 def test_sort_by_base_puts_the_variant_reads_on_top(qapp, genome, tmp_path):
     session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
     c = panel.canvas
@@ -580,6 +646,11 @@ def test_group_by_sample_draws_bands(qapp, genome, tmp_path):
     panel._fill_track_menu(menu, 0)
     labels = [a.text() for a in menu.actions()]
     assert "Group by" in labels and "Sort reads at 151 by" in labels
+    menu = QMenu()                       # right-click on the name: no base pointed at
+    c.track_menu_bp = None
+    panel._fill_track_menu(menu, 0)
+    act = next(a for a in menu.actions() if a.text().startswith("Sort reads"))
+    assert not act.isEnabled() and act.menu() is None
 
 
 def test_collapsed_pairs_and_filters_in_the_view(qapp, genome, tmp_path):
@@ -592,8 +663,8 @@ def test_collapsed_pairs_and_filters_in_the_view(qapp, genome, tmp_path):
     expanded = c._extra_track_h(t)
     rows = c._max_rows(t)
     panel._set_track_mode(0, MODE_COLLAPSED)
-    # the track keeps its height; thinner rows fit more of them
-    assert c._extra_track_h(t) == expanded and c._max_rows(t) > rows
+    # the track keeps its height (trimmed to whole rows); thinner rows fit more
+    assert abs(c._extra_track_h(t) - expanded) < c._row_h(t) + 10 and c._max_rows(t) > rows
     # collapsed: thin touching rows (2 px), not one row
     ys = {y for _it, y in c._placed(t, 100, 220) if y is not None}
     assert c._row_h(t) == 2 and len(ys) > 1 and all(y % 2 == 0 for y in ys)
@@ -859,6 +930,44 @@ def test_shift_scroll_zooms_around_the_mouse(qapp, genome, tmp_path):
         assert scroll(QPoint(0, -120), phase) < 0.85
         assert scroll(QPoint(120, 0), phase) > 1.2
         assert scroll(QPoint(-120, 0), phase) < 0.85
+
+
+def test_zoom_prefers_selection_over_the_mouse(qapp, genome, tmp_path):
+    """With marked columns, − / + / wheel zoom around that region, not the pointer."""
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtGui import QWheelEvent
+
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    c = panel.canvas
+    c.resize(800, 300)
+    qapp.processEvents()
+    c.show_range(2000, 6000)
+    qapp.processEvents()
+    c.set_region_selection(3000, 3200)
+    mid = 3100.0
+    mouse_x = c.label_w + 50.0          # far from the selection mid on screen
+    ax = c.x_of(mid)
+    assert abs(ax - mouse_x) > 40
+
+    c.zoom(1.5, mouse_x)
+    qapp.processEvents()
+    assert abs(c.bp_at(ax) - mid) <= 2 / c.ppb
+
+    ax = c.x_of(mid)
+    scale = c.ppb
+    c.wheelEvent(QWheelEvent(QPointF(mouse_x, 100), QPointF(mouse_x, 100),
+                             QPoint(0, 0), QPoint(0, 120),
+                             Qt.MouseButton.NoButton, Qt.KeyboardModifier.ShiftModifier,
+                             Qt.ScrollPhase.NoScrollPhase, False))
+    qapp.processEvents()
+    assert c.ppb / scale > 1.2
+    assert abs(c.bp_at(ax) - mid) <= 2 / c.ppb
+
+    c.set_region_selection(None)
+    before = c.bp_at(mouse_x)
+    c.zoom(1.5, mouse_x)
+    qapp.processEvents()
+    assert abs(c.bp_at(mouse_x) - before) <= 2 / c.ppb
 
 
 def test_added_gene_track_goes_above_the_reads(qapp, genome, tmp_path):
@@ -1175,6 +1284,7 @@ def test_live_height_drag_draws_rows_without_wiping_tiles(qapp, genome, tmp_path
     _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
     c = panel.canvas
     c.show_range(100, 400)
+    _wait_reads(qapp, c)
     c.viewport().repaint()
     qapp.processEvents()
     assert c._tile_cache
@@ -1427,7 +1537,9 @@ def test_wide_view_mapping_tracks_are_compact_without_read_layout(
     t.read_window = gt.BAM_READ_WINDOW
     c.show_range(100, 220)
     c._update_scrollbars()
-    assert c._extra_track_h(t) == gtv.DEFAULT_ALN_TRACK_H - gtv.ALN_COV_H - 2
+    # the default height, trimmed to whole rows (the same small gap under the last)
+    assert abs(c._extra_track_h(t) - (gtv.DEFAULT_ALN_TRACK_H - gtv.ALN_COV_H - 2)) \
+        < c._row_h(t)
 
 
 def test_wide_view_does_not_fetch_bam_for_subwindow_tiles(
@@ -1458,6 +1570,7 @@ def test_tile_builds_are_budgeted_like_a_game_frame(
     _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
     c = panel.canvas
     c.show_range(100, 220)
+    _wait_reads(qapp, c)
     c.viewport().grab()
     t = c.tracks[0]
     # force every tile miss so the budget is exercised
@@ -1506,7 +1619,9 @@ def test_mapping_track_has_a_fixed_height_and_marks_hidden_rows(
     rh = c._row_h(t)
     # the default height, whatever the reads need (no embedded coverage strip)
     assert c._aln_cov_band(t) == 0
-    assert c._extra_track_h(t) == gtv.DEFAULT_ALN_TRACK_H - gtv.ALN_COV_H - 2
+    # the default height, trimmed to whole rows (the same small gap under the last)
+    assert abs(c._extra_track_h(t) - (gtv.DEFAULT_ALN_TRACK_H - gtv.ALN_COV_H - 2)) \
+        < c._row_h(t)
     assert c._hidden_rows(t) == 0
     # a set height is kept exactly; rows that do not fit are counted for the mark
     rows = t.row_count(c.model.ref_id)
@@ -1525,7 +1640,7 @@ def test_mapping_track_has_a_fixed_height_and_marks_hidden_rows(
     assert c._blit_rects == [(top, h - gtv.TRACK_GAP - gtv.GenomeTracksMixin.MORE_H)]
 
 def test_rail_sessions_under_gene_editor(qapp, genome, tmp_path, monkeypatch):
-    """Sessions sits under Gene editor: Store current / Load / recent list."""
+    """Sessions on the Browse page: Save / Load / recent list."""
     from pathlib import Path
 
     from genomeflow.widgets import genome_browser_window as gbw
@@ -1533,19 +1648,31 @@ def test_rail_sessions_under_gene_editor(qapp, genome, tmp_path, monkeypatch):
     session, panel = _browser(qapp, genome)
     gbw.remember_session(session)
     sp = panel.sessions_panel
-    assert sp.store.text() == "Store current…"
+    assert sp.store.text() == "Save"
     assert sp.load.text() == "Load…"
-    # Order in the rail extras: … Gene editor, Sessions, Team
+    # Sessions on the Browse page (below Bookmarks); Gene editor then Team on Curate
+    rail = panel._rail
+    assert rail._pages["browse"]["body"].isAncestorOf(sp)
     gene_h = panel.genes.section.holder
-    sess_h = next(
-        w for w in panel._rail._extra_body.findChildren(type(gene_h))
-        if w is not gene_h and w.isAncestorOf(sp))
     team_h = panel.genes.team_section.holder
-    extras = panel._rail._extra
-    assert extras.indexOf(gene_h) < extras.indexOf(sess_h) < extras.indexOf(team_h)
+    curate = rail._pages["curate"]["extra"]
+    assert -1 < curate.indexOf(gene_h) < curate.indexOf(team_h)
+    assert rail._pages["display"]["body"].isAncestorOf(panel.layout_panel)
     sp.refresh(session)
     assert "Current:" in sp.current.text()
     assert sp._list.count() >= 1
+    # a recent session's info window: name, full path, genome, tracks, saved
+    row = sp._list.itemAt(0).widget()
+    assert row.tip_lines[:2] == [session.name, str(session)]
+    assert f"Genome: {genome.name}" in row.tip_lines
+    assert any(t.startswith("Tracks: ") for t in row.tip_lines)
+    assert row.toolTip() == "" and not row.tip_compact
+    # right-click on the rail: every section open, or every section folded
+    rail = panel._rail
+    rail.set_all_open(False)
+    assert rail.sections() and not any(s.head.isChecked() for s in rail.sections())
+    rail.set_all_open(True)
+    assert all(s.head.isChecked() for s in rail.sections())
     loaded = []
     monkeypatch.setattr(panel, "_load_session", lambda p: loaded.append(Path(p)))
     other = tmp_path / "other.rvgb"
@@ -1556,6 +1683,99 @@ def test_rail_sessions_under_gene_editor(qapp, genome, tmp_path, monkeypatch):
     sp.storeRequested.emit(None)
     assert loaded[-1] == "store"
     panel.close()
+
+
+def test_sessions_list_current_on_top_filter_rename_remove(qapp, genome, tmp_path,
+                                                          monkeypatch):
+    """Sessions: New / Save / Load, the current session tinted on top, a filter,
+    Rename… and Remove from list on the right-click menu."""
+    from genomeflow.widgets import genome_browser_window as gbw
+    from genomeflow.widgets.sessions_panel import SessionsPanel
+
+    monkeypatch.setattr(gbw, "_settings", lambda: _MemSettings())
+    paths = []
+    for k in range(5):
+        p = tmp_path / f"s{k}.rvgb"
+        gt.write_session(p, genome, [])
+        gbw.remember_session(p)
+        paths.append(p)
+    sp = SessionsPanel()
+    sp.resize(300, 600)
+    sp.show()
+    assert [b.text() for b in (sp.new, sp.store, sp.load)] == ["New", "Save", "Load…"]
+    news = []
+    sp.newRequested.connect(lambda: news.append(1))
+    sp.new.click()
+    assert news == [1]
+    sp.refresh(paths[1])
+    rows = [sp._list.itemAt(i).widget() for i in range(sp._list.count())]
+    assert rows[0].title.full_text() == "s1.rvgb" and rows[0].property("current")
+    # only the current session's name is bold
+    assert rows[0].title.font().weight() > rows[1].title.font().weight()
+    assert sp.filter.isVisible() and sp.count.text() == "5"
+    assert "rgba" not in rows[0].styleSheet()       # no tint for the current one
+    # Cmd-click two sessions, then Delete: both off the list, files kept
+    from unittest import mock
+
+    from PySide6.QtCore import Qt as _Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication as _QA
+
+    with mock.patch.object(_QA, "keyboardModifiers",
+                           staticmethod(lambda: _Qt.KeyboardModifier.ControlModifier)):
+        sp._row_clicked(paths[3])
+        sp._row_clicked(paths[4])
+    assert sp._selected == [paths[3], paths[4]]
+    QTest.keyClick(sp, _Qt.Key.Key_Delete)
+    assert paths[3] not in gbw.recent_sessions() and paths[4] not in gbw.recent_sessions()
+    assert paths[3].is_file() and sp._selected == []
+    assert sp.count.text() == "3"
+    # every window's list is the same: a second list follows the first one's change
+    other = SessionsPanel()
+    other.refresh(None)
+    assert other.count.text() == "3"
+    gbw.forget_session(paths[0])
+    assert sp.count.text() == "2" and other.count.text() == "2"
+    gbw.remember_session(paths[0])
+    assert other.count.text() == "3"
+    other.close()
+    # Shift-click picks the range from the last clicked session
+    with mock.patch.object(_QA, "keyboardModifiers",
+                           staticmethod(lambda: _Qt.KeyboardModifier.NoModifier)):
+        sp._row_clicked(sp._shown_paths()[0])
+    with mock.patch.object(_QA, "keyboardModifiers",
+                           staticmethod(lambda: _Qt.KeyboardModifier.ShiftModifier)):
+        sp._row_clicked(sp._shown_paths()[2])
+    assert sp._selected == sp._shown_paths()[:3]
+    sp.select_sessions([])
+    sp.filter.setText("s2")
+    assert sp._list.count() == 1 and sp.count.text() == "1 of 3"
+    sp.filter.clear()
+    menu = sp.session_menu(paths[2], more=True)
+    assert [a.text() for a in menu.actions() if a.text()] == [
+        "Open", "Open in new tab", "Open to the side", menu.actions()[4].text(),
+        "Copy file path", "Rename…", "Remove from list"]
+    next(a for a in menu.actions() if a.text() == "Copy file path").trigger()
+    from PySide6.QtWidgets import QApplication
+
+    assert QApplication.clipboard().text() == str(paths[2])
+    got = sp.rename_session(paths[1], "renamed")
+    assert got == tmp_path / "renamed.rvgb" and got.is_file() and not paths[1].exists()
+    assert sp._current_path == got and gbw.recent_sessions()[0] != paths[1]
+    assert got in gbw.recent_sessions()
+    sp.remove_session(paths[2])
+    assert paths[2] not in gbw.recent_sessions() and paths[2].is_file()
+    sp.close()
+
+
+class _MemSettings:
+    _store: dict = {}
+
+    def value(self, key, default=None):
+        return self._store.get(key, default)
+
+    def setValue(self, key, value):  # noqa: N802
+        self._store[key] = value
 
 
 def test_browser_saves_and_opens_sessions_and_has_a_bookmarks_menu(
@@ -1751,6 +1971,26 @@ def test_zoom_out_to_scaffold_does_not_keep_locus_peak(
     panel.close()
 
 
+def test_coverage_peak_uses_the_visible_window_only(qapp, genome, tmp_path, monkeypatch):
+    """Scale max must come from what is on screen, not ± one window of padding."""
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    c = panel.canvas
+    t = c.tracks[0]
+    seen = []
+
+    def fake_peak(ref, start, end):
+        seen.append((start, end))
+        return 42.0 if (start, end) == (100, 400) else 10_290.0
+
+    monkeypatch.setattr(t, "coverage_peak", fake_peak)
+    monkeypatch.setattr(t, "tile_complete", lambda *a, **k: True)
+    raw, rounded = c._coverage_peaks(t, 100, 400)
+    assert seen == [(100, 400)]
+    assert raw == 42.0
+    assert rounded == c._round_coverage_peak(42.0)
+    panel.close()
+
+
 def test_bam_loads_in_the_background_and_neighbour_tiles_are_drawn_ahead(
         qapp, genome, tmp_path, monkeypatch):
     import threading
@@ -1805,6 +2045,7 @@ def test_pan_bakes_mapping_tiles_off_ui_thread(qapp, genome, tmp_path):
     _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
     c = panel.canvas
     c.show_range(100, 400)
+    _wait_reads(qapp, c)
     t0 = time.monotonic()
     while time.monotonic() - t0 < 8:
         c.viewport().repaint()
@@ -1838,7 +2079,7 @@ def test_rail_sorts_sequences_and_finds_features(qapp, genome):
     r.set_density({"chr1": [0.1, 0.9], "chr2": [0.2], "chr10": [0.0]})
     order = lambda: [c for c, _n in r.map.chroms]          # noqa: E731
     assert order() == ["chr10", "chr2", "chr1"]             # file order
-    assert r.sort.text() == "Order"
+    assert r.sort.text() == "Sort: File order ▾"
     assert r._sort_actions["file"].isChecked()
     seen = []
     r.sortChanged.connect(seen.append)
@@ -1943,7 +2184,7 @@ def test_bigwig_and_bedgraph_tracks_draw_bars_with_a_range(qapp, genome, tmp_pat
     assert t.kind == gt.KIND_SIGNAL
     c.show_range(0, 1000)
     c.viewport().grab()
-    assert c._signal_range[id(t)] == (-1.0, 2.5)          # autoscaled, zero included
+    assert c._signal_range[id(t)] == (-1.0, 3.0)   # autoscaled to nice numbers, with zero
     assert c._extra_track_h(t) == 60 + 6
     top, h = c._extra_spans[1]
     x = c.x_of(250)
@@ -2005,13 +2246,18 @@ def test_vcf_track_draws_sites_and_sample_genotypes(qapp, genome, tmp_path):
 def test_removing_coverage_track_does_not_restore_embedded_strip(
         qapp, genome, tmp_path):
     """Remove the standalone coverage track: BAM reads stay without a coverage strip."""
-    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    bam = _snp_bam(tmp_path)
+    gt.build_bam_coverage(bam, bin_size=10)
+    _session, panel = _open_bam(qapp, genome, bam)
     c = panel.canvas
     aln = next(x for x in c.tracks if x.kind == gt.KIND_ALIGNMENT)
-    cov = next(x for x in c.tracks if x.kind == gt.KIND_COVERAGE and x.path == aln.path)
+    cov = panel._coverage_bw_track(aln) if isinstance(aln, gt.IndexedBamTrack) else next(
+        x for x in c.tracks if x.kind == gt.KIND_COVERAGE and x.path == aln.path)
+    assert cov is not None
     assert c._aln_cov_band(aln) == 0
     panel._remove_track(c.tracks.index(cov))
     assert all(x.kind != gt.KIND_COVERAGE or x.path != aln.path for x in c.tracks)
+    assert cov not in c.tracks
     assert aln.settings.get("show_coverage") is False
     assert c._aln_cov_band(aln) == 0
     # Session restore must not bring coverage (or the strip) back
@@ -2020,7 +2266,7 @@ def test_removing_coverage_track_does_not_restore_embedded_strip(
 
 
 def test_junction_track_hidden_past_read_window(qapp, genome, tmp_path):
-    """Past BAM_READ_WINDOW: no junction arcs (even with .rvcov) — zoom-in note only."""
+    """Past BAM_READ_WINDOW: no junction arcs (even with a junction cache) — zoom-in note only."""
     from genomeflow.backends import genome_tracks as gt
     from genomeflow.widgets import genome_tracks_view as gtv
     from tests.test_genome_tracks import _spliced_bam
@@ -2046,7 +2292,7 @@ def test_junction_track_hidden_past_read_window(qapp, genome, tmp_path):
     assert isinstance(arcs, tuple) and len(arcs[0]) > 0
 
 
-def test_junction_track_sashimi_and_saving_images(qapp, genome, tmp_path):
+def test_junction_track_and_saving_images(qapp, genome, tmp_path):
     from PySide6.QtCore import QPointF
     from PySide6.QtGui import QImage
     from PySide6.QtWidgets import QMenu
@@ -2057,11 +2303,13 @@ def test_junction_track_sashimi_and_saving_images(qapp, genome, tmp_path):
     _session, panel = _open_bam(qapp, genome, bam)
     c = panel.canvas
     c.show_range(0, 2000)
+    _wait_reads(qapp, c)
     aln_i = next(i for i, x in enumerate(c.tracks) if x.kind == gt.KIND_ALIGNMENT)
     menu = QMenu()
     panel._fill_track_menu(menu, aln_i)
     labels = [a.text() for a in menu.actions()]
-    assert "Show splice junctions" in labels and "Sashimi plot…" in labels
+    assert "Show splice junctions" in labels
+    assert not any("Sashimi" in x for x in labels)
     panel._toggle_junction_track(aln_i, True)
     j = next(x for x in c.tracks if x.kind == gt.KIND_JUNCTION)
     aln = next(x for x in c.tracks if x.kind == gt.KIND_ALIGNMENT)
@@ -2074,7 +2322,7 @@ def test_junction_track_sashimi_and_saving_images(qapp, genome, tmp_path):
     tip = c.track_tooltip(QPointF(c.x_of(300), top + 10 - v))
     assert tip and "151–550" in tip and "Junction" not in tip
     assert "(400 bp)" in tip
-    assert "5 involved\n5 support\n0 don't support" in tip
+    assert "5 involved\n5 support (100.0%)\n0 not support" in tip
     assert "Strand\t" in tip
     assert "through intron" not in tip
     card = c.track_hover_card(QPointF(c.x_of(300), top + 10 - v))
@@ -2107,15 +2355,8 @@ def test_junction_track_sashimi_and_saving_images(qapp, genome, tmp_path):
           "prefer_y": mid_y + 2, "stack_dir": 1, "text": "45 (92%)"}],
         top + 1, top + h - 1, float(c.label_w), float(c.viewport().width()))
     assert len(red) == 1 and red[0][0].top() >= mid_y - 1
-    # sashimi: depth and the arcs with their read counts
     aln_i = c.tracks.index(aln)
-    panel.open_sashimi([aln_i])
-    dlg = panel._sashimi
-    assert dlg.view.tracks == [aln]
-    dlg.min_box.setValue(3)
-    assert dlg.view.min_junction == 3
-    dlg.view.grab()
-    # File > Save Image…: PNG at twice the size, SVG as vector, every track
+    # File > Export Image…: PNG at twice the size, PDF / SVG as vector, every track
     png = panel.save_image(tmp_path / "view.png")
     img = QImage(str(png))
     assert img.width() == 2 * c.viewport().width() and img.height() == 2 * c.page_height()
@@ -2123,13 +2364,16 @@ def test_junction_track_sashimi_and_saving_images(qapp, genome, tmp_path):
     text = svg.read_text()
     assert text.startswith("<?xml") and "<path" in text
     assert "<image" not in text                    # drawn as shapes, not pictures
-    from genomeflow.widgets.image_export import write_image
-
-    out = write_image(tmp_path / "s.svg", 400, 300, dlg.view.render_to)
-    assert "<svg" in out.read_text()
+    pdf = panel.save_image(tmp_path / "view.pdf")
+    raw = pdf.read_bytes()
+    assert raw.startswith(b"%PDF") and b"/Subtype /Image" not in raw   # vector, no pictures
+    w, h = c.viewport().width(), c.page_height()
+    box = re.search(rb"/MediaBox \[0 0 ([\d.]+) ([\d.]+)\]", raw)
+    from genomeflow.widgets.image_export import pdf_dpi
+    k = 72 / pdf_dpi()
+    assert box and 0 <= float(box[1]) - w * k < 1 and 0 <= float(box[2]) - h * k < 1
     panel._toggle_junction_track(aln_i, False)
     assert all(t.kind != gt.KIND_JUNCTION for t in c.tracks)
-    dlg.close()
 
 
 def test_ruler_and_sequence_stay_pinned_while_tracks_scroll(qapp, genome, tmp_path):
@@ -2209,6 +2453,7 @@ def test_mappings_are_not_offered_for_density(qapp, genome, tmp_path):
     assert items == ["", str(genome.parent / "a.gff3"), str(bg)]
     assert combo.currentData() == "" and r.map.density == {}
     assert not bam.with_name(bam.name + ".rvcov.npz").exists()
+    assert not gt.bam_bigwig_path(bam).exists()
     panel._set_density_track(str(bg))
     assert r.map.density["chr1"][-1] == 1.0
     panel.close()
@@ -2253,6 +2498,7 @@ def test_rail_bookmark_tip_uses_hover_card(qapp, monkeypatch):
     r = gn.NavigatorRail()
     r.resize(320, 600)
     r.show()
+    r.show_page("bookmarks")             # Bookmarks has a tab of its own
     r.set_bookmarks([Bookmark(name="TE", chrom="scaffold_9", start=10, end=50,
                               note="check ends")])
     qapp.processEvents()
@@ -2305,6 +2551,7 @@ def test_rail_bookmark_order_and_filter(qapp):
 
     r = gn.NavigatorRail()
     r.show()
+    r.show_page("bookmarks")             # Bookmarks has a tab of its own
     r.set_bookmarks([
         Bookmark(name="zeta", chrom="scaffold_2", start=100, end=200, note="hidden",
                  color=BOOKMARK_COLORS[2]),
@@ -2314,7 +2561,8 @@ def test_rail_bookmark_order_and_filter(qapp):
                  color=BOOKMARK_COLORS[1]),
     ])
     assert r.bm_sort.isVisible() and r.bm_filter.isVisible()
-    assert r.bm_sort.text() == "Order"
+    assert r.bm_sort.text() == "Sort: Added ▾"
+    assert r.bm_count.text() == "3 bookmarks"
     assert "Colour" in [a.text() for a in r._bm_sort_actions.values()]
     assert r._bm_sort_actions[BM_SORT_ADDED].isChecked()
     assert r.bm_box.count() == 3
@@ -2351,6 +2599,7 @@ def test_rail_control_hints_use_hover_card(qapp, monkeypatch):
 
     r = gn.NavigatorRail()
     r.show()
+    r.show_page("bookmarks")             # Bookmarks has a tab of its own
     assert r.bm_more.toolTip() == ""
     assert r.add_btn.toolTip() == ""
     monkeypatch.setattr(QApplication, "widgetAt", staticmethod(lambda _p: r.bm_more))
@@ -2418,19 +2667,24 @@ def test_rail_tracks_bookmarks_find_show_all_rows(qapp):
     from genomeflow.widgets.genome_navigator import Bookmark
 
     r = gn.NavigatorRail()
+    r.resize(320, 1000)
     r.show()
     r.set_tracks([(f"t{i}.bam", True, f"/tmp/t{i}.bam") for i in range(12)])
     assert len(r.track_boxes) == 12
     assert r.tracks_scroll.isVisible()
-    assert r.tracks_scroll.height() == gn.RAIL_LIST_ROWS * gn.TRACK_ROW_H + 6
+    # up to TRACK_LIST_ROWS (50) tracks before the list scrolls
+    assert r.tracks_scroll.height() == 12 * gn.TRACK_ROW_H + 6
     r.set_bookmarks([Bookmark(name=f"b{i}", chrom="chr1", start=i, end=i + 10)
                      for i in range(12)])
+    r.show_page("bookmarks")               # Bookmarks has a tab of its own
     assert r.bm_box.count() == 12 and r.bm_scroll.isVisible()
-    assert r.bm_scroll.height() == gn.RAIL_LIST_ROWS * gn.BOOKMARK_ROW_H + 6
+    # Bookmarks and Find have pages to themselves: their lists take the whole height
+    assert r.bm_scroll.height() > gn.RAIL_LIST_ROWS * gn.BOOKMARK_ROW_H + 6
     r.set_find_results(
         [(f"g{i}", "chr1", i, i + 5, "") for i in range(12)], 12)
+    r.show_page("find")                    # Find has a page (tab) of its own
     assert r.find_results.count() == 12 and r.find_scroll.isVisible()
-    assert r.find_scroll.height() == gn.RAIL_LIST_ROWS * gn.FIND_ROW_H + 6
+    assert r.find_scroll.height() > gn.RAIL_LIST_ROWS * gn.FIND_ROW_H + 6
     # Short lists shrink the viewport (no empty scroll chrome).
     r.set_tracks([("only.bam", True, "/tmp/only.bam")])
     assert r.tracks_scroll.height() == 1 * gn.TRACK_ROW_H + 6
@@ -2609,6 +2863,7 @@ def test_hidden_rows_do_not_flash_before_the_place_is_loaded(
     _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
     c = panel.canvas
     c.show_range(100, 400)
+    _wait_reads(qapp, c)
     t = c.tracks[0]
     ref = c.model.ref_id
     t._hidden_hold = (ref, 100, 400, 40)
@@ -3018,7 +3273,7 @@ def test_layout_section_changes_annotation_drawing(qapp, genome):
     lp.findChild(type(lp.label.parent()), None)
     from PySide6.QtWidgets import QPushButton
 
-    next(b for b in lp.findChildren(QPushButton) if b.text() == "Restore").click()
+    next(b for b in lp.findChildren(QPushButton) if b.text() == "Restore defaults").click()
     assert c._row_h(t) == before
     assert c.ann_style()["hover_info"] is True
     assert panel._rail.findChild(type(lp)) is lp
@@ -3221,6 +3476,7 @@ def test_bam_zoom_keeps_snapshot_while_reads_reload(qapp, genome, tmp_path, monk
     _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
     c = panel.canvas
     c.show_range(100, 400)
+    _wait_reads(qapp, c)
     import time
 
     t0 = time.time()
@@ -3311,4 +3567,586 @@ def test_sideways_scroll_may_run_ahead_of_the_reads_by_the_setting(qapp, genome,
     c._hold_since = None
     sb.setValue(far)
     assert sb.value() == far
+    panel.close()
+
+
+def test_right_click_on_the_ruler_goes_back_to_the_previous_view(qapp, genome):
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtTest import QTest
+
+    _session, panel = _browser(qapp, genome)
+    c = panel.canvas
+    vp = c.viewport()
+    c.show_range(3000, 5000)
+    qapp.processEvents()
+    first = c.visible_span()
+    c.show_range(3500, 4500)
+    second = c.visible_span()
+    c.show_range(3800, 3900)
+    qapp.processEvents()
+    x = int(c.label_w + c._data_w() * 0.3)
+    yr = 8
+    while yr < 60 and not c._in_ruler(QPointF(x, yr)):
+        yr += 2
+    QTest.mouseClick(vp, Qt.MouseButton.RightButton, Qt.KeyboardModifier.NoModifier,
+                     QPoint(x, yr))
+    assert c.visible_span() == second
+    QTest.mouseClick(vp, Qt.MouseButton.RightButton, Qt.KeyboardModifier.NoModifier,
+                     QPoint(x, yr))
+    assert c.visible_span() == first
+    # nothing left to go back to: zooms out 2x
+    w = first[1] - first[0]
+    QTest.mouseClick(vp, Qt.MouseButton.RightButton, Qt.KeyboardModifier.NoModifier,
+                     QPoint(x, yr))
+    s, e = c.visible_span()
+    assert e - s > 1.8 * w
+
+
+def test_double_click_with_a_marked_column_zooms_in_on_that_column(qapp, genome):
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+
+    _session, panel = _browser(qapp, genome)
+    c = panel.canvas
+    c.show_range(1000, 9000)
+    qapp.processEvents()
+    a0, b0 = c.visible_span()
+    c.set_region_selection(3000, 3001)
+    x = int(c.label_w + c._data_w() * 0.8)               # far from the column
+    y = c.viewport().height() - 20
+    QTest.mouseDClick(c.viewport(), Qt.MouseButton.LeftButton,
+                      Qt.KeyboardModifier.NoModifier, QPoint(x, y))
+    a1, b1 = c.visible_span()
+    assert abs((b1 - a1) - (b0 - a0) / 2) < (b0 - a0) * 0.05
+    assert abs((a1 + b1) / 2 - 3000) < (b0 - a0) * 0.02
+    assert c.region_sel == (3000, 3001)                    # still marked
+
+
+def test_show_coverage_builds_the_bigwig_and_bigwig_tracks_scale(qapp, genome, tmp_path):
+    """"Show coverage" shows the BAM's <name>_rv.bw as a bigWig track (made first
+    when missing), no grey coverage track; linear or log, coverage-style numbers."""
+    import time
+
+    from PySide6.QtWidgets import QMenu
+
+    from tests.test_genome_tracks import _spliced_bam
+
+    bam = _spliced_bam(tmp_path)
+    _session, panel = _open_bam(qapp, genome, bam)
+    c = panel.canvas
+    aln_i = next(i for i, x in enumerate(c.tracks) if x.kind == gt.KIND_ALIGNMENT)
+    assert not any(x.kind in (gt.KIND_COVERAGE, gt.KIND_SIGNAL) for x in c.tracks)
+    aln_i = next(i for i, x in enumerate(c.tracks) if x.kind == gt.KIND_ALIGNMENT)
+    menu = QMenu()
+    panel._fill_track_menu(menu, aln_i)
+    labels = [a.text() for a in menu.actions()]
+    assert not any("bigWig" in x for x in labels) and "Show coverage" in labels
+    assert not gt.bam_bigwig_path(bam).exists()
+    panel._toggle_coverage_track(aln_i, True)
+    end = time.time() + 90                     # a separate process scans the BAM
+    while not gt.bam_bigwig_path(bam).exists() and time.time() < end:
+        qapp.processEvents()
+        time.sleep(0.02)
+    assert gt.bam_bigwig_path(bam).is_file() and gt.bam_junctions_path(bam).is_file()
+    end = time.time() + 10
+    while not any(x.kind == gt.KIND_SIGNAL for x in c.tracks) and time.time() < end:
+        qapp.processEvents()
+        time.sleep(0.02)
+    assert not any(x.kind == gt.KIND_COVERAGE for x in c.tracks)
+    i = next(k for k, x in enumerate(c.tracks) if x.kind == gt.KIND_SIGNAL)
+    aln_i = next(k for k, x in enumerate(c.tracks) if x.kind == gt.KIND_ALIGNMENT)
+    assert i == aln_i - 1 and Path(c.tracks[i].path) == gt.bam_bigwig_path(bam)
+    from genomeflow.widgets.genome_tracks_view import COVERAGE_H
+    assert c.rows_height(c.tracks[i]) == COVERAGE_H
+    menu = QMenu()
+    panel._fill_track_menu(menu, aln_i)
+    assert next(a for a in menu.actions() if a.text() == "Show coverage").isChecked()
+    # off and on again: the file is there, so it is just loaded
+    panel._toggle_coverage_track(aln_i, False)
+    assert not any(x.kind == gt.KIND_SIGNAL for x in c.tracks)
+    aln_i = next(k for k, x in enumerate(c.tracks) if x.kind == gt.KIND_ALIGNMENT)
+    panel._toggle_coverage_track(aln_i, True)
+    i = next(k for k, x in enumerate(c.tracks) if x.kind == gt.KIND_SIGNAL)
+    menu = QMenu()
+    panel._fill_track_menu(menu, i)
+    scale = next(a.menu() for a in menu.actions() if a.text() == "Scale")
+    assert [a.text() for a in scale.actions()] == ["Linear", "Log"]
+    assert c._fmt_signal_tick(150000) == "150,000" and c._fmt_signal_tick(0) == "0"
+    c.show_range(0, 2000)
+    c.viewport().grab()
+    lo, hi = c._signal_range[id(c.tracks[i])]
+    panel._set_track_setting(i, "coverage_scale", "log")
+    c.viewport().grab()
+    assert c.tracks[i].settings["coverage_scale"] == "log"
+    assert c._signal_range[id(c.tracks[i])] == (lo, hi)
+    assert c._signal_unfold(float(c._signal_fold([99.0], "log")[0]), "log") == \
+        pytest.approx(99.0)
+    # Display > Coverage switches the coverage bigWig too
+    panel._set_coverage_scale("linear")
+    assert c.tracks[i].settings["coverage_scale"] == "linear"
+    panel._set_coverage_scale("log")
+    assert c.tracks[i].settings["coverage_scale"] == "log"
+
+
+def test_display_read_limits_apply_to_every_bam(qapp, genome, tmp_path):
+    """Display > Reads up to (kb) and Max reads (thousands): every BAM at once."""
+    from genomeflow.widgets.layout_panel import MAX_READS_K_DEFAULT, READ_WINDOW_KB_DEFAULT
+
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    t = next(x for x in panel.canvas.tracks if x.kind == gt.KIND_ALIGNMENT)
+    try:
+        panel._set_read_limits(150, 500)
+        assert gt.BAM_READ_WINDOW == 150_000 and t.read_window == 150_000
+        assert t.VIEW_READ_BUDGET == 500_000
+        assert t.reads_visible(0, 1000) and not t.reads_visible(0, 150_001)
+        from PySide6.QtWidgets import QFormLayout, QLabel
+
+        from genomeflow.widgets import help_button, layout_panel
+
+        lp = panel.layout_panel
+        labels = []
+        for form in lp.findChildren(QFormLayout):      # the Genes / Reads / Hover groups
+            for r in range(form.rowCount()):
+                item = form.itemAt(r, QFormLayout.ItemRole.LabelRole)
+                if item is not None and isinstance(item.widget(), QLabel):
+                    labels.append(item.widget().text())
+        assert "Max reads" in labels and "Most reads" not in labels
+        shown = []
+        import unittest.mock as um
+
+        with um.patch.object(help_button, "show_help_message",
+                             lambda *a: shown.append(a)):
+            lp.help.click()
+        assert lp.help.text() == "?" and shown and "Max reads" in shown[0][2]
+        assert all(f"<b>{x}</b>" in layout_panel.DISPLAY_HELP for x in labels)
+    finally:
+        panel._set_read_limits(READ_WINDOW_KB_DEFAULT, MAX_READS_K_DEFAULT)
+    assert gt.BAM_READ_WINDOW == 200_000 and t.VIEW_READ_BUDGET == 1_000_000
+
+
+def test_a_long_track_name_wraps_over_up_to_three_lines(qapp):
+    from PySide6.QtGui import QFont, QFontMetrics
+
+    from genomeflow.widgets.genome_tracks_view import wrap_track_name
+
+    fm = QFontMetrics(QFont())
+    name = "X204SC20113153_18__strand_unique_max_intron_1000_filte_mapped2.bam"
+    w = fm.horizontalAdvance("X204SC20113153_18__strand_un")
+    one = wrap_track_name(fm, name, w, 1)
+    assert len(one) == 1 and "…" in one[0]                # a short track: one line
+    three = wrap_track_name(fm, name, w, 3)
+    assert 1 < len(three) <= 3
+    assert all(fm.horizontalAdvance(x) <= w for x in three)
+    assert three[0].endswith("_")                         # breaks after "_"
+    assert wrap_track_name(fm, "a.bam", w, 3) == ["a.bam"]
+
+
+def test_a_mapping_track_label_lists_group_display_and_height(qapp, genome, tmp_path):
+    from genomeflow.backends import alignment_style as style
+
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    c = panel.canvas
+    t = c.tracks[0]
+    rows = [text for _c, text in c._track_info_rows(t, 206)]
+    assert rows == ["Display: Expanded", "Track height: 200 px"]      # not grouped: no Group
+    t.settings["group_by"] = style.COLOR_STRAND
+    t.settings["mode"] = "squished"
+    rows = [text for _c, text in c._track_info_rows(t, 106)]
+    assert rows == ["Group: Strand", "Display: Squished", "Track height: 100 px"]
+    panel.close()
+
+
+def test_bam_of_another_genome_says_so_not_loading(qapp, genome, tmp_path):
+    """A BAM with no sequence by the name in view (aligned to another genome) says so;
+    it does not sit on "Loading reads…" for ever."""
+    import pysam
+
+    src = _snp_bam(tmp_path)
+    other = tmp_path / "other.bam"
+    with pysam.AlignmentFile(str(src)) as bam:
+        hdr = bam.header.to_dict()
+        old = hdr["SQ"][0]["SN"]
+        for sq in hdr["SQ"]:
+            sq["SN"] = "NC_" + sq["SN"] + "_x"
+        with pysam.AlignmentFile(str(other), "wb", header=hdr) as out:
+            for a in bam:
+                d = a.to_dict()
+                d["ref_name"] = "NC_" + d["ref_name"] + "_x"
+                d["next_ref_name"] = "=" if d["next_ref_name"] in ("=", "*") else \
+                    "NC_" + d["next_ref_name"] + "_x"
+                out.write(pysam.AlignedSegment.from_dict(d, out.header))
+    pysam.index(str(other))
+    _session, panel = _open_bam(qapp, genome, other)
+    c = panel.canvas
+    c.show_range(100, 220)
+    t = next(x for x in c.tracks if x.kind == gt.KIND_ALIGNMENT)
+    got = c._reads_span(t, 100, 220, c.viewport().width())
+    assert isinstance(got, str) and got.startswith("No reads:") and old in got
+    # zoomed out past the read window: the same warning, never "Zoom in below …"
+    note = c._zoom_note(t, "reads")
+    assert note.startswith("No reads:") and "Zoom in" not in note
+    panel.close()
+
+
+def test_track_menu_ticks_turn_off_and_on(qapp, genome, tmp_path):
+    """Shade MAPQ 0 / Fade low-quality / Mark soft clips and the Hide items toggle."""
+    from PySide6.QtWidgets import QMenu
+
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    c = panel.canvas
+    i = next(k for k, x in enumerate(c.tracks) if x.kind == gt.KIND_ALIGNMENT)
+    t = c.tracks[i]
+    for key, label, fill in (
+            ("shade_mapq", "Shade MAPQ 0 reads", panel._fill_track_menu),
+            ("flag_clips", "Mark soft clips ≥ 20 bp", panel._fill_track_menu),
+            ("hide_duplicates", "Duplicates", panel._fill_filter_menu)):
+        from genomeflow.backends import alignment_style as style
+
+        before = bool(t.settings.get(key, style.FILTER_DEFAULTS.get(key, True)))
+        menu = QMenu()
+        fill(menu, i)
+        acts = [a for a in menu.actions() if a.text() == label]
+        for sub in menu.findChildren(QMenu):
+            acts += [a for a in sub.actions() if a.text() == label]
+        acts[0].trigger()
+        assert bool(t.settings[key]) is (not before)
+        menu.deleteLater()
+    panel.close()
+
+
+def test_mismatches_show_at_wide_zoom_up_to_the_display_setting(qapp, genome, tmp_path):
+    """Display > Mismatches (kb): mismatches (and insertions) are marked on the reads
+    in wide views and in squished mode too (IGV); 0 = close zoom only, as before.
+    Display sets the sizes; the track menu turns marks on or off for one track."""
+    import unittest.mock as um
+
+    from PySide6.QtGui import QImage, QPainter
+
+    from genomeflow.widgets import genome_tracks_view as gtv
+    from genomeflow.widgets.layout_panel import READ_MARKS_DEFAULT
+
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    c = panel.canvas
+    t = next(x for x in c.tracks if x.kind == gt.KIND_ALIGNMENT)
+    c.show_range(0, 8000)                           # far below 2 bp per pixel
+    _wait_reads(qapp, c)
+    assert c.ppb < gtv.MISMATCH_MIN_PPB
+    lp = panel.layout_panel
+    assert lp.marks() == READ_MARKS_DEFAULT
+    assert not hasattr(lp, "show_mismatches")       # on/off is the track menu only
+
+    def drawn(mode: str = gtv.MODE_EXPANDED) -> tuple[set, dict]:
+        t.settings["mode"] = mode
+        got: set = set()
+        kw: dict = {}
+
+        def details(self, p_, t_, mis_parts, ins_parts, *a, **k):
+            got.update(int(x) for m in mis_parts for x in m[0])
+            kw.update(k, insertions=bool(ins_parts), reads=len(mis_parts))
+
+        img = QImage(1000, 600, QImage.Format.Format_ARGB32_Premultiplied)
+        p = QPainter(img)
+        import numpy as np
+
+        # every read carries one 8 bp insertion, so the insertion side shows too
+        with um.patch.object(type(c), "_paint_read_details", details), \
+                um.patch.object(gtv, "_insertion_arrays",
+                                lambda it: (np.array([130]), np.array([8]))):
+            c._paint_alignment_rows(p, t, 0, 0, 8000)
+        p.end()
+        return got, kw
+
+    try:
+        lp.mismatch_window.setValue(100)             # the setting reaches the canvas
+        assert c.mismatch_window_bp == 100_000 and c._mismatches_wide()
+        assert 150 in drawn()[0] and 150 in drawn(gtv.MODE_SQUISHED)[0]
+        t.settings["show_mismatches"] = False        # track menu
+        got, kw = drawn()
+        assert not got and kw["insertions"] is True
+        t.settings["show_mismatches"] = True
+        t.settings["show_insertions"] = False
+        got, kw = drawn()
+        assert 150 in got and kw["insertions"] is False
+        t.settings["show_mismatches"] = False
+        t.settings["show_insertions"] = False
+        assert drawn() == (set(), {})
+        t.settings.pop("show_mismatches", None)
+        t.settings.pop("show_insertions", None)
+        assert drawn()[1]["min_ins"] == 6            # by default only insertions > 5 bp
+        lp.ins_over.setValue(0)
+        assert c.ins_over == 0 and drawn()[1]["min_ins"] == 1
+        assert lp.ins_over.text() == "> 0 bp" and lp.mismatch_window.text() == "up to 100 kb"
+        assert lp.gap_over.text() == "> 5 bp" and c.gap_over == 5
+        lp.gap_over.setValue(12)
+        assert c.gap_over == 12 and lp.marks()["gap_over"] == 12
+        t.settings["show_gaps"] = False
+        assert t.settings["show_gaps"] is False
+        t.settings.pop("show_gaps", None)
+        lp.mismatch_window.setValue(0)               # close zoom only
+        assert not c._mismatches_wide() and drawn() == (set(), {})
+        assert lp.mismatch_window.text() == "Close zoom"
+        lp.mismatch_window.setValue(5)               # narrower than this view
+        assert not c._mismatches_wide()
+    finally:
+        panel._apply_marks(READ_MARKS_DEFAULT)
+        t.settings["mode"] = gtv.MODE_EXPANDED
+    panel.close()
+
+
+def test_track_menu_can_hide_mismatches_and_insertions(qapp, genome, tmp_path):
+    from PySide6.QtWidgets import QMenu
+
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    i = next(k for k, x in enumerate(panel.canvas.tracks) if x.kind == gt.KIND_ALIGNMENT)
+    t = panel.canvas.tracks[i]
+    for label, key in (("Show mismatches", "show_mismatches"),
+                       ("Show insertions", "show_insertions"),
+                       ("Show gaps", "show_gaps"),
+                       ("Shade secondary alignments", "shade_secondary")):
+        menu = QMenu()
+        panel._fill_track_menu(menu, i)
+        act = next(a for a in menu.actions() if a.text() == label)
+        assert act.isCheckable() and act.isChecked()
+        act.toggle()
+        assert t.settings.get(key) is False
+        menu = QMenu()
+        panel._fill_track_menu(menu, i)
+        act = next(a for a in menu.actions() if a.text() == label)
+        assert not act.isChecked()
+        act.toggle()
+        assert t.settings.get(key) is True
+    panel.close()
+
+
+def test_gap_lines_are_drawn_only_in_the_gaps(qapp, genome, tmp_path):
+    """Gaps: a read's deletions (dark line) and splices (thin blue line) are drawn per
+    gap, never across its blocks (that showed through faded MAPQ 0 bars as a line
+    over the read); the track menu Show gaps turns them off."""
+    import unittest.mock as um
+
+    from PySide6.QtCore import QLineF
+    from PySide6.QtGui import QImage, QPainter
+
+    from genomeflow.widgets import genome_tracks_view as gtv
+
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    c = panel.canvas
+    t = next(x for x in c.tracks if x.kind == gt.KIND_ALIGNMENT)
+    c.show_range(100, 220)
+    _wait_reads(qapp, c)
+    it = c._placed(t, 100, 221, shown_only=True)[0][0]
+    blocks = ((100, 120, 0), (140, 150, 20), (170, 190, 30))
+
+    def lines_by_colour() -> dict:
+        got: dict = {}
+        img = QImage(1000, 600, QImage.Format.Format_ARGB32_Premultiplied)
+        p = QPainter(img)
+        orig = QPainter.drawLines
+
+        def grab(self, ls, *a):
+            if isinstance(ls, list) and ls and isinstance(ls[0], QLineF):
+                got.setdefault(self.pen().color().name(), []).extend(
+                    (round(ln.x1()), round(ln.x2())) for ln in ls)
+            return orig(self, ls, *a)
+
+        it._nst = frozenset({150})                   # 150-170 is a splice (N)
+        with um.patch.object(type(it), "ref_blocks", blocks), \
+                um.patch.object(c, "_placed", lambda *a, **k: [(it, 0)]), \
+                um.patch.object(QPainter, "drawLines", grab):
+            c._paint_alignment_rows(p, t, 0, 100, 220)
+        p.end()
+        it._nst = None
+        return got
+
+    x = lambda bp: round(c.x_of(bp))  # noqa: E731
+    got = lines_by_colour()
+    assert got[gtv._DEL_LINE.name()] == [(x(120), x(140))]
+    assert got[gtv._INTRON_LINE.name()] == [(x(150), x(170))]
+    c.gap_over = 30                                  # both gaps (20 bp) are short now
+    try:
+        got = lines_by_colour()
+        assert gtv._DEL_LINE.name() not in got and gtv._INTRON_LINE.name() not in got
+        # both stay open (never filled with the read's colour), joined by a light line
+        assert sorted(got[gtv._GAP_FAINT.name()]) == [(x(120), x(140)), (x(150), x(170))]
+        c.gap_over = 5
+        t.settings["show_gaps"] = False              # track menu: nothing highlighted
+        got = lines_by_colour()
+        assert gtv._DEL_LINE.name() not in got and gtv._INTRON_LINE.name() not in got
+        assert len(got[gtv._GAP_FAINT.name()]) == 2
+    finally:
+        t.settings.pop("show_gaps", None)
+        c.gap_over = 5
+    panel.close()
+
+
+def test_splice_starts_come_from_the_cigar():
+    from genomeflow.widgets.genome_tracks_view import _splice_starts
+
+    class Seg:
+        cigartuples = [(0, 10), (2, 3), (0, 5), (3, 100), (0, 10)]   # 10M3D5M100N10M
+
+    class It:
+        start, seg, _nst = 1000, Seg(), None
+
+    assert _splice_starts(It()) == frozenset({1018})
+
+
+RM_OUT = """   SW   perc perc perc  query      position in query           matching       repeat              position in  repeat
+score   div. del. ins.  sequence    begin     end    (left)    repeat         class/family         begin  end (left)   ID
+
+  781   20.6  9.6  3.4  chr1          101      400 (9600) C TRIM24-00463   LTR/TRIM              (2052)    320      1    1
+  539   21.4  6.9  5.0  chr1         1001     1216 (8784) + Elbe3-2        Ty3_gypsy/OTA/Athila     363    582  (6976)   2 *
+"""
+
+
+def test_repeatmasker_out_and_its_table_open_as_repeat_tracks(tmp_path):
+    """RepeatMasker .out (and the same table tab-separated, as Galaxy writes it,
+    with no "+" column) open as repeat tracks: name, class/family as the type,
+    strand, and divergence / position in the repeat for the hover card."""
+    from genomeflow.backends import alignment_style as style
+
+    out = tmp_path / "genome.fa.out"
+    out.write_text(RM_OUT)
+    tab = tmp_path / "hits.tabular"
+    tab.write_text(
+        "SW score\t% div.\t% del.\t% ins.\tquery sequence\tpos in  query: begin\tend\t"
+        "(left)\trepeat\tclass/family\tpos in repeat: begin\tend\t(left)\tID\n\n"
+        "781\t20.6\t9.6\t3.4\tchr1\t101\t400\t(9600)\tC\tTRIM24-00463\tLTR/TRIM\t(2052)\t"
+        "320\t1\t1\n"
+        "539\t21.4\t6.9\t5.0\tchr1\t1001\t1216\t(8784)\tElbe3-2\tTy3_gypsy/OTA/Athila\t363\t"
+        "582\t(6976)\t2\t*\n")
+    for path in (out, tab):
+        assert gt.track_kind_for(path) == "repeatmasker"
+        t = gt.open_track(path)
+        assert isinstance(t, gt.RepeatMaskerTrack) and t.kind == gt.KIND_ANNOTATION
+        a, b = t._chroms["chr1"].items
+        assert (a.start, a.end, a.strand, a.name, a.kind) == (100, 400, "-", "TRIM24-00463",
+                                                              "LTR/TRIM")
+        assert (b.start, b.end, b.strand, b.kind) == (1000, 1216, "+", "Ty3_gypsy/OTA/Athila")
+        rows = dict(style.details(b, chrom="chr1"))
+        assert rows["Divergence"] == "21.4 %" and rows["In repeat"] == "363–582 (6976)"
+        assert rows["Overlaps a higher-scoring hit"] == "yes"
+        assert dict(style.details(a))["In repeat"] == "1–320 (2052)"
+    blast = tmp_path / "hits.tsv"
+    blast.write_text("q1\tchr1\t99.0\t100\t1\t0\t1\t100\t201\t300\t1e-50\t180\n")
+    assert gt.track_kind_for(blast) == "blast"          # BLAST tables stay BLAST
+
+
+
+def test_repeat_track_shows_its_types_colours_under_its_name(qapp, genome, tmp_path):
+    """A RepeatMasker track's name column keys the colours of the repeat types in the
+    file (one row per colour, most hits first; unknown types share a grey "Other")."""
+    from genomeflow.widgets.genome_tracks_view import GenomeTracksMixin, _type_color
+
+    out = tmp_path / "genome.fa.out"
+    out.write_text(RM_OUT + RM_OUT.splitlines()[3].replace("LTR/TRIM", "Class_II/Subclass_2/"
+                                                           "Helitron") + "\n"
+                   + RM_OUT.splitlines()[3].replace("LTR/TRIM", "45S_rDNA/18S_rDNA") + "\n")
+    t = gt.open_track(out)
+    assert t.kind_counts["LTR/TRIM"] == 1
+
+    class V:
+        type_colors: dict = {}
+        _repeat_legend = GenomeTracksMixin._repeat_legend
+
+    rows = V()._repeat_legend(t)
+    names = [n for _c, n in rows]
+    assert set(names) == {"LTR", "Ty3_gypsy", "Helitron", "Other"} and names[-1] == "Other"
+    assert dict((n, c) for c, n in rows)["Helitron"] == _type_color("helitron", {}).name()
+
+
+def test_read_labels_are_drawn_over_the_tiles_at_screen_size(qapp, genome, tmp_path):
+    """Insertion and deletion lengths are not baked into the tiles: they are kept in
+    bases and drawn over them each frame (like gene names), so a zoom that stretches
+    the tiles keeps the text's shape; the nearest scale's labels stand in meanwhile."""
+    import unittest.mock as um
+
+    import numpy as np
+    from PySide6.QtGui import QImage, QPainter
+
+    from genomeflow.widgets import genome_tracks_view as gtv
+
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    c = panel.canvas
+    t = next(x for x in c.tracks if x.kind == gt.KIND_ALIGNMENT)
+    c.show_range(100, 220)
+    _wait_reads(qapp, c)
+    bk = c._col_keys[id(t)]
+    sink = gtv._new_label_sink(0)
+    sink["i"].append((np.array([150]), np.array([10.0]), np.array([33])))
+    sink["d"].append((np.array([120]), np.array([140]), np.array([30.0])))
+    sink["body"] = 9
+    labels = gtv._pack_label_sink(sink)
+    other = (*bk[:2], bk[2] * 0.8, *bk[3:], 0)            # a tile of the scale before
+    c._tile_labels = {other: labels}
+
+    def texts() -> list:
+        got: list = []
+        img = QImage(1000, 600, QImage.Format.Format_ARGB32_Premultiplied)
+        p = QPainter(img)
+        orig = QPainter.drawText
+
+        def grab(self, *a):
+            got.append(a[-1])
+            return orig(self, *a)
+
+        with um.patch.object(QPainter, "drawText", grab):
+            c._paint_read_labels(p, t, 0, 400)
+        p.end()
+        return got
+
+    with um.patch.object(c, "_tile_cache", {}):              # tiles still missing
+        assert sorted(texts()) == ["20", "33"]
+    assert gtv._pack_label_sink(gtv._new_label_sink(0)) is None
+    panel.close()
+
+
+def test_extract_insertion_sequences_of_one_track_in_the_selected_region(
+        qapp, genome, tmp_path, monkeypatch):
+    """Right-click a read track > Extract insertion sequences: the inserted bases of
+    that track's reads in the selected region (longer than the Insertions size) go
+    to <bam>_<chrom>_<start>-<end>_insertions.fa beside the BAM."""
+    pysam = pytest.importorskip("pysam")
+    from PySide6.QtWidgets import QMessageBox
+
+    seq = "ACGT" * 2500
+    lines = ["@SQ\tSN:chr1\tLN:10000"]
+    for i in range(4):
+        p = 100 + i * 5                        # 40 matched, then the insertion, then 40
+        ins = ("GGGGCCCCAA" if i < 3 else "TT")
+        read = seq[p:p + 40] + ins + seq[p + 40:p + 80]
+        lines.append(f"r{i}\t{16 if i == 1 else 0}\tchr1\t{p + 1}\t60\t40M{len(ins)}I40M\t"
+                     f"*\t0\t0\t{read}\t*")
+    sam = tmp_path / "ins.sam"
+    sam.write_text("\n".join(lines) + "\n")
+    bam = tmp_path / "ins.bam"
+    pysam.sort("-o", str(bam), str(sam))
+    pysam.index(str(bam))
+    _session, panel = _open_bam(qapp, genome, bam)
+    c = panel.canvas
+    c.show_range(80, 260)
+    _wait_reads(qapp, c)
+    i = next(k for k, x in enumerate(c.tracks) if x.kind == gt.KIND_ALIGNMENT)
+    c.set_region_selection(139, 148)        # insertions after 140, 145 (150, 155 out)
+    monkeypatch.setattr(QMessageBox, "exec", lambda self: 0)
+    panel._extract_insertions(i)
+    out = tmp_path / "ins_chr1_140-148_insertions.fa"
+    text = out.read_text()
+    assert text.count(">") == 2 and "GGGGCCCCAA" in text
+    assert ">r0 chr1:140 length=10 strand=+" in text and ">r1 chr1:145 length=10 strand=-" in text
+    c.set_region_selection(100, 300)        # the 2 bp one stays under the size (5)
+    panel._extract_insertions(i)
+    text = (tmp_path / "ins_chr1_101-300_insertions.fa").read_text()
+    assert text.count(">") == 3 and "TT\n" not in text
+    from PySide6.QtWidgets import QMenu
+
+    menu = QMenu()
+    panel._fill_track_menu(menu, i)
+    act = next(x for x in menu.actions() if x.text() == "Extract insertion sequences…")
+    assert act.isEnabled()
+    c.set_region_selection(None)
+    menu = QMenu()
+    panel._fill_track_menu(menu, i)
+    act = next(x for x in menu.actions() if x.text() == "Extract insertion sequences…")
+    assert not act.isEnabled()
     panel.close()

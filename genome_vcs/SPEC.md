@@ -96,3 +96,31 @@ A commit's state is rebuilt from the nearest snapshot (or the root) by applying
 * A server.
 * Several annotation files in one repository.
 * Merging inside a transcript (exon by exon).
+
+## Team curation (v2)
+
+* **Piece-by-piece merge.** A gene both sides changed is merged by its pieces: the
+  gene's own fields, each transcript, and inside a transcript its fields (name,
+  status), each exon edge and each CDS edge. A piece only one side changed is taken
+  from that side. The result must be a sound gene (parts in order, not overlapping, the
+  CDS inside exons, one strand); spans are recomputed.
+* **Two versions, never a stop.** `merge(branch, prefer=...)` does not stop at a
+  conflict: the version `prefer` picks is shown (it is the gene's unit) and the other
+  is kept in a unit `#two/<gene>` (whose is shown, whose is kept, the base hash, who
+  asked a manager, then the kept lines). `two_versions()`, `settle(unit, "shown" |
+  "kept")`, `ask_manager(unit, who)`. `merge.default_prefer(owner)`: the block
+  holder's version, else the one that still has the gene, else the later one; the
+  same answer on every computer, so two curators who merge each other at the same
+  time end with identical states.
+* **Approval.** A manager's word on a gene is a unit `#ok/<gene>`: state
+  (`confirmed` / `returned`), by, at, note, and the sum of the gene version it is
+  about. A later change of the gene makes it not current. `reviews()`,
+  `review(units, state, by, note)`, `confirmed_state()` (confirmed genes as
+  confirmed, all others as in the first commit).
+* `#two/` and `#ok/` units are never written to the GFF3 file; `read_working` carries
+  them over from the head commit.
+* **Team folder** (`team_files.py`): next to the shared copy, `<shared>.team/` holds
+  `team.json` (members and roles, `block_genes`) and one `people/<name>.json` per
+  curator (their computers, the blocks they hold). Each file has one writer and is
+  replaced in one step. Blocks are `block_genes` consecutive genes of the first
+  commit; the earliest claim of a block holds it.

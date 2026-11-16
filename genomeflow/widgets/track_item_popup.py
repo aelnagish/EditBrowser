@@ -32,8 +32,9 @@ HOVER_MAX_W = 640          # track name + path tip (wraps long paths)
 HOVER_DETAIL_W = 320       # read tip — wrap Flags / Mate; stay compact
 HOVER_JUNCTION_W = 400     # junction tip — strand counts + multi-line reads
 HOVER_HINT_W = 300         # short control hints (+ Add, ⋯, section heads, …)
-# Bookmark / find tips: max width = a full locus as in figure 2 (name above, place below).
-HOVER_LOCUS_SAMPLE = "scaffold_6:1,358,014–1,359,823"
+# Bookmark / find / coverage tips: wide enough for a long locus or "Position 12,345,678,901"
+# on one line (Qt word-wrap was splitting "Position" from the coordinate).
+HOVER_LOCUS_SAMPLE = "Position 12,345,678,901 · scaffold_6:12,345,678–12,456,789"
 HOVER_HINT_DELAY_MS = 450  # dwell before control hint cards
 HOVER_VALUE_MAX_LINES = 2  # Flags etc.: wrap, then stop (click popup has the rest)
 
@@ -180,6 +181,35 @@ def _label_text_height(fm: QFontMetrics, text: str, width: int) -> int:
     return max(fm.height(), br.height()) + 4
 
 
+def _key_pads(fm: QFontMetrics, texts: list[str]) -> list[int] | None:
+    """Left indents that line up the colons of short "Key: value" lines
+    ("   Depth: 27" over "Position: 8,353,117"); None when the lines are not all
+    of that kind. The font is proportional, so this is measured, not spaces."""
+    keys = []
+    for t in texts:
+        k, sep, _v = t.partition(": ")
+        if not sep or not k or len(k) > 16 or any(c.isdigit() for c in k):
+            return None
+        keys.append(fm.horizontalAdvance(k + ":"))
+    widest = max(keys, default=0)
+    return [widest - k for k in keys]
+
+
+def _count_lines(text: str) -> list[tuple[str, str]] | None:
+    """Splits a multi-line value whose every line starts with a count ("75 involved")
+    into (number, rest) pairs; None for any other value."""
+    lines = str(text).split("\n")
+    if len(lines) < 2:
+        return None
+    out = []
+    for line in lines:
+        num, sep, rest = line.partition(" ")
+        if not sep or not num.replace(",", "").isdigit():
+            return None
+        out.append((num, rest))
+    return out
+
+
 class HoverCard(QFrame):
     """Hover tip with the same title / subtitle / key–value layout as TrackItemPopup.
 
@@ -234,14 +264,30 @@ class HoverCard(QFrame):
                 len(str(t)) > 48 or "/" in str(t) or "\\" in str(t) for t in self.lines)
             fm = QFontMetrics(self.font())
             raw = [str(t) for t in self.lines]
+            # measured in the labels' font (QLabel#plain: 12px), not the card's
+            plain_font = QFont(self.font())
+            plain_font.setPixelSize(12)
+            plain_fm = QFontMetrics(plain_font)
+            pads = _key_pads(plain_fm, raw) if self.compact else None
+            fig2 = plain_fm.horizontalAdvance(HOVER_LOCUS_SAMPLE)
+            longest = max((plain_fm.horizontalAdvance(t) + (pads[i] if pads else 0)
+                           for i, t in enumerate(raw)), default=0)
+            # Compact short tips (bookmarks, coverage): one line, width = longest,
+            # capped at the figure-2 locus. Longer Display/rail hints wrap inside
+            # HOVER_DETAIL_W so the reminding card never clips mid-word.
+            wrap_compact = False
             if self.compact or not wide:
-                fig2 = fm.horizontalAdvance(HOVER_LOCUS_SAMPLE)
-                longest = max((fm.horizontalAdvance(t) for t in raw), default=0)
-                max_w = max(40, min(longest, fig2))
-                soft_break = False
+                if self.compact and longest + 8 > fig2:
+                    max_w = min(max(fig2, HOVER_DETAIL_W), HOVER_MAX_W)
+                    wrap_compact = True
+                    soft_break = False
+                else:
+                    max_w = max(40, min(longest + 8, fig2))
+                    soft_break = False
             else:
                 max_w = HOVER_MAX_W
                 soft_break = True
+            do_wrap = (not self.compact) or wrap_compact
             for i, text in enumerate(raw):
                 wrapable = text
                 if soft_break:
@@ -250,11 +296,13 @@ class HoverCard(QFrame):
                 lab = QLabel(wrapable, self)
                 lab.setObjectName("plain")
                 lab.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-                lab.setWordWrap(True)
+                lab.setWordWrap(do_wrap)
                 # Pin every line to the same width so a short title cannot squeeze the card.
                 lab.setFixedWidth(max_w)
-                if wide:
-                    lab.setMinimumWidth(min(HOVER_MAX_W, 420))
+                if pads:
+                    lab.setContentsMargins(pads[i], 0, 0, 0)
+                if wide or wrap_compact:
+                    lab.setMinimumWidth(min(max_w, HOVER_DETAIL_W))
                 # Coverage tips (Position / Depth): every line stays black. Name+path
                 # and similar wide tips still mute the secondary line.
                 if i > 0 and not self.compact:
@@ -292,6 +340,10 @@ class HoverCard(QFrame):
             outer.setSpacing(3)
             pad_x = 10 * 2
             # Shrink to content; HOVER_JUNCTION_W is only a ceiling (figure 3).
+            # "Strand:" / "Reads:" end in one column (right-aligned, with a colon),
+            # like the coverage tip's "Depth:" / "Position:"
+            body_rows = [(f"{k}:" if k and not k.endswith(":") else k, v)
+                         for k, v in body_rows]
             key_w = max((fm.horizontalAdvance(k) for k, _ in body_rows), default=40)
             val_need = 40
             for _k, v in body_rows:
@@ -300,7 +352,7 @@ class HoverCard(QFrame):
             title_need = min(fm.horizontalAdvance(title_text) + pad_x, max_card_w)
             detail_w = max(title_need, pad_x + key_w + gap + val_need, 160)
             detail_w = min(max_card_w, detail_w)
-            key_align = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop
+            key_align = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop
             # Key column only as wide as the labels — values sit just to the right.
             key_col_w = key_w
             val_w = max(40, detail_w - pad_x - key_col_w - gap)
@@ -359,6 +411,31 @@ class HoverCard(QFrame):
             line_cap = max(8, str(v).count("\n") + 1, HOVER_VALUE_MAX_LINES)
             shown = limit_hover_value(v, max_width=val_w, font=self.font(),
                                       max_lines=line_cap)
+            counts = _count_lines(shown) if is_junction else None
+            if counts:
+                # Reads: the numbers right-aligned in their own column
+                # ("75 involved" / "74 support (98.7%)" / " 1 not support")
+                val = QWidget(body)
+                sub_grid = QGridLayout(val)
+                sub_grid.setContentsMargins(0, 0, 0, 0)
+                sub_grid.setHorizontalSpacing(fm.horizontalAdvance(" "))
+                sub_grid.setVerticalSpacing(0)
+                for n_row, (num, rest) in enumerate(counts):
+                    a = QLabel(num, val)
+                    a.setObjectName("hoverCount")
+                    a.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
+                    b = QLabel(rest, val)
+                    b.setObjectName("hoverCountText")
+                    b.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+                    sub_grid.addWidget(a, n_row, 0)
+                    sub_grid.addWidget(b, n_row, 1)
+                sub_grid.setColumnStretch(1, 1)
+                val.setFixedWidth(val_w)
+                val.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+                val.setProperty("plainText", shown)
+                grid.addWidget(key, r, 0, Qt.AlignmentFlag.AlignTop)
+                grid.addWidget(val, r, 1, Qt.AlignmentFlag.AlignTop)
+                continue
             val = QLabel(shown, body)
             val.setObjectName("hoverValue")
             val.setWordWrap(False)
@@ -376,17 +453,29 @@ class HoverCard(QFrame):
             foot.setObjectName("footer")
             outer.addWidget(foot)
 
-    def retarget(self, text: str) -> None:
-        """Replace the compact line and fit the card to it (coverage follows the pointer)."""
+    def retarget(self, lines: list[str] | str) -> None:
+        """Replace every compact line and refit (coverage Position / Depth follow the pointer)."""
+        texts = [str(lines)] if isinstance(lines, str) else [str(x) for x in lines]
+        if not texts:
+            return
         labs = self.findChildren(QLabel, "plain")
         if not labs:
             return
-        lab = labs[0]
-        lab.setText(str(text))
-        fm = lab.fontMetrics()
+        # Moving used to update only the first label, so Depth stayed on the first base.
+        if len(texts) != len(labs):
+            return
+        fm = labs[0].fontMetrics()
         cap = fm.horizontalAdvance(HOVER_LOCUS_SAMPLE)
-        lab.setFixedWidth(max(40, min(fm.horizontalAdvance(str(text)), cap)))
-        self.lines = [str(text)]
+        pads = _key_pads(fm, texts) if self.compact else None
+        pads = pads or [0] * len(texts)
+        width = max(40, min(max(fm.horizontalAdvance(t) + d for t, d in zip(texts, pads)) + 8,
+                            cap))
+        for lab, text, d in zip(labs, texts, pads):
+            lab.setContentsMargins(d, 0, 0, 0)
+            lab.setText(text)
+            lab.setWordWrap(False)
+            lab.setFixedWidth(width)
+        self.lines = texts
         track_name = self._key[2] if len(self._key) > 2 else ""
         footer = self._key[3] if len(self._key) > 3 else None
         self._key = (tuple(self.rows), tuple(self.lines), track_name, footer, self.compact)
@@ -529,6 +618,112 @@ class HoverTipBinder(QObject):
                         compact=bool(getattr(widget, "tip_compact", True)))
         self._tip = tip
         tip.show_at(QCursor.pos())
+
+
+def _tooltip_text_at(obj, event) -> str | None:
+    """The tooltip Qt would show for this ToolTip event (None: leave it to the
+    widget, which draws its own hover, e.g. the track view)."""
+    from PySide6.QtWidgets import QAbstractItemView, QAbstractScrollArea, QMenu, QTabBar
+
+    if not isinstance(obj, QWidget) or isinstance(obj.window(), QMenu):
+        return None
+    pos = event.pos()
+    if isinstance(obj, QTabBar):
+        i = obj.tabAt(pos)
+        return obj.tabToolTip(i) if i >= 0 else ""
+    view = obj.parentWidget()
+    if isinstance(view, QAbstractItemView) and obj is view.viewport():
+        index = view.indexAt(pos)
+        tip = index.data(Qt.ItemDataRole.ToolTipRole) if index.isValid() else None
+        return str(tip) if tip else ""
+    w = obj
+    while w is not None:
+        if w.toolTip():
+            return w.toolTip()
+        if w.isWindow() or isinstance(w, QAbstractScrollArea) or (
+                isinstance(w.parentWidget(), QAbstractScrollArea)
+                and w is w.parentWidget().viewport()):
+            return None
+        w = w.parentWidget()
+    return None
+
+
+def tooltip_lines(text: str) -> list[str]:
+    """Tooltip text (plain or rich) as the lines of a hover card."""
+    import re
+
+    from PySide6.QtGui import QTextDocument
+
+    if re.search(r"<(html|br|b|i|p|span|div|font|table|tr|td|ul|li|nobr)\b", str(text), re.I):
+        doc = QTextDocument()
+        doc.setHtml(text)
+        text = doc.toPlainText()
+    return [ln.strip() for ln in str(text).splitlines() if ln.strip()]
+
+
+class ToolTipCards(QObject):
+    """Shows every ordinary tooltip of the app as the rounded hover card (title, then
+    muted lines), the same window as the track names, instead of the system box.
+    Installed once on the application."""
+
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._tip: HoverCard | None = None
+        self._for: QWidget | None = None
+
+    def hide(self) -> None:
+        tip, self._tip, self._for = self._tip, None, None
+        if tip is not None:
+            tip.hide()
+            tip.close()
+            tip.deleteLater()
+
+    def show_text(self, widget: QWidget, global_pos: QPoint, text: str) -> None:
+        lines = tooltip_lines(text)
+        if not lines:
+            self.hide()
+            return
+        if self._tip is not None and self._for is widget and self._tip.lines == lines:
+            return
+        self.hide()
+        tip = HoverCard(lines=lines, parent=widget.window(), compact=False)
+        self._tip, self._for = tip, widget
+        tip.show_at(global_pos)
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        et = event.type()
+        if et == QEvent.Type.ToolTip:
+            text = _tooltip_text_at(obj, event)
+            if text is None:
+                return False
+            if text:
+                self.show_text(obj, event.globalPos(), text)
+            else:
+                self.hide()
+            return True
+        if self._tip is not None and (
+                (et == QEvent.Type.Leave and obj is self._for)
+                or et in (QEvent.Type.MouseButtonPress, QEvent.Type.Wheel,
+                          QEvent.Type.KeyPress, QEvent.Type.WindowDeactivate)
+                or (et == QEvent.Type.Hide and obj is self._for)):
+            self.hide()
+        return False
+
+
+def install_tooltip_cards(app: QApplication | None = None) -> ToolTipCards:
+    """Every tooltip as the rounded hover card (once per application)."""
+    app = app or QApplication.instance()
+    cards = getattr(app, "_genomeflow_tooltip_cards", None)
+    if cards is None:
+        cards = ToolTipCards(app)
+        app.installEventFilter(cards)
+        app._genomeflow_tooltip_cards = cards
+    return cards
+
+
+def show_tooltip_card(widget: QWidget, global_pos: QPoint, text: str) -> None:
+    """In place of QToolTip.showText: a short message in the hover card style."""
+    install_tooltip_cards().show_text(widget, global_pos, text)
 
 
 class TrackItemPopup(QFrame):

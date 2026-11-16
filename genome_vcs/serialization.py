@@ -14,6 +14,20 @@ from dataclasses import dataclass, field
 
 HEADER = "#header"
 FASTA = "#fasta"
+# a gene two curators changed differently: the version not shown is kept under this key
+# (never written to the GFF3 file; it travels with Sync until the two settle it)
+TWO = "#two/"
+# a manager's word on a gene: confirmed, or returned to its curator with a note. It is
+# about one version of the gene (its sum); a later change needs a new look
+REVIEW = "#ok/"
+CONFIRMED, RETURNED = "confirmed", "returned"
+
+
+def is_extra(key: str) -> bool:
+    """Units that are not in the GFF3 file: kept second versions and managers' words."""
+    return key.startswith((TWO, REVIEW))
+
+
 # who changed a feature last and when: kept, but not a change by itself
 STAMP_ATTRS = ("last_curator", "last_edited")
 
@@ -165,7 +179,8 @@ def unit_place(text: str) -> tuple[str, int, int, str]:
 def join_units(units: dict[str, str]) -> str:
     """Units -> GFF3 text: the header, the features by sequence and position, FASTA."""
     head = units.get(HEADER, "##gff-version 3\n")
-    rest = [(k, v) for k, v in units.items() if k not in (HEADER, FASTA)]
+    rest = [(k, v) for k, v in units.items()
+            if k not in (HEADER, FASTA) and not is_extra(k)]
     places = {k: unit_place(v) for k, v in rest}
     rest.sort(key=lambda kv: (_natural(places[kv[0]][0]), places[kv[0]][1], kv[0]))
     parts = [head] + [v if v.endswith("\n") else v + "\n" for _k, v in rest]
@@ -183,6 +198,61 @@ def semantic(text: str | None) -> str | None:
         f = parse_line(ln) if ln and not ln.startswith("#") else None
         lines.append(f.without_stamps().line() if f else ln.rstrip())
     return "\n".join(sorted(lines))
+
+
+def two_text(shown_by: str, kept_by: str, base: str | None, kept: str | None,
+             ask: str = "") -> str:
+    """The unit that keeps the version of a gene that is not shown: one line saying
+    whose is shown, whose is kept, the version both started from (a hash) and who
+    asked a manager, then the kept version's lines (none: that curator deleted it)."""
+    from urllib.parse import quote
+
+    head = "#two\t" + "\t".join(f"{k}={quote(v, safe='')}" for k, v in (
+        ("shown", shown_by), ("kept", kept_by), ("base", base or ""), ("ask", ask)))
+    return head + "\n" + (kept or "")
+
+
+def two_parse(text: str) -> tuple[dict[str, str], str | None]:
+    """``two_text`` back: its fields, and the kept version's lines (None: deleted)."""
+    from urllib.parse import unquote
+
+    head, _, rest = text.partition("\n")
+    info = {}
+    for part in head.split("\t")[1:]:
+        k, _, v = part.partition("=")
+        info[k] = unquote(v)
+    return info, (rest if rest.strip() else None)
+
+
+def unit_sum(text: str | None) -> str:
+    """What a manager's word is about: the gene as compared (stamps aside); a deleted
+    gene has the sum "gone"."""
+    return digest(semantic(text)) if text else "gone"
+
+
+def review_text(state: str, by: str, at: str, about: str, note: str = "") -> str:
+    from urllib.parse import quote
+
+    return "#review\t" + "\t".join(f"{k}={quote(v, safe='')}" for k, v in (
+        ("state", state), ("by", by), ("at", at), ("sum", about), ("note", note))) + "\n"
+
+
+def review_parse(text: str) -> dict[str, str]:
+    from urllib.parse import unquote
+
+    out = {}
+    for part in text.rstrip("\n").split("\t")[1:]:
+        k, _, v = part.partition("=")
+        out[k] = unquote(v)
+    return out
+
+
+def author_of(text: str | None) -> str:
+    """The curator stamped on a unit's top feature ("" when none)."""
+    from urllib.parse import unquote
+
+    top = next((f for f in features(text or "") if not f.parents), None)
+    return unquote(top.attr("last_curator")) if top is not None else ""
 
 
 def digest(text: str) -> str:

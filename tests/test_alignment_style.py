@@ -219,12 +219,12 @@ def test_paf_unaligned_ends_count_as_clips(tmp_path):
 def test_group_rows_per_group(sam_track):
     fn = style.group_function(style.COLOR_SAMPLE, read_groups=sam_track.read_groups)
     sam_track.set_grouping(("sample",), fn)
-    counts = sam_track.group_rows("chr1")
-    assert set(counts) == {"sample1", "sample2"}
     seen: dict = {}
+    # the SAM is read as its indexed BAM: rows are laid out when reads are fetched
     for it, g, row in sam_track.fetch_groups("chr1", 0, 20000):
         assert g == fn(it)
         seen.setdefault((g, row), []).append((it.start, it.end))
+    assert set(sam_track.group_rows("chr1")) == {"sample1", "sample2"}
     for spans in seen.values():          # no two reads of a group overlap in one row
         spans.sort()
         assert all(b[0] >= a[1] for a, b in itertools.pairwise(spans))

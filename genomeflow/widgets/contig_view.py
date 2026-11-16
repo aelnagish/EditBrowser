@@ -74,6 +74,7 @@ READ_H = 12
 READ_H_LETTERS = 16
 LETTER_PPB = 6.0
 MAX_PPB = 18.0
+H_UNIT_LIMIT = 1 << 30   # widest a horizontal scrollbar range may get (< 2**31)
 ONE_PER_ROW_LIMIT = 200
 
 STATUS_COLORS = {
@@ -670,6 +671,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         self._comp_cache: tuple[int, str] | None = None
         self.selected = -1
         self.mark_bp: int | None = None     # current difference column (0-based)
+        self._pointer_x: float | None = None  # last pointer x over the sequence (zoom fallback)
         self.sort_key = SORT_START
         self.color_by = COLOR_STRAND
         self.min_identity = 0.0
@@ -1171,10 +1173,29 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             return
         content = int(m.length * self.ppb) + 20
         h = self.horizontalScrollBar()
-        h.setRange(0, max(0, content - self._data_w()))
-        h.setPageStep(self._data_w())
+        # QScrollBar holds a 32-bit int: a long contig at base zoom is billions of
+        # pixels wide, so one scrollbar step then stands for several pixels
+        unit = max(1, -(-content // H_UNIT_LIMIT))
+        old_unit = getattr(self, "_hunit", 1)
+        px = h.value() * old_unit
+        hi = max(0, content - self._data_w()) // unit
+        if unit != old_unit:
+            # same pixel offset in the new units, without a scroll event in between
+            self._hunit = unit
+            blocked = h.blockSignals(True)
+            try:
+                h.setRange(0, hi)
+                h.setValue(min(hi, int(round(px / unit))))
+            finally:
+                h.blockSignals(blocked)
+            self._hscroll_last = h.value() * unit
+            self.viewport().update()
+            self.viewChanged.emit()
+        else:
+            h.setRange(0, hi)
+        h.setPageStep(max(1, self._data_w() // unit))
         # one wheel / arrow step moves a twentieth of the view, whatever the zoom
-        h.setSingleStep(max(1, self._data_w() // 20))
+        h.setSingleStep(max(1, self._data_w() // 20 // unit))
         reads_h = self._lane_count * self.read_h() + 10 + self.INFO_H
         v = self.verticalScrollBar()
         v.setRange(0, max(0, reads_h - (self.viewport().height() - self.header_h())))
@@ -1217,7 +1238,17 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
     def _hval(self) -> float:
         """The scroll position drawing uses: a tile worker's own (see _hval_pin)."""
         pin = getattr(self, "_hval_pin", None)
-        return self.horizontalScrollBar().value() if pin is None else pin
+        return self._hpx() if pin is None else pin
+
+    def _hpx(self) -> int:
+        """Horizontal scroll position in pixels (the scrollbar counts in _hunit px)."""
+        return self.horizontalScrollBar().value() * getattr(self, "_hunit", 1)
+
+    def _set_hpx(self, px: float) -> None:
+        """Scroll sideways to ``px`` pixels (clamped to the scrollbar's range)."""
+        h = self.horizontalScrollBar()
+        v = int(px / getattr(self, "_hunit", 1))
+        h.setValue(max(h.minimum(), min(h.maximum(), v)))
 
     def bp_at(self, x: float) -> int:
         if self._wrap_origin is not None:
@@ -1244,11 +1275,65 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
 
     # ---------------------------------------------------------------- zoom and scroll
 
+    VIEW_HISTORY = 50          # views kept for "back to the previous view"
+    VIEW_GESTURE_S = 1.0       # zoom steps closer than this are one zoom (one view kept)
+
+    def remember_view(self) -> None:
+        """Keep the view as it is now, before a zoom or jump changes it, for
+        ``back_to_previous_view`` (right-click / two-finger click on the ruler). The
+        steps of one wheel or pinch zoom keep only the view it started from."""
+        import time
+
+        m = self.model
+        if m is None or not m.browser or self.wrap_active() \
+                or getattr(self, "_restoring_view", False):
+            return
+        now = time.monotonic()
+        last = getattr(self, "_view_mark_t", 0.0)
+        self._view_mark_t = now
+        if now - last < self.VIEW_GESTURE_S:
+            return
+        hist = self.__dict__.setdefault("_view_history", [])
+        here = (m.ref_id, float(self.ppb), int(self._hpx()))
+        if hist and hist[-1] == here:
+            return
+        hist.append(here)
+        del hist[:-self.VIEW_HISTORY]
+
+    def back_to_previous_view(self) -> bool:
+        """Back to the view before the last zoom or jump on this sequence. False when
+        there is none (the caller then zooms out as before)."""
+        m = self.model
+        hist = self.__dict__.get("_view_history") or []
+        if m is None or self.wrap_active():
+            return False
+        while hist:
+            ref, ppb, hval = hist.pop()
+            if ref != m.ref_id:
+                continue
+            if abs(ppb - self.ppb) < 1e-12 and hval == self._hpx():
+                continue                   # that is the view on screen now
+            self._restoring_view = True
+            try:
+                self.ppb = ppb
+                self._update_scrollbars()
+                self._scroll_to(hval)
+            finally:
+                self._restoring_view = False
+            self._view_mark_t = 0.0
+            kick = getattr(self, "_kick_bam_reads", None)
+            if kick is not None:
+                kick()
+            self.viewport().update()
+            self.viewChanged.emit()
+            return True
+        return False
+
     def _scroll_to(self, value: int) -> None:
         """Set the horizontal scroll without treating it as a user camera move."""
         self._scroll_guard = getattr(self, "_scroll_guard", 0) + 1
         try:
-            self.horizontalScrollBar().setValue(int(value))
+            self._set_hpx(value)
         finally:
             self._scroll_guard -= 1
 
@@ -1262,18 +1347,50 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         self.viewport().update()
         self.viewChanged.emit()
 
+    def _zoom_anchor(self, anchor_x: float | None) -> tuple[float, float]:
+        """Where a zoom step stays fixed: ``(anchor_bp, anchor_x)``.
+
+        Genome browser: a ruler selection always wins (midpoint of the marked
+        columns). Otherwise the pointer (argument, last move over the sequence,
+        or the live cursor), then the middle of the view.
+        """
+        m = self.model
+        assert m is not None
+        mid_x = self.label_w + self._data_w() / 2
+        browser = bool(getattr(m, "browser", False))
+        sel = getattr(self, "region_sel", None) if browser else None
+        if sel is not None:
+            bp = (sel[0] + sel[1]) / 2.0
+            x = self.x_of(bp)
+            if self.label_w <= x <= self.label_w + self._data_w():
+                return bp, x
+            # selection off-screen: zoom with it brought to the centre
+            return bp, mid_x
+        if anchor_x is None and browser:
+            hover = getattr(self, "_ruler_hover", None)
+            if hover is not None and hover >= self.label_w:
+                anchor_x = float(hover)
+            elif getattr(self, "_pointer_x", None) is not None:
+                anchor_x = float(self._pointer_x)
+            else:
+                pos = self.viewport().mapFromGlobal(QCursor.pos())
+                if self.viewport().rect().contains(pos) and pos.x() >= self.label_w:
+                    anchor_x = float(pos.x())
+        if anchor_x is None:
+            anchor_x = mid_x
+        if self.wrap_active():
+            bp = float(self.bp_at(anchor_x))
+        else:
+            bp = (anchor_x - self.label_w + self._hpx()) / self.ppb
+        return bp, anchor_x
+
     def zoom(self, factor: float, anchor_x: float | None = None) -> None:
         if self.model is None:
             return
-        sel = getattr(self, "region_sel", None)
-        if anchor_x is None and sel is not None and self.model.browser:
-            # genome browser: − / + / slider zoom around the marked position or region
-            x = self.x_of((sel[0] + sel[1]) / 2)
-            if self.label_w <= x <= self.label_w + self._data_w():
-                anchor_x = x
-        anchor_x = self.label_w + self._data_w() / 2 if anchor_x is None else anchor_x
+        self.remember_view()
+        bp, anchor_x = self._zoom_anchor(anchor_x)
         if self.wrap_active():
-            keep = self.view_center_bp()
+            keep = bp
             fit = (self._data_w() - 12) / max(1, self.model.length)
             self.ppb = min(MAX_PPB, max(fit, self.ppb * factor))
             self._update_scrollbars()
@@ -1290,7 +1407,6 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         was_letters = self.letters()
         if getattr(self.model, "browser", False) and hasattr(self, "begin_zoom_preview"):
             self.begin_zoom_preview()
-        bp = (anchor_x - self.label_w + self.horizontalScrollBar().value()) / self.ppb
         fit = (self._data_w() - 12) / max(1, self.model.length)
         self.ppb = min(MAX_PPB, max(fit, self.ppb * factor))
         self._update_scrollbars()
@@ -1307,6 +1423,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         self.viewChanged.emit()
 
     def show_base(self, bp: int, *, zoom_to_letters: bool = False, mark: bool = False) -> None:
+        self.remember_view()
         if mark:
             self.mark_bp = int(bp)
         if zoom_to_letters and self.ppb < LETTER_PPB:
@@ -1341,10 +1458,9 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             return
         span = (r.end - r.start) * self.ppb
         if span > self._data_w():
-            self.horizontalScrollBar().setValue(int(r.start * self.ppb) - 10)
+            self._set_hpx(int(r.start * self.ppb) - 10)
         else:
-            self.horizontalScrollBar().setValue(int((r.start + r.end) / 2 * self.ppb
-                                                    - self._data_w() / 2))
+            self._set_hpx(int((r.start + r.end) / 2 * self.ppb - self._data_w() / 2))
         v = self.verticalScrollBar()
         y = r.lane * self.read_h()
         visible = self.viewport().height() - self.header_h()
@@ -1459,8 +1575,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
                 return
         if not trackpad and mods & Qt.KeyboardModifier.AltModifier:
             # one notch moves a tenth of the view, so zoomed out it covers more bases
-            h = self.horizontalScrollBar()
-            h.setValue(h.value() - int(step / 120.0 * max(10, self._data_w() / 10)))
+            self._set_hpx(self._hpx() - int(step / 120.0 * max(10, self._data_w() / 10)))
             event.accept()
             return
         super().wheelEvent(event)
@@ -1606,8 +1721,9 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             self._hover_timer().stop()
             tip = getattr(self, "_hover_card", None)
             if (tip is not None and getattr(tip, "compact", False)
-                    and not getattr(tip, "rows", None)):
-                tip.retarget(lines[0])
+                    and not getattr(tip, "rows", None)
+                    and len(getattr(tip, "lines", ()) or ()) == len(lines)):
+                tip.retarget(lines)
                 tip.show_at(pos)
                 return
             self._show_track_hover(pos, card)
@@ -1834,10 +1950,28 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             return
         if self.model is not None and self.model.browser:
             # genome browser: zoom in 2x around the spot (never Fit, which would
-            # throw away the place in view); the names column does nothing
+            # throw away the place in view); the names column does nothing. With a
+            # column marked (Select), around that column; a marked region: to it.
             x = event.position().x()
             if x >= self.label_w and event.button() == Qt.MouseButton.LeftButton:
-                self.zoom_in_at(x)
+                import time
+
+                from PySide6.QtWidgets import QApplication
+
+                sel = getattr(self, "region_sel", None)
+                gone = getattr(self, "_sel_cleared", None)
+                if sel is None and gone is not None and time.monotonic() - gone[1] \
+                        <= QApplication.doubleClickInterval() / 1000 + 0.2:
+                    sel = gone[0]          # the first click of this double-click cleared it
+                self._sel_cleared = None
+                if sel is not None and sel[1] - sel[0] > 1:
+                    self.show_range(*sel)
+                    self.set_region_selection(*sel)
+                elif sel is not None:
+                    self.zoom_in_at(self.x_of(sel[0] + 0.5))
+                    self.set_region_selection(*sel)
+                else:
+                    self.zoom_in_at(x)
             event.accept()
             return
         i = self.read_at(event.position())
@@ -1852,7 +1986,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         m = self.model
         if m is None:
             return
-        bp = max(0.0, min(m.length - 1.0, (x - self.label_w + self.horizontalScrollBar().value())
+        bp = max(0.0, min(m.length - 1.0, (x - self.label_w + self._hpx())
                           / self.ppb)) if not self.wrap_active() else float(self.bp_at(x))
         half = self._data_w() / (self.ppb * factor) / 2
         self.show_range(int(bp - half), int(bp + half))
@@ -1863,6 +1997,8 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         if m is None:
             return
         start0, end0 = max(0, start0), min(m.length, max(end0, start0 + 1))
+        self.remember_view()
+        self._view_mark_t = 0.0 if end0 - start0 > 1 else self._view_mark_t
         if end0 - start0 <= 1:
             self.show_base(start0, zoom_to_letters=True, mark=True)
             return
@@ -1881,6 +2017,8 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
         x = event.position().x()
         pos = event.position()
+        if x >= self.label_w:
+            self._pointer_x = float(x)
         if self._edge_drag:
             self.set_label_width(int(x))
             return
@@ -2110,16 +2248,15 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             self._hold_since = now          # waits counted from the last step forward
         self._schedule_hold_retry()
         if allowed == old:
-            sb = self.horizontalScrollBar()
             self._holding = True
             try:
-                sb.setValue(old)
+                self._set_hpx(old)
             finally:
                 self._holding = False
             return True
         self._holding = True
         try:
-            self.horizontalScrollBar().setValue(allowed)
+            self._set_hpx(allowed)
         finally:
             self._holding = False
         return True
@@ -2136,13 +2273,12 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             tgt = getattr(self, "_scroll_target", None)
             if tgt is None:
                 return
-            sb = self.horizontalScrollBar()
-            if sb.value() == tgt:
+            if abs(self._hpx() - tgt) < getattr(self, "_hunit", 1):
                 self._scroll_target = None
                 self._hold_since = None
                 return
             self._scroll_target = None
-            sb.setValue(int(tgt))          # held again if reads are still not there
+            self._set_hpx(tgt)             # held again if reads are still not there
             if getattr(self, "_scroll_target", None) is not None:
                 self._schedule_hold_retry()
 
@@ -2155,6 +2291,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         from PySide6.QtCore import QRect
         from PySide6.QtGui import QRegion
 
+        value = value * getattr(self, "_hunit", 1)   # scrollbar units -> pixels
         if self._hold_for_reads(value):
             return
         self._hide_track_hover()
@@ -2323,8 +2460,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             try:
                 self._paint_extra_tracks(p, bp0, bp1, w)
                 fg = self.palette().color(self.palette().ColorRole.Text)
-                mid = self.palette().color(self.palette().ColorRole.Mid)
-                self._paint_extra_labels(p, fg, mid)
+                self._paint_extra_labels(p, fg, fg)   # notes and keys in the text colour
                 self._paint_menu_track(p)
             finally:
                 self._frozen_pin_i = None
@@ -2522,13 +2658,13 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
                 small.setPointSize(8)
                 p.setFont(small)
                 for k, (strand, frame) in enumerate(self.translation_frames()):
-                    p.setPen(mid)
+                    p.setPen(fg)
                     p.drawText(QRectF(6, ys["frames"] + k * FRAME_H, self.label_w - 10, FRAME_H),
                                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
                                f"translation {strand}{frame + 1}")
                 p.setFont(label_font)
                 p.setPen(fg)
-        self._paint_extra_labels(p, fg, mid)
+        self._paint_extra_labels(p, fg, fg)   # notes and keys in the text colour
         p.setFont(label_font)
         if "logo" in ys:
             label(ys["logo"], "Logo", LOGO_H)
@@ -3633,11 +3769,12 @@ class ContigViewPanel(QWidget):
             return b
 
         alt = "Option" if sys.platform == "darwin" else "Alt"
-        zoom_out = tool("−", "Zoom out\nMouse wheel or trackpad pinch zooms around the mouse; "
-                        f"so does Shift + scroll; {alt} + wheel moves along",
+        zoom_tip = ("Zoom around the selected columns, or the pointer if none are "
+                    f"marked.\nMouse wheel, trackpad pinch and Shift + scroll zoom "
+                    f"the same way; {alt} + wheel moves along")
+        zoom_out = tool("−", f"Zoom out\n{zoom_tip}",
                         lambda: self.canvas.zoom(0.66))
-        zoom_in = tool("+", "Zoom in\nMouse wheel or trackpad pinch zooms around the mouse; "
-                       f"so does Shift + scroll; {alt} + wheel moves along",
+        zoom_in = tool("+", f"Zoom in\n{zoom_tip}",
                        lambda: self.canvas.zoom(1.5))
         fit = tool("Fit", "Show the whole reference (or double-click empty space in the view)",
                    self.canvas.fit)
@@ -3940,6 +4077,20 @@ class ContigViewPanel(QWidget):
         self.canvas.scroll_reads_pct = max(0, min(100, pct))
         self.layout_panel.set_scroll_reads(self.canvas.scroll_reads_pct)
         self.layout_panel.scrollReadsChanged.connect(self._set_scroll_reads)
+        from genomeflow.widgets.layout_panel import MAX_READS_K_DEFAULT, READ_WINDOW_KB_DEFAULT
+
+        try:
+            win_kb = int(_read_text("read_window_kb", str(READ_WINDOW_KB_DEFAULT)))
+            reads_k = int(_read_text("max_reads_k", str(MAX_READS_K_DEFAULT)))
+        except ValueError:
+            win_kb, reads_k = READ_WINDOW_KB_DEFAULT, MAX_READS_K_DEFAULT
+        gt.set_read_limits(win_kb * 1000, reads_k * 1000)
+        self.layout_panel.set_read_limits(gt.BAM_READ_WINDOW // 1000,
+                                          gt.VIEW_READ_BUDGET // 1000)
+        self.layout_panel.readLimitsChanged.connect(self._set_read_limits)
+        self._apply_marks(_read_json("read_marks", {}) or {}, save=False)
+        self.layout_panel.set_marks(self.canvas.read_marks)
+        self.layout_panel.marksChanged.connect(self._apply_marks)
         cov_scale = str(_read_text("coverage_scale", DEFAULT_COVERAGE_SCALE) or DEFAULT_COVERAGE_SCALE)
         if cov_scale not in ("log", "linear"):
             cov_scale = DEFAULT_COVERAGE_SCALE
@@ -3958,8 +4109,15 @@ class ContigViewPanel(QWidget):
         self.sessions_panel.loadRequested.connect(self._sessions_load)
         self.sessions_panel.storeRequested.connect(self._sessions_store)
         self.sessions_panel.openInRequested.connect(self._sessions_open_in)
+        self.sessions_panel.newRequested.connect(self._sessions_new)
+        self.sessions_panel.renamed.connect(self._sessions_renamed)
         team_sec = self._rail.add_section("Team")
         self.genes.attach_team(team_sec)
+        # Curate in front: the gene editor and team panels catch up
+        self._rail.pageChanged.connect(
+            lambda key: self.genes.refresh() if key == "curate" else None)
+        self._rail.foldedChanged.connect(self._rail_folded)
+        self._rail.restore_page()
         team_sec.toggled.connect(lambda on: self.genes.refresh() if on else None)
         self._view_split.addWidget(self._rail)
         self._view_split.setStretchFactor(0, 1)
@@ -4176,18 +4334,20 @@ class ContigViewPanel(QWidget):
         lay = QHBoxLayout(host)
         lay.setContentsMargins(6, 0, 0, 0)
         lay.setSpacing(6)
+        zoom_tip = ("Around the selected columns, or the pointer if none are marked")
         out_ = make_overview_zoom_button("−", host)
-        out_.setToolTip("Zoom out")
+        out_.setToolTip(f"Zoom out\n{zoom_tip}")
         out_.clicked.connect(lambda: self.canvas.zoom(0.66))
         in_ = make_overview_zoom_button("+", host)
-        in_.setToolTip("Zoom in")
+        in_.setToolTip(f"Zoom in\n{zoom_tip}")
         in_.clicked.connect(lambda: self.canvas.zoom(1.5))
         sl = NoWheelSlider(Qt.Orientation.Horizontal, host)
         sl.setObjectName("annotationZoomSlider")
         sl.setRange(0, self.ZOOM_STEPS)
         sl.setFixedWidth(ANNOTATION_ZOOM_SLIDER_WIDTH)
         sl.setFixedHeight(ZOOM_SLIDER_HEIGHT)
-        sl.setToolTip("Zoom: left shows the whole sequence, right single bases")
+        sl.setToolTip("Zoom: left shows the whole sequence, right single bases "
+                      f"({zoom_tip.lower()})")
         apply_annotation_zoom_slider_style(sl)
         sl.valueChanged.connect(self._nav_zoom_slid)
         sel = QPushButton("Select", host)
@@ -4226,18 +4386,19 @@ class ContigViewPanel(QWidget):
         return host
 
     def _sync_nav_control_heights(self) -> None:
-        """Select / Fit / Mark / − / + follow the scaffold / range chips (a touch shorter)."""
+        """Select / Fit / Mark / − / +: under the locus chips, but not as short as the label."""
         from genomeflow.widgets.common import OVERVIEW_SELECT_FIT_HEIGHT, style_compact_button
 
         crumbs = getattr(self, "_crumbs", None)
         if crumbs is None or not getattr(self, "_nav_mode", False):
             return
         crumbs._match_chip_font()
-        # Use the painted chip height (sizeHint can run taller than the box).
+        # Painted chip height (sizeHint can run taller than the box).
         chip = max(int(crumbs.range.height() or 0), int(crumbs.chrom.height() or 0))
         if chip <= 0:
             chip = OVERVIEW_SELECT_FIT_HEIGHT
-        h = max(18, chip - 2)          # a little under the left boxes
+        # ~80% of the left box: shorter than the chips, taller than a bare text row.
+        h = max(18, min(chip - 1, round(chip * 0.8)))
         style_compact_button(self._select_btn, h)
         style_compact_button(self._nav_fit_btn, h)
         style_compact_button(self._mark_btn, h)
@@ -4307,9 +4468,10 @@ class ContigViewPanel(QWidget):
         self._side_btn.setChecked(_read_bool("rail_panel", True) if browser
                                   else _read_bool("side_panel", True))
         self._side_btn.blockSignals(False)
-        self._side_btn.setToolTip("Show or hide the navigator (genome and bookmarks)"
-                                  if browser else "Show or hide the options panel")
-        self._rail.setVisible(browser and self._side_btn.isChecked())
+        self._side_btn.setToolTip("Show or hide the options panel")
+        # the browser's rail folds from its own tabs (click the one in front)
+        self._side_btn.setVisible(not browser)
+        self._rail.setVisible(browser)
         if browser:
             self._side.setVisible(False)
             goto.setFixedWidth(300)
@@ -4317,7 +4479,9 @@ class ContigViewPanel(QWidget):
             goto.setToolTip("Type a gene or feature name, a position (1,204,800) or a region "
                             "(chr4:2,100,000-2,180,000) and press Enter.")
             sizes = self._view_split.sizes()
-            if len(sizes) == 3 and sizes[2] < 200:
+            if self._rail.folded:
+                self._rail_folded(True)          # only the tabs, the tracks take the room
+            elif len(sizes) == 3 and sizes[2] < 200:
                 from genomeflow.widgets.genome_navigator import RAIL_W
 
                 total = sum(sizes) or self.width()
@@ -4389,6 +4553,29 @@ class ContigViewPanel(QWidget):
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
         self._queue_nav_sync()
+
+    def _rail_folded(self, folded: bool) -> None:
+        """Folded, the rail is only its tabs and the tracks take the room; opened
+        again, it gets back the width it had."""
+        from genomeflow.widgets.genome_navigator import RAIL_W
+
+        sizes = self._view_split.sizes()
+        if len(sizes) != 3:
+            return
+        total = sum(sizes) or self.width()
+        if folded:
+            if sizes[2] > self._rail.side_tabs.width():
+                self._rail_open_w = sizes[2]
+            w = self._rail.side_tabs.width()
+            # no drag handle (its dots and its gap): the tabs sit against the tracks
+            if not hasattr(self, "_split_handle_w"):
+                self._split_handle_w = self._view_split.handleWidth()
+            self._view_split.setHandleWidth(0)
+        else:
+            w = max(200, int(getattr(self, "_rail_open_w", RAIL_W) or RAIL_W))
+            if hasattr(self, "_split_handle_w"):
+                self._view_split.setHandleWidth(self._split_handle_w)
+        self._view_split.setSizes([max(0, total - w), 0, w])
 
     def _set_side_visible(self, on: bool) -> None:
         if getattr(self, "_nav_mode", False):
@@ -5313,10 +5500,6 @@ class ContigViewPanel(QWidget):
                 self._fill_track_menu(sub, i)
                 sub.aboutToShow.connect(lambda k=i: self.canvas.set_menu_track(k))
                 sub.aboutToHide.connect(lambda: self.canvas.set_menu_track(None))
-            aln = [i for i, t in enumerate(self.canvas.tracks) if t.kind == gt.KIND_ALIGNMENT]
-            if aln:
-                menu.addSeparator()
-                menu.addAction("Sashimi plot of the view…", lambda: self.open_sashimi(aln))
             menu.addSeparator()
             menu.addAction("Remove all tracks", self._remove_all_tracks)
         if self._data.get("contigs"):
@@ -5388,15 +5571,17 @@ class ContigViewPanel(QWidget):
                 act.setCheckable(True)
                 act.setChecked(t.genome_side == value)
         if t.kind not in (gt.KIND_ANNOTATION, gt.KIND_VARIANT) and not signal:
-            has_c = any(x.kind == gt.KIND_COVERAGE and x.path == t.path
-                        for x in self.canvas.tracks)
+            has_c = self._has_coverage_track(t)
             self._fill_color_menu(menu.addMenu("Colour by"), i)
             self._fill_group_menu(menu.addMenu("Group by"), i)
             bp = getattr(self.canvas, "track_menu_bp", None)
             if bp is None:
-                bp = self._view_centre()
-            sort = menu.addMenu(f"Sort reads at {bp + 1:,} by")
-            self._fill_sort_menu(sort, i, bp)
+                # opened on the track's name (or from the Tracks menu): no base was
+                # pointed at, so sorting is only offered from a right-click on reads
+                menu.addAction("Sort reads (right-click on the reads)").setEnabled(False)
+            else:
+                sort = menu.addMenu(f"Sort reads at {bp + 1:,} by")
+                self._fill_sort_menu(sort, i, bp)
             act = menu.addAction("View as pairs")
             act.setCheckable(True)
             act.setChecked(bool(t.settings.get("pairs", False)))
@@ -5412,18 +5597,29 @@ class ContigViewPanel(QWidget):
             act.setCheckable(True)
             act.setChecked(has_j)
             act.toggled.connect(lambda on: self._toggle_junction_track(i, bool(on)))
-            menu.addAction("Sashimi plot…",
-                           lambda: self.open_sashimi(self._menu_targets(i)))
-            for label, key in (("Shade MAPQ 0 reads", "shade_mapq"),
+            for label, key in (("Show mismatches", "show_mismatches"),
+                               ("Show insertions", "show_insertions"),
+                               ("Show gaps", "show_gaps"),
+                               ("Shade MAPQ 0 reads", "shade_mapq"),
+                               ("Shade secondary alignments", "shade_secondary"),
                                ("Fade low-quality bases", "shade_quality"),
                                ("Mark soft clips ≥ 20 bp", "flag_clips")):
-                act = menu.addAction(label,
-                                     lambda on, k=key: self._set_track_setting(i, k, on))
+                act = menu.addAction(label)
                 act.setCheckable(True)
                 act.setChecked(bool(t.settings.get(key, True)))
-        if isinstance(t, gt.IndexedBamTrack):
-            menu.addAction("Compute coverage and junctions",
-                           lambda: self._build_coverage(i))
+                # toggled carries the new state (addAction(text, slot) calls the slot
+                # with no argument, so these never turned off)
+                act.toggled.connect(
+                    lambda on, k=key: self._set_track_setting(i, k, bool(on)))
+            if self.canvas.model is not None and self.canvas.model.browser:
+                sel = getattr(self.canvas, "region_sel", None)
+                act = menu.addAction("Extract insertion sequences…",
+                                     lambda: self._extract_insertions(i))
+                act.setEnabled(sel is not None)
+                act.setToolTip("The inserted bases of this track's reads in the selected "
+                               "region, as FASTA next to the BAM" if sel else
+                               "Select a region first (drag on the ruler)")
+                menu.setToolTipsVisible(True)
         menu.addSeparator()
         n = len(self.canvas.tracks)
         targets = self._menu_targets(i)
@@ -5444,7 +5640,9 @@ class ContigViewPanel(QWidget):
                 act = menu.addAction(label, lambda d=dst: self.canvas.move_track(i, d))
                 act.setEnabled(ok)
         frozen = bool(t.settings.get("frozen"))
-        act = menu.addAction("Unfreeze track" if frozen else "Freeze at top")
+        act = menu.addAction("Freeze at top")      # ticked while the track is frozen
+        act.setCheckable(True)
+        act.setChecked(frozen)
         act.setToolTip("Keep this track under the ruler when you scroll; tracks below "
                        "pass beneath it")
         act.triggered.connect(lambda: self._set_track_setting(
@@ -5466,8 +5664,67 @@ class ContigViewPanel(QWidget):
         else:
             menu.addAction("Remove track", lambda: self._remove_track(i))
         for w in t.warnings:
-            act = menu.addAction(w)
+            if w.startswith("Nothing on "):
+                continue          # the track itself says so; a long line widened the menu
+            # a long note is cut, so the menu keeps its usual width
+            act = menu.addAction(w if len(w) <= 60 else w[:57].rstrip() + "…")
             act.setEnabled(False)
+
+    def _extract_insertions(self, i: int) -> None:
+        """The inserted sequences of one read track's reads in the selected region (the
+        Display > Insertions size applies) into <bam>_<chrom>_<start>-<end>_insertions.fa
+        beside the BAM; then where it went, with a button to show it."""
+        from PySide6.QtWidgets import QMessageBox, QPushButton
+
+        from genomeflow.ui.platform import reveal_in_file_manager
+        from genomeflow.widgets.file_conflict import confirm_existing_file_path
+        from genomeflow.widgets.genome_tracks_view import INDEL_OVER, insertions_fasta
+
+        c = self.canvas
+        m = c.model
+        sel = getattr(c, "region_sel", None)
+        if m is None or sel is None or not 0 <= i < len(c.tracks):
+            return
+        t = c.tracks[i]
+        a, b = int(sel[0]), int(sel[1])
+        title = "Extract insertion sequences"
+        if not t.tile_complete(m.ref_id, a, b):
+            QMessageBox.information(self, title, "The reads of the selected region are "
+                                    "still loading. Try again in a moment.")
+            return
+        over = max(0, int(getattr(c, "ins_over", INDEL_OVER) or 0)) \
+            if getattr(c, "show_insertions", True) else 0
+        items = [it for it, _y in c._placed(t, a, b)]
+        text, n = insertions_fasta(items, m.ref_id, a, b, over)
+        size = f" longer than {over} bp" if over else ""
+        if not n:
+            QMessageBox.information(self, title, f"No insertions{size} in the reads of "
+                                    f"{t.name} in {m.ref_id}:{a + 1:,}-{b:,}.")
+            return
+        src = Path(t.path)
+        safe = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in m.ref_id)
+        proposed = src.with_name(f"{src.stem}_{safe}_{a + 1}-{b}_insertions.fa")
+        target = confirm_existing_file_path(self, proposed, title=title,
+                                            required_suffix=".fa")
+        if target is None:
+            return
+        try:
+            target.write_text(text, encoding="utf-8")
+        except OSError as exc:
+            QMessageBox.warning(self, title, f"Could not write {target.name}: {exc}")
+            return
+        self.fileWritten.emit(target)
+        box = QMessageBox(QMessageBox.Icon.Information, title,
+                          f"{n:,} insertion{'s' if n != 1 else ''}{size} saved to\n{target}",
+                          QMessageBox.StandardButton.Ok, self)
+        import platform as _platform
+
+        reveal = QPushButton("Reveal in Finder" if _platform.system() == "Darwin"
+                             else "Show in folder")
+        box.addButton(reveal, QMessageBox.ButtonRole.ActionRole)
+        box.exec()
+        if box.clickedButton() is reveal:
+            reveal_in_file_manager(target)
 
     def _fill_color_menu(self, menu: QMenu, i: int) -> None:
         from PySide6.QtGui import QActionGroup
@@ -5503,9 +5760,10 @@ class ContigViewPanel(QWidget):
         for label, key in (("Duplicates", "hide_duplicates"), ("QC-failed", "hide_qcfail"),
                            ("Secondary", "hide_secondary"),
                            ("Supplementary", "hide_supplementary")):
-            act = menu.addAction(label, lambda on, k=key: self._set_track_setting(i, k, on))
+            act = menu.addAction(label)
             act.setCheckable(True)
             act.setChecked(bool(t.settings.get(key, style.FILTER_DEFAULTS[key])))
+            act.toggled.connect(lambda on, k=key: self._set_track_setting(i, k, bool(on)))
         menu.addSeparator()
         mq = int(t.settings.get("min_mapq", 0) or 0)
         menu.addAction(f"Below MAPQ {mq}…" if mq else "Below a MAPQ…",
@@ -5772,7 +6030,8 @@ class ContigViewPanel(QWidget):
             self, "Add tracks", start,
             "Track files (*.gff *.gff3 *.gtf *.bed *.vcf *.gz *.paf *.sam *.bam *.cram "
             "*.bw *.bigwig *.bedgraph *.bdg "
-            "*.outfmt6 *.m8 *.blast *.blastn *.tsv *.txt *.tab);;All files (*)")
+            "*.out *.tabular *.outfmt6 *.m8 *.blast *.blastn *.tsv *.txt *.tab);;"
+            "RepeatMasker (*.out *.out.gz *.tabular);;All files (*)")
         if files:
             self.genes.add_files([Path(f) for f in files])
 
@@ -5780,11 +6039,11 @@ class ContigViewPanel(QWidget):
                      remember: bool = True, offer_coverage: bool | None = None) -> None:
         """Read track files off the UI thread (a large PAF / SAM takes seconds).
 
-        ``offer_coverage``: after a fresh BAM appears, ask whether to build the
-        coverage/junction cache (defaults to ``remember`` — skip on session restore).
+        ``offer_coverage`` is kept for callers; nothing is asked any more: "Show
+        coverage" builds the coverage bigWig (and junction BED) when it is needed.
 
         BAM/SAM without an index: ask to sort·index (with a progress dialog), then
-        open the track and offer coverage / junction prediction.
+        open the track.
         """
         if not paths:
             return
@@ -5804,8 +6063,9 @@ class ContigViewPanel(QWidget):
 
                     QMessageBox.information(
                         self, "Add tracks",
-                        "Those alignments were not added. Sort and index them "
-                        "(Tools → samtools), then try again.")
+                        "Those alignments were not added. GenomeFlow shows "
+                        "sorted, indexed BAM files; convert them (Tools → samtools) "
+                        "or add them again and choose to convert.")
                     # still load any files that do not need prep
                     keep = [i for i in range(len(paths)) if i not in set(need_i)]
                     if not keep:
@@ -5835,22 +6095,33 @@ class ContigViewPanel(QWidget):
             if len(paths) > 8:
                 listed += f"\nand {len(paths) - 8} more"
             who = f"{len(paths)} alignments"
-        sams = any(p.suffix.lower() == ".sam" or p.name.lower().endswith(".sam.gz")
-                   for p in paths)
+        from genomeflow.backends import samtools_cli as st
+
+        convert = any(st.needs_conversion(p) for p in paths)
         box = QMessageBox(self)
-        box.setWindowTitle("Sort and index")
-        box.setText(f"Sort and index {who} before opening?")
-        extra = (
-            "GenomeFlow needs a coordinate-sorted, indexed BAM (.bai / .csi).\n\n"
-            f"{listed}\n\n"
-            "Unsorted files are written as *.sorted.bam beside the original; "
-            "already-sorted BAMs are indexed in place.")
-        if sams:
+        if convert:
+            box.setWindowTitle("Convert to BAM")
+            box.setText(f"Convert {who} to BAM before opening?")
             extra = (
-                "SAM files are converted to BAM, then sorted if needed and indexed.\n\n"
-                + extra)
+                "GenomeFlow reads BAM files with its fast Rust reader, so a BAM scrolls "
+                "and zooms dramatically faster than SAM or CRAM, even at very high "
+                "depth.\n\n"
+                f"{listed}\n\n"
+                "Each file is converted once to a sorted, indexed BAM beside it "
+                "(<name>.sorted.bam with its .bai); the original is not changed. Next "
+                "time, that BAM is opened straight away.")
+            label = "Convert to BAM"
+        else:
+            box.setWindowTitle("Sort and index")
+            box.setText(f"Sort and index {who} before opening?")
+            extra = (
+                "GenomeFlow needs a coordinate-sorted, indexed BAM (.bai / .csi).\n\n"
+                f"{listed}\n\n"
+                "Unsorted files are written as *.sorted.bam beside the original; "
+                "already-sorted BAMs are indexed in place.")
+            label = "Sort and index"
         box.setInformativeText(extra)
-        yes = box.addButton("Sort and index", QMessageBox.ButtonRole.AcceptRole)
+        yes = box.addButton(label, QMessageBox.ButtonRole.AcceptRole)
         box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
         box.exec()
         return box.clickedButton() is yes
@@ -5878,6 +6149,7 @@ class ContigViewPanel(QWidget):
         paths = list(paths)
         settings = list(settings)
         jobs = [(i, paths[i]) for i in need_i]
+        reference = self._reference_fasta()      # a CRAM is decoded against it
         n_jobs = len(jobs)
         dlg = self._index_progress_dialog()
         dlg.show()
@@ -5915,7 +6187,8 @@ class ContigViewPanel(QWidget):
                         self_inner.tick.emit(fname, msg, b + s * step)
 
                     try:
-                        out.append(st.ensure_indexed_bam(src, progress=on_prog))
+                        out.append(st.ensure_indexed_bam(src, progress=on_prog,
+                                                         reference_fasta=reference))
                         self_inner.tick.emit(name, "Done", base + span)
                     except (gt.TrackError, OSError, ValueError) as exc:
                         out.append(None)
@@ -5997,8 +6270,7 @@ class ContigViewPanel(QWidget):
                 # Session restore already lists coverage entries — do not double-add.
                 if (remember and t.kind == gt.KIND_ALIGNMENT
                         and t.settings.get("show_coverage", True)
-                        and not any(x.kind == gt.KIND_COVERAGE and x.path == t.path
-                                    for x in self.canvas.tracks)):
+                        and not self._has_coverage_track(t)):
                     self._insert_coverage_track(t)
                 custom = t.kind in (gt.KIND_SIGNAL, gt.KIND_VARIANT, gt.KIND_JUNCTION,
                                     gt.KIND_COVERAGE)
@@ -6009,12 +6281,15 @@ class ContigViewPanel(QWidget):
                                       + ", ".join(t.chrom_names()[:5]) + ")")
             # Older sessions: BAMs without a coverage track get one (default on),
             # unless the user turned coverage off (show_coverage: false).
+            # A grey coverage track of an indexed BAM saved earlier becomes its
+            # coverage bigWig (when built; else it goes: "Show coverage" builds it).
             if not remember:
                 for t in list(self.canvas.tracks):
                     if (t.kind == gt.KIND_ALIGNMENT
                             and t.settings.get("show_coverage", True)
-                            and not any(x.kind == gt.KIND_COVERAGE and x.path == t.path
-                                        for x in self.canvas.tracks)):
+                            and (not self._has_coverage_track(t)
+                                 or (isinstance(t, gt.IndexedBamTrack)
+                                     and self._coverage_bw_track(t) is None))):
                         self._insert_coverage_track(t)
                 self.canvas._tracks_changed()
             if remember:
@@ -6024,8 +6299,6 @@ class ContigViewPanel(QWidget):
                 from PySide6.QtWidgets import QMessageBox
 
                 QMessageBox.warning(self, "Add tracks", "\n\n".join(errors))
-            if offer_coverage:
-                self._offer_coverage_build(ok)
 
         loader.done.connect(finished)
         loader.finished.connect(loader.deleteLater)
@@ -6050,7 +6323,7 @@ class ContigViewPanel(QWidget):
         self._remember_tracks()
 
     def save_image(self, path: str | Path | None = None) -> Path | None:
-        """File > Save Image…: the browser view as PNG or SVG."""
+        """File > Export Image…: the browser view as PNG, PDF or SVG."""
         from genomeflow.widgets.image_export import ask_image_path
 
         c = self.canvas
@@ -6066,7 +6339,7 @@ class ContigViewPanel(QWidget):
         except OSError as exc:
             from PySide6.QtWidgets import QMessageBox
 
-            QMessageBox.warning(self, "Save image", str(exc))
+            QMessageBox.warning(self, "Export image", str(exc))
             return None
 
     def _fill_junction_menu(self, menu: QMenu, i: int) -> None:
@@ -6078,8 +6351,6 @@ class ContigViewPanel(QWidget):
                                   lambda n=n: self._set_track_setting(i, "min_junction", n))
             act.setCheckable(True)
             act.setChecked(cur == n)
-        menu.addAction("Sashimi plot…",
-                       lambda: self.open_sashimi(self._menu_targets(i)))
         menu.addSeparator()
 
     def _toggle_junction_track(self, i: int, on: bool) -> None:
@@ -6105,22 +6376,62 @@ class ContigViewPanel(QWidget):
             self.canvas._tracks_changed()
         self._remember_tracks()
 
-    def _insert_coverage_track(self, t) -> None:
-        """Put a standalone coverage track just above alignment track ``t``."""
-        from genomeflow.widgets.genome_tracks_view import DEFAULT_COVERAGE_SCALE
+    def _coverage_bw_track(self, t):
+        """The bigWig track showing indexed BAM ``t``'s coverage (``<name>_rv.bw``)."""
+        names = {gt.bam_bigwig_path(t.path), Path(t.path).with_name(Path(t.path).name + ".bw")}
+        return next((x for x in self.canvas.tracks
+                     if x.kind == gt.KIND_SIGNAL and Path(x.path) in names), None)
+
+    def _has_coverage_track(self, t) -> bool:
+        return (self._coverage_bw_track(t) is not None
+                or any(x.kind == gt.KIND_COVERAGE and x.path == t.path
+                       for x in self.canvas.tracks))
+
+    def _insert_coverage_track(self, t) -> bool:
+        """Show alignment track ``t``'s coverage just above it. An indexed BAM shows
+        its coverage bigWig (``<name>_rv.bw``) as a bigWig track, the height of the
+        old grey coverage track, linear or log; False when that file is not built
+        yet (the caller builds it). A SAM / unindexed BAM keeps the grey track
+        drawn from its reads."""
+        from genomeflow.widgets.genome_tracks_view import COVERAGE_H, DEFAULT_COVERAGE_SCALE
 
         if t.kind != gt.KIND_ALIGNMENT:
-            return
-        if any(x.kind == gt.KIND_COVERAGE and x.path == t.path for x in self.canvas.tracks):
-            return
-        cov = gt.CoverageTrack(t.path, source=t)
-        cov.settings["coverage_scale"] = t.settings.get(
+            return False
+        scale = t.settings.get(
             "coverage_scale",
             getattr(self.canvas, "coverage_scale_default", DEFAULT_COVERAGE_SCALE))
+        if isinstance(t, gt.IndexedBamTrack):
+            for k in reversed(range(len(self.canvas.tracks))):   # no grey track
+                x = self.canvas.tracks[k]
+                if x.kind == gt.KIND_COVERAGE and x.path == t.path:
+                    del self.canvas.tracks[k]
+            if self._coverage_bw_track(t) is not None:
+                t.settings["show_coverage"] = True
+                return True
+            cov = getattr(t, "_cov_cache", None)
+            src = getattr(cov, "source", None)
+            if src is None:
+                return False
+            try:
+                bw = gt.open_track(Path(src))
+            except gt.TrackError:
+                return False
+            bw.settings["height"] = COVERAGE_H
+            bw.settings["coverage_scale"] = scale
+            t.settings["show_coverage"] = True
+            at = next((i for i, x in enumerate(self.canvas.tracks) if x is t),
+                      len(self.canvas.tracks))
+            self.canvas.tracks.insert(at, bw)
+            return True
+        if any(x.kind == gt.KIND_COVERAGE and x.path == t.path for x in self.canvas.tracks):
+            return True
+        cov = gt.CoverageTrack(t.path, source=t)
+        cov.settings["coverage_scale"] = scale
         t.settings["show_coverage"] = True
         at = next((i for i, x in enumerate(self.canvas.tracks) if x is t),
                   len(self.canvas.tracks))
         self.canvas.tracks.insert(at, cov)
+        return True
 
     def _coverage_off_for_paths(self, paths: set) -> None:
         """Remember that coverage was removed for these BAMs (no strip, no auto-add)."""
@@ -6135,14 +6446,23 @@ class ContigViewPanel(QWidget):
         if not targets:
             return
         if on:
-            for j in sorted(targets, reverse=True):
-                self._insert_coverage_track(self.canvas.tracks[j])
+            # the coverage bigWig is loaded; not built yet: built now (progress
+            # dialog), and its track appears when it is done
+            need = []
+            for t in [self.canvas.tracks[j] for j in targets]:
+                if not self._insert_coverage_track(t):
+                    t.settings["show_coverage"] = True
+                    need.append(t)
             self.canvas._tracks_changed()
+            if need:
+                self._build_coverage_indices(
+                    [k for k, x in enumerate(self.canvas.tracks) if x in need])
         else:
             paths = {self.canvas.tracks[j].path for j in targets}
+            bws = {id(self._coverage_bw_track(self.canvas.tracks[j])) for j in targets}
             for k in reversed(range(len(self.canvas.tracks))):
                 x = self.canvas.tracks[k]
-                if x.kind == gt.KIND_COVERAGE and x.path in paths:
+                if (x.kind == gt.KIND_COVERAGE and x.path in paths) or id(x) in bws:
                     del self.canvas.tracks[k]
             self._coverage_off_for_paths(paths)
             self.canvas._tracks_changed()
@@ -6162,33 +6482,6 @@ class ContigViewPanel(QWidget):
             act.setChecked(cur == value)
         menu.addSeparator()
 
-    def open_sashimi(self, indices: list[int]) -> None:
-        """Sashimi plot of the view: read depth and junction arcs with their read
-        counts, one panel per alignment track, over the genes in view."""
-        from genomeflow.widgets.sashimi import SashimiDialog
-
-        m = self.canvas.model
-        span = self.canvas.visible_span()
-        if m is None or span is None:
-            return
-        tracks = []
-        for i in indices:
-            t = self.canvas.tracks[i]
-            if t.kind == gt.KIND_JUNCTION:
-                self.canvas._link_junctions(t)
-                t = t._src()
-            if t not in tracks:
-                tracks.append(t)
-        others = [x for x in self.canvas.tracks if x.kind == gt.KIND_ALIGNMENT
-                  and x not in tracks]
-        genes = [x for x in self.canvas.tracks if x.kind == gt.KIND_ANNOTATION]
-        dlg = SashimiDialog(self, m.ref_id, int(span[0]), int(min(span[1], m.length)),
-                            tracks, others, genes,
-                            min_junction=int(self.canvas.tracks[indices[0]].settings.get(
-                                "min_junction", 1)))
-        self._sashimi = dlg
-        dlg.show()
-
     def _fill_signal_menu(self, menu: QMenu, i: int) -> None:
         """bigWig / bedGraph: the data range (fitted to the view, or fixed) and colour."""
         t = self.canvas.tracks[i]
@@ -6200,6 +6493,13 @@ class ContigViewPanel(QWidget):
         act = rng.addAction("Set range…", lambda: self._ask_signal_range(i))
         act.setCheckable(True)
         act.setChecked(t.settings.get("range_max") is not None)
+        scale = menu.addMenu("Scale")
+        cur = t.settings.get("coverage_scale", "linear")
+        for label, value in (("Linear", "linear"), ("Log", "log")):
+            act = scale.addAction(
+                label, lambda v=value: self._set_track_setting(i, "coverage_scale", v))
+            act.setCheckable(True)
+            act.setChecked(cur == value)
         menu.addAction("Colour…", lambda: self._ask_signal_color(i))
         menu.addSeparator()
 
@@ -6251,7 +6551,9 @@ class ContigViewPanel(QWidget):
         try:
             new = gt.BlastTrack(old.path, genome_side=side)
         except gt.TrackError as exc:
-            QToolTip.showText(self.mapToGlobal(self.rect().center()), str(exc), self)
+            from genomeflow.widgets.track_item_popup import show_tooltip_card
+
+            show_tooltip_card(self, self.mapToGlobal(self.rect().center()), str(exc))
             return
         new.settings = dict(old.settings, genome_side=side)
         self.canvas.tracks[i] = new
@@ -6270,6 +6572,9 @@ class ContigViewPanel(QWidget):
         # (do not bring the old embedded strip back onto the reads).
         cov_only = {self.canvas.tracks[i].path for i in idxs
                     if self.canvas.tracks[i].kind == gt.KIND_COVERAGE}
+        gone = {id(self.canvas.tracks[i]) for i in idxs}
+        cov_only |= {x.path for x in self.canvas.tracks if x.kind == gt.KIND_ALIGNMENT
+                     and id(self._coverage_bw_track(x)) in gone}
         bam_also = {self.canvas.tracks[i].path for i in idxs
                     if self.canvas.tracks[i].kind == gt.KIND_ALIGNMENT}
         cov_only -= bam_also
@@ -6287,49 +6592,6 @@ class ContigViewPanel(QWidget):
         self.canvas.selected_tracks = []
         self._remember_tracks()
         self.genes.refresh()
-
-    def _offer_coverage_build(self, tracks: list) -> None:
-        """Ask whether to build ``.rvcov.npz`` for newly added indexed BAMs without a cache."""
-        need = [t for t in tracks if isinstance(t, gt.IndexedBamTrack)
-                and getattr(t, "_cov_cache", None) is None]
-        if not need:
-            return
-        from PySide6.QtWidgets import QMessageBox
-
-        # No leading bullet: long BAM names wrap and left a lone "•" looking like ".".
-        if len(need) == 1:
-            listed = need[0].path.name
-        else:
-            listed = "\n".join(t.path.name for t in need[:8])
-            if len(need) > 8:
-                listed += f"\nand {len(need) - 8} more"
-        box = QMessageBox(self)
-        box.setWindowTitle("Coverage and junctions")
-        box.setText(
-            f"Build a coverage index for "
-            f"{'this BAM' if len(need) == 1 else f'{len(need)} BAM files'}?")
-        box.setInformativeText(
-            f"{listed}\n\n"
-            "The track is already open. An index makes wide-zoom coverage fast, and "
-            "records splice junctions for RNA-seq (DNA / unspliced BAMs get coverage "
-            "only, no junctions). You can also build it later from the track menu.")
-        yes = box.addButton("Build now", QMessageBox.ButtonRole.AcceptRole)
-        box.addButton("Not now", QMessageBox.ButtonRole.RejectRole)
-        box.exec()
-        if box.clickedButton() is not yes:
-            return
-        indices = []
-        for t in need:
-            try:
-                indices.append(self.canvas.tracks.index(t))
-            except ValueError:
-                continue
-        self._build_coverage_indices(indices)
-
-    def _build_coverage(self, i: int) -> None:
-        targets = [j for j in self._menu_targets(i)
-                   if isinstance(self.canvas.tracks[j], gt.IndexedBamTrack)]
-        self._build_coverage_indices(targets)
 
     def _coverage_progress_dialog(self) -> QDialog:
         """Fixed-width modern progress UI (label length must not resize the bar)."""
@@ -6411,7 +6673,8 @@ class ContigViewPanel(QWidget):
         return dlg
 
     def _build_coverage_indices(self, indices: list[int]) -> None:
-        """Build ``.rvcov.npz`` for the given track indices with a progress dialog."""
+        """Build the coverage bigWig (and, for RNA-seq, the junction BED) for the given
+        track indices with a progress dialog."""
         from PySide6.QtCore import QThread
 
         targets = [j for j in indices
@@ -6483,13 +6746,17 @@ class ContigViewPanel(QWidget):
             dlg.close()
             dlg.deleteLater()
 
+        path_of = dict(jobs)
+
         def finished(index: int, err: str) -> None:
             finished_n["n"] += 1
-            if not 0 <= index < len(self.canvas.tracks):
+            # by file: a coverage track put in meanwhile moves the indices
+            t = next((x for x in self.canvas.tracks if x.kind == gt.KIND_ALIGNMENT
+                      and x.path == path_of.get(index)), None)
+            if t is None:
                 if finished_n["n"] >= n_jobs:
                     close_dlg()
                 return
-            t = self.canvas.tracks[index]
             t.warnings[:] = [w for w in t.warnings if not w.startswith("Computing")
                              and not w.startswith("No splice junctions")
                              and not w.startswith("Coverage ready")]
@@ -6508,6 +6775,9 @@ class ContigViewPanel(QWidget):
                     else:
                         t.warnings.append(
                             "No splice junctions in this BAM (unspliced / DNA)")
+                    if t.settings.get("show_coverage") and self._insert_coverage_track(t):
+                        self.canvas._tracks_changed()
+                        self._remember_tracks()
             self.canvas.viewport().update()
             if finished_n["n"] >= n_jobs or err == "Cancelled.":
                 close_dlg()
@@ -6554,12 +6824,50 @@ class ContigViewPanel(QWidget):
             self._load_tracks(paths, [e.get("settings", {}) for e in entries
                                       if Path(e.get("path", "")).is_file()], remember=False)
 
+    def _set_read_limits(self, window_kb: int, max_reads_k: int) -> None:
+        """Display > Reads up to / Max reads: every BAM track, at once."""
+        gt.set_read_limits(int(window_kb) * 1000, int(max_reads_k) * 1000)
+        _write("read_window_kb", str(gt.BAM_READ_WINDOW // 1000))
+        _write("max_reads_k", str(gt.VIEW_READ_BUDGET // 1000))
+        self.canvas._tracks_changed()
+
+    def _apply_marks(self, marks: dict, save: bool = True) -> None:
+        """Display > Marks on reads: size thresholds only. On/off is each BAM
+        track's right-click menu."""
+        from genomeflow.widgets.layout_panel import READ_MARKS_DEFAULT
+
+        d = READ_MARKS_DEFAULT
+        m = {**d, **(marks if isinstance(marks, dict) else {})}
+
+        def num(key: str, hi: int) -> int:
+            try:
+                return max(0, min(hi, int(m[key])))
+            except (TypeError, ValueError):
+                return d[key]
+
+        # thresholds from Display; on/off always allowed here (track menu gates draw)
+        m = {"mismatches": True, "window_kb": num("window_kb", 1000),
+             "insertions": True, "ins_over": num("ins_over", 10_000),
+             "gaps": True, "gap_over": num("gap_over", 100_000)}
+        c = self.canvas
+        c.read_marks = m
+        c.mismatch_window_bp = m["window_kb"] * 1000
+        c.show_mismatches = True
+        c.show_insertions = True
+        c.show_gaps = True
+        c.gap_over = m["gap_over"]
+        c.ins_over = m["ins_over"]
+        if save:
+            _write_json("read_marks", m)
+            c._tracks_changed()
+
     def _set_scroll_reads(self, pct: int) -> None:
         self.canvas.scroll_reads_pct = max(0, min(100, int(pct)))
         _write("scroll_reads_pct", str(self.canvas.scroll_reads_pct))
 
     def _set_coverage_scale(self, scale: str) -> None:
-        """Display > Coverage: apply log/linear to every BAM/CRAM track."""
+        """Display > Coverage: apply log/linear to every BAM/CRAM track and every BAM
+        coverage bigWig (each can still be changed on its own from its menu)."""
         from genomeflow.widgets.genome_tracks_view import DEFAULT_COVERAGE_SCALE
 
         scale = scale if scale in ("log", "linear") else DEFAULT_COVERAGE_SCALE
@@ -6567,7 +6875,8 @@ class ContigViewPanel(QWidget):
         _write("coverage_scale", scale)
         self.layout_panel.set_coverage_scale(scale)
         for t in self.canvas.tracks:
-            if t.kind in (gt.KIND_ALIGNMENT, gt.KIND_COVERAGE):
+            # BAM tracks and the BAM coverage bigWigs (<name>_rv.bw) Show coverage adds
+            if t.kind in (gt.KIND_ALIGNMENT, gt.KIND_COVERAGE) or gt.is_bam_coverage_bigwig(t):
                 t.settings["coverage_scale"] = scale
         self.canvas._tracks_changed()
         self._remember_tracks()
@@ -6614,6 +6923,21 @@ class ContigViewPanel(QWidget):
             win.open_genome_in(Path(path), where)
             return
         self._sessions_load(path)
+
+    def _sessions_new(self) -> None:
+        """Sessions rail, New: a new genome tab (pick the genome, then add files); a
+        window without tabs asks for a genome to open."""
+        win = self.window()
+        if hasattr(win, "_new_tab_in") and hasattr(win, "active_pane"):
+            win._new_tab_in(win.active_pane)
+            return
+        if hasattr(win, "genomeRequested"):
+            win.genomeRequested.emit(None)
+
+    def _sessions_renamed(self, old, new) -> None:
+        """A session file was renamed from the Sessions list: follow it if it is ours."""
+        if self._path and Path(self._path) == Path(old):
+            self._path = Path(new)
 
     def _sessions_load(self, path=None) -> None:
         """Sessions rail: Load… or a recent .rvgb row."""
@@ -7236,7 +7560,7 @@ class ContigViewPanel(QWidget):
         dup = len(new) - len(added)
         self._bookmarks.extend(added)
         if added:
-            self._rail.bm_section.set_open(True)
+            self._rail.show_section(self._rail.bm_section)
             self._nav_bookmarks_changed()
         msg = f"Added {len(added):,} bookmark{'s' if len(added) != 1 else ''}."
         if dup:

@@ -16,6 +16,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--version", action="version", version=f"GenomeFlow {__version__}")
     args = parser.parse_args(sys.argv[1:] if argv is None else argv)
 
+    from genomeflow.backends.genome_tracks import RUST_MISSING, rust_active
+
+    if not rust_active():                # reads are drawn only through Rust
+        print(RUST_MISSING, file=sys.stderr)
+        return 1
+
     from genomeflow.app import run_app
 
     return run_app(args.file)

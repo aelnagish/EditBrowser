@@ -3,6 +3,7 @@
 from PySide6.QtCore import QPoint, QPointF
 from PySide6.QtWidgets import QLabel
 
+from genomeflow.backends import genome_tracks as gt
 from genomeflow.widgets.track_item_popup import HoverCard
 from tests.test_genome_tracks_view import _open_bam, _snp_bam
 
@@ -62,7 +63,7 @@ def test_hover_flags_wrap_with_line_cap(qapp):
 
 
 def test_junction_hover_shrinks_and_left_aligns(qapp):
-    """Junction tip: Strand/Reads left; width fits content, capped at HOVER_JUNCTION_W."""
+    """Junction tip: "Strand:" / "Reads:" right-aligned; width fits content, capped at HOVER_JUNCTION_W."""
     from PySide6.QtCore import Qt
 
     from genomeflow.widgets.track_item_popup import HOVER_JUNCTION_W, HoverCard
@@ -70,7 +71,7 @@ def test_junction_hover_shrinks_and_left_aligns(qapp):
     tip = HoverCard(
         [("Position", "3,170,339–3,170,392 (54 bp)"),
          ("Strand", "+"),
-         ("Reads", "8 involved\n2 support\n6 don't support")],
+         ("Reads", "8 involved\n2 support (25.0%)\n6 not support")],
         footer="Click for details")
     tip.show_at(QPoint(40, 40))
     qapp.processEvents()
@@ -78,11 +79,16 @@ def test_junction_hover_shrinks_and_left_aligns(qapp):
     assert tip.width() <= HOVER_JUNCTION_W
     keys = [l for l in tip.findChildren(QLabel)
             if l.property("class") == "key"]
-    assert [k.text() for k in keys] == ["Strand", "Reads"]
+    assert [k.text() for k in keys] == ["Strand:", "Reads:"]
     for k in keys:
-        assert k.alignment() & Qt.AlignmentFlag.AlignLeft
-    reads = next(v for v in tip.findChildren(QLabel, "hoverValue") if "involved" in v.text())
-    assert reads.text().count("\n") == 2  # intentional lines kept
+        assert k.alignment() & Qt.AlignmentFlag.AlignRight
+    # one row per line, the numbers right-aligned in their own column
+    nums = tip.findChildren(QLabel, "hoverCount")
+    assert [n.text() for n in nums] == ["8", "2", "6"]
+    assert all(n.alignment() & Qt.AlignmentFlag.AlignRight for n in nums)
+    assert nums[0].geometry().right() == nums[2].geometry().right()
+    texts = [t.text() for t in tip.findChildren(QLabel, "hoverCountText")]
+    assert texts == ["involved", "support (25.0%)", "not support"]
     tip.close()
 
 
@@ -130,6 +136,26 @@ def test_compact_hover_card_sizes_to_short_hint(qapp):
     qapp.processEvents()
     assert tip.objectName() == "trackHoverCard"
     assert tip.width() < 420
+    tip.close()
+
+
+def test_compact_long_hint_wraps_instead_of_clipping(qapp):
+    """Display/rail help longer than the locus sample wraps; full text stays visible."""
+    from PySide6.QtWidgets import QLabel
+
+    from genomeflow.widgets.track_item_popup import HOVER_DETAIL_W, HoverCard
+
+    text = ("Deletions and splice junctions longer than this are highlighted: a "
+            "deletion as a dark line with its length, a splice as a thin blue line. "
+            "On/off is on the track menu.")
+    tip = HoverCard(lines=[text], compact=True)
+    tip.show_at(QPoint(20, 20))
+    qapp.processEvents()
+    plains = tip.findChildren(QLabel, "plain")
+    assert plains and plains[0].wordWrap()
+    assert text in plains[0].text()
+    assert tip.width() <= HOVER_DETAIL_W + 40
+    assert plains[0].height() > plains[0].fontMetrics().lineSpacing() + 6
     tip.close()
 
 
@@ -211,7 +237,9 @@ def test_coverage_hover_shows_at_once(qapp, tmp_path):
     """The depth window appears as soon as the pointer is on the coverage strip."""
     fa = tmp_path / "g.fa"
     fa.write_text(">chr1\n" + "ACGT" * 2500 + "\n")
-    _session, panel = _open_bam(qapp, fa, _snp_bam(tmp_path))
+    bam = _snp_bam(tmp_path)
+    gt.build_bam_coverage(bam, bin_size=10)       # "Show coverage" shows this bigWig
+    _session, panel = _open_bam(qapp, fa, bam)
     c = panel.canvas
     c.show_range(100, 220)
     c.viewport().grab()
@@ -219,11 +247,48 @@ def test_coverage_hover_shows_at_once(qapp, tmp_path):
     local = QPointF(c.x_of(150), top + 4)
     card = c.track_hover_card(local)
     assert card is not None and card.get("compact")
-    assert "; depth " in card["lines"][0]
-    assert ": depth " not in card["lines"][0]
+    assert len(card["lines"]) >= 2
+    assert card["lines"][0].startswith("Depth: ")
+    assert card["lines"][1].startswith("Position: ")
     c._request_track_hover(c.viewport().mapToGlobal(local.toPoint()), card)
     assert c._hover_card is not None
-    assert "; depth " in c._hover_card.lines[0]
+    assert c._hover_card.lines[0].startswith("Depth: ")
+    assert c._hover_card.lines[1].startswith("Position: ")
+    # the colons line up: "Depth:" is indented to end where "Position:" ends
+    from PySide6.QtWidgets import QLabel
+    d, p_ = c._hover_card.findChildren(QLabel, "plain")[:2]
+    fm = d.fontMetrics()
+    assert (d.contentsMargins().left() + fm.horizontalAdvance("Depth:")
+            == p_.contentsMargins().left() + fm.horizontalAdvance("Position:"))
+    panel.close()
+
+
+def test_coverage_hover_depth_follows_the_pointer(qapp, tmp_path):
+    """Moving along the strip refreshes Depth, not only Position."""
+    fa = tmp_path / "g.fa"
+    fa.write_text(">chr1\n" + "ACGT" * 2500 + "\n")
+    bam = _snp_bam(tmp_path)
+    gt.build_bam_coverage(bam, bin_size=10)       # "Show coverage" shows this bigWig
+    _session, panel = _open_bam(qapp, fa, bam)
+    c = panel.canvas
+    c.show_range(100, 400)
+    c.viewport().grab()
+    top, _h = c._extra_spans[0]
+    a = QPointF(c.x_of(120), top + 4)
+    b = QPointF(c.x_of(280), top + 4)
+    card_a = c.track_hover_card(a)
+    card_b = c.track_hover_card(b)
+    assert card_a and card_b and card_a["compact"] and card_b["compact"]
+    assert card_a["lines"] != card_b["lines"]
+    c._request_track_hover(c.viewport().mapToGlobal(a.toPoint()), card_a)
+    tip = c._hover_card
+    assert tip is not None
+    assert tip.lines == card_a["lines"]
+    c._request_track_hover(c.viewport().mapToGlobal(b.toPoint()), card_b)
+    assert c._hover_card is tip
+    assert tip.lines == card_b["lines"]
+    plains = tip.findChildren(QLabel, "plain")
+    assert [p.text() for p in plains] == card_b["lines"]
     panel.close()
 
 
@@ -259,3 +324,23 @@ def test_track_hover_card_for_label(qapp, tmp_path):
     c._on_hscroll(c.horizontalScrollBar().value() + 1)
     assert c._hover_card is None
     panel.close()
+
+
+def test_every_tooltip_shows_as_the_hover_card(qapp):
+    """An ordinary tooltip opens the rounded hover card, not the system box."""
+    from PySide6.QtCore import QEvent, QPoint
+    from PySide6.QtGui import QHelpEvent
+    from PySide6.QtWidgets import QApplication, QPushButton, QWidget
+
+    from genomeflow.widgets.track_item_popup import HoverCard, install_tooltip_cards
+
+    cards = install_tooltip_cards(qapp)
+    w = QWidget(); w.resize(300, 200); w.show()
+    b = QPushButton("x", w); b.setToolTip("Show or hide the navigator (genome and bookmarks)"); b.show()
+    ev = QHelpEvent(QEvent.Type.ToolTip, QPoint(2, 2), b.mapToGlobal(QPoint(2, 2)))
+    assert QApplication.sendEvent(b, ev) or True
+    assert cards._tip is not None and cards._tip.lines == ["Show or hide the navigator (genome and bookmarks)"]
+    assert isinstance(cards._tip, HoverCard)
+    QApplication.sendEvent(b, QEvent(QEvent.Type.Leave))
+    assert cards._tip is None
+    w.close()

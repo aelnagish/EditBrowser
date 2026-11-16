@@ -93,9 +93,15 @@ def test_closing_tabs(qapp, manager, genomes):
     a, b, _c = genomes
     manager.open_path(a)
     win = manager.windows[0]
+    bar = win.tab_widget.tabBar()
+    plus = win.tab_widget.cornerWidget()
+    # one genome: no tab bar (nor its +); a second genome brings it back
+    assert bar.isHidden() and plus.isHidden()
     win.genomeRequested.emit(b)
+    assert not bar.isHidden() and not plus.isHidden()
     win.close_tab(1)
     assert _names(win) == ["Csat_v2.fa"] and win.isVisible()
+    assert bar.isHidden()
     win.close_tab(0)
     qapp.processEvents()
     assert not manager._visible()

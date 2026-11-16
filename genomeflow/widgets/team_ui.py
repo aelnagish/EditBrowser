@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QSettings, Qt
+from PySide6.QtCore import QSettings, Qt, QTimer
 from PySide6.QtGui import QFont, QGuiApplication
 from PySide6.QtWidgets import (
     QComboBox,
@@ -36,11 +36,225 @@ from PySide6.QtWidgets import (
 
 from genome_vcs import Repository, VCSError
 from genome_vcs import diff as vdiff
+from genome_vcs import serialization as vser
+from genome_vcs import team_files as tf
+from genome_vcs.repository import change_kind
+from genome_vcs.merge import default_prefer
 from genome_vcs.repository import SHARED, clean_name
 from genomeflow.widgets import rail_style as rs
 
 BRANCH_PREFIX = "curator/"
 _NAME_KEY = "team/name"
+_COMPUTER_KEY = "team/computer_id"
+DONE_TAGS = ("Approved", "Finished", "Confirmed")
+
+
+def this_computer() -> tuple[str, str]:
+    """(a lasting id of this computer, its name as people know it)."""
+    import socket
+    import uuid
+
+    cid = str(QSettings().value(_COMPUTER_KEY, "") or "")
+    if not cid:
+        cid = uuid.uuid4().hex[:12]
+        QSettings().setValue(_COMPUTER_KEY, cid)
+    host = socket.gethostname().split(".")[0] or "this computer"
+    return cid, host
+
+
+def _day(stamp: str) -> str:
+    """"2026-11-13T08:10:00Z" -> "13 Nov"."""
+    months = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct",
+              "Nov", "Dec")
+    try:
+        return f"{int(stamp[8:10])} {months[int(stamp[5:7]) - 1]}"
+    except (ValueError, IndexError):
+        return stamp
+
+
+CONFIRMED_VERSION = "Confirmed version (approved by a manager)"
+NOTE_KEY = "curation_note"      # on a gene: why it was changed in someone else's block
+BLOCK_FREE = "free block"
+_BLOCK_COLORS = ("#3d7be0", "#1e9e5a", "#c77700", "#7a5bd3", "#d6452f", "#0e9aa7",
+                 "#b0497a", "#6b8e23", "#8a6d3b", "#4b5fc0")
+
+
+def blocks_gff(blocks: tf.Blocks, claims: dict[int, dict]) -> str:
+    """The Blocks track as GFF3: one feature per block and sequence, typed by who
+    holds it, so it also opens as a plain annotation track."""
+    out = ["##gff-version 3"]
+    for b in blocks.blocks:
+        held = claims.get(b.number)
+        who = held["name"] if held else ""
+        label = f"Block {b.number}" + (f" · {who}" if who else " · free") + \
+            (" ✓" if held and held["done"] else "")
+        for i, (seqid, start, end) in enumerate(b.spans):
+            attrs = [f"ID=block{b.number}.{i + 1}", f"Name={label}",
+                     f"genes={len(b.genes)}", f"curator={who or 'no one yet'}"]
+            if held:
+                attrs.append(f"taken={_day(held['taken'])}")
+                if held["done"]:
+                    attrs.append(f"finished={_day(held['done'])}")
+            kind = (who or BLOCK_FREE).replace("\t", " ")
+            out.append("\t".join((seqid, "team", kind, str(start), str(end), ".", ".", ".",
+                                  ";".join(a.replace(";", ",") for a in attrs))))
+    return "\n".join(out) + "\n"
+
+
+def make_block_track(path: Path, blocks: tf.Blocks, claims: dict[int, dict]):
+    """The Blocks track: who holds which part of the genome, by name and colour."""
+    from genomeflow.backends import genome_tracks as gt
+
+    class BlockTrack(gt.Track):
+        kind = gt.KIND_ANNOTATION
+        format = "annotation"
+        team_blocks = True
+
+        def fill(self, blocks: tf.Blocks, claims: dict[int, dict]) -> None:
+            per: dict[str, list] = {}
+            for b in blocks.blocks:
+                held = claims.get(b.number)
+                who = held["name"] if held else ""
+                label = f"Block {b.number}" + (f" · {who}" if who else " · free") + \
+                    (" ✓" if held and held["done"] else "")
+                info = {"Block": str(b.number), "Genes": f"{len(b.genes):,}",
+                        "Curator": who or "no one yet (Team: Take next block)"}
+                if held:
+                    info["Taken"] = _day(held["taken"])
+                    if held["done"]:
+                        info["Finished"] = _day(held["done"])
+                for seqid, start, end in b.spans:
+                    per.setdefault(seqid, []).append(gt.TrackItem(
+                        start - 1, end, ".", label, who or BLOCK_FREE, info=dict(info)))
+            self._chroms = {k: gt.ChromIndex(v) for k, v in per.items()}
+            self._alias = {}
+            self._filtered = {}
+
+        def feature_types(self) -> list[str]:
+            return sorted({it.kind for ix in self._chroms.values() for it in ix.items})
+
+    track = BlockTrack(path, "Blocks (who works where)")
+    track.fill(blocks, claims)
+    return track
+
+
+class MembersDialog(QDialog):
+    """Curator names: who is in the team, who is a manager, and from which computers
+    each name works. Managers add names and name other managers."""
+
+    def __init__(self, team_menu: "TeamMenu", folder: tf.TeamFolder, me: str):
+        super().__init__(team_menu.owner)
+        self.team, self.folder, self.me = team_menu, folder, me
+        self.setWindowTitle("Curator names")
+        self.resize(560, 380)
+        box = QVBoxLayout(self)
+        self.note = QLabel("", self)
+        self.note.setWordWrap(True)
+        box.addWidget(self.note)
+        self.table = QTableWidget(0, 3, self)
+        self.table.setHorizontalHeaderLabels(["Name", "Role", "Works from"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.horizontalHeader().setSectionResizeMode(
+            QHeaderView.ResizeMode.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        self.table.itemSelectionChanged.connect(self._update)
+        box.addWidget(self.table, 1)
+        row = QHBoxLayout()
+        self.add = QPushButton("Add a name…", self)
+        self.add.clicked.connect(self._add)
+        self.role = QPushButton("Make manager", self)
+        self.role.clicked.connect(self._role)
+        self.remove = QPushButton("Remove", self)
+        self.remove.clicked.connect(self._remove)
+        self.become = QPushButton("Become manager", self)
+        self.become.clicked.connect(self._become)
+        close = QPushButton("Close", self)
+        close.clicked.connect(self.accept)
+        for b in (self.add, self.role, self.remove, self.become):
+            row.addWidget(b)
+        row.addStretch(1)
+        row.addWidget(close)
+        box.addLayout(row)
+        self.fill()
+
+    def names(self) -> list[str]:
+        return [self.table.item(r, 0).text() for r in range(self.table.rowCount())]
+
+    def current(self) -> str:
+        r = self.table.currentRow()
+        return self.table.item(r, 0).text() if r >= 0 else ""
+
+    def fill(self) -> None:
+        members = self.folder.members()
+        people = self.folder.everyone()
+        keep = self.current()
+        names = sorted(members, key=lambda n: (members[n].get("role") != tf.MANAGER,
+                                               n.lower()))
+        self.table.setRowCount(len(names))
+        for r, name in enumerate(names):
+            comps = people.get(name, {}).get("computers", {})
+            where = ", ".join(f"{c.get('host', '?')} ({_day(c.get('last', ''))})"
+                              for c in comps.values()) or "has not joined yet"
+            role = "Manager" if members[name].get("role") == tf.MANAGER else "Curator"
+            for col, text in enumerate((name, role, where)):
+                self.table.setItem(r, col, QTableWidgetItem(text))
+            if name == keep:
+                self.table.selectRow(r)
+        self._update()
+
+    def _update(self) -> None:
+        boss = self.folder.is_manager(self.me) and self.folder.role(self.me) == tf.MANAGER
+        orphan = not self.folder.managers()
+        who = self.current()
+        self.note.setText(
+            "You are a manager: add the names of your curators here. Each one then "
+            "picks their own name with Join a team." if boss else
+            "This team has no manager. Become manager to add names and do the final "
+            "approval." if orphan else
+            "Managers (" + ", ".join(self.folder.managers()) + ") add names and do the "
+            "final approval.")
+        self.add.setVisible(boss)
+        self.role.setVisible(boss)
+        self.remove.setVisible(boss)
+        self.become.setVisible(orphan)
+        is_boss = self.folder.role(who) == tf.MANAGER
+        self.role.setEnabled(bool(who) and who != self.me)
+        self.role.setText("Make curator" if is_boss else "Make manager")
+        joined = bool(self.folder.person(who)["computers"]) if who else True
+        self.remove.setEnabled(bool(who) and who != self.me and not joined)
+
+    def _add(self) -> None:
+        name, ok = QInputDialog.getText(self, "Add a name", "The curator's name:")
+        name = name.strip() if ok else ""
+        if not name:
+            return
+        taken = {clean_name(n).lower() for n in self.folder.members()}
+        if clean_name(name).lower() in taken:
+            QMessageBox.warning(self, "Curator names",
+                                f"The name \"{name}\" is in the team already.")
+            return
+        self.folder.add_member(name, tf.CURATOR, by=self.me)
+        self.fill()
+
+    def _role(self) -> None:
+        who = self.current()
+        if who:
+            now = self.folder.role(who)
+            self.folder.add_member(who, tf.CURATOR if now == tf.MANAGER else tf.MANAGER,
+                                   by=self.me)
+            self.fill()
+
+    def _remove(self) -> None:
+        who = self.current()
+        if who:
+            self.folder.remove_member(who)
+            self.fill()
+
+    def _become(self) -> None:
+        self.folder.add_member(self.me, tf.MANAGER, by=self.me)
+        self.fill()
 
 
 def _where(place) -> str:
@@ -104,6 +318,349 @@ class ConflictDialog(QDialog):
 
     def choices(self) -> dict[str, str]:
         return {gid: combo.currentData() for gid, combo in self.choice.items()}
+
+
+class TwoVersionsDialog(QDialog):
+    """Genes two curators changed differently. Sync kept both: one is shown on the
+    track, the other is kept beside it. The two curators (or a manager) choose which
+    stays; the other one remains in the gene's history."""
+
+    def __init__(self, team_menu: "TeamMenu", repo: Repository):
+        super().__init__(team_menu.owner)
+        self.team, self.repo = team_menu, repo
+        self.setWindowTitle("Two versions")
+        self.resize(900, 420)
+        box = QVBoxLayout(self)
+        self.note = QLabel("", self)
+        self.note.setWordWrap(True)
+        box.addWidget(self.note)
+        self.table = QTableWidget(0, 5, self)
+        self.table.setHorizontalHeaderLabels(["Gene", "Where", "Shown now", "Kept beside it",
+                                              "Who settles"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        head = self.table.horizontalHeader()
+        head.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        head.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        head.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self.table.itemSelectionChanged.connect(self._update)
+        box.addWidget(self.table, 1)
+        row = QHBoxLayout()
+        self.go = QPushButton("Go to", self)
+        self.go.clicked.connect(self._go)
+        self.keep = QPushButton("Keep the shown version", self)
+        self.keep.setToolTip("The gene as it is on the track now stays, with any edit you "
+                             "made to it since (so: edit it first to combine the two).")
+        self.keep.clicked.connect(lambda: self._settle("shown"))
+        self.other = QPushButton("Use the other version", self)
+        self.other.clicked.connect(lambda: self._settle("kept"))
+        self.ask = QPushButton("Ask a manager", self)
+        self.ask.clicked.connect(self._ask)
+        close = QPushButton("Close", self)
+        close.clicked.connect(self.accept)
+        for b in (self.go, self.keep, self.other, self.ask):
+            row.addWidget(b)
+        row.addStretch(1)
+        row.addWidget(close)
+        box.addLayout(row)
+        self.items: list = []
+        self.fill()
+
+    @staticmethod
+    def _said(base, text) -> str:
+        if text is None:
+            return "deleted the gene"
+        if base is None:
+            return "added the gene"
+        return "; ".join(vdiff.describe(base, text)) or "no change"
+
+    def fill(self) -> None:
+        keep = self.current().unit if self.current() else ""
+        self.items = self.repo.two_versions()
+        self.table.setRowCount(len(self.items))
+        for r, x in enumerate(self.items):
+            who = (f"a manager ({x.ask} asked)" if x.ask else
+                   "a manager (open for a week)" if self.team.two_is_old(x) else
+                   f"{x.shown_by} and {x.kept_by}")
+            cells = (x.unit, _where(x.place),
+                     f"{x.shown_by}: {self._said(x.base, x.shown)}",
+                     f"{x.kept_by}: {self._said(x.base, x.kept)}", who)
+            for col, text in enumerate(cells):
+                item = QTableWidgetItem(text)
+                item.setToolTip(text)
+                self.table.setItem(r, col, item)
+            if x.unit == keep:
+                self.table.selectRow(r)
+        if self.items and self.table.currentRow() < 0:
+            self.table.selectRow(0)
+        self._update()
+
+    def current(self):
+        r = self.table.currentRow()
+        return self.items[r] if 0 <= r < len(self.items) else None
+
+    def _update(self) -> None:
+        x = self.current()
+        mine = x is not None and self.team.two_is_mine(self.repo, x)
+        self.note.setText(
+            "No gene is kept in two versions." if not self.items else
+            "These genes were changed differently by two curators. Nothing was lost: "
+            "one version is shown on the track, the other is kept. Go to the gene, "
+            "then choose which stays (edit the shown one first to combine them). "
+            "The version not chosen stays in the gene's history."
+            + ("" if mine or x is None else
+               f"\n\nThis one is for {x.shown_by} and {x.kept_by} (or a manager) to settle."))
+        self.go.setEnabled(x is not None)
+        self.keep.setEnabled(mine)
+        self.other.setEnabled(mine)
+        self.ask.setEnabled(mine and not x.ask and not self.team.is_manager(self.repo))
+
+    def _go(self) -> None:
+        x = self.current()
+        if x is not None:
+            self.team._go_to(_where(x.place))
+
+    def _settle(self, keep: str) -> None:
+        x = self.current()
+        if x is not None and self.team.settle_two(x.unit, keep):
+            self.fill()
+
+    def _ask(self) -> None:
+        x = self.current()
+        if x is not None and self.team.ask_manager(x.unit):
+            self.fill()
+
+
+class ReviewDialog(QDialog):
+    """Approval. Curators check genes (Approved / Finished); a manager then confirms
+    them, or returns one to its curator with a note. The confirmed genes are the
+    team's official result."""
+
+    VIEWS = (("Checked, waiting for a manager", "waiting"),
+             ("Returned to the curator", "returned"),
+             ("Confirmed", "confirmed"))
+
+    def __init__(self, team_menu: "TeamMenu", t, repo: Repository):
+        super().__init__(team_menu.owner)
+        self.team, self.t, self.repo = team_menu, t, repo
+        self.boss = team_menu.is_manager(repo)
+        self.setWindowTitle("Approval")
+        self.resize(900, 460)
+        box = QVBoxLayout(self)
+        self.note = QLabel("", self)
+        self.note.setWordWrap(True)
+        box.addWidget(self.note)
+        top = QHBoxLayout()
+        self.view = QComboBox(self)
+        for text, key in self.VIEWS:
+            self.view.addItem(text, key)
+        self.view.currentIndexChanged.connect(self.fill)
+        top.addWidget(self.view)
+        top.addWidget(QLabel("Curator:", self))
+        self.who = QComboBox(self)
+        self.who.addItem("everyone", "")
+        self.who.currentIndexChanged.connect(self.fill)
+        top.addWidget(self.who)
+        top.addStretch(1)
+        self.count = QLabel("", self)
+        top.addWidget(self.count)
+        box.addLayout(top)
+        self.table = QTableWidget(0, 4, self)
+        self.table.setHorizontalHeaderLabels(["Gene", "Where", "Curator", "What"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        head = self.table.horizontalHeader()
+        head.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        head.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self.table.itemSelectionChanged.connect(self._update)
+        self.table.itemDoubleClicked.connect(lambda _i: self._go())
+        box.addWidget(self.table, 1)
+        row = QHBoxLayout()
+        self.go = QPushButton("Go to", self)
+        self.go.clicked.connect(self._go)
+        self.confirm = QPushButton("Confirm", self)
+        self.confirm.clicked.connect(lambda: self._word(vser.CONFIRMED, self.picked()))
+        self.confirm_all = QPushButton("Confirm all listed", self)
+        self.confirm_all.clicked.connect(lambda: self._word(vser.CONFIRMED, list(self.rows)))
+        self.ret = QPushButton("Return to curator…", self)
+        self.ret.clicked.connect(lambda: self._word(vser.RETURNED, self.picked()))
+        self.back = QPushButton("Take back", self)
+        self.back.setToolTip("Remove the manager's word from the genes selected")
+        self.back.clicked.connect(lambda: self._word("", self.picked()))
+        close = QPushButton("Close", self)
+        close.clicked.connect(self.accept)
+        for b in (self.go, self.confirm, self.confirm_all, self.ret, self.back):
+            row.addWidget(b)
+        row.addStretch(1)
+        row.addWidget(close)
+        box.addLayout(row)
+        self.rows: list[str] = []
+        if not self.boss and team_menu.approval(t, repo)["returned_mine"]:
+            self.view.setCurrentIndex(1)
+        self.fill()
+
+    LIMIT = 2000
+
+    def fill(self) -> None:
+        data = self.team.approval(self.t, self.repo)
+        key = self.view.currentData()
+        units = data[key]
+        names = sorted({data["curator"].get(u, "") for u in units} - {""}, key=str.lower)
+        want = self.who.currentData() or ""
+        self.who.blockSignals(True)
+        self.who.clear()
+        self.who.addItem("everyone", "")
+        for n in names:
+            self.who.addItem(n, n)
+        self.who.setCurrentIndex(max(0, self.who.findData(want)))
+        self.who.blockSignals(False)
+        want = self.who.currentData() or ""
+        units = [u for u in units if not want or data["curator"].get(u, "") == want]
+        self.rows = units
+        shown = units[:self.LIMIT]
+        self.table.setRowCount(len(shown))
+        reviews = data["reviews"]
+        for r, u in enumerate(shown):
+            g = self.t.doc.genes.get(u)
+            where = f"{g.seqid}:{g.start + 1:,}-{g.end:,}" if g is not None else "deleted"
+            rv = reviews.get(u)
+            if key == "waiting":
+                line, details = self.team.gene_note(self.t, g) if g is not None else ("", [])
+                what = "; ".join([line] + details[:3])
+                if rv is not None and not rv.current:
+                    what = f"changed since {rv.by} {rv.state} it · " + what
+            else:
+                what = f"{rv.state} by {rv.by}, {_day(rv.at)}" + \
+                    (f": {rv.note}" if rv.note else "")
+            name = (g.name or u) if g is not None else u
+            for col, text in enumerate((name, where, data["curator"].get(u, ""), what)):
+                item = QTableWidgetItem(text)
+                item.setToolTip(text)
+                item.setData(Qt.ItemDataRole.UserRole, u)
+                self.table.setItem(r, col, item)
+        self.count.setText(f"{len(units):,} gene{'' if len(units) == 1 else 's'}"
+                           + (f" (first {self.LIMIT:,} shown)" if len(units) > self.LIMIT
+                              else ""))
+        self.note.setText(
+            ("You are a manager: confirm what the curators checked, or return a gene "
+             "with a note. Confirmed genes are the team's official result (Team ⋯ > "
+             "Export a version > Confirmed version).") if self.boss else
+            ("A manager (" + (", ".join(self.team.folder(self.repo).managers())
+                              if self.team.folder(self.repo) is not None else "") +
+             ") confirms the genes you checked, or returns one with a note. Fix a "
+             "returned gene and approve it again; it then waits for the manager again."))
+        self._update()
+
+    def picked(self) -> list[str]:
+        rows = sorted({i.row() for i in self.table.selectedItems()})
+        return [self.table.item(r, 0).data(Qt.ItemDataRole.UserRole) for r in rows]
+
+    def _update(self) -> None:
+        key = self.view.currentData()
+        some = bool(self.picked())
+        self.go.setEnabled(some)
+        self.confirm.setEnabled(self.boss and some and key != "confirmed")
+        self.confirm_all.setEnabled(self.boss and bool(self.rows) and key == "waiting")
+        self.ret.setEnabled(self.boss and some)
+        self.back.setEnabled(self.boss and some and key != "waiting")
+
+    def _go(self) -> None:
+        units = self.picked()
+        g = self.t.doc.genes.get(units[0]) if units else None
+        if g is not None:
+            self.team._go_to(f"{g.seqid}:{g.start + 1}-{g.end}")
+
+    def _word(self, state: str, units: list[str]) -> None:
+        if units and self.team.review_genes(units, state):
+            self.fill()
+
+
+class ContributionsDialog(QDialog):
+    """Who did what since the team started, from this copy (Sync first to count
+    everyone's latest work): a row per curator, and the genes of the row selected."""
+
+    HEAD = ["Curator", "Approved, unchanged", "Modified", "New genes", "Deleted",
+            "What was modified"]
+
+    def __init__(self, team_menu: "TeamMenu", data: dict, start: int, total: int):
+        super().__init__(team_menu.owner)
+        self.team, self.data = team_menu, data
+        self.setWindowTitle("Contributions")
+        self.resize(820, 520)
+        box = QVBoxLayout(self)
+        touched = sum(p["approved"] + p["modified"] + p["deleted"] + p["marked"]
+                      for p in data.values())
+        top = QLabel(f"The team started with {start:,} genes; there are {total:,} now. "
+                     f"{max(0, start - touched):,} of the starting genes are untouched. "
+                     "A gene is counted for the curator who edited it last.", self)
+        top.setWordWrap(True)
+        box.addWidget(top)
+        self.names = sorted(data, key=lambda n: -sum(
+            data[n][k] for k in ("approved", "modified", "new", "deleted")))
+        self.table = QTableWidget(len(self.names), len(self.HEAD), self)
+        self.table.setHorizontalHeaderLabels(self.HEAD)
+        self.table.verticalHeader().setVisible(False)
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.horizontalHeader().setSectionResizeMode(
+            QHeaderView.ResizeMode.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        for r, name in enumerate(self.names):
+            for col, text in enumerate(self.row(name)):
+                self.table.setItem(r, col, QTableWidgetItem(text))
+        self.table.itemSelectionChanged.connect(self._show)
+        box.addWidget(self.table, 1)
+        self.details = QPlainTextEdit(self)
+        self.details.setReadOnly(True)
+        self.details.setPlaceholderText("Select a curator to list their genes.")
+        box.addWidget(self.details, 2)
+        row = QHBoxLayout()
+        save = QPushButton("Save as table…", self)
+        save.clicked.connect(self._save)
+        close = QPushButton("Close", self)
+        close.clicked.connect(self.accept)
+        row.addWidget(save)
+        row.addStretch(1)
+        row.addWidget(close)
+        box.addLayout(row)
+        if self.names:
+            self.table.selectRow(0)
+
+    def row(self, name: str) -> list[str]:
+        p = self.data[name]
+        what = ", ".join(f"{k} {n:,}" for k, n in sorted(p["what"].items(),
+                                                        key=lambda kv: -kv[1]))
+        return [name, f"{p['approved']:,}", f"{p['modified']:,}", f"{p['new']:,}",
+                f"{p['deleted']:,}", what]
+
+    def _show(self) -> None:
+        r = self.table.currentRow()
+        if not 0 <= r < len(self.names):
+            return self.details.setPlainText("")
+        lines = []
+        for gene, kind, details in self.data[self.names[r]]["genes"][:2000]:
+            lines.append(f"{gene}  ({kind})")
+            lines += [f"    {d}" for d in details]
+        self.details.setPlainText("\n".join(lines))
+
+    def table_text(self) -> str:
+        """Two tables, tab-separated: the counts, then one line per gene."""
+        out = ["\t".join(self.HEAD)]
+        out += ["\t".join(self.row(n)) for n in self.names]
+        out += ["", "\t".join(["Curator", "Gene", "Kind", "Changes"])]
+        for n in self.names:
+            for gene, kind, details in self.data[n]["genes"]:
+                out.append("\t".join([n, gene, kind, "; ".join(details)]))
+        return "\n".join(out) + "\n"
+
+    def _save(self) -> None:
+        path, _f = QFileDialog.getSaveFileName(self, "Save contributions", "contributions.tsv",
+                                               "Table (*.tsv)")
+        if path:
+            Path(path).write_text(self.table_text(), encoding="utf-8")
 
 
 class HistoryDialog(QDialog):
@@ -387,9 +944,7 @@ class TeamPanel(QWidget):
         row = QHBoxLayout()
         row.setSpacing(6)
         for key, text, tip in (
-                ("commit", "Save point…", "Keep this version with a short note "
-                                          "(a commit). Only you see it until you share"),
-                ("changes", "Changes", "What changed since your last save point"),
+                ("changes", "My changes", "What you changed since your last Sync"),
                 ("history", "History", "Every save point, yours and merged ones; undo one "
                                        "or go back to one")):
             b = rs.button(text, self)
@@ -399,6 +954,27 @@ class TeamPanel(QWidget):
         bb.addLayout(row)
         self.result = rs.note("", self)
         bb.addWidget(self.result)
+
+        # blocks: who works where
+        self.blocks_head = rs.subhead("MY BLOCKS", self)
+        bb.addWidget(self.blocks_head)
+        self.blocks_text = rs.note("", self)
+        bb.addWidget(self.blocks_text)
+        brow = QHBoxLayout()
+        brow.setSpacing(6)
+        self.buttons["take"] = rs.button("Take next block", self)
+        self.hints.bind(self.buttons["take"],
+                        "Take the next free block of genes as yours and go there. Everyone "
+                        "sees it within a minute, without a Sync")
+        brow.addWidget(self.buttons["take"], 1)
+        self.go_block = rs.button("Go to my block", self)
+        self.go_block.clicked.connect(lambda: self.team.go_to_my_block())
+        brow.addWidget(self.go_block, 1)
+        bb.addLayout(brow)
+        self._claims_timer = QTimer(self)
+        self._claims_timer.setInterval(60_000)       # others' blocks: looked up each minute
+        self._claims_timer.timeout.connect(self._tick)
+        self._claims_timer.start()
 
         # teammates
         mates_head = QHBoxLayout()
@@ -429,7 +1005,9 @@ class TeamPanel(QWidget):
         box.addWidget(self.body)
 
         # commands only in ⋯ (kept here so every command has a widget to enable)
-        for key in ("push", "get", "branch", "export", "relink"):
+        for key in ("commit", "push", "get", "branch", "export", "stats", "names",
+                    "relink", "take_here", "done_block", "give_back", "block_size",
+                    "review", "confirm_gene", "return_gene"):
             self.buttons[key] = QPushButton(self)
             self.buttons[key].hide()
         for key, _text, slot in team_menu.COMMANDS:
@@ -440,6 +1018,11 @@ class TeamPanel(QWidget):
             w.setMinimumWidth(0)
         self.buttons["gene"].setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.setStyleSheet(rs.RAIL_QSS)
+
+    def _tick(self) -> None:
+        if self.isVisible() and self.team.repo() is not None:
+            self.team.refresh_claims()
+            self.refresh()
 
     def _shared_menu(self, pos) -> None:
         """Right-click on the shared copy: show it in Finder, or copy its path."""
@@ -509,8 +1092,18 @@ class TeamPanel(QWidget):
         self._clear(self.avatar_host)
         self.avatar_host.addWidget(_avatar(info["me"], self, 28))
         n = state["conflicts"]
-        self.conflict_box.setVisible(bool(n))
+        two = state["two_mine"]
+        self.conflict_box.setVisible(bool(n) or bool(two))
         self.buttons["sync"].setVisible(not n)
+        if two and not n:
+            k = len(two)
+            others = sorted({w for x in two for w in (x.shown_by, x.kept_by)
+                             if clean_name(w).lower() != clean_name(info["me"]).lower()})
+            self.conflict_text.setText(
+                f"<b>{k} gene{'' if k == 1 else 's'}</b> kept in two versions"
+                + (f" (with {', '.join(others)})" if others else "")
+                + ". Nothing is lost; look at them and choose which stays.")
+            self.buttons["resolve"].setText(f"Settle {k} gene{'' if k == 1 else 's'}…")
         if n:
             self.conflict_text.setText(
                 f"<b>{n} gene{'' if n == 1 else 's'}</b> changed both by you and by "
@@ -527,12 +1120,15 @@ class TeamPanel(QWidget):
                                       "⋯ > Switch branch… to go back to yours")
         if info["unsaved"]:
             k = info["unsaved"]
-            self._wait_line(rs.AMBER, f"{k} edit{'' if k == 1 else 's'} not in a save point")
+            self._wait_line(rs.AMBER, f"{k} edit{'' if k == 1 else 's'} not shared yet")
         elif info["maybe_dirty"]:
-            self._wait_line(rs.AMBER, "Saved edits not in a save point yet")
-        if info["unshared"]:
-            k = info["unshared"]
-            self._wait_line(rs.ACCENT, f"{k} save point{'' if k == 1 else 's'} not shared")
+            self._wait_line(rs.AMBER, "Saved edits not shared yet")
+        elif info["unshared"]:
+            self._wait_line(rs.ACCENT, "Your work is not shared yet")
+        rest = len(state["two"]) - len(two)
+        if rest:
+            self._wait_line(rs.VIOLET, f"{rest} gene{'' if rest == 1 else 's'} in two "
+                                       "versions, for their curators (⋯ > Two versions…)")
         new = sum(m["new"] for m in info["mates"])
         if new:
             names = ", ".join(m["name"] for m in info["mates"] if m["new"])
@@ -540,6 +1136,24 @@ class TeamPanel(QWidget):
         if not self.waiting.count():
             self._wait_line(rs.GREEN, "Up to date with the shared copy"
                             if info["remote"] else "Not shared yet: Sync picks a folder")
+        ap = self.team.approval(self.team._track(), repo)
+        if ap["returned_mine"]:
+            k = len(ap["returned_mine"])
+            self._wait_line(rs.AMBER, f"{k} gene{'' if k == 1 else 's'} returned to you by "
+                                      "a manager (⋯ > Approval…)")
+        if ap["waiting"] and repo.remote and self.team.is_manager(repo):
+            k = len(ap["waiting"])
+            self._wait_line(rs.ACCENT, f"{k:,} checked gene{'' if k == 1 else 's'} to "
+                                       "confirm (⋯ > Approval…)")
+        bl = self.team.block_info(repo)
+        for w in (self.blocks_head, self.blocks_text, self.buttons["take"], self.go_block):
+            w.setVisible(bl is not None)
+        if bl is not None:
+            self.team.show_blocks(self.team._track(), repo, self.team.blocks(repo),
+                                  self.team.claims(repo))
+            self.blocks_text.setText(bl["text"])
+            self.buttons["take"].setEnabled(bl["free"] > 0)
+            self.go_block.setEnabled(bool(bl["mine"]))
         self._clear(self.mates)
         for m in info["mates"]:
             detail = (f"{m['new']} new save point{'' if m['new'] == 1 else 's'}"
@@ -569,12 +1183,22 @@ class TeamMenu:
                 ("commit", "Make a save point…", "commit"),
                 ("push", "Share my work only", "push"),
                 ("get", "Get one teammate's work…", "get_work"),
-                ("resolve", "Resolve conflicts…", "resolve"),
+                ("resolve", "Two versions…", "resolve"),
                 ("changes", "What did I change?", "changes"),
                 ("history", "History…", "history"),
                 ("gene", "History of this gene…", "gene_history"),
                 ("branch", "Switch branch…", "switch_branch"),
                 ("export", "Export a version as GFF3…", "export_pick"),
+                ("stats", "Contributions…", "contributions"),
+                ("review", "Approval…", "approval_dialog"),
+                ("confirm_gene", "Confirm this gene", "confirm_gene"),
+                ("return_gene", "Return this gene to its curator…", "return_gene"),
+                ("take", "Take next block", "take_block"),
+                ("take_here", "Take the block in view", "take_block_here"),
+                ("done_block", "Finished / not finished: my block in view", "finish_block"),
+                ("give_back", "Give back my block in view", "give_back_block"),
+                ("block_size", "Block size…", "set_block_size"),
+                ("names", "Curator names…", "curator_names"),
                 ("relink", "Change shared copy…", "relink"))
 
     def __init__(self, editor) -> None:
@@ -613,6 +1237,167 @@ class TeamMenu:
             if got is not None and got.user:
                 t.doc.curator = got.user
         return got
+
+    @staticmethod
+    def folder(repo: Repository | None) -> tf.TeamFolder | None:
+        """The team's small files beside the shared copy (None: no shared copy)."""
+        if repo is None or not repo.remote:
+            return None
+        return tf.TeamFolder(repo.remote)
+
+    def is_manager(self, repo: Repository | None) -> bool:
+        folder = self.folder(repo)
+        if folder is None:
+            return True
+        try:
+            return folder.is_manager(repo.user)
+        except OSError:
+            return False
+
+    def _seen(self, repo: Repository) -> str:
+        """Note in the shared folder that this name works from this computer; a line
+        for the result when the same name is (newly) in use on another computer."""
+        folder = self.folder(repo)
+        if folder is None or not folder.exists() or not repo.user:
+            return ""
+        cid, host = this_computer()
+        try:
+            others = folder.seen(repo.user, cid, host)
+        except OSError:
+            return ""
+        key = f"team/known_computers/{repo.path}"
+        known = set(str(QSettings().value(key, "") or "").split(","))
+        new = [o for o in others if o["id"] not in known]
+        QSettings().setValue(key, ",".join(sorted(known | {o["id"] for o in others})))
+        if not new:
+            return ""
+        return (f" {repo.user} also works from "
+                + ", ".join(f"{o.get('host', '?')} (since {_day(o.get('first', ''))})"
+                            for o in new)
+                + ". If that is not you, tell a manager.")
+
+    # what happened to a gene (the hover card of the editing track) ------------------
+
+    def gene_note(self, t, g) -> tuple[str, list[str]]:
+        """One line on a gene's curation, and what was changed: "Original, not
+        changed", "Original, approved by Alice, 12 Nov", "Changed by Alice, 12 Nov"
+        (+ the changes), "New gene by Bob". Compared with the version the team
+        started from; outside a team, with the file as it was opened."""
+        from genomeflow.backends import gene_models as gm
+
+        cache = t.__dict__.setdefault("_gene_notes", {})
+        got = cache.get(g.id)
+        if got is not None and got[0] is g:
+            return got[1]
+        who = gm.unescape(g.attrs.get("last_curator", ""))
+        when = _day(gm.unescape(g.attrs.get("last_edited", "")))
+        by = (f" by {who}" if who else "") + (f", {when}" if who and when else "")
+        repo = self.repo(t)
+        note: tuple[str, list[str]]
+        if repo is None:
+            edits = t.doc.gene_history(g.id)
+            note = ((f"Changed here ({len(edits)} edit{'' if len(edits) == 1 else 's'})"
+                     if edits else "Not changed"), [])
+        else:
+            start = t.__dict__.get("_start_state")
+            if start is None:
+                row = repo.db.execute("SELECT id FROM commits WHERE parent IS NULL "
+                                      "ORDER BY time, id LIMIT 1").fetchone()
+                start = t._start_state = dict(repo.state(row[0])) if row else {}
+            h = start.get(g.id)
+            now = "\n".join(g.raw if g.raw is not None else gm.gene_lines(g)) + "\n"
+            if h is None:
+                note = ("New gene" + by, [])
+            else:
+                before = repo.blob(h)
+                if vser.semantic(before) == vser.semantic(now):
+                    note = ("Original, not changed", [])
+                else:
+                    details = vdiff.describe(before, now)
+                    kinds = {change_kind(d) for d in details}
+                    if kinds <= {"status"}:
+                        tags = {x.tag for x in g.transcripts if x.tag}
+                        word = ("approved" if tags and tags <= set(DONE_TAGS)
+                                else "marked " + ", ".join(sorted(tags)) if tags
+                                else "status removed")
+                        note = (f"Original, {word}" + by, [])
+                    else:
+                        note = ("Changed" + by,
+                                [d for d in details if change_kind(d) != "status"])
+        cache[g.id] = (g, note)
+        if len(cache) > 4000:
+            cache.clear()
+        return note
+
+    def hover_rows(self, t, item) -> list[tuple[str, str]] | None:
+        """The hover card of a gene or transcript on the editing track."""
+        info = getattr(item, "info", None) or {}
+        if "_history" in info:
+            return self.history_rows(t, item)
+        gid = info.get("_gid")
+        tid = info.get("_tid")
+        doc = t.doc
+        if tid and tid in doc.tx_gene:
+            g, tr = doc.find(tid)
+        elif gid and gid in doc.genes:
+            g, tr = doc.genes[gid], None
+        else:
+            return None
+        rows = [("Gene", g.name if g.name else g.id)]
+        if tr is not None:
+            rows.append(("Transcript", tr.name or tr.id))
+            if tr.tag:
+                rows.append(("Status", tr.tag))
+        line, details = self.gene_note(t, g)
+        rows.append(("Curation", line))
+        repo = self.repo(t)
+        x = next((x for x in self.two_versions(repo) if x.unit == g.id), None) \
+            if repo is not None else None
+        blocks = self.blocks(repo) if repo is not None else None
+        if blocks is not None:
+            k = blocks.of(g.id, (g.seqid, g.start + 1, g.end, g.strand))
+            held = self.claims(repo).get(k)
+            if k:
+                rows.append(("Block", f"{k} · {held['name']}" if held else f"{k} · free"))
+        rv = self.approval(t, repo)["reviews"].get(g.id) if repo is not None else None
+        if rv is not None:
+            rows.append(("Approval",
+                         (f"{rv.state.capitalize()} by {rv.by}, {_day(rv.at)}"
+                          + (f": {rv.note}" if rv.note else "")) if rv.current else
+                         f"Changed since {rv.by} {rv.state} it: waits for a manager again"))
+        note = g.attrs.get(NOTE_KEY, "")
+        if note:
+            from genomeflow.backends import gene_models as gm
+            rows.append(("Note", gm.unescape(note)))
+        if x is not None:
+            rows.append(("Two versions", f"{x.shown_by}'s is shown, {x.kept_by}'s is "
+                                         "kept: settle in Team"))
+        for k, d in enumerate(details[:4]):
+            rows.append(("What" if k == 0 else "", d))
+        if len(details) > 4:
+            rows.append(("", f"and {len(details) - 4} more"))
+        return rows
+
+    def curator_names(self) -> None:
+        """Team ⋯ > Curator names: the list of names, roles and computers."""
+        t, repo = self._ready()
+        if repo is None:
+            return
+        folder = self.folder(repo)
+        if folder is None or not folder.reachable():
+            return self._say("The shared copy cannot be reached right now, and the "
+                             "list of names lives beside it.", True)
+        if not folder.exists():
+            # a team from before there were names lists: its curators, no manager yet
+            for n in repo.branches() + [b[len(SHARED):] for b in repo.branches(shared=True)]:
+                if n.startswith(BRANCH_PREFIX):
+                    try:
+                        folder.add_member(_who(n), tf.CURATOR)
+                    except ValueError:
+                        pass
+            if repo.user and not folder.role(repo.user):
+                folder.add_member(repo.user, tf.CURATOR)
+        MembersDialog(self, folder, repo.user).exec()
 
     def _busy(self, work):
         """Run a step with a busy cursor; a refusal is shown, not raised."""
@@ -653,8 +1438,9 @@ class TeamMenu:
 
     def _ask_name(self, taken: set[str] | None = None) -> str:
         """Your name for the history and your branch. ``taken``: names (as branch
-        names, lower case) already used in the team; one of those is refused, since
-        two curators on one branch would overwrite each other's work."""
+        names, lower case) already used in the team. One of those is yours only when
+        you say so (the same curator on a second computer, who carries on with their
+        own branch); otherwise it is refused, since it names someone else's branch."""
         taken = taken or set()
         last = str(QSettings().value(_NAME_KEY, "") or "")
         if clean_name(last).lower() in taken:
@@ -665,12 +1451,52 @@ class TeamMenu:
             name = name.strip() if ok else ""
             if not name:
                 return ""
-            if clean_name(name).lower() not in taken:
+            if clean_name(name).lower() not in taken or self._is_me(name):
                 QSettings().setValue(_NAME_KEY, name)
                 return name
             self._say(f"Someone in this team already uses the name \"{name}\". Each "
                       "curator needs a name of their own (it names their branch).", True)
             label, last = "Your name (one no one in the team uses yet):", ""
+
+    def _is_me(self, name: str, computers: list[dict] | None = None) -> bool:
+        box = QMessageBox(self.owner)
+        box.setWindowTitle("Team")
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setText(f"\"{name}\" is already in this team.")
+        used = "".join(f"{name} works from {c.get('host', '?')}, last on "
+                       f"{_day(c.get('last', ''))}.\n" for c in computers or [])
+        box.setInformativeText(
+            used + ("\n" if used else "") +
+            "Is that you, on another computer? Then this copy carries on with your own "
+            "branch and everything you shared from the other computer. Sync on each "
+            "computer before you switch, so neither misses the other's work.\n\n"
+            "If it is someone else, choose a different name.")
+        me = box.addButton("Yes, that's me", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("No, another name", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(me)
+        box.exec()
+        return box.clickedButton() is me
+
+    def _pick_name(self, folder: tf.TeamFolder) -> str:
+        """Join: your name from the manager's list (no typing, so no typos). A name
+        already at work on another computer is yours only when you say so."""
+        names = sorted(folder.members(), key=str.lower)
+        if not names:
+            return ""
+        last = str(QSettings().value(_NAME_KEY, "") or "")
+        cid, _host = this_computer()
+        while True:
+            name, ok = QInputDialog.getItem(
+                self.owner, "Join a team",
+                "Who are you? (Not in the list: ask a manager to add your name with "
+                "Team ⋯ > Curator names…)",
+                names, names.index(last) if last in names else 0, False)
+            if not ok or not name:
+                return ""
+            others = [c for c in folder.computers(name) if c["id"] != cid]
+            if not others or self._is_me(name, others):
+                QSettings().setValue(_NAME_KEY, name)
+                return name
 
     @staticmethod
     def _team_names(shared: Path) -> set[str]:
@@ -713,12 +1539,654 @@ class TeamMenu:
         enabled = {k: on for k, _t, _s in self.COMMANDS}
         enabled["setup"] = t is not None and not on
         enabled["join"] = True
-        enabled["resolve"] = bool(n)
+        boss = on and bool(repo.remote) and self.is_manager(repo)
+        enabled["confirm_gene"] = enabled["return_gene"] = \
+            boss and bool(t.genes_sel or t.selected)
+        enabled["block_size"] = boss
+        has_blocks = on and self.blocks(repo) is not None
+        for key in ("take", "take_here", "done_block", "give_back"):
+            enabled[key] = has_blocks
+        two = self.two_versions(repo) if on else []
+        enabled["resolve"] = bool(n) or bool(two)
         enabled["gene"] = on and bool(t.genes_sel or t.selected)
         return {"label": label, "enabled": enabled, "conflicts": n,
+                "two": two, "two_mine": [x for x in two if self.two_is_mine(repo, x)],
                 "repo": repo if on else None}
 
+    # two versions of a gene ---------------------------------------------------------
+
+    def _prefer(self, repo: Repository):
+        """Which of two versions is shown until its curators settle it."""
+        return default_prefer(self.block_owner(repo))
+
+    def block_owner(self, repo: Repository):
+        """``unit -> name`` of the curator who holds the gene's block (None: no blocks)."""
+        blocks = self.blocks(repo)
+        if blocks is None:
+            return None
+        claims = self.claims(repo)
+
+        def owner(unit: str) -> str:
+            held = claims.get(blocks.of(unit))
+            return held["name"] if held else ""
+        return owner
+
+    # history models: a gene's earlier versions on the track -------------------------------
+
+    HISTORY_MAX = 8
+
+    def gene_versions(self, t, gid: str) -> list[dict]:
+        """A gene's earlier versions that differ from the one on the track, newest
+        first: ``{"label", "who", "when", "text", "commit", "then", "now", "kept"}``
+        (``then``: what was changed to make it; ``now``: how it differs from the
+        gene as it is; ``kept``: the other of two versions, not settled yet)."""
+        from genomeflow.backends import gene_models as gm
+
+        repo = self.repo(t)
+        if repo is None:
+            return []
+        g = t.doc.genes.get(gid)
+        current = ("\n".join(g.raw if g.raw is not None else gm.gene_lines(g)) + "\n"
+                   if g is not None else None)
+        out, seen = [], {vser.semantic(current)}
+        x = next((x for x in self.two_versions(repo) if x.unit == gid), None)
+        if x is not None and x.kept and vser.semantic(x.kept) not in seen:
+            seen.add(vser.semantic(x.kept))
+            out.append({"label": f"{x.kept_by}'s version (kept)", "who": x.kept_by,
+                        "when": x.since, "text": x.kept, "commit": None, "kept": True,
+                        "then": vdiff.describe(x.base, x.kept) if x.base else [],
+                        "now": vdiff.describe(x.kept, current) if current else []})
+        hist = repo.history(gid)                  # newest first
+        for i, (c, text) in enumerate(hist):
+            if text is None:
+                continue
+            sem = vser.semantic(text)
+            # the same version reached again (a merge, a restore) is shown once, at
+            # the save point that first made it
+            older = [(c2, t2) for c2, t2 in hist[i + 1:] if t2 is not None
+                     and vser.semantic(t2) == sem]
+            if sem in seen:
+                continue
+            seen.add(sem)
+            first_c = older[-1][0] if older else c
+            j = next(n for n, (c2, _t2) in enumerate(hist) if c2.id == first_c.id)
+            before = next((t2 for _c2, t2 in hist[j + 1:] if t2 is not None), None)
+            original = first_c.parent is None
+            who = vser.author_of(text) or first_c.author
+            out.append({"label": "Original" if original else f"{_day(first_c.time)} · {who}",
+                        "who": "" if original else who, "when": first_c.time,
+                        "text": text, "commit": first_c.id, "kept": False,
+                        "then": [] if original or before is None
+                        else vdiff.describe(before, text),
+                        "now": vdiff.describe(text, current) if current else []})
+        return out[:self.HISTORY_MAX]
+
+    def toggle_history_models(self, t, gid: str) -> None:
+        """Right-click a gene > Show history models: its earlier versions drawn under
+        it in grey, each named by its date and curator."""
+        from genomeflow.backends import genome_tracks as gt
+
+        if gid in t.__dict__.get("history_models", {}):
+            t.set_history_models(gid, None)
+        else:
+            self.editor.save_track(t)
+            versions = self.gene_versions(t, gid)
+            if not versions:
+                return self._say("This gene has no earlier version: it is as it was "
+                                 "when the team started.")
+            items = []
+            for k, v in enumerate(versions):
+                st = vdiff.structure(v["text"])
+                txs = list(st.transcripts.items()) if st is not None else []
+                for tid, lines in txs:
+                    head = lines[0]
+                    exons = sorted((f.start - 1, f.end) for f in lines[1:]
+                                   if f.type == "exon") or [(head.start - 1, head.end)]
+                    cds = sorted((f.start - 1, f.end) for f in lines[1:] if f.type == "CDS")
+                    name = v["label"] + (f" · {tid}" if len(txs) > 1 else "")
+                    items.append(gt.TrackItem(
+                        exons[0][0], exons[-1][1], head.strand, name, "history",
+                        info={"ID": name, "Parent": gid, "_preview": f"history {k}",
+                              "_history": k},
+                        blocks=[(s, e, 0) for s, e in exons], thick=cds))
+            t.__dict__.setdefault("_history_versions", {})[gid] = versions
+            t.set_history_models(gid, items)
+        self.editor.canvas.gene_track_changed(t)
+
+    def history_rows(self, t, item) -> list[tuple[str, str]] | None:
+        """The hover card of a history model."""
+        gid = item.info.get("Parent")
+        versions = t.__dict__.get("_history_versions", {}).get(gid, [])
+        k = item.info.get("_history")
+        if not isinstance(k, int) or k >= len(versions):
+            return None
+        v = versions[k]
+        rows = [("Earlier version", v["label"]),
+                ("Gene", gid)]
+        if v["kept"]:
+            rows.append(("", "the other of two versions: settle in Team"))
+        for i, d in enumerate(v["then"][:3]):
+            rows.append(("Changed then" if i == 0 else "", d))
+        for i, d in enumerate(v["now"][:4]):
+            rows.append(("To get to now" if i == 0 else "", d))
+        rows.append(("", "Right-click: Restore this version"))
+        return rows
+
+    def fill_history_menu(self, menu: QMenu, t, item) -> None:
+        gid = item.info.get("Parent")
+        versions = t.__dict__.get("_history_versions", {}).get(gid, [])
+        k = item.info.get("_history")
+        if isinstance(k, int) and k < len(versions):
+            v = versions[k]
+            head = menu.addAction(f"{gid}: {v['label']}")
+            head.setEnabled(False)
+            menu.addAction("Restore this version",
+                           lambda: self.restore_version(t, gid, k))
+        menu.addAction("Hide history models", lambda: self.toggle_history_models(t, gid))
+
+    def restore_version(self, t, gid: str, k: int) -> bool:
+        """The gene becomes this earlier version again, as a new save point (so the
+        version it replaces stays in the history too)."""
+        versions = t.__dict__.get("_history_versions", {}).get(gid, [])
+        if k >= len(versions):
+            return False
+        v = versions[k]
+        if v["kept"]:
+            return self.settle_two(gid, "kept")
+        return self.restore(v["commit"], [gid])
+
+    # approval: the managers' word -------------------------------------------------------
+
+    def approval(self, t, repo: Repository) -> dict:
+        """Where every gene stands: ``waiting`` (checked by a curator, no manager's word
+        on this version yet), ``returned`` (and ``returned_mine``), ``confirmed``; the
+        managers' words (``reviews``) and each gene's curator."""
+        from genomeflow.backends import gene_models as gm
+
+        key = (str(repo.path), repo.head_commit(), id(t.doc), t.revision)
+        if getattr(self, "_approval_key", None) == key:
+            return self._approval
+        try:
+            reviews = repo.reviews()
+        except VCSError:
+            reviews = {}
+        curator, waiting = {}, []
+        for gid, g in t.doc.genes.items():
+            who = gm.unescape(g.attrs.get("last_curator", ""))
+            if who:
+                curator[gid] = who
+            rv = reviews.get(gid)
+            if rv is not None and rv.current:
+                continue
+            if g.transcripts and all(x.tag in DONE_TAGS for x in g.transcripts):
+                waiting.append(gid)
+        returned = sorted(u for u, r in reviews.items()
+                          if r.state == vser.RETURNED and r.current)
+        confirmed = sorted(u for u, r in reviews.items()
+                           if r.state == vser.CONFIRMED and r.current)
+        me = clean_name(repo.user).lower()
+        self._approval = {
+            "reviews": reviews, "curator": curator, "waiting": waiting,
+            "returned": returned, "confirmed": confirmed,
+            "returned_mine": [u for u in returned
+                              if clean_name(curator.get(u, "")).lower() == me]}
+        self._approval_key = key
+        return self._approval
+
+    def confirmed_count(self, t=None) -> int:
+        t = t or self.editor.track()
+        repo = self.repo(t) if t is not None else None
+        return len(self.approval(t, repo)["confirmed"]) if repo is not None else 0
+
+    def review_genes(self, units: list[str], state: str, note: str | None = None) -> bool:
+        """A manager confirms genes, returns them with a note, or takes the word back."""
+        t, repo = self._ready()
+        if repo is None or not units:
+            return False
+        if not self.is_manager(repo):
+            folder = self.folder(repo)
+            self._say("Only a manager confirms or returns genes ("
+                      + (", ".join(folder.managers()) if folder is not None else "") + ").")
+            return False
+        if state == vser.RETURNED and note is None:
+            n = len(units)
+            note, ok = QInputDialog.getText(
+                self.owner, "Return to curator",
+                f"What should be looked at again in {units[0] if n == 1 else f'these {n} genes'}?")
+            note = note.strip() if ok else ""
+            if not note:
+                return False
+        _c, err = self._busy(lambda: (self._commit_pending(t, repo),
+                                      repo.review(units, state, repo.user, note or ""))[1])
+        self._overview_key = None
+        if err:
+            self._say(err, True)
+            return False
+        n = len(units)
+        word = {vser.CONFIRMED: "Confirmed", vser.RETURNED: "Returned"}.get(state, "Took back")
+        self.last_result = (f"{word} {n:,} gene{'' if n == 1 else 's'}. Sync shares it "
+                            "with the team.")
+        self.editor.refresh()
+        return True
+
+    def _picked_genes(self, t) -> list[str]:
+        got = list(t.genes_sel)
+        for tid in t.selected:
+            if tid in t.doc.tx_gene:
+                gid = t.doc.find(tid)[0].id
+                if gid not in got:
+                    got.append(gid)
+        return got
+
+    def confirm_gene(self) -> None:
+        t = self._track()
+        if t is not None:
+            self.review_genes(self._picked_genes(t), vser.CONFIRMED)
+
+    def return_gene(self) -> None:
+        t = self._track()
+        if t is not None:
+            self.review_genes(self._picked_genes(t), vser.RETURNED)
+
+    def approval_dialog(self) -> None:
+        t, repo = self._ready()
+        if repo is None:
+            return
+        ReviewDialog(self, t, repo).exec()
+        self._overview_key = None
+        self.editor.refresh()
+
+    # blocks: who works where ----------------------------------------------------------
+
+    def blocks(self, repo: Repository | None) -> tf.Blocks | None:
+        """The team's blocks (None: no shared copy, or the manager set no size)."""
+        folder = self.folder(repo)
+        if folder is None:
+            return None
+        try:
+            size = folder.block_size()
+        except OSError:
+            size = getattr(self, "_blocks_key", ("", 0))[1]
+        if not size:
+            return None
+        key = (str(repo.path), size)
+        if getattr(self, "_blocks_key", None) != key:
+            self._blocks = tf.Blocks(repo.start_places(), size)
+            self._blocks_key = key
+        return self._blocks
+
+    def claims(self, repo: Repository | None, fresh: bool = False) -> dict[int, dict]:
+        """Who holds which block: read from the shared folder (again when ``fresh``)."""
+        folder = self.folder(repo)
+        if folder is None:
+            return {}
+        key = str(repo.path)
+        if fresh or getattr(self, "_claims_key", None) != key:
+            try:
+                self._claims = folder.claims()
+            except OSError:
+                self._claims = getattr(self, "_claims", {}) if \
+                    getattr(self, "_claims_key", None) == key else {}
+            self._claims_key = key
+        return self._claims
+
+    def _is_my_name(self, repo: Repository, name: str) -> bool:
+        return clean_name(name).lower() == clean_name(repo.user).lower()
+
+    def my_blocks(self, repo: Repository) -> list[int]:
+        return sorted(k for k, c in self.claims(repo).items()
+                      if self._is_my_name(repo, c["name"]))
+
+    def refresh_claims(self) -> None:
+        """Look at everyone's blocks again (each minute, and after every step here). A
+        block someone took a moment before you is theirs: you are told once."""
+        t = self._track()
+        repo = self.repo(t) if t is not None else None
+        blocks = self.blocks(repo) if repo is not None else None
+        if blocks is None:
+            return
+        claims = self.claims(repo, fresh=True)
+        folder = self.folder(repo)
+        lost = [(k, c["name"]) for k, c in claims.items()
+                if any(self._is_my_name(repo, n) for n in c["also"])]
+        for k, who in lost:
+            try:
+                folder.give_back(repo.user, k)
+            except OSError:
+                continue
+            self.last_result = (f"{who} took block {k} a moment before you, so it is "
+                                f"{who}'s. Take next block gives you another one.")
+        if lost:
+            claims = self.claims(repo, fresh=True)
+        self.show_blocks(t, repo, blocks, claims)
+
+    def show_blocks(self, t, repo, blocks, claims) -> None:
+        """The Blocks track: made when the team has blocks, redrawn when they change."""
+        canvas = self.editor.canvas
+        path = t.path.with_name(t.path.name.removesuffix(".gff3") + ".blocks.gff3")
+        sig = (str(path), len(blocks), tuple(sorted(
+            (k, c["name"], bool(c["done"])) for k, c in claims.items())))
+        have = next((x for x in canvas.tracks if getattr(x, "team_blocks", False)
+                     and x.path == path), None)
+        if have is not None and getattr(self, "_blocks_sig", None) == sig:
+            return
+        self._blocks_sig = sig
+        try:
+            path.write_text(blocks_gff(blocks, claims), encoding="utf-8")
+        except OSError:
+            pass
+        colors = getattr(canvas, "type_colors", None)
+        if isinstance(colors, dict):
+            # one colour per curator, the same on every computer: by the names' order
+            # (a colour the user picked for a name in Display stays)
+            chosen = getattr(self.owner, "_type_colors", None) or {}
+            names = sorted({c["name"] for c in claims.values()}, key=str.lower)
+            for i, name in enumerate(names):
+                if name not in chosen:
+                    colors[name] = _BLOCK_COLORS[i % len(_BLOCK_COLORS)]
+            if BLOCK_FREE not in chosen:
+                colors[BLOCK_FREE] = "#b8c2cc"
+        if have is None:
+            # a plain copy of the track from a saved session gives way to the live one
+            old = [i for i, x in enumerate(canvas.tracks) if x.path == path]
+            if old:
+                canvas.remove_tracks(old)
+            canvas.add_track(make_block_track(path, blocks, claims), above_reads=True)
+        else:
+            have.fill(blocks, claims)
+            canvas._tracks_changed()
+
+    def block_info(self, repo: Repository) -> dict | None:
+        """For the panel: my blocks in words, and how many are free."""
+        blocks = self.blocks(repo)
+        if blocks is None:
+            return None
+        claims = self.claims(repo)
+        mine = self.my_blocks(repo)
+        done = sum(1 for c in claims.values() if c["done"])
+        lines = []
+        for k in mine:
+            b = blocks.get(k)
+            if b is None:
+                continue
+            lines.append(f"Block {k}: {len(b.genes):,} genes, {b.where()}"
+                         + (" (finished)" if claims[k]["done"] else ""))
+        if not lines:
+            lines.append("You hold no block yet.")
+        free = len(blocks) - len(claims)
+        lines.append(f"{len(claims)} of {len(blocks)} blocks taken, {done} finished, "
+                     f"{free} free.")
+        return {"text": "\n".join(lines), "mine": mine, "free": free}
+
+    def _block_in_view(self, blocks: tf.Blocks) -> int:
+        canvas = self.editor.canvas
+        m = getattr(canvas, "model", None)
+        span = canvas.visible_span() if m is not None else None
+        if m is None or span is None:
+            return 0
+        return blocks.at(m.ref_id, (span[0] + span[1]) // 2 + 1)
+
+    def _go_to_block(self, b: tf.Block) -> None:
+        seqid, start, end = b.spans[0]
+        self._go_to(f"{seqid}:{start}-{end}")
+
+    def go_to_my_block(self) -> None:
+        repo = self.repo()
+        blocks = self.blocks(repo) if repo is not None else None
+        mine = self.my_blocks(repo) if blocks is not None else []
+        if not mine:
+            return
+        claims = self.claims(repo)
+        # the first one not finished yet, else the first
+        k = next((k for k in mine if not claims[k]["done"]), mine[0])
+        self._go_to_block(blocks.get(k))
+
+    def _blocks_ready(self):
+        """(track, repo, blocks, folder) with fresh claims; None when the team has no
+        blocks or the shared folder is away."""
+        t, repo = self._ready()
+        if repo is None:
+            return None
+        blocks = self.blocks(repo)
+        folder = self.folder(repo)
+        if blocks is None:
+            self._say("This team has no blocks yet. A manager sets how many genes make a "
+                      "block with Team ⋯ > Block size…")
+            return None
+        if not folder.reachable():
+            self._say("The shared folder cannot be reached right now, and the blocks "
+                      "are kept there.", True)
+            return None
+        self.claims(repo, fresh=True)
+        return t, repo, blocks, folder
+
+    def _take(self, k: int) -> bool:
+        got = self._blocks_ready()
+        if got is None:
+            return False
+        t, repo, blocks, folder = got
+        b = blocks.get(k)
+        if b is None:
+            return False
+        try:
+            ok = folder.take(repo.user, k)
+        except OSError as exc:
+            self._say(f"The block could not be taken: {exc}", True)
+            return False
+        claims = self.claims(repo, fresh=True)
+        if not ok:
+            self._say(f"Block {k} is {claims[k]['name']}'s already.")
+            return False
+        self.last_result = (f"Block {k} is yours: {len(b.genes):,} genes, {b.where()}. "
+                            "Everyone sees it within a minute.")
+        self.show_blocks(t, repo, blocks, claims)
+        self._go_to_block(b)
+        return True
+
+    def take_block(self) -> None:
+        """Take the next free block (each curator is offered them in an order of their
+        own, so two rarely reach for the same one)."""
+        got = self._blocks_ready()
+        if got is None:
+            return
+        _t, repo, blocks, _folder = got
+        k = blocks.next_free(repo.user, self.claims(repo))
+        if not k:
+            return self._say("Every block is taken.")
+        self._take(k)
+
+    def take_block_here(self) -> None:
+        got = self._blocks_ready()
+        if got is None:
+            return
+        _t, repo, blocks, _folder = got
+        k = self._block_in_view(blocks)
+        if not k:
+            return self._say("There is no block at this place.")
+        self._take(k)
+
+    def _my_block_in_view(self):
+        got = self._blocks_ready()
+        if got is None:
+            return None
+        t, repo, blocks, folder = got
+        k = self._block_in_view(blocks)
+        if k not in self.my_blocks(repo):
+            mine = self.my_blocks(repo)
+            if len(mine) != 1:
+                self._say("Go to one of your blocks first (the Blocks track shows them).")
+                return None
+            k = mine[0]
+        return t, repo, blocks, folder, k
+
+    def finish_block(self) -> None:
+        got = self._my_block_in_view()
+        if got is None:
+            return
+        t, repo, blocks, folder, k = got
+        done = not self.claims(repo)[k]["done"]
+        try:
+            folder.set_done(repo.user, k, done)
+        except OSError as exc:
+            return self._say(str(exc), True)
+        self.last_result = (f"Block {k} is marked finished." if done
+                            else f"Block {k} is open again.")
+        self.show_blocks(t, repo, blocks, self.claims(repo, fresh=True))
+
+    def give_back_block(self) -> None:
+        got = self._my_block_in_view()
+        if got is None:
+            return
+        t, repo, blocks, folder, k = got
+        try:
+            folder.give_back(repo.user, k)
+        except OSError as exc:
+            return self._say(str(exc), True)
+        self.last_result = f"Block {k} is free again. Your edits in it stay."
+        self.show_blocks(t, repo, blocks, self.claims(repo, fresh=True))
+
+    def set_block_size(self) -> None:
+        """Managers: how many genes make a block (set once, when the team starts)."""
+        t, repo = self._ready()
+        if repo is None:
+            return
+        folder = self.folder(repo)
+        if folder is None or not folder.reachable():
+            return self._say("The shared copy cannot be reached right now.", True)
+        if not self.is_manager(repo):
+            return self._say("A manager sets the block size ("
+                             + (", ".join(folder.managers()) or "none yet") + ").")
+        now = folder.block_size()
+        if now and folder.claims():
+            return self._say(f"Blocks are {now} genes, and some are taken already. A new "
+                             "size would move every block, so it stays as it is.")
+        size = self._ask_block_size(now or 300)
+        if size is None:
+            return
+        folder.set_value("block_genes", size)
+        self._blocks_key = None
+        self._blocks_sig = None
+        self.refresh_claims()
+
+    def _ask_block_size(self, start: int = 300) -> int | None:
+        size, ok = QInputDialog.getInt(
+            self.owner, "Blocks",
+            "Curators take the genome one block at a time, so no two work on the same "
+            "genes.\nGenes in a block (0: no blocks):", start, 0, 100000, 50)
+        return int(size) if ok else None
+
+    def _outside_note(self, t, repo: Repository) -> bool:
+        """Before a Sync: genes changed in a block someone else holds get a short note,
+        kept on the gene. False when the curator cancels (the Sync is not done)."""
+        from genomeflow.backends import gene_models as gm
+
+        blocks = self.blocks(repo)
+        if blocks is None:
+            return True
+        claims = self.claims(repo)
+        mine = []
+        for ch in repo.status():
+            held = claims.get(blocks.of(ch.unit, ch.place))
+            if held and not self._is_my_name(repo, held["name"]) and ch.unit in t.doc.genes \
+                    and not ch.details[:1] == ["the two versions were settled"]:
+                mine.append((ch.unit, held["name"], blocks.of(ch.unit, ch.place)))
+        if not mine:
+            return True
+        listed = ", ".join(f"{u} ({w}'s block {k})" for u, w, k in mine[:6]) + \
+            (f" and {len(mine) - 6} more" if len(mine) > 6 else "")
+        text, ok = QInputDialog.getText(
+            self.owner, "Sync with team",
+            f"You changed {len(mine)} gene{'' if len(mine) == 1 else 's'} in blocks held "
+            f"by others: {listed}.\nThat is fine. A short note why (it is kept on "
+            f"{'the gene' if len(mine) == 1 else 'each gene'}):")
+        text = text.strip() if ok else ""
+        if not text:
+            self._say("Sync was not done: the note is needed for changes in someone "
+                      "else's block.")
+            return False
+        import time as _time
+
+        note = f"{repo.user}, {_time.strftime('%Y-%m-%d')}: {text}"
+
+        def run(work) -> None:
+            for g in work.values():
+                old = gm.unescape(g.attrs.get(NOTE_KEY, ""))
+                g.attrs[NOTE_KEY] = gm.escape(f"{old} | {note}" if old else note)
+
+        t.doc._edit("Note for the block's curator", [u for u, _w, _k in mine], run)
+        t.sync()
+        self.editor.save_track(t)
+        return True
+
+    def two_versions(self, repo: Repository) -> list:
+        """The genes kept in two versions (read again only after a new save point)."""
+        key = (str(repo.path), repo.head, repo.head_commit())
+        if getattr(self, "_two_key", None) != key:
+            try:
+                self._two = repo.two_versions()
+            except VCSError:
+                self._two = []
+            self._two_key = key
+        return self._two
+
+    @staticmethod
+    def two_is_old(x) -> bool:
+        """Open for a week: it goes on the managers' list."""
+        import datetime as dt
+        try:
+            then = dt.datetime.fromisoformat(x.since)
+        except ValueError:
+            return False
+        return (dt.datetime.now(dt.timezone.utc) - then).days >= 7
+
+    def two_is_mine(self, repo: Repository, x) -> bool:
+        """The two curators involved settle it; a manager has the last word (and gets
+        the ones a curator asked about or that stayed open for a week)."""
+        me = clean_name(repo.user).lower()
+        return me in (clean_name(x.shown_by).lower(), clean_name(x.kept_by).lower()) \
+            or self.is_manager(repo)
+
+    def settle_two(self, unit: str, keep: str) -> bool:
+        t, repo = self._ready()
+        if repo is None:
+            return False
+        _c, err = self._busy(lambda: repo.settle(unit, keep))
+        self._reload(t)
+        if err:
+            self._say(err, True)
+            return False
+        self.last_result = f"Settled {unit}. Sync shares it with the team."
+        return True
+
+    def ask_manager(self, unit: str) -> bool:
+        t, repo = self._ready()
+        if repo is None:
+            return False
+        _c, err = self._busy(lambda: repo.ask_manager(unit, repo.user))
+        self._overview_key = None
+        if err:
+            self._say(err, True)
+            return False
+        self.last_result = f"A manager is asked about {unit}. Sync sends the question."
+        self.editor.refresh()
+        return True
+
     # what the panel shows ---------------------------------------------------------
+
+    def start_count(self, t=None) -> int:
+        """Genes the team started from (the first save point); 0 outside a team."""
+        t = t or self.editor.track()
+        if t is None:
+            return 0
+        got = t.__dict__.get("_start_count")
+        if not got:
+            repo = self.repo(t)
+            try:
+                got = repo.start_units() if repo is not None else 0
+            except Exception:       # noqa: BLE001 — only the count is lost
+                got = 0
+            t._start_count = got
+        return got
 
     def teammates(self, repo: Repository) -> list[str]:
         """Branches of other curators (and main), as last seen in the shared copy or
@@ -896,7 +2364,9 @@ class TeamMenu:
         shared = self._choose_shared(repo)
         self._say(f"The team project is set up ({repo.path.name}, next to the annotation). "
                   f"You work on the branch {repo.head}.\n\n"
-                  + (f"Colleagues join with Team > Join a team and the shared copy:\n{shared}"
+                  + (f"You are the team's manager. Add your curators' names with Team ⋯ > "
+                     f"Curator names…; they then join with Team > Join a team and the "
+                     f"shared copy:\n{shared}"
                      if shared else "Share it later with Team > Share my work."))
 
     def _remote_ok(self, repo: Repository) -> bool:
@@ -961,6 +2431,17 @@ class TeamMenu:
         if err:
             self._say(err, True)
             return ""
+        folder_ = tf.TeamFolder(got)
+        try:
+            if not folder_.exists() and repo.user:
+                # whoever makes the shared copy is the team's first manager
+                folder_.add_member(repo.user, tf.MANAGER, by=repo.user)
+                size = self._ask_block_size()
+                if size:
+                    folder_.set_value("block_genes", size)
+            self._seen(repo)
+        except (OSError, ValueError):
+            pass
         return str(got)
 
     def join(self) -> None:
@@ -981,7 +2462,11 @@ class TeamMenu:
                              "annotation, its .gvcs history and the edit journal are yours "
                              "alone; Sync is what moves work through the shared file.",
                              True)
-        name = self._ask_name(self._team_names(Path(shared)))
+        folder_ = tf.TeamFolder(shared)
+        if folder_.exists() and folder_.members():
+            name = self._pick_name(folder_)
+        else:
+            name = self._ask_name(self._team_names(Path(shared)))
         if not name:
             return
 
@@ -994,11 +2479,27 @@ class TeamMenu:
         if err:
             return self._say(err, True)
         path = repo.working
+        self._seen(repo)
+        QSettings().setValue(f"team/known_computers/{repo.path}", ",".join(
+            c["id"] for c in (folder_.computers(name) if folder_.exists() else [])))
         repo.close()
         self.owner._load_tracks([path], [{"editable": True}])
         self._say(f"You joined the team: your copy is {path}, open for editing, on the "
                   f"branch {BRANCH_PREFIX + clean_name(name)}.\n\nEdit genes, then press Sync "
                   "with team to share yours and get everyone else's.")
+
+    @staticmethod
+    def _note(repo: Repository):
+        """The history note of a Sync, written from what changed: "Bob: 3 genes
+        (g1, g2, g7)". Every save point also carries its author's name."""
+        def say(units: list[str]) -> str:
+            genes = [u for u in units if not u.startswith("#")]
+            n = len(genes)
+            if not n:
+                return f"Curation by {repo.user}"
+            names = ", ".join(genes[:3]) + (", …" if n > 3 else "")
+            return f"{repo.user}: {n} gene{'' if n == 1 else 's'} ({names})"
+        return say
 
     def commit(self) -> None:
         t, repo = self._ready()
@@ -1010,7 +2511,7 @@ class TeamMenu:
                                        "What did you change? (a short note)")
         if not ok:
             return
-        done, err = self._busy(lambda: repo.commit(msg.strip() or f"Curation by {repo.user}"))
+        done, err = self._busy(lambda: repo.commit(msg.strip() or self._note(repo)))
         if err:
             return self._say(err, True)
         self._overview_key = None
@@ -1070,7 +2571,7 @@ class TeamMenu:
                 return self._say(err, True)
             self._fetched(repo)
         got, err = self._busy(lambda: (self._commit_pending(t, repo),
-                                       repo.merge(branch))[1])
+                                       repo.merge(branch, prefer=self._prefer(repo)))[1])
         if err:
             return self._say(err, True)
         self._reload(t)
@@ -1082,6 +2583,10 @@ class TeamMenu:
             self.resolve()
         elif got.kind == "up to date":
             self._say(f"You have everything from {who} already.")
+        elif got.two:
+            self._say(f"Merged {who}: {got.merged} gene(s) came in. {len(got.two)} "
+                      "were changed differently by both of you: both versions are kept "
+                      "(Team: Settle)." + warn)
         else:
             self._say(f"Merged {who}: {got.merged} gene(s) came in, no conflicts." + warn)
         return got
@@ -1098,14 +2603,10 @@ class TeamMenu:
                 return
         if not repo.remote and not self._choose_shared(repo):
             return
-        note = ""
-        if self._maybe_dirty(t, repo):
-            note, ok = QInputDialog.getText(
-                self.owner, "Sync with team",
-                "What did you change? (a short note for the history; may be empty)")
-            if not ok:
-                return
-        made, err = self._busy(lambda: repo.commit(note.strip() or f"Curation by {repo.user}")
+        self.claims(repo, fresh=True)
+        if not self._outside_note(t, repo):
+            return
+        made, err = self._busy(lambda: repo.commit(self._note(repo))
                                if not repo.merging() else None)
         if err:
             return self._say(err, True)
@@ -1116,6 +2617,8 @@ class TeamMenu:
         self._fetched(repo)
         graph = repo._graph()
         got_from = []
+        prefer = self._prefer(repo)
+        two: set[str] = set()
         # first the shared copy's version of the branch you are on: someone else (or
         # you on another computer) may have shared onto it; then every teammate
         sources = [(repo.head, repo.ref(SHARED + repo.head), SHARED + repo.head)]
@@ -1124,7 +2627,7 @@ class TeamMenu:
             mine = repo.head_commit()
             if not tip or (mine and tip in repo.ancestors(mine, graph)):
                 continue
-            res, err = self._busy(lambda r=ref: repo.merge(r))
+            res, err = self._busy(lambda r=ref: repo.merge(r, prefer=prefer))
             if err:
                 self._reload(t)
                 return self._say(err, True)
@@ -1137,6 +2640,7 @@ class TeamMenu:
                 if repo.merging():
                     return
                 continue
+            two.update(res.two or [])
             k = res.merged
             got_from.append(f"{k} gene{'' if k == 1 else 's'} from {_who(name)}" if k
                             else f"{_who(name)}'s save points")
@@ -1154,7 +2658,12 @@ class TeamMenu:
         if got_from:
             parts.append("got " + ", ".join(got_from))
         parts.append("shared")
-        self.last_result = f"Synced {_time.strftime('%H:%M')}: " + ", ".join(parts) + "."
+        self.last_result = (
+            f"Synced {_time.strftime('%H:%M')}: " + ", ".join(parts) + "."
+            + (f" {len(two)} gene{'' if len(two) == 1 else 's'} changed differently by "
+               "two curators: both versions are kept." if two else "")
+            + self._seen(repo))
+        self.refresh_claims()
 
     def resolve(self) -> None:
         t, repo = self._ready()
@@ -1162,7 +2671,12 @@ class TeamMenu:
             return
         items = repo.conflicts()
         if not items:
-            return self._say("No conflicts to settle.")
+            if not repo.two_versions():
+                return self._say("No gene is kept in two versions.")
+            TwoVersionsDialog(self, repo).exec()
+            self._overview_key = None
+            self.editor.refresh()
+            return
         dialog = ConflictDialog(items, self._go_to, self.owner)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
@@ -1234,16 +2748,58 @@ class TeamMenu:
         self._say("Restored, as a new commit." if new else "It is like that already.")
         return True
 
+    def contributions(self) -> None:
+        """Team ⋯ > Contributions: who approved, modified, created and deleted what."""
+        t, repo = self._ready()
+        if repo is None:
+            return
+        got, err = self._busy(lambda: repo.contributions(working=True))
+        if err:
+            return self._say(err, True)
+        ContributionsDialog(self, got, repo.start_units(), len(t.doc.genes)).exec()
+
     def export_pick(self) -> None:
         """Team ⋯ > Export a version: yours, a teammate's, or the shared copy's."""
         t, repo = self._ready()
         if repo is None:
             return
-        names = [repo.head] + self.teammates(repo)
+        names = [CONFIRMED_VERSION, repo.head] + self.teammates(repo)
         branch, ok = QInputDialog.getItem(self.owner, "Export a version as GFF3",
-                                          "Whose latest version:", names, 0, False)
-        if ok:
+                                          "Which version:", names, 1, False)
+        if ok and branch == CONFIRMED_VERSION:
+            self.export_confirmed()
+        elif ok:
             self.export_version(branch, _who(branch))
+
+    def export_confirmed(self) -> bool:
+        """The official result: the genes a manager confirmed, as confirmed; every
+        other gene as it was when the team started."""
+        t, repo = self._ready()
+        if repo is None:
+            return False
+        stem = t.path.name.removesuffix(".gff3")
+        path, _f = QFileDialog.getSaveFileName(
+            self.owner, "Export the confirmed version",
+            str(t.path.with_name(f"{stem}.confirmed.gff3")), "GFF3 (*.gff3 *.gff)")
+        if not path:
+            return False
+
+        def work():
+            self._commit_pending(t, repo)
+            state, n = repo.confirmed_state()
+            Path(path).write_text(
+                vser.join_units({k: repo.blob(h) for k, h in state.items()}),
+                encoding="utf-8")
+            return n, sum(1 for k in state if not k.startswith("#"))
+
+        got, err = self._busy(work)
+        if err:
+            self._say(err, True)
+            return False
+        self._say(f"Exported the confirmed version to {path}: {got[1]:,} genes, "
+                  f"{got[0]:,} of them confirmed by a manager; the others are as they "
+                  "were when the team started.")
+        return True
 
     def switch_branch(self) -> None:
         t, repo = self._ready()
@@ -1298,7 +2854,7 @@ class TeamMenu:
         info.setEnabled(False)
         menu.addSeparator()
         for key, text, slot in self.COMMANDS:
-            if key == "resolve" and state["conflicts"]:
+            if key == "resolve" and state["conflicts"]:  # a merge from before
                 text = f"Resolve conflicts ({state['conflicts']})…"
             menu.addAction(text, getattr(self, slot)).setEnabled(state["enabled"][key])
             if key in ("join", "sync", "resolve", "gene"):

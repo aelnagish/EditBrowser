@@ -4,10 +4,15 @@ Each unit (gene) is merged against the version both sides started from (the base
 
 * changed on one side only (edited, added or deleted): that side;
 * changed the same way on both sides (stamps aside): that version;
-* changed differently on both sides: merged transcript by transcript when the two
-  sides touched different transcripts (and not the gene's own fields the same way):
-  the gene's span is then recomputed from its transcripts;
-* otherwise a conflict, for the curators to settle.
+* changed differently on both sides: merged piece by piece. The gene's own fields
+  (name, notes, type, strand), each transcript, and inside a transcript its fields
+  (name, status, …), each exon edge and each CDS edge are separate pieces; a piece
+  only one side changed is taken from that side. The result must still be a sound
+  gene (parts in order, not overlapping, the CDS inside exons, one strand), and the
+  spans are recomputed;
+* otherwise a conflict. With ``prefer`` (the team's Sync) nothing stops: one version
+  is shown for now and the other is kept beside it (a ``#two/<gene>`` unit) until the
+  two curators settle it. Without it the conflict is returned for the caller.
 
 It also warns about what a gene-by-gene merge cannot see: new genes from both sides
 overlapping on the same strand (the same gene curated twice), and feature IDs used in
@@ -29,6 +34,7 @@ class StateMerge:
     auto: dict[str, str] = field(default_factory=dict)   # unit -> how it was merged
     new_blobs: dict[str, str] = field(default_factory=dict)   # hash -> text made here
     warnings: list[str] = field(default_factory=list)
+    two: list[str] = field(default_factory=list)   # units now kept in two versions
 
 
 def _pick(b, o, t):
@@ -47,38 +53,118 @@ def _key_root(f: ser.Feature) -> str:
     return g.line()
 
 
-def _key_tx(lines: list[ser.Feature]) -> str:
-    return "\n".join(sorted(f.without_stamps().line() for f in lines))
+def _key_tx(lines: list[ser.Feature | None]) -> str:
+    return "\n".join(sorted(f.without_stamps().line() for f in lines if f is not None))
+
+
+_MISSING = object()
+
+
+def _merge_feature(b: ser.Feature, o: ser.Feature, t: ser.Feature) -> ser.Feature | None:
+    """One feature line both sides changed, field by field (each attribute, the type,
+    the strand, each end): None when the same field was changed differently."""
+    out = ser.Feature(**{**o.__dict__, "attrs": []})
+    for name in ("seqid", "source", "type", "start", "end", "score", "strand", "phase"):
+        side = _pick(getattr(b, name), getattr(o, name), getattr(t, name))
+        if side is None:
+            return None
+        setattr(out, name, getattr(o if side == "ours" else t, name))
+    ab, ao, at = (dict(f.attrs) for f in (b, o, t))
+    newest = max((o, t), key=lambda f: f.attr("last_edited"))
+    for key in list(ao) + [k for k in at if k not in ao]:
+        if key in ser.STAMP_ATTRS:
+            continue
+        vb, vo, vt = (a.get(key, _MISSING) for a in (ab, ao, at))
+        side = _pick(vb, vo, vt)
+        if side is None:
+            return None
+        value = vo if side == "ours" else vt
+        if value is not _MISSING:
+            out.attrs.append((key, value))
+    out.attrs += [(k, v) for k, v in newest.attrs if k in ser.STAMP_ATTRS]
+    return out
+
+
+def _merge_transcript(b: list[ser.Feature], o: list[ser.Feature],
+                      t: list[ser.Feature]) -> list[ser.Feature] | None:
+    """A transcript both sides changed: its own line field by field, then its parts by
+    kind (exons, CDS, …). A kind only one side changed is that side's; changed on both
+    sides it is merged edge by edge when the number of parts is unchanged. None when
+    the same piece was changed differently or the result is not a sound transcript."""
+    head = _merge_feature(b[0], o[0], t[0])
+    if head is None:
+        return None
+    parts: list[ser.Feature] = []
+    kinds = []
+    for f in o[1:] + t[1:] + b[1:]:
+        if f.type not in kinds:
+            kinds.append(f.type)
+    for kind in kinds:
+        lb, lo, lt = (sorted((f for f in x[1:] if f.type == kind), key=lambda f: f.start)
+                      for x in (b, o, t))
+        side = _pick(*(_key_tx([None] + x) for x in (lb, lo, lt)))
+        if side is not None:
+            got = lo if side == "ours" else lt
+        elif len(lb) == len(lo) == len(lt):
+            got = [_merge_feature(*three) for three in zip(lb, lo, lt)]
+            if any(f is None for f in got):
+                return None
+        else:
+            return None
+        parts += got
+    # a sound transcript: one strand, parts of a kind in order, the CDS inside exons
+    exons = sorted((f.start, f.end) for f in parts if f.type == "exon")
+    for kind in kinds:
+        last = 0
+        for f in sorted((f for f in parts if f.type == kind), key=lambda f: f.start):
+            if f.start > f.end or f.start <= last or f.strand != head.strand:
+                return None
+            last = f.end
+            if kind == "CDS" and exons and not any(a <= f.start and f.end <= z
+                                                    for a, z in exons):
+                return None
+    if parts:
+        spans = exons or [(f.start, f.end) for f in parts]
+        head.start = min(a for a, _z in spans)
+        head.end = max(z for _a, z in spans)
+    return [head] + parts
 
 
 def merge_transcripts(base: str, ours: str, theirs: str) -> str | None:
-    """A gene both sides changed, merged transcript by transcript; None when the two
-    sides changed the same part differently."""
+    """A gene both sides changed, merged piece by piece; None when the two sides
+    changed the same piece differently."""
     sb, so, st = df.structure(base), df.structure(ours), df.structure(theirs)
     if sb is None or so is None or st is None or not (sb.root.id == so.root.id == st.root.id):
         return None
-    side = _pick(_key_root(sb.root), _key_root(so.root), _key_root(st.root))
-    if side is None:
-        return None
-    root = so.root if side == "ours" else st.root
+    root = _merge_feature(sb.root, so.root, st.root)
+    if root is None:
+        # the gene's span follows its transcripts: not a piece of its own
+        flat = [ser.Feature(**{**f.__dict__, "start": 0, "end": 0})
+                for f in (sb.root, so.root, st.root)]
+        root = _merge_feature(*flat)
+        if root is None:
+            return None
+        root.start, root.end = so.root.start, so.root.end
     tx: dict[str, list[ser.Feature]] = {}
     for tid in list(so.transcripts) + [k for k in st.transcripts if k not in so.transcripts] \
             + [k for k in sb.transcripts if k not in so.transcripts and k not in st.transcripts]:
         b, o, t = (s.transcripts.get(tid) for s in (sb, so, st))
         got = _pick(*(None if x is None else _key_tx(x) for x in (b, o, t)))
         if got is None:
-            return None
-        lines = o if got == "ours" else t
+            if b is None or o is None or t is None:
+                return None
+            lines = _merge_transcript(b, o, t)
+            if lines is None:
+                return None
+        else:
+            lines = o if got == "ours" else t
         if lines is not None:
+            if lines[0].strand != root.strand:
+                return None
             tx[tid] = lines
-    root = ser.Feature(**{**root.__dict__, "attrs": list(root.attrs)})
     if tx:
         root.start = min(f.start for v in tx.values() for f in v)
         root.end = max(f.end for v in tx.values() for f in v)
-    # the latest stamp of the two
-    newest = max((so.root, st.root), key=lambda f: f.attr("last_edited"))
-    root.attrs = [(k, v) for k, v in root.attrs if k not in ser.STAMP_ATTRS] + \
-                 [(k, v) for k, v in newest.attrs if k in ser.STAMP_ATTRS]
     out = [root.line()]
     for _tid, lines in sorted(tx.items(), key=lambda kv: (kv[1][0].start, kv[0])):
         out.append(lines[0].line())
@@ -86,15 +172,52 @@ def merge_transcripts(base: str, ours: str, theirs: str) -> str | None:
     return "\n".join(out) + "\n"
 
 
+def default_prefer(owner=None):
+    """Which of two versions of a gene is shown until its curators settle it: the one
+    by the curator who holds the gene's block (``owner(unit) -> name``), else the one
+    that still has the gene, else the later one. The same answer on every computer."""
+    def prefer(unit: str, ours: str | None, theirs: str | None) -> str:
+        if ours is None or theirs is None:
+            return "theirs" if ours is None else "ours"
+        if owner is not None:
+            name = owner(unit)
+            mine, other = ser.author_of(ours) == name, ser.author_of(theirs) == name
+            if name and mine != other:
+                return "ours" if mine else "theirs"
+
+        def rank(text):
+            top = next((f for f in ser.features(text) if not f.parents), None)
+            return (top.attr("last_edited") if top is not None else "", ser.digest(text))
+        return "ours" if rank(ours) >= rank(theirs) else "theirs"
+    return prefer
+
+
 def merge_states(base: dict[str, str], ours: dict[str, str], theirs: dict[str, str],
-                 load) -> StateMerge:
-    """Merge states of unit -> blob hash; ``load(hash)`` gives a unit's text."""
+                 load, prefer=None, names: tuple[str, str] = ("", "")) -> StateMerge:
+    """Merge states of unit -> blob hash; ``load(hash)`` gives a unit's text.
+
+    ``prefer(unit, ours_text, theirs_text) -> "ours" | "theirs"``: with it a gene both
+    sides changed differently is no conflict: that version is shown and the other is
+    kept under ``#two/<unit>`` (``names``: who to name for a version with no curator
+    stamp, ours and theirs)."""
     merged = dict(ours)
     result = StateMerge(merged, [])
     touched: list[str] = []
+    twos: dict[str, str] = {}
     for key in sorted(set(base) | set(ours) | set(theirs)):
         b, o, t = base.get(key), ours.get(key), theirs.get(key)
         side = _pick(b, o, t)
+        if side is None and key.startswith(ser.TWO):
+            # the kept version itself differs: settled (gone) wins, else one of them,
+            # the same one on every computer
+            side = "ours" if (o is None or (t is not None and o > t)) else "theirs"
+        elif side is None and key.startswith(ser.REVIEW):
+            # two managers' words on a gene: the later one stands
+            if o is None or t is None:
+                side = "theirs" if o is None else "ours"
+            else:
+                when = [(ser.review_parse(load(h)).get("at", ""), h) for h in (o, t)]
+                side = "ours" if when[0] >= when[1] else "theirs"
         if side is None:
             texts = [load(h) if h else None for h in (b, o, t)]
             sem = [ser.semantic(x) for x in texts]
@@ -105,10 +228,17 @@ def merge_states(base: dict[str, str], ours: dict[str, str], theirs: dict[str, s
                     h = ser.digest(text)
                     result.new_blobs[h] = text
                     merged[key] = h
-                    result.auto[key] = "merged transcript by transcript"
+                    result.auto[key] = "merged piece by piece"
                     touched.append(key)
                     continue
-            if side is None:
+            if side is None and prefer is not None and key not in (ser.HEADER, ser.FASTA):
+                side = prefer(key, texts[1], texts[2])
+                shown, kept = (1, 2) if side == "ours" else (2, 1)
+                who = [ser.author_of(texts[i]) or names[i - 1] or "?" for i in (shown, kept)]
+                twos[key] = ser.two_text(who[0], who[1], b, texts[kept])
+                result.two.append(key)
+                touched.append(key)
+            elif side is None:
                 result.conflicts.append((key, b, o, t))
                 touched.append(key)
                 continue
@@ -120,14 +250,18 @@ def merge_states(base: dict[str, str], ours: dict[str, str], theirs: dict[str, s
             result.auto[key] = "theirs"
         if o != b or t != b:
             touched.append(key)
+    for key, text in twos.items():
+        h = ser.digest(text)
+        result.new_blobs[h] = text
+        merged[ser.TWO + key] = h
     result.warnings = _warnings(base, ours, theirs, merged, touched, load)
     return result
 
 
 def _warnings(base, ours, theirs, merged, touched, load) -> list[str]:
     out = []
-    new_o = [k for k in ours if k not in base and k not in theirs]
-    new_t = [k for k in theirs if k not in base and k not in ours]
+    new_o = [k for k in ours if k not in base and k not in theirs and not k.startswith("#")]
+    new_t = [k for k in theirs if k not in base and k not in ours and not k.startswith("#")]
     po = {k: ser.unit_place(load(ours[k])) for k in new_o}
     pt = {k: ser.unit_place(load(theirs[k])) for k in new_t}
     for a, (sa, a0, a1, xa) in po.items():
@@ -138,7 +272,7 @@ def _warnings(base, ours, theirs, merged, touched, load) -> list[str]:
     seen: dict[str, str] = {}
     for key in touched:
         h = merged.get(key)
-        if not h:
+        if not h or key.startswith("#"):
             continue
         text = load(h) if h in (ours.get(key), theirs.get(key)) else None
         for f in ser.features(text or ""):

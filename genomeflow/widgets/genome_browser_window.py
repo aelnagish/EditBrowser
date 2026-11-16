@@ -16,7 +16,7 @@ import json
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QSettings, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QObject, QSettings, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QGuiApplication, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
@@ -39,7 +39,7 @@ RECENT_KEY = "genome_browser/recent"        # session files, last used first
 LAYOUT_KEY = "genome_browser/open_tabs"     # the tabs of each side when last closed
 _LINK_KEY = "genome_browser/link_sides"     # the two sides follow each other
 _UNLOAD_KEY = "genome_browser/unload_hidden"  # unload tabs hidden for a while
-MAX_RECENT = 8
+MAX_RECENT = 100                            # the Sessions list scrolls after 30
 UNLOAD_AFTER_S = 10 * 60                    # a tab hidden this long is unloaded
 _UNLOAD_CHECK_MS = 60 * 1000
 
@@ -52,6 +52,28 @@ def _settings() -> QSettings:
     return QSettings()
 
 
+class _RecentSessions(QObject):
+    """Tells every window's Sessions list when the recent sessions change, so the
+    lists stay the same in all windows and tabs."""
+
+    changed = Signal()
+
+
+_recent_hub: _RecentSessions | None = None
+
+
+def recent_sessions_hub() -> _RecentSessions:
+    global _recent_hub
+    if _recent_hub is None:
+        _recent_hub = _RecentSessions()
+    return _recent_hub
+
+
+def _set_recent(keep: list[str]) -> None:
+    _settings().setValue(RECENT_KEY, keep)
+    recent_sessions_hub().changed.emit()
+
+
 def recent_sessions() -> list[Path]:
     """Genome browser sessions opened before, last used first (existing ones only)."""
     raw = _settings().value(RECENT_KEY) or []
@@ -62,7 +84,24 @@ def recent_sessions() -> list[Path]:
 
 def remember_session(session: Path) -> None:
     keep = [str(session)] + [str(p) for p in recent_sessions() if p != Path(session)]
-    _settings().setValue(RECENT_KEY, keep[:MAX_RECENT])
+    _set_recent(keep[:MAX_RECENT])
+
+
+def forget_session(session: Path) -> None:
+    """Off the recent list (the file is left alone)."""
+    keep = [str(p) for p in recent_sessions() if p != Path(session)]
+    _set_recent(keep)
+
+
+def rename_recent_session(old: Path, new: Path) -> None:
+    """A session file was renamed: its place in the recent list goes with it."""
+    raw = _settings().value(RECENT_KEY) or []
+    if isinstance(raw, str):
+        raw = [raw]
+    keep = [str(new) if Path(p) == Path(old) else str(p) for p in raw if p]
+    if str(new) not in keep:
+        keep.insert(0, str(new))
+    _set_recent(keep[:MAX_RECENT])
 
 
 def session_reference(session: Path) -> Path | None:
@@ -154,6 +193,23 @@ class _GenomeTab:
         return self.panel is None
 
 
+class _GenomeTabsPane(QTabWidget):
+    """One side's genome tabs; tells the window when tabs come and go (the tab bar
+    shows only with more than one genome)."""
+
+    def __init__(self, on_count_changed, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._on_count_changed = on_count_changed
+
+    def tabInserted(self, index: int) -> None:  # noqa: N802
+        super().tabInserted(index)
+        self._on_count_changed()
+
+    def tabRemoved(self, index: int) -> None:  # noqa: N802
+        super().tabRemoved(index)
+        self._on_count_changed()
+
+
 class GenomeBrowserWindow(QMainWindow):
     # another genome: a session file or FASTA to open (a new tab), or None to pick one
     genomeRequested = Signal(object)
@@ -234,7 +290,7 @@ class GenomeBrowserWindow(QMainWindow):
     # ------------------------------------------------------------------- sides
 
     def _add_pane(self) -> QTabWidget:
-        pane = QTabWidget(self.splitter)
+        pane = _GenomeTabsPane(self._update_tab_bars, self.splitter)
         pane.setObjectName("GenomeTabs")
         pane.setDocumentMode(True)
         pane.setTabsClosable(True)
@@ -257,7 +313,19 @@ class GenomeBrowserWindow(QMainWindow):
         self._even_sides()
         QTimer.singleShot(0, self, self._even_sides)     # once the new side is laid out
         self._style_panes()
+        self._update_tab_bars()
         return pane
+
+    def _update_tab_bars(self) -> None:
+        """One genome open: no tab bar (nothing to switch to or tell apart); two
+        genomes, or two sides, bring it back with its + button."""
+        panes = getattr(self, "_panes", [])
+        show = len(panes) > 1 or sum(p.count() for p in panes) > 1
+        for p in panes:
+            p.tabBar().setVisible(show)
+            corner = p.cornerWidget(Qt.Corner.TopRightCorner)
+            if corner is not None:
+                corner.setVisible(show)
 
     def _even_sides(self) -> None:
         n = len(self._panes)
@@ -274,6 +342,7 @@ class GenomeBrowserWindow(QMainWindow):
         pane.deleteLater()
         self._active = 0
         self._style_panes()
+        self._update_tab_bars()
         self._after_switch()
 
     @property
@@ -795,9 +864,9 @@ class GenomeBrowserWindow(QMainWindow):
         act = menu.addAction("Save Session…", lambda: self.save_session_as())
         act.setShortcut(QKeySequence.StandardKey.SaveAs)
         menu.addSeparator()
-        act = menu.addAction("Save Image…", lambda: self.panel.save_image())
+        act = menu.addAction("Export Image…", lambda: self.panel.save_image())
         act.setShortcut(QKeySequence("Ctrl+Shift+E"))
-        act.setToolTip("The view as PNG or SVG (vector), every track at full height")
+        act.setToolTip("The view as PNG, PDF or SVG (both vector), every track at full height")
         files = self.panel._files_menu
         files.setTitle("Files")
         if files.actions():

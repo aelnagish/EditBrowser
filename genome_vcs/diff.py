@@ -148,6 +148,29 @@ def diff_states(a: dict[str, str], b: dict[str, str], load=None) -> list[Change]
             continue
         ta = load(ha) if ha is not None else None
         tb = load(hb) if hb is not None else None
+        if key.startswith(ser.REVIEW):
+            gene = key[len(ser.REVIEW):]
+            if tb is None:
+                what = "the manager's word was taken back"
+            else:
+                info = ser.review_parse(tb)
+                what = f"{info.get('state', '?')} by {info.get('by') or '?'}" + \
+                    (f": {info['note']}" if info.get("note") else "")
+            out.append(Change(gene, "changed", ("", 0, 0, "."), [what]))
+            continue
+        if key.startswith(ser.TWO):
+            # the second version of a gene, kept until its curators settle it
+            gene = key[len(ser.TWO):]
+            place = ser.unit_place((tb or ta or "").partition("\n")[2])
+            if tb is None:
+                what = "the two versions were settled"
+            else:
+                info, _kept = ser.two_parse(tb)
+                what = (f"two versions: {info.get('shown') or '?'}'s is shown, "
+                        f"{info.get('kept') or '?'}'s is kept"
+                        + (f"; {info['ask']} asked a manager" if info.get("ask") else ""))
+            out.append(Change(gene, "changed", place, [what]))
+            continue
         if ta is not None and tb is not None and ser.semantic(ta) == ser.semantic(tb):
             continue                       # only stamps or line order
         place = ser.unit_place(tb if tb is not None else ta)

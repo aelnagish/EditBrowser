@@ -407,6 +407,20 @@ _TYPE_COLORS = {
     "transposable_element": "#c9302c",
     "ltr": "#e67e22",
     "tir": "#9b59b6",
+    # RepeatMasker classes (class/family, coloured by its first part)
+    "ty3_gypsy": "#d35400",
+    "ty1_copia": "#c0392b",
+    "class_i/line": "#16a085",
+    "class_i/sine": "#27ae60",
+    "line": "#16a085",
+    "sine": "#27ae60",
+    "dna": "#8e44ad",
+    "rc": "#2980b9",
+    "helitron": "#2980b9",
+    "repeat/satellite": "#7f6a00",
+    "satellite": "#7f6a00",
+    "simple_repeat": "#95a5a6",
+    "low_complexity": "#b0b7bd",
     "snp": "#3498db",
     "indel": "#e74c3c",
     "mnp": "#e67e22",
@@ -421,6 +435,11 @@ def _feature_color(feature_type: str) -> str:
     for prefix, color in _TYPE_COLORS.items():
         if key.startswith(prefix):
             return color
+    # a RepeatMasker class path (Class_II/Subclass_2/Helitron): its deeper parts
+    for part in key.split("/")[1:]:
+        for prefix, color in _TYPE_COLORS.items():
+            if part.startswith(prefix):
+                return color
     return "#7f8c8d"
 
 

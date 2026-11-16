@@ -18,10 +18,11 @@ once per sequence with ``np.add.at``.
 BAM / CRAM are never read whole when they are indexed: with pysam (macOS /
 Linux) only the visible window is fetched, padded and cached, and reads are
 only fetched below ``BAM_READ_WINDOW``. Wider views show coverage from a
-``.rvcov.npz`` cache built once in the background (``build_bam_coverage``), or
-a hint to zoom in. The same ``.rvcov.npz`` also stores splice junctions
-(``__junc__<chrom>``) for the editing track's RNA checks when the BAM is
-unchanged. Without pysam (Windows wheels do not exist) a small BAM
+``<bam>.bw`` bigWig built once in the background (``build_bam_coverage``), or
+a hint to zoom in. When the BAM has spliced reads (RNA-seq), the same pass
+also writes its splice junctions as a standard BED, ``<bam>.junctions.bed``, for
+the junction track and the gene editor's RNA checks. Older ``.rvcov.npz`` caches (coverage and junctions in one file) are
+still read. Without pysam (Windows wheels do not exist) a small BAM
 (< ``BAM_MEMORY_LIMIT``) is decoded by a pure-Python reader into memory, and a
 larger one gets a clear message. ``samtools`` on PATH is used for CRAM.
 
@@ -53,7 +54,12 @@ KIND_JUNCTION = "junction"       # splice junctions of an RNA-seq BAM's reads
 KIND_COVERAGE = "coverage"       # depth histogram of a BAM / SAM (own track)
 
 COV_BIN = 64                     # bp per bin of the in-memory coverage profile
-BAM_READ_WINDOW = 100_000        # wider than this: coverage only for BAM / CRAM
+BAM_READ_WINDOW = 200_000        # wider than this: coverage only (Display > Reads up to)
+BAM_READ_WINDOW_MAX = 1_000_000  # the most that setting allows (a read is < 1 px past it)
+VIEW_READ_BUDGET = 1_000_000     # reads in one view at most (Display > Max reads)
+#: below BAM_READ_WINDOW reads show wherever there are few enough of them
+#: (``IndexedBamTrack.VIEW_READ_BUDGET``); before the depth is known, up to this wide
+READS_UNKNOWN_DEPTH_SPAN = 100_000
 BAM_MEMORY_LIMIT = 300_000_000   # bytes: pure-Python BAM reader loads files up to this
 BAM_FETCH_LIMIT = 50_000         # reads kept per fetched window (downsampled beyond)
 SESSION_SUFFIX = ".rvgb"
@@ -68,16 +74,21 @@ BAM_SUFFIXES = (".bam", ".cram")
 BIGWIG_SUFFIXES = (".bw", ".bigwig")
 BEDGRAPH_SUFFIXES = (".bedgraph", ".bdg", ".bedgraph.gz", ".bdg.gz")
 BLAST_SUFFIXES = (".blast", ".blastn", ".outfmt6", ".m8", ".tsv", ".txt", ".tab")
+REPEATMASKER_SUFFIXES = (".out", ".out.gz")    # RepeatMasker output (also found by content)
 
+
+
+RUST_MISSING = (
+    "GenomeFlow needs its compiled Rust helpers (module genomeflow_rs), which this "
+    "Python does not have. Start GenomeFlow with ./GenomeFlow.py (it switches to the "
+    "project's .venv, which has them), or build them for this Python with "
+    "rust/build.sh /path/to/python (needs Rust from https://rustup.rs).")
 
 
 def _load_rust():
-    """The compiled helpers (``rust/`` in the repository, module ``genomeflow_rs``), or
-    None: everything they do also exists in Python below, with the same results, so
-    GenomeFlow runs without them (only slower on deep BAMs). ``GENOMEFLOW_RUST=0``
-    turns them off."""
-    if os.environ.get("GENOMEFLOW_RUST", "1").strip().lower() in ("0", "false", "no", "off"):
-        return None
+    """The compiled helpers (``rust/`` in the repository, module ``genomeflow_rs``).
+    GenomeFlow draws reads only through them (no slower Python copy), so a Python
+    without them cannot show BAM tracks: ``require_rust`` says how to get them."""
     try:
         import genomeflow_rs as rs
     except Exception:  # noqa: BLE001 - not built, or built for another Python
@@ -86,12 +97,30 @@ def _load_rust():
 
 
 _RS = _load_rust()
-_RS_MIN = 64                     # below this many reads the Python loop is as quick
 
 
 def rust_active() -> bool:
-    """True when the compiled helpers are in use."""
+    """True when the compiled helpers are loaded (GenomeFlow cannot start without)."""
     return _RS is not None
+
+
+def set_read_limits(window_bp: int | None = None, max_reads: int | None = None) -> None:
+    """Display settings: the widest view that shows reads (and junctions from reads),
+    and the most reads one view may hold. Applies to every BAM track at once."""
+    global BAM_READ_WINDOW, VIEW_READ_BUDGET
+    if window_bp is not None:
+        BAM_READ_WINDOW = max(1_000, min(BAM_READ_WINDOW_MAX, int(window_bp)))
+        IndexedBamTrack.read_window = BAM_READ_WINDOW
+    if max_reads is not None:
+        VIEW_READ_BUDGET = max(10_000, int(max_reads))
+        IndexedBamTrack.VIEW_READ_BUDGET = VIEW_READ_BUDGET
+
+
+def require_rust():
+    """The compiled helpers, or a TrackError explaining how to get them."""
+    if _RS is None:
+        raise TrackError(RUST_MISSING)
+    return _RS
 
 
 def _i64(a) -> np.ndarray:
@@ -156,10 +185,11 @@ class ChromIndex:
                                  count=len(items))
             ends = np.fromiter((it.end for it in items), dtype=np.int64, count=len(items))
         if len(items) > 1:
-            # by start, then end; reads from a sorted BAM are usually in order already,
-            # so the list is only rebuilt when it is not
-            order = np.lexsort((ends, starts))
-            if (order[1:] < order[:-1]).any():
+            # by start, then longer first (matches row packing: long ONT reads on top);
+            # reads from a sorted BAM are usually in start order already, so the list
+            # is only rebuilt when it is not
+            order = np.lexsort((-ends, starts))
+            if (order != np.arange(len(order))).any():
                 items[:] = [items[i] for i in order.tolist()]
                 starts, ends = starts[order], ends[order]
                 if cols is not None:
@@ -200,7 +230,7 @@ class ChromIndex:
         excluded), built once."""
         if self._blk is None:
             items = self.items
-            if (_RS is not None and len(items) >= _RS_MIN
+            if (_RS is not None and items
                     and type(getattr(items[0], "seg", None)) is _RS.Record):
                 try:
                     self._blk = _RS.block_arrays([it.seg for it in items])
@@ -270,28 +300,8 @@ def _max_per_point(values: np.ndarray, n: int) -> np.ndarray:
 
 
 def pack_rows(starts: np.ndarray, ends: np.ndarray, gap: int = 2) -> tuple[list[int], int]:
-    """Greedy first-fit rows for intervals sorted by start (genome-browser 'expanded')."""
-    import heapq
-
-    if _RS is not None and len(starts) >= _RS_MIN:
-        return _RS.pack_rows(_i64(starts), _i64(ends), gap)
-
-    rows: list[int] = []
-    free: list[tuple[int, int]] = []      # (end + gap, row) of each row's last item
-    spare: list[int] = []                 # rows whose last item ended (min-heap)
-    count = 0
-    for s, e in zip(starts.tolist(), ends.tolist()):
-        while free and free[0][0] <= s:
-            _end, r = heapq.heappop(free)
-            heapq.heappush(spare, r)
-        if spare:
-            r = heapq.heappop(spare)
-        else:
-            r = count
-            count += 1
-        rows.append(r)
-        heapq.heappush(free, (e + gap, r))
-    return rows, count
+    """IGV-style rows: at each start take the longest read, fill left-to-right."""
+    return require_rust().pack_rows(_i64(starts), _i64(ends), gap)
 
 
 def _pair_span(it, chrom: str | None):
@@ -795,6 +805,97 @@ def _merge_blocks(blocks: list[tuple[int, int, int]]) -> list[tuple[int, int, in
     return [tuple(b) for b in merged]
 
 
+
+# ---------------------------------------------------------------- RepeatMasker
+
+
+def _rm_fields(line: str) -> tuple | None:
+    """One RepeatMasker hit (.out, or its tab-separated table) as (sequence, start0,
+    end, strand, repeat, class/family, info), or None for headers and blank lines.
+    The strand column is "+" or "C" in .out; tables often leave it out for "+"."""
+    cols = line.split()
+    if len(cols) < 13 or not cols[0].replace(".", "", 1).isdigit():
+        return None
+    try:
+        sw = int(float(cols[0]))
+        div, dele, ins = float(cols[1]), float(cols[2]), float(cols[3])
+        start, end = int(cols[5]), int(cols[6])
+    except ValueError:
+        return None
+    rest = cols[8:]
+    strand = "+"
+    if rest[0] in ("+", "C"):
+        strand = "-" if rest[0] == "C" else "+"
+        rest = rest[1:]
+    if len(rest) < 4:
+        return None
+    repeat, family = rest[0], rest[1]
+    p1, p2, p3 = (rest[2:5] + ["", "", ""])[:3]
+    if strand == "-":      # complement: (left) begin end in the repeat's coordinates
+        r_from, r_to, r_left = p3, p2, p1
+    else:
+        r_from, r_to, r_left = p1, p2, p3
+    info = {"Divergence": f"{div:g} %",
+            "Deleted": f"{dele:g} %", "Inserted": f"{ins:g} %",
+            "In repeat": f"{r_from}–{r_to} {r_left.strip()}".strip(),
+            "SW score": str(sw)}
+    if len(rest) > 5 and rest[5].isdigit():
+        info["RepeatMasker ID"] = rest[5]
+    if rest[-1] == "*":
+        info["Overlaps a higher-scoring hit"] = "yes"
+    return cols[4], start - 1, end, strand, repeat, family, info
+
+
+def looks_like_repeatmasker(path: Path, lines: int = 20) -> bool:
+    """A RepeatMasker .out (or the same table, tab-separated: "SW score  % div. …")."""
+    try:
+        with _open_text(path) as fh:
+            for _ in range(lines):
+                line = fh.readline()
+                if not line:
+                    break
+                head = line.strip().lower()
+                if not head:
+                    continue
+                if head.startswith(("sw", "score")) and "div" in head:
+                    return True
+                return _rm_fields(line) is not None
+    except OSError:
+        return False
+    return False
+
+
+class RepeatMaskerTrack(AnnotationTrack):
+    """RepeatMasker output (.out, or the same table tab-separated): each hit a feature
+    named after the repeat, typed by its class/family (coloured by class), with
+    divergence, indels, position in the repeat and score on hover."""
+
+    format = "repeatmasker"
+
+    def __init__(self, path: Path, name: str | None = None) -> None:
+        Track.__init__(self, path, name)
+        by_chrom: dict[str, list[TrackItem]] = {}
+        with _open_text(self.path) as fh:
+            for line in fh:
+                hit = _rm_fields(line)
+                if hit is None:
+                    continue
+                chrom, s, e, strand, repeat, family, info = hit
+                if e <= s:
+                    continue
+                by_chrom.setdefault(chrom, []).append(
+                    TrackItem(s, e, strand, repeat, family, info=info))
+        if not by_chrom:
+            raise TrackError(f"No RepeatMasker hits found in {self.path.name}.")
+        counts: dict[str, int] = {}
+        for v in by_chrom.values():
+            v.sort(key=lambda it: (it.start, it.end))
+            for it in v:
+                counts[it.kind] = counts.get(it.kind, 0) + 1
+        # repeat class/family -> hits in the file (for the track's colour key)
+        self.kind_counts = counts
+        self._chroms = {c: ChromIndex(v) for c, v in by_chrom.items()}
+
 # ---------------------------------------------------------------- PAF
 
 
@@ -1149,7 +1250,7 @@ def prime_mismatches(items, reference: str) -> None:
         return
     todo = [it for it in items if isinstance(it, BamItem)
             and (it._mm is None or it._mm[0] is not reference)]
-    if len(todo) < 8:
+    if not todo:
         return
     if _RS is not None:
         rec = _RS.Record
@@ -1251,33 +1352,6 @@ def _reference_codes(reference: str) -> np.ndarray:
     return _REF_CODES[1]
 
 
-class SamTrack(Track):
-    format = "sam"
-
-    SEQ_BUDGET = 300_000_000   # query bases kept in memory for mismatch drawing
-
-    def __init__(self, path: Path, name: str | None = None) -> None:
-        super().__init__(path, name)
-        by_chrom: dict[str, list[TrackItem]] = {}
-        kept = 0
-        header: list[str] = []
-        with _open_text(self.path) as fh:
-            for line in fh:
-                if line.startswith("@"):
-                    header.append(line)
-                    continue
-                rec = parse_sam_record(line, keep_seq=kept < self.SEQ_BUDGET)
-                if rec is not None:
-                    kept += len(rec[1].seq)
-                    by_chrom.setdefault(rec[0], []).append(rec[1])
-        if kept >= self.SEQ_BUDGET:
-            self.warnings.append("Large file: differences are shown for the first reads only.")
-        if not by_chrom:
-            raise TrackError(f"No mapped reads found in {self.path.name}.")
-        self._chroms = {c: ChromIndex(v) for c, v in by_chrom.items()}
-        self.read_groups = parse_read_groups(header)
-
-
 # BAM
 
 
@@ -1297,7 +1371,45 @@ def bam_index_path(path: Path) -> Path | None:
     return None
 
 
-def coverage_cache_path(path: Path) -> Path:
+#: bin of the coverage bigWig: one value per 50 bp is finer than a screen pixel at
+#: a 100 kb view (well inside ``BAM_READ_WINDOW``) over ~1,500 px
+COVERAGE_BIN = 50
+
+
+def is_bam_coverage_bigwig(track) -> bool:
+    """A BAM's coverage bigWig (``<name>_rv.bw``, or the older ``<name>.bam.bw``)."""
+    return (getattr(track, "kind", None) == KIND_SIGNAL
+            and Path(str(getattr(track, "path", ""))).name.endswith(("_rv.bw", ".bam.bw")))
+
+
+def bam_bigwig_path(path: Path) -> Path:
+    """The coverage bigWig of a BAM / CRAM: ``<name>_rv.bw`` beside it (sample.bam →
+    sample_rv.bw)."""
+    path = Path(path)
+    return path.with_name(path.stem + "_rv.bw")
+
+
+def bam_junctions_path(path: Path) -> Path:
+    """Splice junctions of an RNA-seq BAM, found while building its coverage:
+    ``<name>_rv.junctions.bed`` beside it."""
+    path = Path(path)
+    return path.with_name(path.stem + "_rv.junctions.bed")
+
+
+def _early_bigwig_paths(path: Path) -> list[Path]:
+    """Names the coverage files had for a day (``sample.bam.bw``,
+    ``sample.bam.junctions.bed``): still read, replaced on the next build."""
+    path = Path(path)
+    return [path.with_name(path.name + ".bw"), path.with_name(path.name + ".junctions.bed")]
+
+
+#: the old name of the coverage file (now the bigWig)
+coverage_cache_path = bam_bigwig_path
+
+
+def _legacy_cache_path(path: Path) -> Path:
+    """Coverage + junctions in one file, as written before the bigWig (still read)."""
+    path = Path(path)
     return path.with_name(path.name + ".rvcov.npz")
 
 
@@ -1324,13 +1436,16 @@ def _bam_hardlinks(path: Path) -> list[Path]:
     return out or [path]
 
 
-def _share_cache_with_hardlinks(path: Path, cache: Path) -> None:
-    """Give each hard-linked BAM its own ``.rvcov.npz`` name (same bytes)."""
+def _share_cache_with_hardlinks(path: Path, cache: Path,
+                                namer: Callable[[Path], Path] | None = None) -> None:
+    """Give each hard-linked BAM its own cache name (same bytes); ``namer`` gives
+    a BAM's cache path (default: the coverage bigWig)."""
     import os
     import shutil
 
+    namer = namer or bam_bigwig_path
     for sib in _bam_hardlinks(path):
-        dest = coverage_cache_path(sib)
+        dest = namer(sib)
         try:
             if dest.resolve() == cache.resolve():
                 continue
@@ -1387,9 +1502,23 @@ def _strand_from_pysam(aln) -> int:
 
 
 class _WindowCache:
-    def __init__(self, size: int = 6) -> None:
+    """Least recently used entries, at most ``size`` of them and, when ``max_reads``
+    is set, at most that many reads in all (an entry is ``(reads, ...)``): many
+    shallow tiles fit for a wide view, while deep tiles (each up to BAM_FETCH_LIMIT
+    reads) still cannot fill the memory."""
+
+    def __init__(self, size: int = 6, max_reads: int | None = None) -> None:
         self._data: OrderedDict = OrderedDict()
         self.size = size
+        self.max_reads = max_reads
+        self._reads = 0
+
+    @staticmethod
+    def _weight(value) -> int:
+        try:
+            return len(value[0])
+        except (TypeError, IndexError, KeyError):
+            return 0
 
     def get(self, key):
         if key in self._data:
@@ -1398,72 +1527,36 @@ class _WindowCache:
         return None
 
     def put(self, key, value) -> None:
+        old = self._data.get(key)
+        if old is not None:
+            self._reads -= self._weight(old)
         self._data[key] = value
+        self._reads += self._weight(value)
         self._data.move_to_end(key)
-        while len(self._data) > self.size:
-            self._data.popitem(last=False)
+        while len(self._data) > 1 and (
+                len(self._data) > self.size
+                or (self.max_reads is not None and self._reads > self.max_reads)):
+            _k, gone = self._data.popitem(last=False)
+            self._reads -= self._weight(gone)
 
 
 def _pack_right(starts, ends, last_end: list[int], first_start: list[int],
                 gap: int = 2) -> list[int]:
-    """Rows for reads sorted by start that all start right of the rows already used:
-    the earlier rows keep their reads (so drawn tiles stay valid)."""
-    import heapq
-
-    if _RS is not None and len(starts) >= _RS_MIN:
-        rows, le, fs = _RS.pack_right(_i64(starts), _i64(ends), last_end, first_start, gap)
-        last_end[:] = le
-        first_start[:] = fs
-        return rows
-
-    free = [(le + gap, r) for r, le in enumerate(last_end)]
-    heapq.heapify(free)
-    spare: list[int] = []
-    rows = []
-    for s_, e_ in zip(starts.tolist(), ends.tolist()):
-        while free and free[0][0] <= s_:
-            heapq.heappush(spare, heapq.heappop(free)[1])
-        if spare:
-            r = heapq.heappop(spare)
-        else:
-            r = len(last_end)
-            last_end.append(e_)
-            first_start.append(s_)
-        last_end[r] = max(last_end[r], e_)
-        rows.append(r)
-        heapq.heappush(free, (e_ + gap, r))
+    """IGV pack into existing rows from each row's end, then new rows."""
+    rows, le, fs = require_rust().pack_right(_i64(starts), _i64(ends), last_end,
+                                             first_start, gap)
+    last_end[:] = le
+    first_start[:] = fs
     return rows
 
 
 def _pack_left(starts, ends, last_end: list[int], first_start: list[int],
                gap: int = 2) -> list[int]:
     """Mirror of ``_pack_right`` for reads added on the left of the used rows."""
-    import heapq
-
-    if _RS is not None and len(starts) >= _RS_MIN:
-        rows, le, fs = _RS.pack_left(_i64(starts), _i64(ends), last_end, first_start, gap)
-        last_end[:] = le
-        first_start[:] = fs
-        return rows
-
-    s_list, e_list = starts.tolist(), ends.tolist()
-    free = [(-(fs - gap), r) for r, fs in enumerate(first_start)]
-    heapq.heapify(free)
-    spare: list[int] = []
-    rows = [0] * len(s_list)
-    for i in sorted(range(len(s_list)), key=lambda k: -e_list[k]):
-        s_, e_ = s_list[i], e_list[i]
-        while free and -free[0][0] >= e_:
-            heapq.heappush(spare, heapq.heappop(free)[1])
-        if spare:
-            r = heapq.heappop(spare)
-        else:
-            r = len(first_start)
-            last_end.append(e_)
-            first_start.append(s_)
-        first_start[r] = min(first_start[r], s_)
-        rows[i] = r
-        heapq.heappush(free, (-(s_ - gap), r))
+    rows, le, fs = require_rust().pack_left(_i64(starts), _i64(ends), last_end,
+                                            first_start, gap)
+    last_end[:] = le
+    first_start[:] = fs
     return rows
 
 
@@ -1540,8 +1633,9 @@ def _pack_left_pairs(items, starts, ends, last_end: list[int], first_start: list
 
 
 class _BamRegion:
-    """Reads of consecutive BAM tiles with stable rows. It grows tile by tile at
-    either end while panning, so rows already drawn never move."""
+    """Reads of consecutive BAM tiles. Rows use IGV's packer (longest at each
+    start, rows filled left-to-right) over every loaded tile together, so long
+    ONT reads that begin left of the view sit on top like in IGV."""
 
     MAX_TILES = 32
 
@@ -1549,6 +1643,7 @@ class _BamRegion:
                  pairs: bool = False) -> None:
         self.key = key
         self.serial = serial
+        self.pack_id = 0                  # bumps when IGV-repack changes rows
         self.tile = tile
         self.group_fn = group_fn
         self.pairs = pairs
@@ -1575,27 +1670,96 @@ class _BamRegion:
         ix = self._chunk(items)
         if not self.chunks:
             self.lo = t
+        self.chunks[t] = ix
+        self.hi = t + 1
         if self.pairs:
             ix._lanes = _pack_right_pairs(ix.items, ix.starts, ix.ends, self.last_end,
                                           self.first_start, self.placed, self.key)
+            self._pack_groups(ix, _pack_right_pairs)
         else:
-            ix._lanes = _pack_right(ix.starts, ix.ends, self.last_end, self.first_start)
-        self._pack_groups(ix, _pack_right_pairs if self.pairs else _pack_right)
-        self.chunks[t] = ix
-        self.hi = t + 1
+            self._repack_all()
 
     def add_left(self, t: int, items: list[TrackItem]) -> None:
         ix = self._chunk(items)
+        self.chunks[t] = ix
+        self.lo = t
         if self.pairs:
             ix._lanes = _pack_left_pairs(ix.items, ix.starts, ix.ends, self.last_end,
                                          self.first_start, self.placed, self.key)
+            self._pack_groups(ix, _pack_left_pairs)
         else:
-            ix._lanes = _pack_left(ix.starts, ix.ends, self.last_end, self.first_start)
-        self._pack_groups(ix, _pack_left_pairs if self.pairs else _pack_left)
-        self.chunks[t] = ix
-        self.lo = t
+            self._repack_all()
+
+    def _repack_all(self) -> None:
+        """IGV pack over every loaded tile (and each group, when grouping)."""
+        self.pack_id += 1
+        self.last_end = []
+        self.first_start = []
+        self.groups = {}
+        self.group_placed = {}
+        tiles = [self.chunks[t] for t in range(self.lo, self.hi) if t in self.chunks]
+        if not tiles:
+            return
+        if self.group_fn is None:
+            starts = np.concatenate([ix.starts for ix in tiles])
+            ends = np.concatenate([ix.ends for ix in tiles])
+            rows, _n = pack_rows(starts, ends)
+            if rows:
+                n_rows = max(rows) + 1
+                self.last_end = [-(10 ** 18)] * n_rows
+                self.first_start = [10 ** 18] * n_rows
+                for s, e, r in zip(starts.tolist(), ends.tolist(), rows):
+                    if s < self.first_start[r]:
+                        self.first_start[r] = s
+                    if e > self.last_end[r]:
+                        self.last_end[r] = e
+            off = 0
+            for ix in tiles:
+                n = len(ix)
+                ix._lanes = list(rows[off:off + n])
+                off += n
+            return
+        # group by label across all tiles, IGV-pack each group, map back
+        labels_per: list[list] = []
+        all_labels: list = []
+        for ix in tiles:
+            labs = [self.group_fn(it) for it in ix.items]
+            labels_per.append(labs)
+            all_labels.extend(labs)
+        by: dict = {}
+        flat_i = 0
+        for ix, labs in zip(tiles, labels_per):
+            for j, g in enumerate(labs):
+                by.setdefault(g, []).append((ix, j, flat_i))
+                flat_i += 1
+        group_rows_flat = [0] * flat_i
+        for g, members in by.items():
+            s = np.fromiter((m[0].starts[m[1]] for m in members), dtype=np.int64,
+                            count=len(members))
+            e = np.fromiter((m[0].ends[m[1]] for m in members), dtype=np.int64,
+                            count=len(members))
+            got, _n = pack_rows(s, e)
+            n_rows = (max(got) + 1) if got else 0
+            le = [-(10 ** 18)] * n_rows
+            fs = [10 ** 18] * n_rows
+            for (_ix, _j, fi), r, s_, e_ in zip(members, got, s.tolist(), e.tolist()):
+                group_rows_flat[fi] = r
+                if s_ < fs[r]:
+                    fs[r] = s_
+                if e_ > le[r]:
+                    le[r] = e_
+            self.groups[g] = (le, fs)
+        # also assign overall lanes (row within the track = group-local for paint)
+        off = 0
+        for ix, labs in zip(tiles, labels_per):
+            n = len(ix)
+            ix._labels = labs
+            ix._group_rows = group_rows_flat[off:off + n]
+            ix._lanes = list(ix._group_rows)
+            off += n
 
     def _pack_groups(self, ix: ChromIndex, pack) -> None:
+        """Incremental group pack (paired-read path only)."""
         if self.group_fn is None:
             return
         labels = [self.group_fn(it) for it in ix.items]
@@ -1606,12 +1770,9 @@ class _BamRegion:
         for g, idx in by.items():
             last_end, first_start = self.groups.setdefault(g, ([], []))
             arr = np.asarray(idx)
-            if self.pairs:
-                got = pack([ix.items[i] for i in idx], ix.starts[arr], ix.ends[arr],
-                           last_end, first_start, self.group_placed.setdefault(g, {}),
-                           self.key)
-            else:
-                got = pack(ix.starts[arr], ix.ends[arr], last_end, first_start)
+            got = pack([ix.items[i] for i in idx], ix.starts[arr], ix.ends[arr],
+                       last_end, first_start, self.group_placed.setdefault(g, {}),
+                       self.key)
             for i, r in zip(idx, got):
                 rows[i] = r
         ix._labels, ix._group_rows = labels, rows
@@ -1798,6 +1959,14 @@ class CoverageTrack(Track):
     def reads_visible(self, start: int, end: int) -> bool:
         return self._src().reads_visible(start, end)
 
+    def read_span_here(self, start: int, end: int) -> int:
+        fn = getattr(self._src(), "read_span_here", None)
+        return fn(start, end) if fn is not None else BAM_READ_WINDOW
+
+    def reads_limited_by_depth(self, start: int, end: int) -> bool:
+        fn = getattr(self._src(), "reads_limited_by_depth", None)
+        return bool(fn(start, end)) if fn is not None else False
+
     def set_view_chrom(self, ref_id: str) -> None:
         src = self._src()
         fn = getattr(src, "set_view_chrom", None)
@@ -1874,6 +2043,14 @@ class JunctionTrack(Track):
 
     def reads_visible(self, start: int, end: int) -> bool:
         return self._src().reads_visible(start, end)
+
+    def read_span_here(self, start: int, end: int) -> int:
+        fn = getattr(self._src(), "read_span_here", None)
+        return fn(start, end) if fn is not None else BAM_READ_WINDOW
+
+    def reads_limited_by_depth(self, start: int, end: int) -> bool:
+        fn = getattr(self._src(), "reads_limited_by_depth", None)
+        return bool(fn(start, end)) if fn is not None else False
 
     def set_view_chrom(self, ref_id: str) -> None:
         src = self._src()
@@ -2049,11 +2226,11 @@ class IndexedBamTrack(Track):
     """BAM / CRAM with an index, read window by window through pysam."""
 
     format = "bam"
-    read_window = BAM_READ_WINDOW
+    read_window = BAM_READ_WINDOW     # set for every BAM by ``set_read_limits``
     TILE = 25_000               # smaller tiles: the first reads of a new place come sooner
     PAINT_WAIT = 0.015          # while drawing, wait at most this long for a tile (s)
     SAMPLE_BP = 50              # deep tiles keep at most a few reads starting per 50 bp
-    VIEW_READ_BUDGET = 1_000_000   # reads scanned for one view at most (deep data)
+    VIEW_READ_BUDGET = VIEW_READ_BUDGET   # reads scanned for one view at most
     HTS_THREADS = max(2, min(4, (os.cpu_count() or 2) // 2))   # htslib decompression threads
 
     def __init__(self, path: Path, name: str | None = None, *,
@@ -2085,8 +2262,19 @@ class IndexedBamTrack(Track):
         self._local = threading.local()
         ix_path = bam_index_path(self.path)
         self._rs_index = str(ix_path) if ix_path is not None else ""
-        self._rs_ok = bool(_RS is not None and self._open_args[1] == "rb" and ix_path
-                           is not None and ix_path.suffix.lower() in (".bai", ".csi"))
+        # a BAM is read only by the compiled reader (fast at any depth); CRAM, which
+        # it does not read, goes through pysam
+        self._rs_ok = self._open_args[1] == "rb"
+        if self._rs_ok:
+            if ix_path is None or ix_path.suffix.lower() not in (".bai", ".csi"):
+                raise TrackError(f"{self.path.name} has no .bai / .csi index. Index it "
+                                 "first (samtools index), then add the track again.")
+            try:
+                require_rust().BamFile(str(self.path), self._rs_index)
+            except TrackError:
+                raise
+            except Exception as exc:
+                raise TrackError(f"Cannot read {self.path.name}: {exc}") from exc
         self._want = None           # (chromosome, first tile, last tile) the view shows
         self.read_lead = 0          # the view scrolls right (1) / left (-1) / not (0)
         self._view_key = None       # chromosome on screen, kept after reads are dropped
@@ -2100,8 +2288,13 @@ class IndexedBamTrack(Track):
         self._layout_busy = None
         self._nonblocking = 0       # > 0 while the view draws: never wait long for a tile
         self._deadline = 0.0
-        self._cache = _WindowCache(size=16)
+        # a wide, sparse view reads up to three view widths of tiles while scrolling;
+        # deep tiles are capped by reads (16 full tiles, as before) so memory does
+        # not grow
+        self._cache = _WindowCache(size=3 * BAM_READ_WINDOW_MAX // self.TILE + 8,
+                                   max_reads=16 * BAM_FETCH_LIMIT)
         self._region = None          # (name, start, end, ChromIndex, serial)
+        self._view_req = None        # (chromosome, start, end) the view last asked for
         self._region_serial = 0
         self._cov_cache, self._junc_cache, self._junc_count = load_bam_caches(self.path)
         try:
@@ -2157,19 +2350,16 @@ class IndexedBamTrack(Track):
         cap = max(1, BAM_FETCH_LIMIT * step // self.TILE)
         rs = self._rs_bam()
         if rs is not None:
-            # the compiled reader: the same reads, picked by the same rule, without
-            # holding Python while the file is read (the window stays responsive)
-            try:
-                recs, starts, ends, flags, mapqs, n, truncated = rs.decode_tile(
-                    key, s, e, step, cap, BAM_FETCH_LIMIT)
-            except Exception:  # noqa: BLE001 - read it with pysam instead, from now on
-                self._rs_ok = False
-            else:
-                self._density[(key, t)] = n / self.TILE
-                items = _TileItems(map(_rs_item, recs, starts.tolist(), ends.tolist(),
-                                       flags.tolist(), mapqs.tolist()))
-                items.cols = (starts, ends, flags, mapqs)
-                return items, truncated
+            # the compiled reader: reads picked evenly, without holding Python while
+            # the file is read (the window stays responsive)
+            recs, starts, ends, flags, mapqs, n, truncated = rs.decode_tile(
+                key, s, e, step, cap, BAM_FETCH_LIMIT)
+            self._density[(key, t)] = n / self.TILE
+            items = _TileItems(map(_rs_item, recs, starts.tolist(), ends.tolist(),
+                                   flags.tolist(), mapqs.tolist()))
+            items.cols = (starts, ends, flags, mapqs)
+            return items, truncated
+        # CRAM only (pysam)
         if bam is None:
             bam = self._thread_bam()
         counts = [0] * (self.TILE // step + 1)
@@ -2217,17 +2407,12 @@ class IndexedBamTrack(Track):
         return bam
 
     def _rs_bam(self):
-        """This thread's handle of the compiled BAM reader, or None (CRAM, no .bai /
-        .csi next to the file, helpers not built, or it failed once on this file)."""
-        if _RS is None or not self._rs_ok:
+        """This thread's handle of the compiled BAM reader; None only for CRAM."""
+        if not self._rs_ok:
             return None
         rs = getattr(self._local, "rs", None)
         if rs is None:
-            try:
-                rs = self._local.rs = _RS.BamFile(str(self.path), self._rs_index)
-            except Exception:  # noqa: BLE001 - e.g. an index kind it does not read
-                self._rs_ok = False
-                return None
+            rs = self._local.rs = require_rust().BamFile(str(self.path), self._rs_index)
         return rs
 
     def _density_near(self, start: int, end: int) -> float | None:
@@ -2247,6 +2432,17 @@ class IndexedBamTrack(Track):
         lo, hi = max(0, start) // T, max(start, end - 1) // T
         got = [d for tt in range(lo - 2, hi + 3)
                if (d := self._density.get((key, tt))) is not None]
+        if hi - lo > 4:
+            # a wide view: its depth at a few places across it too (probes are ~1 ms,
+            # off the UI thread); None until they are all known
+            for tt in sorted({lo, lo + (hi - lo) // 4, (lo + hi) // 2,
+                              lo + 3 * (hi - lo) // 4, hi}):
+                d = self._density.get((key, tt))
+                if d is None:
+                    d = self._probe_density(key, tt)
+                if d is None:
+                    return None
+                got.append(d)
         if got:
             return max(got)
         return self._probe_density(key, (lo + hi) // 2)
@@ -2291,10 +2487,8 @@ class IndexedBamTrack(Track):
             if rs is not None:
                 try:
                     n, first, last = rs.probe(key, s, s + self.TILE, 2000)
-                except Exception:  # noqa: BLE001 - pysam from now on
-                    self._rs_ok = False
-                    rs = None
-                    n, first, last = 0, None, s
+                except Exception:  # noqa: BLE001 - a broken stretch: no reads known
+                    d = 0.0
             try:
                 for a in (() if rs is not None else
                           self._thread_bam().fetch(key, s, s + self.TILE)):
@@ -2325,15 +2519,26 @@ class IndexedBamTrack(Track):
             return False
         # very deep data: reads only where reading them stays quick (every read in
         # view is scanned to pick the sample); coverage only further out
+        # Limited by the number of reads, not by width: a sparse place shows reads
+        # far wider than a deep one.
         d = self._density_near(start, end)
-        return d is None or (end - start) * d <= self.VIEW_READ_BUDGET
+        if d is None:
+            return end - start <= READS_UNKNOWN_DEPTH_SPAN
+        return (end - start) * d <= self.VIEW_READ_BUDGET
 
     def read_span_here(self, start: int, end: int) -> int:
         """Widest view (bp) that shows reads around here."""
         d = self._density_near(start, end)
+        if d is None:
+            return min(self.read_window, READS_UNKNOWN_DEPTH_SPAN)
         if not d:
             return self.read_window
         return int(min(self.read_window, self.VIEW_READ_BUDGET / d))
+
+    def reads_limited_by_depth(self, start: int, end: int) -> bool:
+        """True when reads are hidden here for their number (not the width)."""
+        d = self._density_near(start, end)
+        return bool(d) and self.VIEW_READ_BUDGET / d < self.read_window
 
     def _tile(self, key: str, t: int, deadline: float | None = None):
         """Tile ``t``'s reads. With a ``deadline`` (while the view draws) a tile that
@@ -2407,6 +2612,7 @@ class IndexedBamTrack(Track):
         key = self.resolve(ref_id)
         if key is not None:
             self._view_key = key
+            self._view_req = (key, int(start), int(end))
         if key is None or not self.reads_visible(start, end):
             return
         length = self._lengths.get(key, end)
@@ -2488,7 +2694,20 @@ class IndexedBamTrack(Track):
         """Reads from one view width left to one right of [start, end), in tiles that
         are added as the view moves (decoded ahead in the background)."""
         key = self.resolve(ref_id)
-        if key is None or not self.reads_visible(start, end):
+        if key is None:
+            return None
+        vr = self._view_req
+        if not self._nonblocking and vr is not None and vr[0] == key:
+            # Not the view drawing (the gene editor's evidence, say): never move the
+            # rows away from the place on screen. Asking for reads somewhere else (or
+            # a window several views wide) used to start new rows there, then the
+            # view's next frame started its own again: the reads flashed between two
+            # layouts. Only the part on screen may load; past it, what is loaded.
+            near_lo, near_hi = vr[1] - self.TILE, vr[2] + self.TILE
+            if start < near_lo or end > near_hi:
+                r = self._region
+                return r if r is not None and r.key == key else None
+        if not self.reads_visible(start, end):
             return None
         length = self._lengths.get(key, end)
         span = max(1, end - start)
@@ -2688,9 +2907,26 @@ class IndexedBamTrack(Track):
         return r.complete_from(), hi
 
     def loaded_near(self, ref_id: str, start: int, end: int) -> bool:
-        """Whether any reads of [start, end) are loaded (a new place: not yet)."""
+        """Whether any reads of [start, end) are loaded (a new place: not yet).
+
+        Tiles decoded for this place but not yet in the rows are put in now. Only a
+        coverage or junction track of the same BAM used to do that, so a read track
+        shown without either stayed at "Loading reads…" with its tiles decoded."""
+        key = self.resolve(ref_id)
         r = self._region
-        return (r is not None and r.key == self.resolve(ref_id) and bool(r.chunks)
+        if (r is not None and r.key == key and bool(r.chunks)
+                and r.lo * r.tile < end and r.hi * r.tile > start):
+            return True
+        if key is None or end <= start or not self.reads_visible(start, end):
+            return False
+        T = self.TILE
+        with self._lock:
+            ready = all(self._cache.get((key, t)) is not None
+                        for t in range(max(0, start) // T, max(start, end - 1) // T + 1))
+        if not ready:
+            return False
+        r = self._region_for(ref_id, start, end)
+        return (r is not None and r.key == key and bool(r.chunks)
                 and r.lo * r.tile < end and r.hi * r.tile > start)
 
     def fetch_loaded(self, ref_id: str, start: int, end: int,
@@ -2744,7 +2980,9 @@ class IndexedBamTrack(Track):
         # version from 0 → serial and wipe every painted column, so later BAM
         # tracks (and the left of the view) showed coverage with no reads until
         # the bake budget caught up.
-        return (r.serial, tuple(sorted(r.groups))) if self.grouped else r.serial
+        # pack_id changes when IGV-repack reshuffles rows (new tiles loaded)
+        ver = (r.serial, r.pack_id)
+        return (*ver, tuple(sorted(r.groups))) if self.grouped else ver
 
     def _grouping_changed(self) -> None:
         self._region = None              # rows are packed again (groups, pairs, filter)
@@ -2771,7 +3009,7 @@ class IndexedBamTrack(Track):
         """Highest depth in [start, end).
 
         Zoomed in: from loaded BAM tiles (matches the live coverage strip).
-        Zoomed out: from ``.rvcov.npz`` — the tile-only path returned 0, which made
+        Zoomed out: from the coverage bigWig — the tile-only path returned 0, which made
         whole-scaffold views scale bars to peak 1 (solid grey) and show
         "depth max 1".
         """
@@ -2781,16 +3019,14 @@ class IndexedBamTrack(Track):
         if not self.reads_visible(start, end):
             if self._cov_cache is not None and key in self._cov_cache:
                 # Coarse bins: a short profile is enough for the scale / label.
-                cov = window_profile(self._cov_cache[key], self._cov_cache["__bin__"],
-                                     start, end, 512)
+                cov = self._cov_cache.profile(key, start, end, 512)
                 return float(cov.max()) if len(cov) else 0.0
             return 0.0
         r = self._region
         if r is None or r.key != key:
             # Tiles not in yet: coarse cache beats an empty strip / "depth max 1".
             if self._cov_cache is not None and key in self._cov_cache:
-                cov = window_profile(self._cov_cache[key], self._cov_cache["__bin__"],
-                                     start, end, 512)
+                cov = self._cov_cache.profile(key, start, end, 512)
                 return float(cov.max()) if len(cov) else 0.0
             return 0.0
         a, b = max(start, r.lo * r.tile), min(end, r.hi * r.tile)
@@ -2819,7 +3055,7 @@ class IndexedBamTrack(Track):
         if key is None:
             return None
         # Zoomed in (reads shown): use live per-base depth so the histogram matches
-        # ``coverage_peak`` / "depth max". The ``.rvcov.npz`` cache is 1 kb means —
+        # ``coverage_peak`` / "depth max". The coverage bigWig holds bin means —
         # using it here made bars look empty against a true peak of hundreds.
         if self.reads_visible(start, end):
             r = self._region_for(ref_id, start, end)
@@ -2836,20 +3072,18 @@ class IndexedBamTrack(Track):
                 return got
             # tiles still loading: coarse cache is better than a blank band
             if self._cov_cache is not None and key in self._cov_cache:
-                return window_profile(self._cov_cache[key], self._cov_cache["__bin__"],
-                                      start, end, n)
+                return self._cov_cache.profile(key, start, end, n)
             return None
         # Zoomed out: cache only (no read fetch just for coverage).
         if self._cov_cache is not None and key in self._cov_cache:
-            return window_profile(self._cov_cache[key], self._cov_cache["__bin__"],
-                                  start, end, n)
+            return self._cov_cache.profile(key, start, end, n)
         return None
 
     def find(self, text: str, limit: int = 50) -> list[tuple[str, TrackItem]]:
         return []
 
     def has_junction_cache(self) -> bool:
-        """True when ``.rvcov.npz`` has junction arrays (same file as coverage)."""
+        """True when junctions were scanned (coverage built; ``.junctions.bed`` for RNA)."""
         return self._junc_cache is not None
 
     def has_spliced_reads(self) -> bool:
@@ -2859,7 +3093,7 @@ class IndexedBamTrack(Track):
         return self._junc_count is not None and self._junc_count > 0
 
     def junctions(self, ref_id: str, start: int, end: int) -> np.ndarray:
-        # whole-genome cache (same .rvcov.npz as coverage): no BAM tile wait
+        # whole-genome cache (built with the coverage): no BAM tile wait
         if self._junc_cache is not None:
             key = self.resolve(ref_id)
             if key is None:
@@ -2894,7 +3128,10 @@ class IndexedBamTrack(Track):
         return got[(got[:, 1] > start) & (got[:, 0] < end)]
 
     def reload_coverage(self) -> None:
+        old = self._cov_cache
         self._cov_cache, self._junc_cache, self._junc_count = load_bam_caches(self.path)
+        if old is not None and old is not self._cov_cache:
+            old.close()
 
 
 class BamItem:
@@ -2902,7 +3139,8 @@ class BamItem:
     when the tile is decoded; blocks, identity, bases and tags come from the record
     when first needed, so a tile of 10,000 reads decodes in a few milliseconds."""
 
-    __slots__ = ("_clip", "_ins", "_layout", "_mm", "_rb", "end", "mapq", "secondary",
+    __slots__ = ("_clip", "_gp", "_ia", "_ins", "_layout", "_mk", "_mm", "_nst", "_rb", "end",
+                 "mapq", "secondary",
                  "seg", "start", "strand")
     kind = "alignment"
     cs = ""
@@ -3023,6 +3261,23 @@ class MemoryBamTrack(Track):
             raise TrackError(f"No mapped reads found in {self.path.name}.")
         self._chroms = {c: ChromIndex(v) for c, v in by_chrom.items()}
         self.read_groups = parse_read_groups(header)
+
+
+def _bam_header_refs(path: Path) -> list[tuple[str, int]]:
+    """(name, length) of each reference sequence in a BAM header."""
+    with gzip.open(path, "rb") as fh:
+        if fh.read(4) != b"BAM\x01":
+            raise TrackError(f"{Path(path).name} is not a BAM file.")
+        (l_text,) = struct.unpack("<i", fh.read(4))
+        fh.read(l_text)
+        (n_ref,) = struct.unpack("<i", fh.read(4))
+        out = []
+        for _ in range(n_ref):
+            (l_name,) = struct.unpack("<i", fh.read(4))
+            name = fh.read(l_name)[:-1].decode()
+            (l_ref,) = struct.unpack("<i", fh.read(4))
+            out.append((name, l_ref))
+        return out
 
 
 def iter_bam(path: Path, *, keep_seq: bool = True,
@@ -3246,22 +3501,20 @@ def _rvc_scan_batch(path_str: str, mode: str, open_kw: dict, bin_size: int,
                     shards: list[tuple[str, int, int, int]],
                     ) -> list[tuple[str, np.ndarray, dict, int]]:
     """One process: open the BAM once, scan every shard in ``shards``."""
-    import pysam
-
     out: list[tuple[str, np.ndarray, dict, int]] = []
     ix_path = bam_index_path(Path(path_str))
-    if (_RS is not None and mode == "rb" and ix_path is not None
-            and ix_path.suffix.lower() in (".bai", ".csi")):
-        try:
-            rs = _RS.BamFile(path_str, str(ix_path))
-            for name, length, start, end in shards:
-                sums, junc = rs.coverage_scan(name, length, start, end, bin_size,
-                                              _RVC_SKIP_FLAGS)
-                bucket = {(a, b): [p, m, u] for a, b, p, m, u in junc.tolist()}
-                out.append((name, sums, bucket, max(1, end - start)))
-            return out
-        except Exception:  # noqa: BLE001 - scan it with pysam instead
-            out = []
+    if mode == "rb":                     # a BAM: only the compiled reader
+        if ix_path is None or ix_path.suffix.lower() not in (".bai", ".csi"):
+            raise TrackError(f"{Path(path_str).name} has no .bai / .csi index.")
+        rs = require_rust().BamFile(path_str, str(ix_path))
+        for name, length, start, end in shards:
+            sums, junc = rs.coverage_scan(name, length, start, end, bin_size,
+                                          _RVC_SKIP_FLAGS)
+            bucket = {(a, b): [p, m, u] for a, b, p, m, u in junc.tolist()}
+            out.append((name, sums, bucket, max(1, end - start)))
+        return out
+    import pysam  # CRAM
+
     with pysam.AlignmentFile(path_str, mode, threads=1, **(open_kw or {})) as bam:
         for name, length, start, end in shards:
             out.append(_rvc_scan_on_bam(bam, name, length, start, end, bin_size))
@@ -3306,14 +3559,17 @@ def _rvc_partition_shards(shards: list[tuple[str, int, int, int]], n_batches: in
     return [b for b in batches if b]
 
 
-def build_bam_coverage(path: Path, *, bin_size: int = 1000,
+def build_bam_coverage(path: Path, *, bin_size: int = COVERAGE_BIN,
                        progress: Callable[[str, float], None] | None = None,
                        cancel: Callable[[], bool] | None = None,
                        workers: int | None = None,
                        reference_fasta: Path | None = None,
                        shard_bp: int | None = None) -> Path:
-    """Mean depth per ``bin_size`` bin and splice junctions for every sequence,
-    saved together as ``<bam>.rvcov.npz`` (coverage keys + ``__junc__<chrom>``).
+    """Mean depth per ``bin_size`` bin for every sequence, saved as the bigWig
+    ``<bam>.bw`` (returned; any genome browser opens it). When reads are spliced
+    (RNA-seq), their junctions are saved as ``<bam>.junctions.bed`` from the same
+    pass; for a DNA BAM no BED is written (and an old one is removed). An older
+    ``.rvcov.npz`` of the same BAM is removed, being replaced by these files.
 
     With pysam, the genome is split into ~2 Mb shards and scanned across multiple
     processes (one BAM handle per process; true multi-core). Without pysam, a
@@ -3411,7 +3667,10 @@ def build_bam_coverage(path: Path, *, bin_size: int = 1000,
                             _consume(*row)
 
         for name, length in refs:
-            profiles[name] = (acc[name] / bin_size).astype(np.float32)
+            prof = acc[name] / bin_size
+            if length % bin_size and len(prof):
+                prof[-1] = acc[name][-1] / (length % bin_size)   # the last bin is shorter
+            profiles[name] = prof.astype(np.float32)
     else:
         by: dict[str, list[tuple[int, int]]] = {}
         for k, (chrom, it) in enumerate(iter_bam(path, keep_seq=False)):
@@ -3426,43 +3685,183 @@ def build_bam_coverage(path: Path, *, bin_size: int = 1000,
         for chrom, spans in by.items():
             arr = np.array(spans, dtype=np.int64)
             profiles[chrom] = coverage_bins(arr[:, 0], arr[:, 1], bin_size)
+        refs = _bam_reference_lengths(path, profiles, bin_size)
         if progress:
             progress(path.name, 1.0)
-    out = coverage_cache_path(path)
-    mtime = path.stat().st_mtime
+    from .bigwig_io import write_bigwig
+
+    out = write_bigwig(bam_bigwig_path(path), refs, profiles, bin_size)
     junc_arrays = _junction_arrays(junc_store)
-    junc_count = int(sum(int(a[:, 2:].sum()) for a in junc_arrays.values() if len(a)))
-    payload = {**profiles, **{_junc_key(c): a for c, a in junc_arrays.items()}}
-    # ``__junc_ok__`` marks a cache that scanned junctions (even if none found),
-    # so older coverage-only files stay distinct. ``__junc_count__`` is the total
-    # supporting-read count (0 → unspliced / DNA).
-    np.savez_compressed(out, __bin__=np.array([bin_size]), __mtime__=np.array([mtime]),
-                        __junc_ok__=np.array([1]), __junc_count__=np.array([junc_count]),
-                        **payload)
+    junc_out = bam_junctions_path(path)
+    if any(len(a) for a in junc_arrays.values()):
+        write_junction_bed(junc_out, junc_arrays, [n for n, _l in refs], path.name)
+        _share_cache_with_hardlinks(path, junc_out, bam_junctions_path)
+    else:                                       # DNA / unspliced: no junctions file
+        for sib in _bam_hardlinks(path):
+            try:
+                bam_junctions_path(sib).unlink(missing_ok=True)
+            except OSError:
+                pass
     _share_cache_with_hardlinks(path, out)
+    for sib in _bam_hardlinks(path):           # replaced by the files above
+        for old in (_legacy_cache_path(sib), *_early_bigwig_paths(sib)):
+            try:
+                old.unlink(missing_ok=True)
+            except OSError:
+                pass
     return out
 
 
-def load_bam_caches(path: Path) -> tuple[dict | None, dict | None, int | None]:
-    """Load ``<bam>.rvcov.npz`` → ``(coverage, junctions, junc_count)``.
+_STRANDS = ("+", "-", ".")
 
-    Coverage: chrom → depth profile, plus ``__bin__``.
-    Junctions: chrom → (N, 5) array of (start, end, +, -, ?), or None if the
-    file is an older coverage-only cache. An empty dict means junctions were
-    scanned and none found. ``junc_count`` is the total supporting reads
-    (0 = unspliced), or None when the file never scanned junctions.
-    Hard-linked BAM copies share the file.
-    """
+
+def write_junction_bed(path: Path, junctions: dict, order: list[str] | None = None,
+                       source: str = "") -> Path:
+    """Write junctions (chrom → (N, 5) rows of start, end, +, -, ? read counts) as
+    BED6: one line per intron and strand, the score being the supporting reads
+    (as regtools and STAR-based tools write it). Sorted by sequence, then start."""
     path = Path(path)
+    names = list(order or []) + sorted(c for c in junctions if c not in set(order or []))
+    tmp = path.with_name(path.name + ".part")
+    k = 0
+    with open(tmp, "w", encoding="utf-8") as fh:
+        what = f" from {source}" if source else ""
+        fh.write(f'track name=junctions description="Splice junctions{what} '
+                 f'(score = supporting reads)"\n')
+        for chrom in names:
+            arr = junctions.get(chrom)
+            if arr is None or not len(arr):
+                continue
+            arr = np.asarray(arr, dtype=np.int64)
+            arr = arr[np.lexsort((arr[:, 1], arr[:, 0]))]
+            for start, end, *counts in arr.tolist():
+                for strand, n in zip(_STRANDS, counts):
+                    if n > 0:
+                        k += 1
+                        fh.write(f"{chrom}\t{start}\t{end}\tJUNC{k:07d}\t{n}\t{strand}\n")
+    tmp.replace(path)
+    return path
+
+
+def read_junction_bed(path: Path) -> dict[str, np.ndarray]:
+    """Junctions from a BED (``write_junction_bed``, or any BED of introns with the
+    read count as score; BED12 two-block junctions such as TopHat's give the gap
+    between the blocks) → chrom → (N, 5) rows of start, end, +, -, ?."""
+    store: dict = {}
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if not line.strip() or line.startswith(("#", "track", "browser")):
+                continue
+            f = line.rstrip("\n").split("\t")
+            if len(f) < 3:
+                continue
+            chrom, start, end = f[0], int(f[1]), int(f[2])
+            if len(f) >= 12 and f[9].strip() == "2":      # BED12: anchors around the intron
+                sizes = [int(x) for x in f[10].strip(",").split(",")]
+                starts = [int(x) for x in f[11].strip(",").split(",")]
+                start, end = start + starts[0] + sizes[0], start + starts[1]
+            try:
+                n = int(float(f[4])) if len(f) > 4 else 1
+            except ValueError:
+                n = 1
+            strand = {"+": 0, "-": 1}.get(f[5].strip() if len(f) > 5 else ".", 2)
+            counts = store.setdefault(chrom, {}).setdefault((start, end), [0, 0, 0])
+            counts[strand] += max(0, n)
+    out = _junction_arrays(store)
+    for chrom, arr in out.items():
+        if len(arr):
+            out[chrom] = arr[np.lexsort((arr[:, 1], arr[:, 0]))]
+    return out
+
+
+def _bam_reference_lengths(path: Path, profiles: dict,
+                           bin_size: int) -> list[tuple[str, int]]:
+    """(name, length) of every sequence in a BAM header (pure-Python reader), or
+    from the profiles when the header cannot be read."""
     try:
-        bam_mtime = path.stat().st_mtime
-    except OSError:
-        return None, None, None
-    seen: set[Path] = set()
-    candidates = [coverage_cache_path(path)]
-    for sib in _bam_hardlinks(path):
-        candidates.append(coverage_cache_path(sib))
-    for cache in candidates:
+        refs = [(str(n), int(ln)) for n, ln in _bam_header_refs(path)]
+    except (OSError, ValueError, TrackError, zlib.error, struct.error):
+        refs = []
+    return refs or [(c, len(p) * bin_size) for c, p in profiles.items()]
+
+
+class BamCoverage:
+    """Whole-genome coverage of a BAM for wide views: the ``<bam>.bw`` bigWig, or
+    an older ``.rvcov.npz`` cache. ``key in cov`` tells whether a sequence is
+    covered; ``profile`` gives the highest depth under each of ``n`` columns."""
+
+    def __init__(self, bigwig=None, legacy: dict | None = None) -> None:
+        self._bw = bigwig
+        self._legacy = legacy
+        self._memo: OrderedDict = OrderedDict()
+        if bigwig is not None:
+            self._names = set(bigwig.chroms())
+        else:
+            self._names = {k for k in (legacy or {}) if not k.startswith("__")}
+
+    @property
+    def source(self) -> Path | None:
+        return self._bw.path if self._bw is not None else None
+
+    def __contains__(self, key: str) -> bool:
+        return key in self._names
+
+    def profile(self, key: str, start: int, end: int, n: int) -> np.ndarray:
+        mk = (key, int(start), int(end), int(n))
+        got = self._memo.get(mk)
+        if got is not None:
+            return got
+        if self._bw is not None:
+            got = self._bw.max_profile(key, int(start), int(end), int(n))
+            if got is None:
+                got = np.zeros(max(0, int(n)), dtype=np.float32)
+        else:
+            got = window_profile(self._legacy[key], self._legacy["__bin__"],
+                                 start, end, n)
+        self._memo[mk] = got
+        while len(self._memo) > 32:      # each view asks for a few tiles and the peak
+            self._memo.popitem(last=False)
+        return got
+
+    def bins(self, key: str) -> tuple[np.ndarray, int] | None:
+        """All values of one sequence (one per bin from base 0) and the bin size."""
+        if key not in self._names:
+            return None
+        if self._bw is not None:
+            return self._bw.bins(key)
+        return self._legacy[key], int(self._legacy["__bin__"])
+
+    def close(self) -> None:
+        if self._bw is not None:
+            self._bw.close()
+
+
+def _read_junctions(data) -> tuple[dict | None, int | None]:
+    """Junctions from a loaded ``.rvcov.npz``: (chrom → array, or
+    None when the file never scanned junctions; total supporting reads)."""
+    junc: dict = {}
+    junc_ok = False
+    junc_count: int | None = None
+    for k in data.files:
+        if k == "__junc_ok__":
+            junc_ok = True
+        elif k == "__junc_count__":
+            junc_count = int(data[k][0])
+            junc_ok = True
+        elif k.startswith("__junc__"):
+            junc[k[len("__junc__"):]] = np.asarray(data[k], dtype=np.int64)
+            junc_ok = True
+    if junc_ok and junc_count is None:
+        junc_count = int(sum(int(a[:, 2:].sum()) for a in junc.values() if len(a)))
+    return (junc if junc_ok else None), (junc_count if junc_ok else None)
+
+
+def _fresh_candidates(path: Path, namer: Callable[[Path], Path]) -> list[Path]:
+    """Cache files of a BAM and of its hard links (each file once)."""
+    seen: set = set()
+    out: list[Path] = []
+    for sib in [path, *_bam_hardlinks(path)]:
+        cache = namer(sib)
         try:
             key = cache.resolve()
         except OSError:
@@ -3470,40 +3869,87 @@ def load_bam_caches(path: Path) -> tuple[dict | None, dict | None, int | None]:
         if key in seen or not cache.is_file():
             continue
         seen.add(key)
+        out.append(cache)
+    return out
+
+
+def load_bam_caches(path: Path) -> tuple[BamCoverage | None, dict | None, int | None]:
+    """Coverage and junctions built by ``build_bam_coverage`` → ``(coverage,
+    junctions, junc_count)``.
+
+    Coverage: a ``BamCoverage`` over ``<bam>.bw`` (or an older ``.rvcov.npz``).
+    Junctions: chrom → (N, 5) array of (start, end, +, -, ?) from
+    ``<bam>.junctions.bed``, or None if they were never scanned. An empty dict
+    means the coverage was built and no splices found (no BED is written then). ``junc_count`` is the total supporting reads (0 = unspliced), or None
+    when the file never scanned junctions. Files older than the BAM are ignored;
+    hard-linked BAM copies share the files.
+    """
+    from .bigwig_io import open_bigwig
+
+    path = Path(path)
+    try:
+        bam_mtime = path.stat().st_mtime
+    except OSError:
+        return None, None, None
+    cov: BamCoverage | None = None
+    for cache in (_fresh_candidates(path, bam_bigwig_path)
+                  + _fresh_candidates(path, lambda p: _early_bigwig_paths(p)[0])):
         try:
-            data = np.load(cache)
-            if float(data["__mtime__"][0]) < bam_mtime - 1:
+            if cache.stat().st_mtime < bam_mtime - 1:
                 continue
-            cov: dict = {}
-            junc: dict = {}
-            junc_ok = False
-            junc_count: int | None = None
-            for k in data.files:
-                if k == "__junc_ok__":
-                    junc_ok = True
-                elif k == "__junc_count__":
-                    junc_count = int(data[k][0])
-                    junc_ok = True
-                elif k.startswith("__junc__"):
-                    junc[k[len("__junc__"):]] = np.asarray(data[k], dtype=np.int64)
-                    junc_ok = True
-                elif k.startswith("__"):
+            cov = BamCoverage(bigwig=open_bigwig(cache))
+            break
+        except (OSError, ValueError, struct.error, zlib.error):
+            continue
+    junc: dict | None = None
+    junc_count: int | None = None
+    for cache in (_fresh_candidates(path, bam_junctions_path)
+                  + _fresh_candidates(path, lambda p: _early_bigwig_paths(p)[1])):
+        try:
+            if cache.stat().st_mtime < bam_mtime - 1:
+                continue
+            junc = read_junction_bed(cache)
+            junc_count = int(sum(int(a[:, 2:].sum()) for a in junc.values() if len(a)))
+            break
+        except (OSError, ValueError, IndexError):
+            continue
+    if cov is not None and junc is None:
+        junc, junc_count = {}, 0         # built here and no splices: DNA / unspliced
+    if cov is not None:
+        return cov, junc, junc_count
+    # an older single-file cache (coverage + junctions), read until rebuilt
+    for cache in _fresh_candidates(path, _legacy_cache_path):
+        try:
+            with np.load(cache) as data:
+                if float(data["__mtime__"][0]) < bam_mtime - 1:
                     continue
-                else:
-                    cov[k] = data[k]
-            cov["__bin__"] = int(data["__bin__"][0])
-            if junc_ok and junc_count is None:
-                junc_count = int(sum(int(a[:, 2:].sum()) for a in junc.values() if len(a)))
-            return cov, (junc if junc_ok else None), junc_count
+                legacy = {k: data[k] for k in data.files if not k.startswith("__")}
+                legacy["__bin__"] = int(data["__bin__"][0])
+                junc, junc_count = _read_junctions(data)
+            return BamCoverage(legacy=legacy), junc, junc_count
         except (OSError, ValueError, KeyError, zlib.error):
             continue
-    return None, None, None
+    return None, junc, junc_count
 
 
 def load_coverage_cache(path: Path) -> dict | None:
-    """Load coverage from ``<bam>.rvcov.npz`` (junctions ignored)."""
+    """Coverage of a BAM as plain arrays: chrom → one value per bin from base 0,
+    plus ``__bin__`` (junctions ignored). None when nothing was built."""
     cov, _junc, _n = load_bam_caches(path)
-    return cov
+    if cov is None:
+        return None
+    out: dict = {}
+    step = None
+    for name in sorted(cov._names):  # noqa: SLF001
+        got = cov.bins(name)
+        if got is None:
+            continue
+        out[name], st = got
+        if len(out[name]):
+            step = st
+    out["__bin__"] = step or COVERAGE_BIN
+    cov.close()
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -3543,23 +3989,21 @@ class SignalTrack(Track):
 
 
 class BigWigTrack(SignalTrack):
+    """Any bigWig file. Read with ``bigwig_io.BigWigReader``: each column's highest
+    value from the file's zoom levels, a few milliseconds even for a whole sequence
+    (pyBigWig's ``stats`` took ~0.1 ms per column), and no pyBigWig needed."""
+
     format = "bigwig"
 
     def __init__(self, path: Path, name: str | None = None) -> None:
         super().__init__(path, name)
+        from .bigwig_io import open_bigwig
+
         try:
-            import pyBigWig
-        except ImportError as exc:
-            raise TrackError("bigWig files need the pyBigWig library "
-                             "(pip install pyBigWig).") from exc
-        try:
-            self._bw = pyBigWig.open(str(self.path))
-        except (OSError, RuntimeError) as exc:
-            raise TrackError(f"Cannot open {self.path.name}: {exc}") from exc
-        if self._bw is None or not self._bw.isBigWig():
-            raise TrackError(f"{self.path.name} is not a bigWig file.")
-        self._lengths = dict(self._bw.chroms())
-        self._memo: tuple | None = None
+            self._bw = open_bigwig(self.path)
+        except (OSError, ValueError, struct.error, zlib.error) as exc:
+            raise TrackError(f"Cannot open {self.path.name} as a bigWig file: {exc}") from exc
+        self._lengths = self._bw.chroms()
 
     def chrom_names(self) -> list[str]:
         return list(self._lengths)
@@ -3568,35 +4012,11 @@ class BigWigTrack(SignalTrack):
         key = self.resolve(ref_id)
         if key is None or n <= 0:
             return None
-        length = self._lengths[key]
-        a, b = max(0, int(start)), min(length, int(end))
-        if b <= a:
-            return np.full(n, np.nan, dtype=np.float32)
-        memo = self._memo
-        if memo is not None and memo[0] == (key, a, b, n):
-            return memo[1]                   # the same view asks on every frame
         try:
-            if b - a <= n:
-                # zoomed in past one base per column: each base's value, spread out
-                vals = np.asarray(self._bw.values(key, a, b, numpy=True), dtype=np.float32)
-                idx = np.minimum((np.arange(n) * (b - a)) // n, b - a - 1)
-                out = vals[idx]
-            else:
-                # the file's zoom levels give the maximum per column directly
-                out = np.array([np.nan if v is None else v for v in
-                                self._bw.stats(key, a, b, nBins=n, type="max")],
-                               dtype=np.float32)
-        except (RuntimeError, OSError):
+            # NaN where the file has no data (past the sequence end too)
+            return self._bw.max_profile(key, int(start), int(end), int(n), empty=np.nan)
+        except (OSError, ValueError, struct.error, zlib.error):
             return None
-        if (a, b) != (start, end):
-            # part of the view lies past the sequence end: no data there
-            full = np.full(n, np.nan, dtype=np.float32)
-            i0 = int((a - start) * n / max(1, end - start))
-            i1 = max(i0 + 1, int((b - start) * n / max(1, end - start)))
-            full[i0:i1] = _resample(out, i1 - i0)
-            out = full
-        self._memo = ((key, a, b, n), out)
-        return out
 
 
 def _resample(values: np.ndarray, n: int) -> np.ndarray:
@@ -3927,8 +4347,8 @@ class VariantTrack(Track):
 
 
 def track_kind_for(path: Path) -> str | None:
-    """'annotation' / 'paf' / 'sam' / 'bam' / 'bigwig' / 'bedgraph' / 'blast', or None
-    for an unknown file."""
+    """'annotation' / 'paf' / 'sam' / 'bam' / 'bigwig' / 'bedgraph' / 'repeatmasker' /
+    'blast', or None for an unknown file."""
     name = Path(path).name.lower()
     if name.endswith(VCF_SUFFIXES):
         return "vcf"
@@ -3944,6 +4364,8 @@ def track_kind_for(path: Path) -> str | None:
         return "sam"
     if name.endswith(BAM_SUFFIXES):
         return "bam"
+    if name.endswith(REPEATMASKER_SUFFIXES) or looks_like_repeatmasker(Path(path)):
+        return "repeatmasker"
     if looks_like_blast_table(Path(path)):
         return "blast"
     return None
@@ -3951,14 +4373,11 @@ def track_kind_for(path: Path) -> str | None:
 
 def _open_alignment_track(path: Path, *, kind: str,
                           reference_fasta: Path | None = None) -> Track:
-    """SAM / BAM / CRAM. Indexing is done by the UI before open (ask + progress).
-
-    Without an index: SAM stays a ``SamTrack``; BAM without pysam uses the
-    in-memory reader. Prefer ``samtools_cli.ensure_indexed_bam`` first.
+    """BAM / CRAM (a SAM is opened as the BAM made from it, see ``open_track``).
+    Indexing is done by the UI before open (ask + progress); a BAM without pysam
+    (Windows) uses the in-memory reader.
     """
     path = Path(path)
-    if kind == "sam":
-        return SamTrack(path)
     if pysam_available() and bam_index_path(path) is not None:
         return IndexedBamTrack(path, reference_fasta=reference_fasta)
     if path.suffix.lower() == ".cram":
@@ -3978,6 +4397,13 @@ def open_track(path: Path, *, reference_names: Iterable[str] = (),
     if not path.is_file():
         raise TrackError(f"{path} does not exist.")
     kind = track_kind_for(path)
+    if kind == "sam" or path.name.lower().endswith(".cram"):
+        # SAM (text, no index) and CRAM (not read by the Rust reader) are converted
+        # once to a sorted, indexed BAM beside them (reused after that) and read by
+        # the Rust reader like any BAM
+        from .samtools_cli import ensure_indexed_bam
+
+        path, kind = ensure_indexed_bam(path, reference_fasta=reference_fasta), "bam"
     if (settings or {}).get("view") == "junctions" and kind in ("bam", "sam"):
         track: Track = JunctionTrack(path, reference_fasta=reference_fasta)
         track.settings.update(settings or {})
@@ -4002,12 +4428,15 @@ def open_track(path: Path, *, reference_names: Iterable[str] = (),
         track = BigWigTrack(path)
     elif kind == "bedgraph":
         track = BedGraphTrack(path)
+    elif kind == "repeatmasker":
+        track = RepeatMaskerTrack(path)
     elif kind == "blast":
         track = BlastTrack(path, genome_side=(settings or {}).get("genome_side", "auto"),
                            reference_names=reference_names)
     else:
         raise TrackError(f"{path.name}: unknown track format. Use GFF/GTF/BED/VCF, PAF, SAM, "
-                         "BAM, bigWig, bedGraph or BLAST tabular output (-outfmt 6).")
+                         "BAM, bigWig, bedGraph, RepeatMasker (.out) or BLAST tabular "
+                         "output (-outfmt 6).")
     if settings:
         track.settings.update(settings)
     return track

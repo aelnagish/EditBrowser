@@ -422,6 +422,70 @@ class CheckList(QWidget):
         self.empty.setVisible(bool(self.empty.text()))
 
 
+
+class ProgressBar(QWidget):
+    """"Checked 1,234 of 30,112 genes · 4%" over a thin bar; a click steps through the
+    genes not approved yet."""
+
+    clicked = Signal()
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.done = 0
+        self.total = 0
+        self.confirmed = 0           # of the checked ones: confirmed by a manager
+        self.text = ""
+        self.setFont(rs.small_font(self))
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        fm = self.fontMetrics()
+        self.setFixedHeight(fm.height() + 7)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+
+    def set_counts(self, done: int, total: int, confirmed: int | None = None) -> None:
+        """``confirmed`` (in a team): how many a manager confirmed; the bar then has two
+        levels, checked (light) and confirmed (full)."""
+        pct = (100 * done / total) if total else 0
+        shown = f"{pct:.0f}%" if pct >= 1 or not done else "<1%"
+        text = f"Checked {done:,} of {total:,} genes · {shown}" if total else ""
+        if text and confirmed is not None:
+            text += f" · {confirmed:,} confirmed"
+        confirmed = confirmed or 0
+        if (done, total, text, confirmed) != (self.done, self.total, self.text,
+                                              self.confirmed):
+            self.done, self.total, self.text, self.confirmed = done, total, text, confirmed
+            self.update()
+
+    def mousePressEvent(self, e) -> None:          # noqa: N802
+        if e.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+
+    def paintEvent(self, _e) -> None:              # noqa: N802
+        if not self.total:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        fm = self.fontMetrics()
+        p.setPen(QColor(rs.muted(self)))
+        p.drawText(0, fm.ascent(), fm.elidedText(self.text, Qt.TextElideMode.ElideRight,
+                                                  self.width()))
+        y, h, w = fm.height() + 2, 4, self.width()
+        track = QColor(rs.muted(self))
+        track.setAlpha(60)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(track)
+        p.drawRoundedRect(0, y, w, h, 2, 2)
+        if self.done:
+            green = QColor(rs.GREEN)
+            if self.confirmed:
+                green.setAlpha(110)        # checked, not confirmed yet: lighter
+            p.setBrush(green)
+            p.drawRoundedRect(0, y, max(h, int(w * self.done / self.total)), h, 2, 2)
+        if self.confirmed:
+            p.setBrush(QColor(rs.GREEN))
+            p.drawRoundedRect(0, y, max(h, int(w * min(self.confirmed, self.total)
+                                               / self.total)), h, 2, 2)
+        p.end()
+
 QUEUES = (("All genes", "all"), ("To check", "check"), ("Not approved", "open"))
 
 
@@ -483,6 +547,10 @@ class GenePanel(QWidget):
         step.addWidget(self.queue, 1)
         step.addWidget(self.position)
         outer.addLayout(step)
+        self.progress = ProgressBar(self)
+        self.progress.clicked.connect(lambda: (self.set_queue("open"),
+                                               editor.step_queue(1, "open")))
+        outer.addWidget(self.progress)
 
         self.seg = rs.Segmented(["Gene", "To check", "All genes"], self)
         outer.addWidget(self.seg)
@@ -819,10 +887,14 @@ class GenePanel(QWidget):
             rs.set_chip(self.state_chip, t.tag, _tag_color(t.tag))
         n = sum(e - s for s, e in t.cds)
         gene = g.name if t.name == g.name else f"{g.name} · "
+        who = gm.unescape(g.attrs.get("last_curator", ""))
+        when = gm.unescape(g.attrs.get("last_edited", ""))
         self.sub.setText((f"{g.name} · " if gene.endswith("· ") else "")
                          + f"{g.seqid}:{t.start + 1:,}–{t.end:,} ({t.strand}) · "
                          f"{len(t.exons)} exon{'' if len(t.exons) == 1 else 's'} · "
-                         + (f"CDS {n:,} bp" if t.cds else "no CDS"))
+                         + (f"CDS {n:,} bp" if t.cds else "no CDS")
+                         + (f"\nLast changed by {who}" + (f", {when}" if when else "")
+                            if who else ""))
         others = [x for x in g.transcripts if x.id != t.id]
         span = (t.start, t.end)
         edges = self.editor.canvas.evidence_edges(*span, strand=t.strand)
@@ -1265,9 +1337,13 @@ class GeneEditor(QObject):
             support = self.canvas.read_introns(got[1].start, got[1].end,
                                               strand=got[1].strand)
         self.panel.show_state(track, self._fetch(), support)
+        if track is not None and getattr(track, "hover_rows", None) is None:
+            # the hover card of the editing track: who changed what in the gene
+            track.hover_rows = lambda item, t=track: self.team.hover_rows(t, item)
         self._update_actions()
         self.review.schedule()
         self.update_position()
+        self.update_progress()
 
     def run(self, change, track=None):
         """Do an edit; a refused one is explained and changes nothing."""
@@ -2093,6 +2169,55 @@ class GeneEditor(QObject):
                 return
         p.position.setText(f"{n:,}" if n else "none")
 
+    DONE_TAGS = ("Approved", "Finished")
+
+    def progress_counts(self, t=None) -> dict:
+        """Genes checked (every transcript Approved or Finished) out of all, who did
+        them (the curator stamped on the gene), and the count the team started from."""
+        t = t or self.track()
+        if t is None:
+            return {}
+        key = (id(t.doc), t.revision)
+        got = self._progress.get(key) if hasattr(self, "_progress") else None
+        if got is None:
+            done, by = 0, {}
+            for g in t.doc.genes.values():
+                if g.transcripts and all(x.tag in self.DONE_TAGS for x in g.transcripts):
+                    done += 1
+                    who = gm.unescape(g.attrs.get("last_curator", "")) or "no name"
+                    by[who] = by.get(who, 0) + 1
+            got = {"done": done, "total": len(t.doc.genes), "by": by}
+            self._progress = {key: got}
+        out = dict(got)
+        start = self.team.start_count(t) if hasattr(self, "team") else None
+        if start:
+            out["start"] = start
+            out["confirmed"] = self.team.confirmed_count(t)
+        return out
+
+    def update_progress(self) -> None:
+        p = self.panel
+        got = self.progress_counts()
+        if not got:
+            p.progress.set_counts(0, 0)
+            p.progress.setVisible(False)
+            return
+        p.progress.setVisible(True)
+        p.progress.set_counts(got["done"], got["total"], got.get("confirmed"))
+        lines = ["A gene counts as checked when each of its transcripts is Approved "
+                 "(or Finished). Click to step through the genes left."]
+        if got.get("confirmed") is not None:
+            lines.append(f"{got['confirmed']:,} are confirmed by a manager: those make "
+                         "the team's official result.")
+        if got.get("start"):
+            lines.append(f"The team started with {got['start']:,} genes; "
+                         f"there are {got['total']:,} now.")
+        if got["by"]:
+            lines.append("Checked by: " + ", ".join(
+                f"{who} {n:,}" for who, n in sorted(got["by"].items(),
+                                                    key=lambda kv: -kv[1])))
+        p.hints.bind(p.progress, *lines)
+
     def check_picked(self, tid: str) -> None:
         """A row of the To check list: go there, and let › continue down that list."""
         self.panel.set_queue("check")
@@ -2501,6 +2626,10 @@ class GeneEditor(QObject):
                     t.select_gene(it.info["_gid"])
             elif it is not None:
                 tid = it.info.get("_tid")
+                if tid is None and "_history" in it.info:
+                    # an earlier version of the gene (Team: Show history models)
+                    self.team.fill_history_menu(menu, t, it)
+                    return True
                 if tid is None:
                     return False               # a predicted isoform: no commands
                 if tid not in t.selected:
@@ -2520,6 +2649,11 @@ class GeneEditor(QObject):
                 act.setToolTip("The gene and its transcripts as the annotation had them "
                                "(a gene added since is removed)" if changed
                                else "Not changed since the annotation was opened")
+                if gid and self.team.repo(t) is not None:
+                    showing = gid in t.__dict__.get("history_models", {})
+                    menu.addAction("Hide history models" if showing
+                                   else "Show history models",
+                                   lambda g=gid: self.team.toggle_history_models(t, g))
                 menu.addSeparator()
             if on_gene:
                 self._fill_gene_menu(menu)

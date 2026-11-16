@@ -7,13 +7,14 @@ setting for every annotation track, kept between sessions."""
 
 from __future__ import annotations
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QCheckBox,
     QColorDialog,
     QFormLayout,
     QHBoxLayout,
+    QLabel,
     QPushButton,
     QSizePolicy,
     QToolButton,
@@ -21,13 +22,53 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from genomeflow.widgets.genome_navigator import RAIL_FIELD_H, _ChevronCombo
+from genomeflow.widgets.genome_navigator import (RAIL_FIELD_H, _ChevronCombo, _palette_colors,
+                                                 _small_font)
 from genomeflow.widgets.genome_tracks_view import ANN_STYLE_DEFAULT, DEFAULT_COVERAGE_SCALE
 from genomeflow.widgets.spin_boxes import NoWheelSpinBox
 
 LABELS = (("On the gene", "on"), ("Below the gene", "below"), ("Hidden", "off"))
 COVERAGE_SCALES = (("Log", "log"), ("Linear", "linear"))
 SCROLL_READS_DEFAULT = 60     # % of the read columns in view drawn before a scroll goes on
+READ_WINDOW_KB_DEFAULT = 200  # Reads up to: the widest view (kb) that shows reads
+MAX_READS_K_DEFAULT = 1000    # Max reads: thousands of reads one view may hold
+MISMATCH_KB_DEFAULT = 200     # Mismatches: widest view (kb) marking mismatches
+INDEL_OVER_DEFAULT = 5        # Insertions / Deletions: drawn when longer than this (bp)
+READ_MARKS_DEFAULT = {"mismatches": True, "window_kb": MISMATCH_KB_DEFAULT,
+                      "insertions": True, "ins_over": INDEL_OVER_DEFAULT,
+                      "gaps": True, "gap_over": INDEL_OVER_DEFAULT}
+
+DISPLAY_HELP = (
+    "<b>Label</b>: where gene and feature names go: on the gene, below it, or hidden."
+    "<br><b>Label size</b>: the size of those names."
+    "<br><b>Gene height</b>: how tall a gene or feature bar is."
+    "<br><b>Row spacing</b>: the gap between rows of an annotation track."
+    "<br><b>Strand + / −</b>: the colours of genes on the + and − strand in the "
+    "editing track. Click one to change it."
+    "<br><b>Reads drawn</b>: scrolling sideways at read zoom waits until this share "
+    "of the read columns in view is drawn. 100 %: never a column without its reads "
+    "(scrolling slows to the reading speed); 0 %: never waits."
+    "<br><b>Reads up to</b>: the widest view that shows reads and splice junctions "
+    "from reads. Wider views show the coverage only."
+    "<br><b>Max reads</b>: the most reads one view may hold, in thousands, counting "
+    "every read in view (also those in rows below the track's height). Deep places "
+    "reach it sooner and say \u201cToo many reads at this width\u201d: zoom in there."
+    "<br><b>Mismatches</b>: how wide a view may be and still mark mismatches on the "
+    "reads (one pixel, coloured by base). Close: only from 2 bp per pixel on expanded "
+    "reads. Turn marks on or off from the BAM track's right-click menu."
+    "<br><b>Insertions</b>: only insertions longer than this size are marked (purple). "
+    "On/off is on the track menu."
+    "<br><b>Gaps</b>: deletions and splice junctions longer than this size are "
+    "highlighted (dark line / blue splice). Shorter ones stay open. On/off is on the "
+    "track menu."
+    "<br><b>Coverage</b>: Log or Linear for the coverage tracks (the bigWig Show "
+    "coverage adds) and BAM coverage. Log keeps low depth visible next to high "
+    "peaks; the numbers are always real depth. Each track can also be set from its "
+    "own menu (Scale)."
+    "<br><b>Strand arrows</b>: chevrons along features showing their strand."
+    "<br><b>Show details on hover</b>: a card with a feature's or read's details "
+    "when the pointer rests on it."
+    "<br><b>Restore</b>: every Display setting back to its default.")
 
 # Same rounded field look as Find / Density (figure 2).
 _FIELD_QSS = """
@@ -78,17 +119,25 @@ class LayoutPanel(QWidget):
     styleChanged = Signal(dict)
     scrollReadsChanged = Signal(int)   # % (see SCROLL_READS_DEFAULT)
     coverageScaleChanged = Signal(str)  # "log" | "linear"
+    readLimitsChanged = Signal(int, int)   # widest view (kb), max reads (thousands)
+    marksChanged = Signal(dict)   # Show mismatches / insertions, Mismatches kb, Min indel
 
     def __init__(self, style: dict | None = None, parent=None) -> None:
         super().__init__(parent)
         self._filling = False
         box = QVBoxLayout(self)
         box.setContentsMargins(0, 0, 0, 0)
-        box.setSpacing(6)
-        form = QFormLayout()
-        form.setContentsMargins(0, 0, 0, 0)
-        form.setHorizontalSpacing(8)
-        form.setVerticalSpacing(6)
+        box.setSpacing(4)
+        muted = _palette_colors(self)[2].name()
+        self._muted = muted
+        # top: Restore defaults and ? on the right (like Sort on Bookmarks); then the
+        # settings in small groups: Genes, Reads, Hover
+        self._top_row = QHBoxLayout()
+        self._top_row.setContentsMargins(0, 0, 0, 0)
+        box.addLayout(self._top_row)
+        genes, form_g = self._group(box, "Genes")
+        reads, form_r = self._group(box, "Reads")
+        form = form_g
         self.label = _ChevronCombo(self)
         self.label.setObjectName("displayCombo")
         self.label.setFixedHeight(RAIL_FIELD_H)
@@ -117,6 +166,10 @@ class LayoutPanel(QWidget):
             colors.addWidget(b)
         colors.addStretch(1)
         form.addRow("Strand + / −", colors)
+        self.arrows = QCheckBox("Strand arrows", self)
+        self.arrows.toggled.connect(lambda _on: self._emit())
+        form.addRow("", self.arrows)
+        form = form_r
         self.scroll_reads = NoWheelSpinBox(self)
         self.scroll_reads.setRange(0, 100)
         self.scroll_reads.setSingleStep(10)
@@ -131,6 +184,34 @@ class LayoutPanel(QWidget):
             "columns in view is drawn. 100 %: never a column without its reads "
             "(scrolling slows to the reading speed); 0 %: never waits.")
         form.addRow("Reads drawn", self.scroll_reads)
+        self.read_window = NoWheelSpinBox(self)
+        self.read_window.setRange(10, 1000)
+        self.read_window.setSingleStep(50)
+        self.read_window.setSuffix(" kb")
+        self.read_window.setFixedHeight(RAIL_FIELD_H)
+        self.read_window.setValue(READ_WINDOW_KB_DEFAULT)
+        self._hints.bind(
+            self.read_window,
+            "The widest view that shows reads and splice junctions from reads. "
+            "Wider views show the coverage only. Wide views of many reads scroll "
+            "more slowly.")
+        form.addRow("Reads up to", self.read_window)
+        self.max_reads = NoWheelSpinBox(self)
+        self.max_reads.setRange(100, 10_000)
+        self.max_reads.setSingleStep(250)
+        self.max_reads.setSuffix(" k")
+        self.max_reads.setFixedHeight(RAIL_FIELD_H)
+        self.max_reads.setValue(MAX_READS_K_DEFAULT)
+        self._hints.bind(
+            self.max_reads,
+            "The most reads one view may hold, in thousands (all reads in view, also "
+            "those in rows below the track's height). Where there are more, zoom in "
+            "to see them: deep places show reads only in narrower views.")
+        form.addRow("Max reads", self.max_reads)
+        for spin in (self.read_window, self.max_reads):
+            spin.valueChanged.connect(
+                lambda _v: None if self._filling else self.readLimitsChanged.emit(
+                    int(self.read_window.value()), int(self.max_reads.value())))
         self.coverage_scale = _ChevronCombo(self)
         self.coverage_scale.setObjectName("displayCombo")
         self.coverage_scale.setFixedHeight(RAIL_FIELD_H)
@@ -144,42 +225,161 @@ class LayoutPanel(QWidget):
                 str(self.coverage_scale.currentData())))
         self._hints.bind(
             self.coverage_scale,
-            "How BAM/CRAM coverage bars are scaled. Log keeps low depth visible "
-            "when peaks are high; Linear matches real depth. The number on the "
-            "strip is always the real maximum.")
+            "How coverage is scaled: the coverage bigWig tracks Show coverage adds "
+            "and the coverage of BAM tracks. Log keeps low depth visible when peaks "
+            "are high; Linear matches real depth. The numbers on the track are always "
+            "real depth. Each track can also be set from its own menu (Scale).")
         form.addRow("Coverage", self.coverage_scale)
-        box.addLayout(form)
-        self.arrows = QCheckBox("Strand arrows", self)
-        self.arrows.toggled.connect(lambda _on: self._emit())
-        box.addWidget(self.arrows)
+        # marks on the reads: thresholds only (on/off is the BAM track's right-click)
+        _marks, form_m = self._group(box, "Marks on reads")
+
+        def threshold_row(label: str, spin, hint: str) -> None:
+            spin.setFixedHeight(RAIL_FIELD_H)
+            self._hints.bind(spin, hint)
+            spin.valueChanged.connect(lambda _v: self._emit_marks())
+            form_m.addRow(label, spin)
+
+        self.mismatch_window = NoWheelSpinBox(self)
+        self.mismatch_window.setRange(0, 1000)
+        self.mismatch_window.setSingleStep(50)
+        self.mismatch_window.setPrefix("up to ")
+        self.mismatch_window.setSuffix(" kb")
+        self.mismatch_window.setSpecialValueText("Close zoom")
+        self.mismatch_window.setValue(MISMATCH_KB_DEFAULT)
+        threshold_row(
+            "Mismatches", self.mismatch_window,
+            "Mismatches are marked in views up to this wide (a pixel coloured by "
+            "base). 0: only at close zoom. Turn marks on or off from the BAM track's "
+            "right-click menu.")
+        self.ins_over = NoWheelSpinBox(self)
+        self.ins_over.setRange(0, 10_000)
+        self.ins_over.setPrefix("> ")
+        self.ins_over.setSuffix(" bp")
+        self.ins_over.setValue(INDEL_OVER_DEFAULT)
+        threshold_row(
+            "Insertions", self.ins_over,
+            "Only insertions longer than this are marked (purple). 0: every one. "
+            "On/off is on the track menu.")
+        self.gap_over = NoWheelSpinBox(self)
+        self.gap_over.setRange(0, 100_000)
+        self.gap_over.setPrefix("> ")
+        self.gap_over.setSuffix(" bp")
+        self.gap_over.setValue(INDEL_OVER_DEFAULT)
+        threshold_row(
+            "Gaps", self.gap_over,
+            "Deletions and splice junctions longer than this are highlighted: a "
+            "deletion as a dark line with its length, a splice as a thin blue line. "
+            "On/off is on the track menu.")
+        _hover, form_h = self._group(box, "Hover")
         self.hover_info = QCheckBox("Show details on hover", self)
         self.hover_info.toggled.connect(lambda _on: self._emit())
-        box.addWidget(self.hover_info)
-        reset_row = QHBoxLayout()
-        reset_row.setContentsMargins(0, 0, 0, 0)
-        # Same native Fusion button as gene-editor Undo (not the compact toolbar style).
-        reset = QPushButton("Restore", self)
+        form_h.addRow(self.hover_info)
+        del genes, reads
+        reset_row = self._top_row
+        # a small grey text button, as Sort on Bookmarks and Genome
+        reset = QPushButton("Restore defaults", self)
         reset.setObjectName("displayRestore")
         reset.setAutoDefault(False)
         reset.setDefault(False)
+        reset.setFont(_small_font(reset.font()))
+        reset.setCursor(Qt.CursorShape.PointingHandCursor)
+        reset.setStyleSheet(
+            f"QPushButton#displayRestore {{ color: {muted}; border: none; padding: 0px;"
+            " background: transparent; }"
+            "QPushButton#displayRestore:hover { color: #3d7be0; }")
         reset.clicked.connect(lambda: (
             self.set_style(ANN_STYLE_DEFAULT), self._emit(),
             self.scroll_reads.setValue(SCROLL_READS_DEFAULT),
+            self.set_read_limits(READ_WINDOW_KB_DEFAULT, MAX_READS_K_DEFAULT),
+            self.readLimitsChanged.emit(READ_WINDOW_KB_DEFAULT, MAX_READS_K_DEFAULT),
+            self.set_marks(READ_MARKS_DEFAULT),
+            self.marksChanged.emit(dict(READ_MARKS_DEFAULT)),
             self.set_coverage_scale(DEFAULT_COVERAGE_SCALE),
             self.coverageScaleChanged.emit(DEFAULT_COVERAGE_SCALE)))
-        reset_row.addWidget(reset)
+        from genomeflow.widgets import help_button
+
+        self.help = help_button.make_help_popup_button(
+            self, "Display", "What each Display setting does",
+            lambda: help_button.show_help_message(self.window(), "Display", DISPLAY_HELP))
         reset_row.addStretch(1)
-        box.addLayout(reset_row)
+        reset_row.addWidget(reset, 0, Qt.AlignmentFlag.AlignVCenter)
+        reset_row.addSpacing(6)
+        reset_row.addWidget(self.help, 0, Qt.AlignmentFlag.AlignVCenter)
         self.label.currentIndexChanged.connect(lambda _i: self._emit())
-        for w in (self, self.label):
-            w.setSizePolicy(QSizePolicy.Policy.Ignored, w.sizePolicy().verticalPolicy())
+        # Prefer shrinking the fields, not the labels (Ignored clipped "Mismatches"
+        # and the other left-hand names when the rail was tight).
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        self.label.setSizePolicy(QSizePolicy.Policy.Ignored,
+                                 self.label.sizePolicy().verticalPolicy())
+        label_w = 0
+        for form in self._forms:
+            for r in range(form.rowCount()):
+                item = form.itemAt(r, QFormLayout.ItemRole.LabelRole)
+                lab = item.widget() if item is not None else None
+                if isinstance(lab, QLabel):
+                    lab.setStyleSheet(f"color: {muted};")
+                    lab.setMinimumWidth(lab.sizeHint().width())
+                    label_w = max(label_w, lab.minimumWidth())
+        if label_w:
+            self.setMinimumWidth(label_w + 120)
         self.setStyleSheet(_FIELD_QSS)
         self.set_style(style or ANN_STYLE_DEFAULT)
+
+    def _group(self, box: QVBoxLayout, title: str) -> tuple[QLabel, QFormLayout]:
+        """A small grey group title, then its settings: muted labels on the left."""
+        head = QLabel(title, self)
+        hf = _small_font(head.font())
+        hf.setWeight(QFont.Weight.DemiBold)
+        head.setFont(hf)
+        head.setStyleSheet(f"color: {self._muted};")
+        if box.count() > 1:
+            box.addSpacing(6)
+        box.addWidget(head)
+        form = QFormLayout()
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setHorizontalSpacing(8)
+        form.setVerticalSpacing(4)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        box.addLayout(form)
+        self._forms = getattr(self, "_forms", []) + [form]
+        return head, form
 
     def set_scroll_reads(self, pct: int) -> None:
         self._filling = True
         try:
             self.scroll_reads.setValue(int(pct))
+        finally:
+            self._filling = False
+
+    def set_read_limits(self, window_kb: int, max_reads_k: int) -> None:
+        self._filling = True
+        try:
+            self.read_window.setValue(int(window_kb))
+            self.max_reads.setValue(int(max_reads_k))
+        finally:
+            self._filling = False
+
+    def marks(self) -> dict:
+        """Display thresholds for marks; on/off lives on each BAM track's menu."""
+        return {"mismatches": True,
+                "window_kb": int(self.mismatch_window.value()),
+                "insertions": True,
+                "ins_over": int(self.ins_over.value()),
+                "gaps": True,
+                "gap_over": int(self.gap_over.value())}
+
+    def _emit_marks(self) -> None:
+        if not self._filling:
+            self.marksChanged.emit(self.marks())
+
+    def set_marks(self, marks: dict) -> None:
+        m = {**READ_MARKS_DEFAULT, **(marks or {})}
+        self._filling = True
+        try:
+            self.mismatch_window.setValue(int(m["window_kb"]))
+            self.ins_over.setValue(int(m["ins_over"]))
+            self.gap_over.setValue(int(m["gap_over"]))
         finally:
             self._filling = False
 

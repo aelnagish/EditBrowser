@@ -37,6 +37,8 @@ ALN_SQUISH_H = 4
 ALN_COLLAPSE_H = 2          # collapsed: 2 px lines, no gap, a density picture
 NOTE_H = 14
 TRACK_GAP = 6
+MISSING_SEQ_NOTE = "No reads:"   # a BAM with no sequence by the name in view
+ROWS_AIR = 2                # at most this under the last read row, in every display mode
 DEFAULT_ANN_ROWS = 8
 DEFAULT_ALN_ROWS = 20       # rows of an alignment track in the old row-count setting
 SIGNAL_H = 60               # a bigWig / bedGraph track's default height
@@ -58,6 +60,8 @@ MIN_ROWS_H = 12           # a track dragged shorter still keeps one row
 RESIZE_GRAB = 4           # px either side of a track's bottom line that resize it
 MAX_DRAWN = 30_000        # above this, paint only the rows on screen (not every read)
 MISMATCH_MIN_PPB = 0.5    # draw mismatches from 2 bp per pixel
+MISMATCH_WINDOW_BP = 200_000  # and in views up to this wide (Display > Mismatches)
+INDEL_OVER = 5            # insertions / deletions drawn when longer than this (Display)
 # past BAM_READ_WINDOW: coverage graph + note (no empty read-row stack)
 WIDE_ALN_H = ALN_COV_H + 2 + NOTE_H
 WIDE_JUNCTION_H = NOTE_H + 8
@@ -73,7 +77,9 @@ _COV_FILL = QColor("#a9a9a9")
 _INS = QColor("#8e44ad")
 _CLIP = QColor("#d6452f")
 _MATE_LINE = QColor("#9aa0a8")
-_INTRON_LINE = QColor(110, 118, 130, 170)   # spliced gaps: one neutral colour (IGV-like)
+_INTRON_LINE = QColor(61, 123, 224, 150)    # splice (N) gaps: a thin blue line
+_DEL_LINE = QColor(34, 34, 34)              # deletion (D) gaps: a dark, thicker line
+_GAP_FAINT = QColor(150, 155, 165, 150)     # a gap not highlighted: a thin light line
 _INTRON_FILL = QColor(40, 110, 215, 190)    # collapsed reads: splice gaps, deeper than any read colour
 INTRON_MIN_GAP = 20         # a gap this long between aligned blocks is a splice, not a deletion
 _SEL_FILL = QColor(31, 95, 191, 22)
@@ -103,6 +109,188 @@ MATCH_SPAN = 100_000      # the green edge-match marks show in views up to this 
 COVERAGE_EDGE_SPAN = 100_000    # coverage steps count as edges in views up to this wide
 COVERAGE_EDGE_MIN = 5           # ... where the mean depth on the high side is at least this
 COVERAGE_EDGE_W = 10            # ... over this many bases on each side
+
+
+def _splice_starts(it) -> frozenset:
+    """Reference positions where the read's splice (CIGAR N) gaps start; other gaps
+    are deletions. Reads without a CIGAR: gaps of INTRON_MIN_GAP or more."""
+    got = getattr(it, "_nst", None)
+    if got is not None:
+        return got
+    seg = getattr(it, "seg", None)
+    cig = getattr(seg, "cigartuples", None) if seg is not None else None
+    if cig is None:
+        parts = it.ref_blocks
+        got = frozenset(e0 for (_s0, e0, _q), (s1, _e, _q1) in zip(parts, parts[1:])
+                        if s1 - e0 >= INTRON_MIN_GAP)
+    else:
+        pos, starts = it.start, []
+        for op, n in cig:
+            if op == 3:                  # N
+                starts.append(pos)
+            if op in (0, 2, 3, 7, 8):    # M D N = X move along the reference
+                pos += n
+        got = frozenset(starts)
+    try:
+        it._nst = got
+    except AttributeError:
+        pass
+    return got
+
+
+_MARK_BASES = "ACGTN"    # mismatch base codes 0-4; 5 = any other letter
+
+
+def _keep_on(it, name: str, value) -> None:
+    try:
+        setattr(it, name, value)
+    except AttributeError:
+        pass
+
+
+def _new_label_sink(top) -> dict:
+    return {"top": top, "i": [], "d": [], "body": 0}
+
+
+def _pack_label_sink(sink):
+    """A baked tile's read labels as arrays in bases (y from the track top), or None."""
+    if not sink["i"] and not sink["d"]:
+        return None
+
+    def cat(parts, n):
+        if not parts:
+            return None
+        return tuple(np.concatenate([q[j] for q in parts]) for j in range(n))
+
+    d = cat(sink["d"], 3)
+    return {"i": cat(sink["i"], 3), "d": d, "body": sink["body"],
+            "dmax": int((d[1] - d[0]).max()) if d is not None else 0}
+
+
+def _gap_plan(it, gap_over):
+    """(bars, gaps) of a read for Display > Gaps, worked out once per read and size:
+    bars are its aligned blocks with short deletions joined in (fewer bars to draw:
+    long reads hold hundreds of small deletions); gaps are arrays (start, end, kind):
+    0 deletion and 1 splice highlighted, 2 a short splice, 3 a short deletion inside
+    the joined bar. Short ones are drawn open with a thin light line where they are a
+    pixel wide or more (see _paint_alignment_rows). ``gap_over`` None: none
+    highlighted. Scrolling redraws the same reads in tile after tile."""
+    got = getattr(it, "_gp", None)
+    if got is not None and got[0] == gap_over:
+        return got[1], got[2]
+    parts = it.ref_blocks
+    if len(parts) < 2:
+        plan = (parts, None)
+    else:
+        splices = _splice_starts(it)
+        joined = [list(parts[0])]
+        gs: list = []
+        ge: list = []
+        gk: list = []
+        for (_s0, e0, _q0), (s1, e1, q1) in zip(parts, parts[1:]):
+            if s1 <= e0:
+                joined.append([s1, e1, q1])
+                continue
+            big = gap_over is not None and s1 - e0 > gap_over
+            if e0 in splices:
+                kind = 1 if big else 2
+                joined.append([s1, e1, q1])
+            elif big:
+                kind = 0
+                joined.append([s1, e1, q1])
+            else:
+                kind = 3
+                joined[-1][1] = e1
+            gs.append(e0)
+            ge.append(s1)
+            gk.append(kind)
+        bars = tuple(tuple(j) for j in joined) if len(joined) != len(parts) else parts
+        gaps = (np.asarray(gs, dtype=np.int64), np.asarray(ge, dtype=np.int64),
+                np.asarray(gk, dtype=np.int8)) if gs else None
+        plan = (bars, gaps)
+    _keep_on(it, "_gp", (gap_over, plan[0], plan[1]))
+    return plan
+
+
+def _mismatch_arrays(it, ref: str, by_quality: bool):
+    """A read's mismatches as arrays (position, base code, opacity step 0-8), worked
+    out once per read and reference; None when it has none."""
+    got = getattr(it, "_mk", None)
+    if got is not None and got[0] is ref and got[1] == by_quality:
+        return got[2]
+    mm = gt.mismatches_against(it, ref, 0, 1 << 60, offsets=True)
+    arr = None
+    if mm:
+        pos = np.fromiter((m[0] for m in mm), dtype=np.int64, count=len(mm))
+        code = np.fromiter((_MARK_BASES.find(m[1]) % 6 if m[1] in _MARK_BASES else 5
+                            for m in mm), dtype=np.int8, count=len(mm))
+        step = np.full(len(mm), 8, dtype=np.int8)
+        quals = style.qualities(it) if by_quality else None
+        if quals is not None and len(quals):
+            ks = np.fromiter((m[2] for m in mm), dtype=np.int64, count=len(mm))
+            ok = (ks >= 0) & (ks < len(quals))
+            if ok.any():
+                qa = np.frombuffer(bytes(quals), dtype=np.uint8) \
+                    if isinstance(quals, (bytes, bytearray, memoryview)) else np.asarray(quals)
+                q = qa[ks[ok]].astype(np.float64)
+                alpha = np.where(q >= 20, 1.0,
+                                 np.where(q < 5, 0.15, 0.15 + 0.85 * (q - 5) / 15.0))
+                step[ok] = np.rint(alpha * 8).astype(np.int8)
+        arr = (pos, code, step)
+    _keep_on(it, "_mk", (ref, by_quality, arr))
+    return arr
+
+
+def _insertion_arrays(it):
+    """A read's insertions as arrays (position, length), once per read; or None."""
+    got = getattr(it, "_ia", None)
+    if got is not None:
+        return got[0]
+    ins = style.insertions(it)
+    arr = (np.fromiter((i[0] for i in ins), dtype=np.int64, count=len(ins)),
+           np.fromiter((i[1] for i in ins), dtype=np.int64, count=len(ins))) \
+        if ins else None
+    _keep_on(it, "_ia", (arr,))
+    return arr
+
+
+def inserted_sequences(it, a: int, b: int, over: int = 0) -> list[tuple[int, str]]:
+    """(reference position, inserted bases) of a read's insertions at positions in
+    [a, b] longer than ``over`` bases, read from its CIGAR and sequence."""
+    seg = getattr(it, "seg", None)
+    cig = getattr(seg, "cigartuples", None) if seg is not None else None
+    seq = getattr(seg, "query_sequence", None) if seg is not None else None
+    if not cig or not seq:
+        return []
+    out = []
+    r, q = int(it.start), 0
+    for op, n in cig:
+        if op in (0, 7, 8):          # M = X: both move on
+            r += n
+            q += n
+        elif op == 1:                # I: bases in the read only
+            if n > over and a <= r <= b:
+                out.append((r, seq[q:q + n]))
+            q += n
+        elif op in (2, 3):           # D N: the genome only
+            r += n
+        elif op == 4:                # S
+            q += n
+        if r > b and op != 1:
+            break
+    return out
+
+
+def insertions_fasta(items, chrom: str, a: int, b: int, over: int = 0) -> tuple[str, int]:
+    """FASTA of the insertions of these reads in [a, b] (longer than ``over``): each
+    headed by read, position, length and strand. (text, how many)."""
+    out = []
+    for it in items:
+        for pos, bases in inserted_sequences(it, a, b, over):
+            name = getattr(it, "name", "") or "read"
+            out.append(f">{name} {chrom}:{pos} length={len(bases)} strand={it.strand}\n"
+                       + "\n".join(bases[k:k + 70] for k in range(0, len(bases), 70)))
+    return ("\n".join(out) + "\n") if out else "", len(out)
 
 
 class _no_ctx:
@@ -143,6 +331,35 @@ def _edge_color(fill: QColor) -> QColor:
     """Outline of a read bar: the fill, darker and a little more saturated."""
     h, s_, v, _a = fill.getHsvF()
     return QColor.fromHsvF(max(0.0, h), min(1.0, s_ * 1.5 + 0.1), v * 0.72)
+
+
+NAME_MAX_LINES = 3      # a track name wraps over at most this many lines
+NAME_LINE_H = 14        # from one line of a wrapped name to the next
+
+
+def wrap_track_name(fm: QFontMetrics, name: str, width: int, max_lines: int) -> list[str]:
+    """A track name over at most ``max_lines`` lines of ``width`` px: breaks after
+    "_", ".", "-" or a space where it can (anywhere if it must); what is left over
+    on the last line gives way to "…" in its middle."""
+    width = max(10, int(width))
+    if max_lines <= 1 or fm.horizontalAdvance(name) <= width:
+        return [fm.elidedText(name, Qt.TextElideMode.ElideMiddle, width)]
+    lines: list[str] = []
+    rest = name
+    while rest and len(lines) < max_lines - 1:
+        if fm.horizontalAdvance(rest) <= width:
+            break
+        n = 1
+        while n < len(rest) and fm.horizontalAdvance(rest[:n + 1]) <= width:
+            n += 1
+        cut = max((rest.rfind(c, 0, n) for c in "_.- "), default=-1) + 1
+        if cut < n // 2:            # no break near the end: cut where it is full
+            cut = n
+        lines.append(rest[:cut].rstrip())
+        rest = rest[cut:].lstrip()
+    if rest:
+        lines.append(fm.elidedText(rest, Qt.TextElideMode.ElideMiddle, width))
+    return lines
 
 
 def _is_signal(t) -> bool:
@@ -321,6 +538,10 @@ class GenomeTracksMixin:
     # a tile worker draws at the scroll position the tile was asked for: the scrollbar
     # moves on while it draws, and the reads came out shifted against their coverage
     _hval_pin = _per_thread("hval_pin")
+    # a tile being baked: the read labels it would draw (insertion lengths, deletion
+    # lengths), kept in bases and drawn over the tiles at screen size instead (see
+    # _paint_read_labels), so zooming never stretches their text
+    _label_sink = _per_thread("label_sink")
 
     def _init_tracks(self) -> None:
         self.tracks: list[gt.Track] = []
@@ -358,7 +579,8 @@ class GenomeTracksMixin:
         if above_reads and track.kind in upper:
             at = next((i for i, t in enumerate(self.tracks) if t.kind not in upper), at)
         # Display > Coverage default when the track has no saved scale of its own.
-        if (track.kind in (gt.KIND_ALIGNMENT, gt.KIND_COVERAGE)
+        if ((track.kind in (gt.KIND_ALIGNMENT, gt.KIND_COVERAGE)
+             or gt.is_bam_coverage_bigwig(track))
                 and "coverage_scale" not in track.settings
                 and getattr(self, "coverage_scale_default", None)):
             track.settings["coverage_scale"] = self.coverage_scale_default
@@ -437,6 +659,8 @@ class GenomeTracksMixin:
             pending.clear()
         if getattr(self, "_tile_cache", None):
             self._tile_cache.clear()
+        if getattr(self, "_tile_labels", None):
+            self._tile_labels.clear()
         if getattr(self, "_wide_map_cache", None):
             self._wide_map_cache.clear()
         # Vertical layout changed: old strips must not be stretched to a new height
@@ -869,7 +1093,9 @@ class GenomeTracksMixin:
             n = self._shown_rows(t)
             if t.settings.get("show_all"):
                 return [(None, 0, n)], n * rh
-            return [(None, 0, n)], self.rows_height(t)      # a fixed height
+            # a fixed height, trimmed to whole rows: the space under the last row is
+            # the same small gap in Expanded, Squished and Collapsed
+            return [(None, 0, n)], min(self.rows_height(t), n * rh + ROWS_AIR)
         counts = t.group_rows(self.model.ref_id)
         labels = sorted(counts, key=lambda g: (g.startswith(("no ", "unpaired")), g))
         if not labels:
@@ -1092,7 +1318,8 @@ class GenomeTracksMixin:
                 p.drawLine(QPointF(self.label_w, top + h - 2), QPointF(w, top + h - 2))
             try:
                 if _is_signal(t):
-                    self._paint_signal_track(p, t, top, h - TRACK_GAP, bp0, bp1, w)
+                    # bars stand on the track's bottom rule: no gap under a coverage track
+                    self._paint_signal_track(p, t, top, h - 1, bp0, bp1, w)
                 elif _is_variant(t):
                     self._paint_variant_track(p, t, top, h - TRACK_GAP, bp0, bp1, w)
                 elif _is_junction(t):
@@ -1115,11 +1342,11 @@ class GenomeTracksMixin:
                     else:
                         draw_ctx = _no_ctx()
                     with draw_ctx:
-                        self._paint_coverage_track(p, t, top, h - TRACK_GAP, bp0, bp1, w)
+                        self._paint_coverage_track(p, t, top, h - 1, bp0, bp1, w)
                 elif t.kind == gt.KIND_ANNOTATION:
                     self._paint_body(p, t, top, h - TRACK_GAP, bp0, bp1)
                 else:
-                    # past 100 kb: do not enter BAM drawing/prefetch at all
+                    # reads hidden here: do not enter BAM drawing/prefetch at all
                     if not self._aln_reads_here(t):
                         self._paint_aln_track(p, t, top, h, bp0, bp1, w, mid)
                     else:
@@ -1155,9 +1382,34 @@ class GenomeTracksMixin:
         hi = float(finite.max()) if finite.size else 1.0
         lo = float(finite.min()) if finite.size else 0.0
         hi, lo = max(hi, 0.0), min(lo, 0.0)
+        # a nice number on each side (like the coverage scale), so ticks read well
+        hi = self._round_coverage_peak(hi) if hi > 0 else 0.0
+        lo = -self._round_coverage_peak(-lo) if lo < 0 else 0.0
         if hi == lo:
             hi = lo + 1.0
         return lo, hi
+
+    @staticmethod
+    def _signal_fold(v, scale: str):
+        """Values to bar heights: as they are, or log (log1p of the size, sign kept)."""
+        if scale == "log":
+            v = np.asarray(v, dtype=np.float64)
+            return np.sign(v) * np.log1p(np.abs(v))
+        return np.asarray(v, dtype=np.float64)
+
+    @staticmethod
+    def _signal_unfold(f: float, scale: str) -> float:
+        if scale == "log":
+            return float(np.sign(f) * np.expm1(abs(f)))
+        return float(f)
+
+    def _fmt_signal_tick(self, value: float) -> str:
+        """Axis numbers as on the coverage strip: 150,000 / 75,000 / 0 (and 0.25)."""
+        if value < 0:
+            return "-" + self._fmt_signal_tick(-value)
+        if value >= 100:
+            return f"{value:,.0f}"
+        return self._fmt_cov_tick(value)
 
     def _paint_signal_track(self, p, t, top, h, bp0, bp1, w) -> None:
         """bigWig / bedGraph: one bar per pixel column, the highest value under it,
@@ -1173,15 +1425,20 @@ class GenomeTracksMixin:
         lo, hi = self._signal_scale(t, vals)
         self._signal_range = getattr(self, "_signal_range", {})
         self._signal_range[id(t)] = (lo, hi)
+        scale = str(t.settings.get("coverage_scale", "linear"))
+        flo, fhi = (float(x) for x in self._signal_fold([lo, hi], scale))
+        if fhi <= flo:
+            fhi = flo + 1.0
         pal = self.palette()
         top_y, bot_y = top + 2, top + h - 1
-        zero_y = bot_y - (0 - lo) / (hi - lo) * (bot_y - top_y)
+        zero_y = bot_y - (0 - flo) / (fhi - flo) * (bot_y - top_y)
         p.setPen(QPen(pal.color(pal.ColorRole.Mid), 1))
         p.drawLine(QPointF(x0, zero_y), QPointF(x1, zero_y))
+        self._paint_signal_ticks(p, x0, top, h, lo, hi, flo, fhi, scale)
         if vals is None or not len(vals):
             return
-        v = np.clip(np.nan_to_num(vals, nan=0.0), lo, hi)
-        ys = bot_y - (v - lo) / (hi - lo) * (bot_y - top_y)
+        v = self._signal_fold(np.clip(np.nan_to_num(vals, nan=0.0), lo, hi), scale)
+        ys = bot_y - (v - flo) / (fhi - flo) * (bot_y - top_y)
         has = np.isfinite(vals) & (vals != 0)
         color = QColor(t.settings.get("color", SIGNAL_COLOR))
         # columns with data in runs, each run one filled step outline
@@ -1196,13 +1453,32 @@ class GenomeTracksMixin:
             pts.append(QPointF(x0 + r1, zero_y))
             p.drawPolygon(QPolygonF(pts))
         p.setBrush(Qt.BrushStyle.NoBrush)
-        small = QFont(p.font())
-        small.setPointSize(7)
-        p.setFont(small)
-        p.setPen(pal.color(pal.ColorRole.Mid))
-        p.drawText(QRectF(x0 + 4, top + 1, 160, 12),
-                   Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                   f"[{_fmt_value(lo)} – {_fmt_value(hi)}]")
+        # the numbers again, over the bars (as the coverage strip draws them)
+        self._paint_signal_ticks(p, x0, top, h, lo, hi, flo, fhi, scale)
+
+    def _paint_signal_ticks(self, p, x0, top, h, lo, hi, flo, fhi, scale) -> None:
+        """Top, middle and bottom values of a bigWig / bedGraph track, in the same
+        style as the coverage strip's depth ticks (150,000 / 75,000 / 0)."""
+        if h < 16:
+            return
+        mid = self._signal_unfold((flo + fhi) / 2, scale)
+        if lo < 0 < hi:
+            mid = 0.0
+        ticks = ((self._fmt_signal_tick(hi), top + 1),
+                 (self._fmt_signal_tick(mid), top + (h - 10) * 0.5),
+                 (self._fmt_signal_tick(lo), top + h - 11))
+        font = QFont(p.font())
+        font.setPointSize(7)
+        font.setBold(True)
+        p.setFont(font)
+        fm = QFontMetrics(font)
+        bg = self.palette().color(self.palette().ColorRole.Base)
+        bg.setAlpha(200)
+        p.setPen(QColor("#3a4450"))
+        for text, y in ticks:
+            box = QRectF(float(x0) + 4, y, fm.horizontalAdvance(text) + 6, 10)
+            p.fillRect(box, bg)
+            p.drawText(box, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
 
     def _link_junctions(self, t) -> None:
         """A junction track uses the reads of the alignment track of the same file
@@ -1222,7 +1498,7 @@ class GenomeTracksMixin:
         b = max(a + 1, self.bp_at(w))
         # Same window as reads: past BAM_READ_WINDOW never draw arcs (cache or live).
         if not t.reads_visible(a, b):
-            return f"Zoom in below {self._read_span_kb(t)} to see the junctions"
+            return self._zoom_note(t, "junctions")
         j = t.junctions(m.ref_id, a, b)
         least = int(t.settings.get("min_junction", 1))
         depth = j[:, 2:].sum(axis=1) if len(j) else np.zeros(0, dtype=np.int64)
@@ -1397,11 +1673,12 @@ class GenomeTracksMixin:
         strand_detail = strand
         if (plus and minus) or (unk and (plus or minus)):
             strand_detail = f"{strand}  (+ {plus}, - {minus}, ? {unk})"
-        # Position only (no "Junction"); Reads = involved / support / don't support.
+        # Position only (no "Junction"); Reads = involved / support (%) / not support.
+        pct = f" ({support / total:.1%})" if total else ""
         return [("Position", f"{s0 + 1:,}–{e0:,} ({e0 - s0:,} bp)"),
                 ("Strand", strand_detail),
                 ("Reads",
-                 f"{total:,} involved\n{support:,} support\n{unspliced:,} don't support")]
+                 f"{total:,} involved\n{support:,} support{pct}\n{unspliced:,} not support")]
 
     def _variant_columns(self, t, bp0, bp1, w):
         """(x0, columns, a, b, items, genotypes, first column, end column) of the
@@ -1530,7 +1807,7 @@ class GenomeTracksMixin:
 
     def render_page(self, p: QPainter, w: int, h: int) -> None:
         """The browser view as on screen (same region and zoom), every track at full
-        height and drawn directly, not from cached pictures (for PNG / SVG)."""
+        height and drawn directly, not from cached pictures (for PNG / PDF / SVG)."""
         m = self.model
         pal = self.palette()
         p.fillRect(QRectF(0, 0, w, h), pal.color(pal.ColorRole.Base))
@@ -1657,20 +1934,20 @@ class GenomeTracksMixin:
         # fetch reads for every track on every frame and kept the UI lagging.
         cov_band = self._aln_cov_band(t)
         if not self._aln_reads_here(t):
-            note = f"Zoom in below {self._read_span_kb(t)} to see the reads"
+            note = self._zoom_note(t, "reads")
             if cov_band:
                 self._paint_wide_mapping(p, t, top, bp0, bp1, w, mid, note)
             else:
                 # Coverage is its own track: only the zoom note on the BAM row stack.
-                p.setPen(mid)
+                p.setPen(self._note_pen(note, mid))
                 p.drawText(QRectF(self.label_w + 6, top + 2, w - self.label_w - 12, NOTE_H),
                            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, note)
             return
         span = self._reads_span(t, bp0, bp1, w)
         body_h = h - TRACK_GAP
         if isinstance(span, tuple):
-            # coverage and reads come from the tiles, coverage scaled to
-            # the peak of the surrounding region so the tiles stay valid
+            # coverage and reads come from the tiles; scale to this window's peak
+            # (held while panning) so the top tick matches what you can hover
             raw_peak, self._tile_peak = self._coverage_peaks(t, *span)
             self._cov_max = getattr(self, "_cov_max", {})
             self._cov_raw = getattr(self, "_cov_raw", {})
@@ -1693,6 +1970,7 @@ class GenomeTracksMixin:
                                         t.settings.get("coverage_scale",
                                                        DEFAULT_COVERAGE_SCALE),
                                         cov_band))
+            self._paint_read_labels(p, t, top, body_h)
             if cov_band:
                 self._paint_coverage_peak_label(p, t, top, raw_peak, cov_h=ALN_COV_H)
             if t.grouped:
@@ -1707,14 +1985,14 @@ class GenomeTracksMixin:
             if not self._view_busy() and cov_band:
                 self._paint_alignment_head(p, t, top, bp0, bp1, w, mid, note=span)
             elif not self._view_busy() and isinstance(span, str):
-                p.setPen(mid)
+                p.setPen(self._note_pen(span, mid))
                 p.drawText(QRectF(self.label_w + 6, top + 2, w - self.label_w - 12, NOTE_H),
                            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, span)
             return
         if cov_band:
             self._paint_alignment_head(p, t, top, bp0, bp1, w, mid, note=span)
         elif isinstance(span, str):
-            p.setPen(mid)
+            p.setPen(self._note_pen(span, mid))
             p.drawText(QRectF(self.label_w + 6, top + 2, w - self.label_w - 12, NOTE_H),
                        Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, span)
 
@@ -1801,11 +2079,51 @@ class GenomeTracksMixin:
     NEARBY_ZOOM_LOG = float(np.log(2.5))  # keep tiles within ~2.5× of current zoom longer
 
     def _read_span_kb(self, t) -> str:
-        """'100 kb', or less where the reads are very deep (see reads_visible)."""
+        """'1,000 kb', or less where there are many reads (see reads_visible)."""
         span = self.visible_span()
         fn = getattr(t, "read_span_here", None)
         bp = fn(*span) if fn is not None and span is not None else gt.BAM_READ_WINDOW
         return f"{bp // 1000:,} kb" if bp >= 2000 else f"{bp:,} bp"
+
+    def _zoom_note(self, t, what: str) -> str:
+        """Why ``what`` (reads / junctions) are not shown: too many reads here, or a
+        view wider than any read could be seen in. A file with no sequence by this
+        name says so at every zoom: zooming in would not help."""
+        missing = self._missing_sequence_note(t)
+        if missing:
+            return missing
+        span = self.visible_span()
+        fn = getattr(t, "reads_limited_by_depth", None)
+        many = bool(fn(*span)) if fn is not None and span is not None else False
+        if many:
+            return (f"Too many reads at this width: zoom in below "
+                    f"{self._read_span_kb(t)} to see the {what}")
+        return f"Zoom in below {self._read_span_kb(t)} to see the {what}"
+
+    def _note_pen(self, note: str, mid):
+        """Grey for the usual notes; the text colour (black) for a file that cannot
+        show anything here, which needs the user's attention."""
+        if note.startswith(MISSING_SEQ_NOTE):
+            return self.palette().color(self.palette().ColorRole.Text)
+        return mid
+
+    def _missing_sequence_note(self, t) -> str:
+        """The note for a BAM with no sequence by the name of the one in view (aligned
+        to another genome, or other sequence names); "" when it has it."""
+        m = self.model
+        names_fn = getattr(t, "chrom_names", None)
+        if m is None or names_fn is None or not hasattr(t, "resolve"):
+            return ""
+        try:
+            names = list(names_fn())
+        except Exception:  # noqa: BLE001 - a file still opening: no verdict yet
+            return ""
+        if not names or t.resolve(m.ref_id) is not None:
+            return ""
+        shown = ", ".join(names[:3]) + (f" … ({len(names):,} in all)" if len(names) > 3
+                                         else "")
+        return (f"{MISSING_SEQ_NOTE} this file has no sequence named {m.ref_id} "
+                f"(it has {shown}). Was it aligned to another genome?")
 
     def _reads_span(self, t, bp0: int, bp1: int, w: int):
         """(a, b) to draw reads for, or the reason (text) they are not drawn.
@@ -1815,10 +2133,13 @@ class GenomeTracksMixin:
         even at ~50 kb — the track already hides overflow with "⋯ N more rows".
         """
         m = self.model
+        missing = self._missing_sequence_note(t)
+        if missing:
+            return missing          # never "Loading reads…" for a sequence it lacks
         a = max(0, self.bp_at(max(self.label_w, self.x_of(bp0))))
         b = max(a + 1, self.bp_at(min(w, self.x_of(bp1))))
         if not t.reads_visible(a, b):
-            return f"Zoom in below {self._read_span_kb(t)} to see the reads"
+            return self._zoom_note(t, "reads")
         # Ask whether tiles are ready before count_in (that starts a fetch). A jump
         # from a coverage-only place used to block on the first decode per track.
         loaded = getattr(t, "loaded_near", None)
@@ -1867,7 +2188,9 @@ class GenomeTracksMixin:
                 # already (behind every read in view), so crossing into reads finds
                 # them mostly ready instead of starting then.
                 warm = getattr(t, "prewarm_reads", None)
-                win = getattr(t, "read_window", None)
+                span_fn = getattr(t, "read_span_here", None)
+                win = (span_fn(a, b) if span_fn is not None
+                       else getattr(t, "read_window", None))
                 if warm is not None and win and b - a <= 2.5 * win:
                     mid = (a + b) // 2
                     warm(m.ref_id, mid - int(win * 0.4), mid + int(win * 0.4))
@@ -1887,15 +2210,14 @@ class GenomeTracksMixin:
         return float(raw)
 
     def _coverage_peaks(self, t, a: int, b: int) -> tuple[float, float]:
-        """(real maximum depth, rounded scale).
+        """(real maximum depth, rounded scale) for the visible window [a, b).
 
-        The bars use the rounded scale; the number on the strip is the real max.
-        While tiles are still arriving the peak used to climb and fall every frame
-        (strip and label shaking). Keep a high-water mark for this place until it
-        is fully loaded, then set both once.
+        Peak used to be taken from ± one screen of padding, so the top tick could
+        show a depth that was only off-screen — linear bars never reached it, and
+        hovering the visible hills found nothing near that max. Scale is still
+        rounded and held while panning so the strip does not shake.
         """
-        span = max(1, b - a)
-        raw = float(t.coverage_peak(self.model.ref_id, max(0, a - span), b + span) or 0)
+        raw = float(t.coverage_peak(self.model.ref_id, a, b) or 0)
         rounded = self._round_coverage_peak(raw)
         ref = self.model.ref_id
         complete = getattr(t, "tile_complete", None)
@@ -1983,7 +2305,7 @@ class GenomeTracksMixin:
         if cache is None:
             cache = self._tile_cache = OrderedDict()
         tw = self.TILE_PX
-        hval = self.horizontalScrollBar().value()
+        hval = self._hpx()
         dpr = self.viewport().devicePixelRatioF()
         extra = getattr(self, "_extra_tiles", 0)   # idle: the tiles beside the view too
         # Prefetch neighbours while panning (not during live zoom — that stretch path
@@ -2162,7 +2484,7 @@ class GenomeTracksMixin:
                     near = getattr(t, "loaded_near", None)
                     if near is not None and near(m.ref_id, a, b) and track_builds < 1:
                         pm = self._bake_tile_pixmap(
-                            t, a, b, x, top, tile_h, tw, dpr, peak, p.font())
+                            t, a, b, x, top, tile_h, tw, dpr, peak, p.font(), key)
                         builds += 1
                         track_builds += 1
                         self._tile_builds = builds
@@ -2176,7 +2498,7 @@ class GenomeTracksMixin:
                         continue
                 else:
                     pm = self._bake_tile_pixmap(
-                        t, a, b, x, top, tile_h, tw, dpr, peak, p.font())
+                        t, a, b, x, top, tile_h, tw, dpr, peak, p.font(), key)
                     builds += 1
                     track_builds += 1
                     self._tile_builds = builds
@@ -2263,7 +2585,7 @@ class GenomeTracksMixin:
         from PySide6.QtCore import QObject, Signal
 
         class _BakeBridge(QObject):
-            ready = Signal(object, object, int)   # key, QImage, epoch
+            ready = Signal(object, object, int, object)   # key, QImage, epoch, labels
 
         bridge = _BakeBridge(self)
         bridge.ready.connect(self._on_tile_baked)
@@ -2304,6 +2626,9 @@ class GenomeTracksMixin:
             else:
                 old = cache.pop(victim)
             used -= old.width() * old.height() * 4
+            labels = getattr(self, "_tile_labels", None)
+            if labels:
+                labels.pop(victim, None)
 
     def _preserve_nearby_zoom_tiles(self) -> None:
         """Keep tiles within ~2.5× of the current zoom hotter in the LRU."""
@@ -2317,8 +2642,9 @@ class GenomeTracksMixin:
             if abs(np.log(ppb / cur)) <= lim:
                 cache.move_to_end(key)
 
-    def _bake_tile_pixmap(self, t, a, b, x, top, tile_h, tw, dpr, peak, font):
-        """UI-thread bake into a QPixmap (settled / idle prerender path)."""
+    def _bake_tile_pixmap(self, t, a, b, x, top, tile_h, tw, dpr, peak, font, key=None):
+        """UI-thread bake into a QPixmap (settled / idle prerender path); ``key``: keep
+        the tile's read labels under it."""
         from PySide6.QtGui import QPixmap
 
         self._ensure_tile_bake()
@@ -2332,12 +2658,16 @@ class GenomeTracksMixin:
         tp.setFont(font)
         tp.translate(-x, -top)
         self._cx0, self._cx1 = float(x), float(x + tw)
+        sink = self._label_sink = _new_label_sink(top)
         try:
             self._draw_body(tp, t, top, a, b, labels=False)
         finally:
             tp.end()
             self._tile_peak = old_peak
             self._cx0, self._cx1 = old_cx
+            self._label_sink = None
+        if key is not None:
+            self._keep_tile_labels(key, _pack_label_sink(sink))
         return pm
 
     def _enqueue_tile_range(self, t, base_key, top, tile_h, tw, dpr, hval,
@@ -2409,23 +2739,25 @@ class GenomeTracksMixin:
             tp = QPainter(img)
             tp.setFont(font)
             tp.translate(-x, -top)
+            sink = self._label_sink = _new_label_sink(top)
             try:
                 self._draw_body(tp, t, top, a, b, labels=False)
             finally:
                 tp.end()
             if bridge is not None:
-                bridge.ready.emit(key, img, epoch)
+                bridge.ready.emit(key, img, epoch, _pack_label_sink(sink))
                 delivered = True
         except Exception:
             pass
         finally:
             self._hval_pin = None
+            self._label_sink = None
             if not delivered:
                 pending = getattr(self, "_tile_bake_pending", None)
                 if pending is not None:
                     pending.discard(key)
 
-    def _on_tile_baked(self, key, image, epoch: int) -> None:
+    def _on_tile_baked(self, key, image, epoch: int, labels=None) -> None:
         pending = getattr(self, "_tile_bake_pending", None)
         if pending is not None:
             pending.discard(key)
@@ -2446,8 +2778,125 @@ class GenomeTracksMixin:
         if pm.isNull():
             return
         cache[key] = pm
+        self._keep_tile_labels(key, labels)
         self._trim_tile_cache(cache)
         self.viewport().update()
+
+    def _keep_tile_labels(self, key, labels) -> None:
+        store = getattr(self, "_tile_labels", None)
+        if store is None:
+            store = self._tile_labels = {}
+        if labels is None:
+            store.pop(key, None)
+        else:
+            store[key] = labels
+
+    def _label_tiles(self, t) -> list:
+        """The read labels to draw over a read track: those of its tiles in view, and
+        while some are missing (a zoom stretches the old ones, a scroll waits for new
+        ones) those of the nearest scale drawn, as that picture is what is shown."""
+        store = getattr(self, "_tile_labels", None)
+        bk = getattr(self, "_col_keys", {}).get(id(t))
+        cache = getattr(self, "_tile_cache", None)
+        if not store or bk is None or cache is None:
+            return []
+        tw = self.TILE_PX
+        hval = self._hpx()
+        ks = range(int(hval // tw), int((hval + self._data_w()) // tw) + 1)
+        picked = [store[(*bk, k)] for k in ks if (*bk, k) in store]
+        if all((*bk, k) in cache for k in ks):
+            return picked
+        cur = max(float(self.ppb or 1.0), 1e-12)
+        best = None
+        for key in reversed(store):
+            if (key[0] != bk[0] or key[1] != bk[1] or key[3:8] != bk[3:8]
+                    or key[9] != bk[9] or key[11] != bk[11] or key[:-1] == bk):
+                continue
+            d = abs(np.log(max(float(key[2] or 0.0), 1e-12) / cur))
+            if best is None or d < best[0]:
+                best = (d, key[2], key[8])
+        if best is not None:
+            picked += [v for key, v in store.items()
+                       if key[2] == best[1] and key[8] == best[2] and key[0] == bk[0]
+                       and key[1] == bk[1] and key[3:8] == bk[3:8] and key[9] == bk[9]
+                       and key[11] == bk[11]]
+        return picked
+
+    def _paint_read_labels(self, p, t, top: int, height: int) -> None:
+        """Insertion and deletion lengths on a read track, drawn at screen size over
+        its tiles each frame (like gene names), so a zoom never stretches the text.
+        The tiles keep the marks themselves; only the few labels that fit are drawn."""
+        if self._wrap_origin is not None or getattr(self, "_exporting", False):
+            return
+        ppb = self.ppb
+        picked = self._label_tiles(t)
+        if ppb < MISMATCH_MIN_PPB:
+            # no insertion boxes here; only deletions long enough for a tag
+            picked = [v for v in picked if v["d"] is not None and v["dmax"] * ppb >= 18]
+        if not picked:
+            return
+        body = max(v["body"] for v in picked)
+        if body < 7:
+            return
+        x_base = self.x_of(0)
+        w = self.viewport().width()
+        lo, hi = float(self.label_w), float(w)
+        if p.hasClipping():
+            c = p.clipBoundingRect()
+            lo, hi = max(lo, c.left()), min(hi, c.right())
+        font = QFont(p.font())
+        font.setPointSize(7)
+        fm = QFontMetrics(font)
+
+        def joined(kind):
+            parts = [v[kind] for v in picked if v[kind] is not None]
+            if not parts:
+                return None
+            return [np.concatenate([q[j] for q in parts]) for j in range(3)]
+
+        def unique(pos, y):
+            # tiles overlap by a base or two, and a stretched scale adds its own
+            key = pos.astype(np.int64) * 1_000_003 + np.rint(y).astype(np.int64)
+            return np.unique(key, return_index=True)[1]
+
+        p.save()
+        p.setClipRect(QRectF(self.label_w, top, w - self.label_w, height),
+                      Qt.ClipOperation.IntersectClip)
+        p.setFont(font)
+        white = QColor("#ffffff")
+        ins = joined("i") if ppb >= MISMATCH_MIN_PPB else None
+        if ins is not None:
+            ip, iy, il = ins
+            xs = x_base + ip * ppb
+            ok = (xs >= lo - 40) & (xs <= hi + 40)
+            if ppb < 2:
+                ok &= il >= 20
+            ip, iy, il, xs = ip[ok], iy[ok], il[ok], xs[ok]
+            for j in unique(ip, iy).tolist():
+                label = f"{int(il[j]):,}"
+                tw = fm.horizontalAdvance(label) + 4
+                box = QRectF(float(xs[j]) - tw / 2, top + float(iy[j]), tw, body)
+                p.fillRect(box, _INS)
+                p.setPen(white)
+                p.drawText(box, Qt.AlignmentFlag.AlignCenter, label)
+        dels = joined("d")
+        if dels is not None:
+            ds, de, dy = dels
+            x0 = x_base + ds * ppb
+            x1 = x_base + de * ppb
+            ok = (x1 - x0 >= 18) & (x1 >= lo) & (x0 <= hi)
+            ds, de, dy, x0, x1 = ds[ok], de[ok], dy[ok], x0[ok], x1[ok]
+            for j in unique(ds, dy).tolist():
+                gw = float(x1[j] - x0[j])
+                label = f"{int(de[j] - ds[j]):,}"
+                tw = fm.horizontalAdvance(label) + 4
+                if tw + 4 > gw:
+                    continue
+                box = QRectF(float(x0[j]) + (gw - tw) / 2, top + float(dy[j]), tw, body)
+                p.fillRect(box, white)
+                p.setPen(_DEL_LINE)
+                p.drawText(box, Qt.AlignmentFlag.AlignCenter, label)
+        p.restore()
 
     # ---------------------------------------------------------------- zoom / pan previews
 
@@ -2474,7 +2923,7 @@ class GenomeTracksMixin:
 
     def _keep_mapping_preview(self, p, t, top: int, height: int) -> bool:
         """Stretch last-good mapping pixels while BAM reloads for the new camera."""
-        hval = self.horizontalScrollBar().value()
+        hval = self._hpx()
         if self._paint_zoom_snapshot(p, t, top, height, hval):
             return True
         cache = getattr(self, "_tile_cache", None)
@@ -2639,7 +3088,7 @@ class GenomeTracksMixin:
         snaps = getattr(self, "_zoom_snaps", None)
         if snaps is None:
             snaps = self._zoom_snaps = {}
-        hval = self.horizontalScrollBar().value()
+        hval = self._hpx()
         tw = self.TILE_PX
         dpr = self.viewport().devicePixelRatioF()
         k0 = max(0, int(hval // tw))
@@ -2789,7 +3238,12 @@ class GenomeTracksMixin:
 
     def _paint_coverage_peak_label(self, p, t, top: float, peak: float,
                                    *, cov_h: int | None = None) -> None:
-        """Coverage scale: bottom (0), middle, and top depth ticks."""
+        """Coverage scale: bottom (0), middle, and top depth ticks.
+
+        The top tick is the same ceiling the bars use (rounded scale). Labelling
+        the unrounded max while scaling to a higher nice number left empty space
+        above every bar on linear display.
+        """
         if peak is None or peak <= 0:
             return
         cov_h = int(cov_h if cov_h is not None else ALN_COV_H)
@@ -2800,7 +3254,7 @@ class GenomeTracksMixin:
         scale_peak = float(getattr(self, "_cov_max", {}).get(id(t), peak) or peak)
         mid = self._coverage_mid_depth(scale_peak, scale)
         ticks = (
-            (f"{peak:,.0f}", top + 1),
+            (f"{scale_peak:,.0f}", top + 1),
             (self._fmt_cov_tick(mid), top + (cov_h - 10) * 0.5),
             ("0", top + cov_h - 11),
         )
@@ -3919,19 +4373,52 @@ class GenomeTracksMixin:
         else:
             self._cov_max[id(t)] = 0.0
         if note:
-            if cov is None and isinstance(t, gt.IndexedBamTrack):
+            pen = self._note_pen(note, mid)
+            if cov is None and isinstance(t, gt.IndexedBamTrack) and not note.startswith(
+                    MISSING_SEQ_NOTE):
                 note += " · right-click the track name to compute whole-genome coverage"
-            p.setPen(mid)
+            p.setPen(pen)
             p.drawText(QRectF(self.label_w + 6, top + ALN_COV_H + 2, w - self.label_w - 12,
                               NOTE_H),
                        Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, note)
+
+    def _mismatches_wide(self) -> bool:
+        """True when the view is no wider than Display > Mismatches up to: mismatches
+        and insertions are marked at any zoom and in every mode (IGV), as 1 px ticks."""
+        window = int(getattr(self, "mismatch_window_bp", MISMATCH_WINDOW_BP) or 0)
+        if window <= 0 or self.ppb <= 0:
+            return False
+        view_bp = max(1.0, self.viewport().width() - self.label_w) / self.ppb
+        return view_bp <= window * 1.001
 
     def _paint_alignment_rows(self, p, t, rows_top, a, b) -> None:
         m = self.model
         rh = self._row_h(t)
         collapsed = self._mode(t) == MODE_COLLAPSED
         squished = self._mode(t) == MODE_SQUISHED or collapsed
-        show_mism = self.ppb >= MISMATCH_MIN_PPB and not squished
+        close = self.ppb >= MISMATCH_MIN_PPB and not squished
+        marks = close or self._mismatches_wide()
+        # Display > Show mismatches / insertions, and the track's own menu ticks
+        st = t.settings
+        # on/off from the track menu; Display only sets the size thresholds
+        show_mism = marks and bool(st.get("show_mismatches", True))
+        show_ins = marks and bool(st.get("show_insertions", True))
+        ins_over = max(0, int(getattr(self, "ins_over", INDEL_OVER) or 0))
+        # Gaps longer than the size are highlighted: deletions (dark line), splices
+        # (thin blue line; a blue block in collapsed mode). Shorter ones stay open.
+        show_gaps = bool(st.get("show_gaps", True))
+        gap_over = max(0, int(getattr(self, "gap_over", INDEL_OVER) or 0)) \
+            if show_gaps else None
+        del_lines: list = []
+        del_labels: list = []
+        faint_lines: list = []
+        open_rects: list = []     # short deletions a pixel wide or more: cut open
+        open_lines: list = []
+        gap_arrays: list = []
+        gap_ys: list = []
+        mis_parts: list = []      # per read: (positions, base codes, opacity, y)
+        ins_parts: list = []      # per read: (positions, lengths, y)
+        by_quality = bool(t.settings.get("shade_quality", True))
         letters = self.ppb >= 7.0 and not squished
         ref = m.reference or ""
         font = QFont(p.font())
@@ -3944,13 +4431,14 @@ class GenomeTracksMixin:
         rects: dict = {}      # style -> bars, drawn with one call per colour
         polys: dict = {}      # style -> read ends drawn pointed (strand)
         tips: dict = {}       # (point length, height, reverse) -> triangle at 0, 0
-        later = []            # reads whose mismatches are drawn on top
         clip_marks: list = []
         color_of = self._read_colorer(t)
         shade = bool(t.settings.get("shade_mapq", True))
+        shade_sec = bool(t.settings.get("shade_secondary", True))
         clip_min = int(t.settings.get("clip_min", DEFAULT_CLIP_MIN)) \
             if t.settings.get("flag_clips", True) else 0
-        alleles = {} if show_mism else None     # position -> {base: reads}
+        # allele bars need every read here: close zoom only (wide views stay cheap)
+        alleles = {} if close else None     # position -> {base: reads}
         pairs = t.pairs and not squished and not collapsed
         chrom = t.resolve(m.ref_id)
         mate_lines: list = []
@@ -3962,23 +4450,35 @@ class GenomeTracksMixin:
         n_here = count_fn(m.ref_id, a, b + 1) if count_fn is not None else 0
         shown_only = alleles is None or n_here > MAX_DRAWN
         placed = self._placed(t, a, b + 1, shown_only=shown_only)
-        if alleles is not None and ref:
-            gt.prime_mismatches([it for it, _y in placed], ref)   # all at once
+        if (show_mism or alleles is not None) and ref:
+            gt.prime_mismatches([it for it, y_ in placed
+                                 if alleles is not None or y_ is not None], ref)
         for it, yoff in placed:
-            if alleles is not None and ref:
+            if ref and alleles is not None:
                 if it.cs:
                     gt.cs_details(it)
-                mm = gt.mismatches_against(it, ref, a, b + 1, offsets=True)
-                for pos, base, _k in mm:
+                for pos, base, _k in gt.mismatches_against(it, ref, a, b + 1, offsets=True):
                     d = alleles.setdefault(pos, {})
                     d[base] = d.get(base, 0) + 1
-            else:
-                mm = ()
             if yoff is None:
                 continue
             y = rows_top + yoff
+            if show_mism and ref:
+                if it.cs:
+                    gt.cs_details(it)
+                arr = _mismatch_arrays(it, ref, by_quality)
+                if arr is not None:
+                    pos = arr[0]
+                    i0, i1 = np.searchsorted(pos, (a, b + 1))
+                    if i1 > i0:
+                        mis_parts.append((pos[i0:i1], arr[1][i0:i1], arr[2][i0:i1], y))
+            if show_ins:
+                arr = _insertion_arrays(it)
+                if arr is not None:
+                    ins_parts.append((arr[0], arr[1], y))
             rev = it.strand == "-"
-            faint = it.secondary or (shade and it.mapq is not None and it.mapq == 0)
+            faint = (shade_sec and it.secondary) or (
+                shade and it.mapq is not None and it.mapq == 0)
             key = (color_of(it), faint)
             if key not in fills:
                 fill = QColor(key[0])
@@ -3999,14 +4499,13 @@ class GenomeTracksMixin:
                     if x1 > x0:
                         mate_lines.append(QLineF(x0, y + body / 2, x1, y + body / 2))
             if len(parts) > 1:
-                if collapsed:
-                    for (_s0, e0, _q0), (s1, _e1, _q1) in zip(parts, parts[1:]):
-                        if s1 - e0 >= INTRON_MIN_GAP:
-                            intron_rects.append((x_base + e0 * ppb, y,
-                                                 (s1 - e0) * ppb, body))
-                else:
-                    intron_lines.append(QLineF(x_base + parts[0][1] * ppb, y + body / 2,
-                                               x_base + parts[-1][0] * ppb, y + body / 2))
+                # one line per gap (a line from first to last block showed through
+                # faded MAPQ 0 / secondary bars as a line over the read); the plan
+                # is kept on the read, the pixels are worked out per tile below
+                parts, gaps = _gap_plan(it, gap_over)
+                if gaps is not None:
+                    gap_arrays.append(gaps)
+                    gap_ys.append(y)
             rc = rects[key]
             pointed = not squished and not collapsed and ppb * (it.end - it.start) > 10
             end_i = (0 if rev else len(parts) - 1) if pointed else -1
@@ -4041,15 +4540,61 @@ class GenomeTracksMixin:
                 if right >= clip_min:
                     x = x_base + it.end * ppb
                     clip_marks.append(QLineF(x, y - 0.5, x, y + body + 0.5))
-            if show_mism:
-                later.append((it, y, mm))
+        if gap_arrays:
+            # every gap of the tile at once (vectorised): pixels, then lines by kind
+            gs = np.concatenate([g[0] for g in gap_arrays])
+            ge = np.concatenate([g[1] for g in gap_arrays])
+            gk = np.concatenate([g[2] for g in gap_arrays])
+            gy = np.repeat(np.asarray(gap_ys, dtype=np.float64),
+                           [len(g[0]) for g in gap_arrays])
+            x0 = x_base + gs * ppb
+            x1 = x_base + ge * ppb
+            ym = gy + body / 2
+            if collapsed:
+                sel = gk == 1
+                intron_rects.extend(zip(x0[sel].tolist(), gy[sel].tolist(),
+                                        (x1 - x0)[sel].tolist(), [body] * int(sel.sum())))
+            line_kinds = ((2, faint_lines),) if collapsed else \
+                ((1, intron_lines), (2, faint_lines))
+            for kind, out in line_kinds:
+                sel = gk == kind
+                out.extend(QLineF(u, v, w_, v) for u, w_, v in
+                           zip(x0[sel].tolist(), x1[sel].tolist(), ym[sel].tolist()))
+            sel = (gk == 3) & (x1 - x0 >= 1.0)
+            if sel.any():
+                ox0, ox1, oy = x0[sel].tolist(), x1[sel].tolist(), gy[sel].tolist()
+                open_rects.extend(QRectF(u, v, w_ - u, body) for u, w_, v in
+                                  zip(ox0, ox1, oy))
+                open_lines.extend(QLineF(u, v + body / 2, w_, v + body / 2) for u, w_, v in
+                                  zip(ox0, ox1, oy))
+            sel = gk == 0
+            del_lines.extend(QLineF(u, v, w_, v) for u, w_, v in
+                             zip(x0[sel].tolist(), x1[sel].tolist(), ym[sel].tolist()))
+            sink = getattr(self, "_label_sink", None)
+            if sink is not None:
+                # those a tag could fit on after a zoom in (18 px at 9x): at wide zoom
+                # most deletions never could, and each frame looks at these
+                big = sel & (x1 - x0 >= 2.0)
+                if not squished and big.any():
+                    sink["d"].append((gs[big], ge[big], gy[big] - sink["top"]))
+                    sink["body"] = body
+            elif not squished:
+                lab = sel & (x1 - x0 >= 18)
+                del_labels.extend(zip(x0[lab].tolist(), gy[lab].tolist(),
+                                      (x1 - x0)[lab].tolist(), (ge - gs)[lab].tolist()))
         if mate_lines:
             p.setPen(QPen(_MATE_LINE, 1))
             p.drawLines(mate_lines)
         if intron_lines:
-            # whatever the reads' colour, so a splice reads as one grey band
+            # whatever the reads' colour, so a splice reads as one blue band
             p.setPen(QPen(_INTRON_LINE, 1))
             p.drawLines(intron_lines)
+        if faint_lines:
+            p.setPen(QPen(_GAP_FAINT, 1))
+            p.drawLines(faint_lines)
+        if del_lines:
+            p.setPen(QPen(_DEL_LINE, 2 if body >= 6 else 1))
+            p.drawLines(del_lines)
         p.setPen(Qt.PenStyle.NoPen)
         # One instanced draw for splice gaps and read bars (a game batches by
         # pipeline, not by colour). Two GPU passes here used to stall twice per tile.
@@ -4085,8 +4630,37 @@ class GenomeTracksMixin:
                     path.addPolygon(poly)
                 p.drawPath(path)
         p.setBrush(Qt.BrushStyle.NoBrush)
-        if later:
-            self._paint_read_details(p, t, later, a, b, body, font, letters)
+        if open_rects:
+            # short deletions: the joined bar is cut open where they show (a pixel or
+            # more) and a thin light line joins the two sides; one call each
+            if getattr(self, "_label_sink", None) is not None:      # a tile: clear
+                p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
+                p.setBrush(QColor(0, 0, 0))
+                p.drawRects(open_rects)
+                p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+            else:
+                pal = self.viewport().palette()
+                p.setBrush(pal.color(pal.ColorRole.Base))
+                p.drawRects(open_rects)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(_GAP_FAINT, 1))
+            p.drawLines(open_lines)
+        if del_labels and body >= 7:
+            # the deletion's length on a white tag over its line, where it fits
+            p.setFont(font)
+            fm = QFontMetrics(font)
+            for x0, y_, gw, n in del_labels:
+                label = f"{n:,}"
+                tw = fm.horizontalAdvance(label) + 4
+                if tw + 4 > gw:
+                    continue
+                box = QRectF(x0 + (gw - tw) / 2, y_, tw, body)
+                p.fillRect(box, QColor("#ffffff"))
+                p.setPen(_DEL_LINE)
+                p.drawText(box, Qt.AlignmentFlag.AlignCenter, label)
+        if mis_parts or ins_parts:
+            self._paint_read_details(p, t, mis_parts, ins_parts, a, b, body, font,
+                                     letters, min_ins=ins_over + 1)
         if clip_marks:
             # clips at a canonical splice edge of the selected transcript: green, like
             # that edge; every other clip stays red (RNA support is the intron line)
@@ -4106,65 +4680,107 @@ class GenomeTracksMixin:
         if alleles:
             self._paint_allele_bars(p, t, rows_top - 2 - ALN_COV_H, a, b, alleles)
 
-    def _paint_read_details(self, p, t, later, a, b, body, font, letters) -> None:
+    def _paint_read_details(self, p, t, mis_parts, ins_parts, a, b, body, font,
+                            letters, *, min_ins: int = 1) -> None:
         """Mismatches (faded by base quality) and insertions (with their length when
-        there is room) over the read bars."""
+        there is room) over the read bars: every mark of the tile at once (vectorised;
+        each read's marks are worked out once and kept on the read)."""
         ppb = self.ppb
         x_base = self.x_of(0)
-        by_quality = bool(t.settings.get("shade_quality", True))
         fm = QFontMetrics(font)
         p.setFont(font)
-        boxes: dict = {}          # (base, opacity step) -> rects, one call per colour
-        texts = []
         w = max(1.0, ppb)
-        for it, y, mm in later:
-            quals = style.qualities(it) if by_quality and mm else None
-            nq = len(quals) if quals is not None else 0
-            for pos, base, k in mm:
-                step = 8
-                if nq and 0 <= k < nq:
-                    step = round(style.quality_alpha(quals[k]) * 8)
-                rect = (x_base + pos * ppb, y, w, body)
-                boxes.setdefault((base, step), []).append(rect)
-                if letters:
-                    texts.append((QRectF(*rect), base))
         p.setPen(Qt.PenStyle.NoPen)
-        from genomeflow.ui import gpu_rects
+        if mis_parts:
+            pos = np.concatenate([m[0] for m in mis_parts])
+            code = np.concatenate([m[1] for m in mis_parts]).astype(np.int64)
+            step = np.concatenate([m[2] for m in mis_parts]).astype(np.int64)
+            ys = np.repeat(np.asarray([m[3] for m in mis_parts], dtype=np.float64),
+                           [len(m[0]) for m in mis_parts])
+            xs = x_base + pos * ppb
+            group = code * 9 + step
+            order = np.argsort(group, kind="stable")
+            group, xs, ys = group[order], xs[order], ys[order]
+            keys, starts = np.unique(group, return_index=True)
+            ends = list(starts[1:].tolist()) + [len(group)]
+            from genomeflow.ui import gpu_rects
 
-        gpu = gpu_rects.wanted(sum(len(rs) for rs in boxes.values()))
-        mis_batch: list[tuple] = []
-        styled: list[tuple] = []
-        for (base, step), rs in boxes.items():
-            c = QColor(self._colors.get(base, (QColor("#888888"), None))[0])
-            if step < 8:
-                c.setAlphaF(step / 8)
-            styled.append((c, rs))
-            if gpu:
-                cr, cg, cb, ca = c.redF(), c.greenF(), c.blueF(), c.alphaF()
-                mis_batch.extend((x, y, ww, hh, cr, cg, cb, ca) for x, y, ww, hh in rs)
-        if not (gpu and gpu_rects.paint_colored_rects(p, mis_batch)):
-            for c, rs in styled:
-                p.setBrush(c)
-                p.drawRects([QRectF(x, y, w, h) for x, y, w, h in rs])
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        for rect, base in texts:
-            p.setPen(self._colors.get(base, (None, QColor("#000000")))[1])
-            p.drawText(rect, Qt.AlignmentFlag.AlignCenter, base)
-        for it, y, _mm in later:
-            for pos, n in style.insertions(it):
-                if not a <= pos <= b:
-                    continue
-                x = x_base + pos * ppb
+            gpu = gpu_rects.wanted(len(group))
+            mis_batch: list[tuple] = []
+            styled: list[tuple] = []
+            for k, s0, s1 in zip(keys.tolist(), starts.tolist(), ends):
+                c_, st_ = divmod(k, 9)
+                base = _MARK_BASES[c_] if c_ < 5 else "?"
+                c = QColor(self._colors.get(base, (QColor("#888888"), None))[0])
+                if st_ < 8:
+                    c.setAlphaF(st_ / 8)
+                xx, yy = xs[s0:s1].tolist(), ys[s0:s1].tolist()
+                styled.append((c, xx, yy))
+                if gpu:
+                    cr, cg, cb, ca = c.redF(), c.greenF(), c.blueF(), c.alphaF()
+                    mis_batch.extend((x, y, w, body, cr, cg, cb, ca) for x, y in zip(xx, yy))
+            if not (gpu and gpu_rects.paint_colored_rects(p, mis_batch)):
+                for c, xx, yy in styled:
+                    p.setBrush(c)
+                    p.drawRects([QRectF(x, y, w, body) for x, y in zip(xx, yy)])
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            if letters:
+                for k, s0, s1 in zip(keys.tolist(), starts.tolist(), ends):
+                    c_ = k // 9
+                    base = _MARK_BASES[c_] if c_ < 5 else "?"
+                    p.setPen(self._colors.get(base, (None, QColor("#000000")))[1])
+                    for x, y in zip(xs[s0:s1].tolist(), ys[s0:s1].tolist()):
+                        p.drawText(QRectF(x, y, w, body), Qt.AlignmentFlag.AlignCenter, base)
+        if not ins_parts:
+            return
+        # insertions: plain lines in one call (wide views hold thousands); a box with
+        # the length where there is room
+        ip = np.concatenate([m[0] for m in ins_parts])
+        il = np.concatenate([m[1] for m in ins_parts])
+        iy = np.repeat(np.asarray([m[2] for m in ins_parts], dtype=np.float64),
+                       [len(m[0]) for m in ins_parts])
+        keep = (il >= min_ins) & (ip >= a) & (ip <= b)
+        if not keep.any():
+            return
+        ip, il, iy = ip[keep], il[keep], iy[keep]
+        ix = x_base + ip * ppb
+        sink = getattr(self, "_label_sink", None)
+        if sink is not None:
+            # a tile: lines only; the boxes with their lengths are drawn over the
+            # tiles at screen size, and kept a little wider out so a zoom in has them
+            if body >= 7 and ppb >= MISMATCH_MIN_PPB / 2:
+                big = il > 1
+                if big.any():
+                    sink["i"].append((ip[big], iy[big] - sink["top"], il[big]))
+                    sink["body"] = body
+            # where a box will cover it, the line stays inside the box (a square cap
+            # stuck out above and below it); a stretched zoom still shows a mark
+            boxed = (il > 1) & ((il >= 20) if ppb < 2 else True) \
+                if ppb >= MISMATCH_MIN_PPB and body >= 7 else np.zeros(len(ip), dtype=bool)
+            inset = np.where(boxed, 2.0, 0.0)
+            pen = QPen(_INS, 2 if ppb > 2 else 1)
+            pen.setCapStyle(Qt.PenCapStyle.FlatCap)
+            p.setPen(pen)
+            p.drawLines([QLineF(x, y + d, x, y + body - d)
+                         for x, y, d in zip(ix.tolist(), iy.tolist(), inset.tolist())])
+            return
+        labelled = ppb >= MISMATCH_MIN_PPB and body >= 7
+        boxed = (il > 1) & ((il >= 20) if ppb < 2 else True) if labelled \
+            else np.zeros(len(ip), dtype=bool)
+        line = ~boxed
+        if line.any():
+            p.setPen(QPen(_INS, 2 if ppb > 2 else 1))
+            p.drawLines([QLineF(x, y, x, y + body)
+                         for x, y in zip(ix[line].tolist(), iy[line].tolist())])
+        if boxed.any():
+            white = QColor("#ffffff")
+            for x, y, n in zip(ix[boxed].tolist(), iy[boxed].tolist(), il[boxed].tolist()):
                 label = f"{n:,}"
                 tw = fm.horizontalAdvance(label) + 4
-                if n > 1 and (ppb >= 2 or n >= 20) and body >= 7:
-                    box = QRectF(x - tw / 2, y, tw, body)
-                    p.fillRect(box, _INS)
-                    p.setPen(QColor("#ffffff"))
-                    p.drawText(box, Qt.AlignmentFlag.AlignCenter, label)
-                else:
-                    p.setPen(QPen(_INS, 2 if ppb > 2 else 1))
-                    p.drawLine(QPointF(x, y), QPointF(x, y + body))
+                box = QRectF(x - tw / 2, y, tw, body)
+                p.fillRect(box, _INS)
+                p.setPen(white)
+                p.drawText(box, Qt.AlignmentFlag.AlignCenter, label)
 
     def _paint_allele_bars(self, p, t, cov_top, a, b, alleles) -> None:
         """Coverage bars split by base where enough reads differ from the reference
@@ -4218,9 +4834,27 @@ class GenomeTracksMixin:
                 p.drawRects([QRectF(x, y, w, h) for x, y, w, h in rs])
         p.setBrush(Qt.BrushStyle.NoBrush)
 
+    def _track_info_rows(self, t, h: int) -> list[tuple[str, str]]:
+        """Under the colour key of a mapping track, as room allows: its groups (when
+        grouped), how its reads are drawn and its height."""
+        if t.kind != gt.KIND_ALIGNMENT:
+            return []
+        rows: list[tuple[str, str]] = []
+        group = t.settings.get("group_by", style.GROUP_NONE)
+        if group and group != style.GROUP_NONE:
+            label = dict(style.GROUP_MODES).get(group, str(group))
+            if group == style.COLOR_TAG:
+                label = f"Tag {t.settings.get('group_tag', '')}".strip()
+            rows.append(("", f"Group: {label.rstrip('…')}"))
+        rows.append(("", f"Display: {self._mode(t).capitalize()}"))
+        rows.append(("", "Track height: all rows" if t.settings.get("show_all")
+                     else f"Track height: {max(0, int(h) - TRACK_GAP):,} px"))
+        return rows
+
     def _paint_color_legend(self, p: QPainter, t, y: float, y_end: float,
-                            font: QFont, mid: QColor) -> None:
-        """'Colour by' mode and its key, in the name column under the track name."""
+                            font: QFont, mid: QColor, track_h: int = 0) -> None:
+        """'Colour by' mode and its key, in the name column under the track name; then
+        Group, Display and Height for a mapping track (lines that do not fit go)."""
         mode = t.settings.get("color_by", style.COLOR_STRAND)
         tag_name = t.settings.get("color_tag", "")
         rows = [("", "Colour: " + style.mode_label(mode, tag_name))]
@@ -4228,12 +4862,46 @@ class GenomeTracksMixin:
         if mode in (style.COLOR_READ_GROUP, style.COLOR_SAMPLE, style.COLOR_LIBRARY):
             palette = style.group_colors(getattr(t, "read_groups", {}), mode)
             rows += [(c, v) for v, c in list(palette.items())[:8]]
+        info = self._track_info_rows(t, track_h)
+        if info:
+            rows += [("", "")] + info          # a little air after the colour key
+        self._paint_legend_rows(p, rows, y, y_end, font, mid)
+
+    def _repeat_legend(self, t) -> list[tuple[str, str]]:
+        """A RepeatMasker track's colour key: one row per colour used in the file, named
+        by the repeat types drawn in it (most hits first); types without a colour of
+        their own share one grey "Other" row."""
+        counts = getattr(t, "kind_counts", None) or {}
+        custom = getattr(self, "type_colors", {}) or {}
+        groups: dict[str, list] = {}
+        grey = _type_color("", {}).name()
+        for kind, n in sorted(counts.items(), key=lambda kv: -kv[1]):
+            c = _type_color(kind, custom).name()
+            parts = kind.split("/")
+            # Class_I/LINE, Class_II/Subclass_2/Helitron: the class alone says little
+            name = parts[-1] if parts[0].lower() in (
+                "class_i", "class_ii", "repeat", "unknown") else parts[0]
+            g = groups.setdefault(c, [0, []])
+            g[0] += n
+            if name not in g[1]:
+                g[1].append(name)
+        rows = []
+        for c, (_n, names) in sorted(groups.items(), key=lambda kv: (kv[0] == grey, -kv[1][0])):
+            rows.append((c, "Other" if c == grey and len(groups) > 1 else ", ".join(names)))
+        return rows
+
+    def _paint_legend_rows(self, p: QPainter, rows, y: float, y_end: float,
+                           font: QFont, mid: QColor) -> None:
+        """Colour swatch + text rows in the name column; rows that do not fit go."""
         fm = QFontMetrics(font)
         p.setFont(font)
         line_h = 11
         for color, text in rows:
             if y + line_h > y_end:
                 break
+            if not text:
+                y += 4
+                continue
             x = 6.0
             if color:
                 p.setPen(Qt.PenStyle.NoPen)
@@ -4260,6 +4928,23 @@ class GenomeTracksMixin:
             kw["insert_range"] = t.insert_range(chrom)
         return lambda it: style.read_color(it, mode, **kw)
 
+    def _sample_label_rows(self, t, top: int, h: int, fm) -> list:
+        """A VCF track's sample names beside their rows: (y0, y1, text, width). Names
+        beside the track name or note are kept to under half the column."""
+        if not (_is_variant(t) and t.samples and self._row_h(t) >= 8):
+            return []
+        rh = self._row_h(t)
+        rows = min(len(t.samples), max(0, (h - TRACK_GAP - VAR_SITE_H - 2) // rh))
+        y0 = top + VAR_SITE_H + 2
+        out = []
+        for r in range(rows):
+            ya = y0 + r * rh - 1
+            limit = self.label_w - 20 if ya > top + 3 * NAME_LINE_H + 12 \
+                else int(self.label_w * 0.45)
+            text = fm.elidedText(t.samples[r], Qt.TextElideMode.ElideMiddle, limit)
+            out.append((ya, ya + rh + 1, text, fm.horizontalAdvance(text)))
+        return out
+
     def _paint_extra_labels(self, p: QPainter, fg: QColor, mid: QColor) -> None:
         font = QFont(p.font())
         fm = QFontMetrics(font)
@@ -4284,16 +4969,35 @@ class GenomeTracksMixin:
             p.setFont(font)
             p.setPen(fg)
             name = f"Pinned · {t.name}" if t.settings.get("frozen") else t.name
-            p.drawText(QRectF(6, top, self.label_w - 10, 16),
-                       Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                       fm.elidedText(name, Qt.TextElideMode.ElideMiddle, self.label_w - 12))
+            # a tall track shows a long name on up to NAME_MAX_LINES lines
+            fit = 1 + max(0, (h - TRACK_GAP - 16 - 14 - 4) // NAME_LINE_H)
+            # a VCF's sample names sit right-aligned beside their rows, which start
+            # under the variant band: the name and note lines beside them stop short
+            # (the name wraps in the room left, the note goes on two lines)
+            samples = self._sample_label_rows(t, top, h, fm_small)
+
+            def room(y0: float, y1: float) -> float:
+                taken = [w_ for ya, yb, _s, w_ in samples if ya < y1 and yb > y0]
+                return self.label_w - 10 - (max(taken) + 8 if taken else 0)
+
+            name_w = self.label_w - 12
+            if samples:
+                name_w = min(name_w, int(room(top + NAME_LINE_H, top + 3 * NAME_LINE_H)))
+            name_lines = wrap_track_name(fm, name, name_w, min(NAME_MAX_LINES, fit))
+
+            for j, line in enumerate(name_lines):
+                y_ = top + j * NAME_LINE_H
+                line = fm.elidedText(line, Qt.TextElideMode.ElideRight,
+                                     int(min(self.label_w - 10, room(y_ + 2, y_ + 14))))
+                p.drawText(QRectF(6, y_, self.label_w - 10, 16),
+                           Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, line)
+            below = (len(name_lines) - 1) * NAME_LINE_H     # the note and legend move down
             note = ""
             if _is_junction(t):
-                peak = getattr(self, "_junction_peak", {}).get(id(t))
-                note = f"most reads {peak:,}" if peak else "splice junctions"
+                # no "most reads" line; only a filter that hides junctions is noted
                 least = int(t.settings.get("min_junction", 1))
                 if least > 1:
-                    note += f" · ≥ {least}"
+                    note = f"junctions with ≥ {least} reads"
             elif _is_variant(t):
                 n_s = len(t.samples)
                 note = f"{n_s:,} samples" if n_s else "sites only"
@@ -4303,6 +5007,8 @@ class GenomeTracksMixin:
                 note = "bigWig" if t.format == "bigwig" else "bedGraph"
                 if t.settings.get("range_max") is None:
                     note += " · autoscale"
+                if t.settings.get("coverage_scale") == "log":
+                    note += " · log"
             elif _is_coverage(t):
                 peak = getattr(self, "_cov_raw", {}).get(id(t))
                 if not peak:
@@ -4317,25 +5023,37 @@ class GenomeTracksMixin:
             elif self.model is not None:
                 n = t.count(self.model.ref_id)
                 note = f"{n:,} features" if n else "none on this sequence"
-            if note and h > 28:
+            noted = bool(note) and h > 28 + below
+            if noted:
                 p.setFont(small)
                 p.setPen(mid)
-                p.drawText(QRectF(6, top + 14, self.label_w - 10, 12),
-                           Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, note)
-            if _is_variant(t) and t.samples and self._row_h(t) >= 8:
+                y_ = top + 14 + below
+                lines = [note]
+                if fm_small.horizontalAdvance(note) > room(y_ + 1, y_ + 11) \
+                        and " · " in note and h > 40 + below:
+                    lines = note.split(" · ", 1)
+                for j, text in enumerate(lines):
+                    yy = y_ + 11 * j
+                    text = fm_small.elidedText(text, Qt.TextElideMode.ElideRight,
+                                               int(room(yy + 1, yy + 11)))
+                    p.drawText(QRectF(6, yy, self.label_w - 10, 12),
+                               Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
+            if samples:
                 # sample names beside their rows
                 p.setFont(small)
                 p.setPen(fg)
-                rh = self._row_h(t)
-                rows = min(len(t.samples), max(0, (h - TRACK_GAP - VAR_SITE_H - 2) // rh))
-                y0 = top + VAR_SITE_H + 2
-                for r in range(rows):
-                    p.drawText(QRectF(14, y0 + r * rh - 1, self.label_w - 18, rh + 1),
-                               Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
-                               fm_small.elidedText(t.samples[r], Qt.TextElideMode.ElideMiddle,
-                                                   self.label_w - 20))
+                for ya, yb, text, _w in samples:
+                    p.drawText(QRectF(14, ya, self.label_w - 18, yb - ya),
+                               Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, text)
             if t.kind != gt.KIND_ANNOTATION and not _is_custom(t):
-                self._paint_color_legend(p, t, top + 28, top + h - 4, small, mid)
+                # the key sits just under the name, or under the note when there is one
+                key_y = top + (28 if noted else 18) + below
+                self._paint_color_legend(p, t, key_y, top + h - 4, small, mid, h)
+            elif getattr(t, "format", "") == "repeatmasker":
+                # the repeat types' colours, as many as the track's height holds
+                key_y = top + (28 if noted else 18) + below
+                self._paint_legend_rows(p, self._repeat_legend(t), key_y, top + h - 4,
+                                        small, mid)
             if k < last:
                 p.setPen(QPen(self._track_rule_color(), 1))
                 p.drawLine(QPointF(0, top + h - 2), QPointF(self.label_w, top + h - 2))
@@ -4367,12 +5085,17 @@ class GenomeTracksMixin:
             b = max(a + 1, int(self.bp_at(pos.x() + 2)))
             cov = t.coverage(m.ref_id, a, b, 1)
             depth = float(cov[0]) if cov is not None and len(cov) else 0.0
-            return i, [], [f"Position {bp + 1:,}", f"Depth {depth:,.0f}"]
+            return i, [], [f"Depth: {depth:,.0f}", f"Position: {bp + 1:,}"]
         if _is_signal(t):
             # the value under the pointer: the highest in its pixel column
             a = self.bp_at(pos.x())
             b = max(a + 1, self.bp_at(pos.x() + 1))
             got = t.signal(m.ref_id, a, b, 1)
+            if gt.is_bam_coverage_bigwig(t):
+                # a BAM's coverage bigWig: Depth / Position, as the coverage track
+                depth = float(got[0]) if got is not None and len(got) and \
+                    np.isfinite(got[0]) else 0.0
+                return i, [], [f"Depth: {depth:,.0f}", f"Position: {bp + 1:,}"]
             if got is None or not len(got) or not np.isfinite(got[0]):
                 return i, [], f"Position {bp + 1:,}: no value"
             where = f"{a + 1:,}" if b - a <= 1 else f"{a + 1:,}–{b:,}"
@@ -4390,7 +5113,7 @@ class GenomeTracksMixin:
                 b = max(a + 1, int(self.bp_at(pos.x() + 2)))
                 cov = t.coverage(m.ref_id, a, b, 1)
                 depth = float(cov[0]) if cov is not None and len(cov) else 0.0
-                return i, [], [f"Position {bp + 1:,}", f"Depth {depth:,.0f}"]
+                return i, [], [f"Depth: {depth:,.0f}", f"Position: {bp + 1:,}"]
             # the same test as drawing: when the view is too wide for reads (only the
             # "Zoom in" note is drawn) there is nothing to hover
             span = self.visible_span()
@@ -4421,7 +5144,13 @@ class GenomeTracksMixin:
             return {"lines": [t.name, str(t.path)], "rows": [],
                     "track_name": "", "footer": None}
         if _is_gene_edit(t):
-            return None            # the editing track: no hover card (the rail shows it)
+            # the editing track: its own card (who changed what), when it gives one
+            rows_of = getattr(t, "hover_rows", None)
+            if rows_of is None or not bool(self.ann_style().get("hover_info", True)):
+                return None
+            found = self.track_items_at(pos)
+            rows = rows_of(found[1][0]) if found is not None and found[1] else None
+            return {"rows": rows, "track_name": "", "footer": None} if rows else None
         # Display → "Show feature info on hover" covers reads, junctions, and genes.
         if not bool(self.ann_style().get("hover_info", True)):
             return None
@@ -4549,7 +5278,7 @@ class GenomeTracksMixin:
                 # opens the item under the pointer. Clicking the data clears the
                 # name-column selection (same idea as Esc).
                 self.set_selected_track(None)
-                self._body_press = (pos.x(), self.horizontalScrollBar().value(), False)
+                self._body_press = (pos.x(), self._hpx(), False)
                 return True
         if browser and pos.x() < self.label_w and self._in_sequence_rows(pos):
             # the names of the sequence rows: highlighted like a track's
@@ -4596,7 +5325,7 @@ class GenomeTracksMixin:
                 if not moved:
                     self.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)
                     self._body_press = (x0, h0, True)
-                self.horizontalScrollBar().setValue(int(h0 - dx))
+                self._set_hpx(h0 - dx)
             return True
         if self._ruler_drag is not None:
             x = max(float(self.label_w), min(pos.x(), float(self.viewport().width())))
@@ -4644,8 +5373,9 @@ class GenomeTracksMixin:
             QTimer.singleShot(30, self._drag_autoscroll)
 
     def ruler_zoom_out_click(self, event) -> bool:
-        """Right-click, or Shift + click, on the genome browser's ruler: zoom out,
-        keeping the clicked place under the mouse."""
+        """Right-click (a two-finger click on a trackpad) on the genome browser's
+        ruler: back to the view before the last zoom or jump (zoom out 2x when there
+        is none). Shift + click: zoom out, keeping the clicked place under the mouse."""
         m = self.model
         pos = event.position()
         if m is None or not m.browser or not self._in_ruler(pos):
@@ -4655,6 +5385,9 @@ class GenomeTracksMixin:
                  and event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
         if not (right or shift):
             return False
+        back = getattr(self, "back_to_previous_view", None)
+        if right and back is not None and back():
+            return True
         self.zoom(0.5, pos.x())
         return True
 
@@ -4764,8 +5497,12 @@ class GenomeTracksMixin:
                 self._interactive_at = 0.0
                 self.viewChanged.emit()         # where the drag stopped, at once
             else:
-                # a click (no drag) in the tracks: the marked region goes away
+                # a click (no drag) in the tracks: the marked region goes away (kept
+                # a moment: the second click of a double-click zooms to it)
                 if getattr(self, "region_sel", None) is not None:
+                    import time
+
+                    self._sel_cleared = (self.region_sel, time.monotonic())
                     self.set_region_selection(None)
                 found = self.track_items_at(event.position())
                 if found is not None and _is_gene_edit(self.tracks[found[0]]):
@@ -4811,9 +5548,7 @@ class GenomeTracksMixin:
             if dst is None or dst in (src, src + 1):
                 # a click without moving selects the track (its name is highlighted);
                 # Cmd / Ctrl adds to the selection, Shift extends a range; menu on right-click.
-                # A no-op drop on a multi-selection keeps that selection.
-                if multi:
-                    return True
+                # A plain click inside a multi-selection selects only the clicked track.
                 add = bool(mods & (Qt.KeyboardModifier.ControlModifier
                                    | Qt.KeyboardModifier.MetaModifier))
                 extend = bool(mods & Qt.KeyboardModifier.ShiftModifier)

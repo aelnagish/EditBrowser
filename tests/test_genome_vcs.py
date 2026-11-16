@@ -183,3 +183,126 @@ def test_overlapping_new_genes_warn(tmp_path, ann):
     qian.fetch()
     got = qian.merge("curator/lee")
     assert got.kind == "merged" and any("overlap" in w for w in got.warnings)
+
+
+def test_a_gene_is_merged_piece_by_piece():
+    """Inside one transcript: one curator moves an exon edge, the other the CDS end and
+    the name, a third piece the status: all kept, and the spans follow."""
+    from genome_vcs.merge import merge_states
+
+    base = ser.split_units(GFF)["g1"]
+    ours = base.replace("exon\t1000\t1500", "exon\t900\t1500") \
+               .replace("mRNA\t1000\t3000\t.\t+\t.\tID=g1.t1", "mRNA\t900\t3000\t.\t+\t.\tID=g1.t1") \
+               .replace("gene\t1000", "gene\t900")
+    theirs = base.replace("CDS\t2000\t2800", "CDS\t2000\t2700") \
+                 .replace("ID=g1;Name=A", "ID=g1;Name=B") \
+                 .replace("ID=g1.t1;Parent=g1", "ID=g1.t1;Parent=g1;status=Approved")
+    got = merge_transcripts(base, ours, theirs)
+    assert got is not None
+    for piece in ("gene\t900\t3000\t.\t+\t.\tID=g1;Name=B", "exon\t900\t1500",
+                  "CDS\t2000\t2700", "mRNA\t900\t3000\t.\t+\t.\tID=g1.t1;Parent=g1;status=Approved"):
+        assert piece in got, (piece, got)
+    assert got == merge_transcripts(base, theirs, ours)        # the same on both sides
+    # the same edge moved differently is a real conflict …
+    other = base.replace("exon\t1000\t1500", "exon\t950\t1500")
+    assert merge_transcripts(base, ours, other) is None
+    # … and so is a result that is not a sound gene: the CDS outside its exon
+    short = base.replace("exon\t2000\t3000\t.\t+\t.\tParent=g1.t1",
+                         "exon\t2000\t2750\t.\t+\t.\tParent=g1.t1") \
+                .replace("CDS\t2000\t2800", "CDS\t2000\t2750")
+    longer = base.replace("CDS\t2000\t2800", "CDS\t2000\t2900")
+    assert merge_transcripts(base, short, longer) is None
+    sm = merge_states({"g1": "b"}, {"g1": "o"}, {"g1": "t"},
+                      {"b": base, "o": ours, "t": other}.get)
+    assert [c[0] for c in sm.conflicts] == ["g1"]
+
+
+def test_sync_never_stops_two_versions_are_kept_and_settled(tmp_path, ann):
+    from genome_vcs.merge import default_prefer
+
+    bob = Repository.init(ann, "Bob", branch="curator/Bob")
+    shared = bob.make_shared(tmp_path / "s" / "ann.team.gvcs")
+    alice = Repository.clone(shared, tmp_path / "alice", "Alice")
+    alice.create_branch("curator/Alice")
+    alice.switch("curator/Alice")
+    line = "exon\t5000\t6000\t.\t-\t.\tParent=g2.t1"
+    edit(ann, line, "exon\t5000\t5900\t.\t-\t.\tParent=g2.t1")
+    edit(ann, "ID=g2\n", "ID=g2;last_curator=Bob;last_edited=2026-11-13T09:00:00\n")
+    bob.commit("bob")
+    bob.push()
+    edit(alice.working, line, "exon\t5000\t5800\t.\t-\t.\tParent=g2.t1")
+    edit(alice.working, "ID=g2\n", "ID=g2;last_curator=Alice;last_edited=2026-11-13T10:00:00\n")
+    alice.commit("alice")
+    alice.fetch()
+    got = alice.merge("shared/curator/Bob", prefer=default_prefer())
+    assert got.kind == "merged" and got.two == ["g2"] and not alice.merging()
+    [two] = alice.two_versions()
+    assert (two.shown_by, two.kept_by, two.ask) == ("Alice", "Bob", "")   # the later one
+    assert "5800" in two.shown and "5900" in two.kept and "6000" in two.base
+    text = alice.working.read_text()
+    assert "5800" in text and "#two" not in text            # the file is plain GFF3
+    assert alice.status() == []
+    alice.push()
+    # bob gets the same picture, and merging the other way round gives the same too
+    bob.fetch()
+    assert bob.merge("shared/curator/Alice", prefer=default_prefer()).kind == "fast-forward"
+    assert [t.unit for t in bob.two_versions()] == ["g2"]
+    # the block's owner goes first, whoever was later
+    assert default_prefer(lambda unit: "Bob")("g2", two.shown, two.kept) == "theirs"
+    # alice asks a manager; bob settles it for his version; nothing is lost
+    alice.ask_manager("g2", "Alice")
+    assert alice.two_versions()[0].ask == "Alice"
+    alice.push()
+    bob.fetch()
+    bob.merge("shared/curator/Alice", prefer=default_prefer())
+    bob.settle("g2", "kept")
+    assert bob.two_versions() == [] and "5900" in ann.read_text()
+    assert "Bob's version stays" in bob.log()[0].message
+    assert any("5800" in (text or "") for _c, text in bob.history("g2"))
+    bob.push()
+    alice.fetch()
+    alice.merge("shared/curator/Bob", prefer=default_prefer())
+    assert alice.two_versions() == [] and "5900" in alice.working.read_text()
+
+
+def test_a_manager_confirms_or_returns_genes(tmp_path, ann):
+    """Confirmed is about one version of a gene; the confirmed export has the confirmed
+    genes and everything else as at the start."""
+    from genome_vcs.merge import default_prefer
+
+    bob = Repository.init(ann, "Bob", branch="curator/Bob")
+    shared = bob.make_shared(tmp_path / "s" / "ann.team.gvcs")
+    alice = Repository.clone(shared, tmp_path / "alice", "Alice")
+    alice.create_branch("curator/Alice")
+    alice.switch("curator/Alice")
+    edit(alice.working, "exon\t5000\t6000", "exon\t5000\t5800")
+    edit(alice.working, "ID=g1;Name=A", "ID=g1;Name=A2")
+    alice.working.write_text(alice.working.read_text() +
+                             "chr1\tsrc\tgene\t8000\t9000\t.\t+\t.\tID=g3\n")
+    alice.commit("alice")
+    alice.push()
+    bob.fetch()
+    bob.merge("shared/curator/Alice", prefer=default_prefer())
+    bob.review(["g2"], ser.CONFIRMED, "Bob")
+    bob.review(["g1"], ser.RETURNED, "Bob", "the name is taken")
+    got = bob.reviews()
+    assert (got["g2"].state, got["g2"].by, got["g2"].current) == ("confirmed", "Bob", True)
+    assert got["g1"].note == "the name is taken" and bob.status() == []
+    assert "#review" not in ann.read_text()
+    assert "Bob confirmed 1 gene (g2)" in [c.message for c in bob.log()]
+    state, n = bob.confirmed_state()
+    text = ser.join_units({k: bob.blob(h) for k, h in state.items()})
+    assert n == 1 and "5800" in text            # g2 as confirmed
+    assert "Name=A\n" in text and "ID=g3" not in text     # the rest as at the start
+    bob.push()
+    # alice gets the manager's word with her next Sync; a later edit needs a new look
+    alice.fetch()
+    alice.merge("shared/curator/Bob", prefer=default_prefer())
+    assert alice.reviews()["g1"].state == "returned"
+    edit(alice.working, "exon\t5000\t5800", "exon\t5000\t5700")
+    assert alice.reviews()["g2"].current and not alice.reviews(working=True)["g2"].current
+    alice.commit("again")
+    assert alice.confirmed_state()[1] == 0
+    # taken back
+    bob.review(["g1"], "", "Bob")
+    assert "g1" not in bob.reviews()

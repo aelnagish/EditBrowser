@@ -1,15 +1,16 @@
 # GenomeFlow
 
 A desktop genome browser. Open a reference FASTA, add annotation, alignment and coverage
-tracks, and move around with the navigator, bookmarks and sashimi plots. GenomeFlow began
+tracks, and move around with the navigator and bookmarks. GenomeFlow began
 as the Genome Browser of [RepeatViewer](https://github.com/qjiangzhao/RepeatViewer).
 
 This is a fork of [qjiangzhao/genomebrowser](https://github.com/qjiangzhao/genomebrowser).
 
 ## Install
 
-GenomeFlow needs Python ≥ 3.10, PySide6 ≥ 6.6, numpy and pysam. Install it in its own
-environment, not in conda `base`:
+GenomeFlow needs Python ≥ 3.10, PySide6 ≥ 6.6, numpy, pysam and its compiled Rust
+helpers (`genomeflow_rs`, built from `rust/`; Rust from https://rustup.rs). Install it in
+its own environment, not in conda `base`:
 
 ```bash
 git clone https://github.com/aelnagish/GenomeFlow.git
@@ -17,10 +18,12 @@ cd GenomeFlow
 conda create -y -n genomeflow python=3.12
 conda activate genomeflow
 pip install -e ".[dev]"
+rust/build.sh "$(which python)"
 python GenomeFlow.py
 ```
 
-Without conda, `python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"` does the same.
+Without conda, just run `./GenomeFlow.py`: it makes a `.venv` here and builds the Rust
+helpers into it on the first run.
 
 > **macOS: conda `base` crash.** Started from a conda `base` with Python 3.14 and
 > PySide6 6.11, GenomeFlow quit at once with `zsh: trace trap` and no other message
@@ -37,7 +40,8 @@ Without conda, `python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"` does
 ## Run
 
 From this folder, with the environment active (or in any terminal: if this Python lacks
-the libraries, the first run sets up a `.venv` here):
+the libraries or the Rust helpers, GenomeFlow starts with the `.venv` here instead,
+setting it up on the first run):
 
 ```bash
 ./GenomeFlow.py                # the genome used last, or asks for a FASTA
@@ -71,18 +75,20 @@ session: tracks, place and bookmarks. The tabs, and how they were split, come ba
 
 ## Deep BAM files: the compiled helpers
 
-Reading very deep BAM files (thousands of reads over every base) is limited by Python
-itself. `rust/` holds the same work written in Rust, as an optional module the Python
-code uses when it is there. The window and every function stay the same, and the reads,
-rows and coverage are identical; they just arrive several times sooner and the window
-stays responsive meanwhile.
+Reading BAM files is done in Rust (`rust/`, module `genomeflow_rs`), so even very deep
+files (thousands of reads over every base) stay fast and the window stays responsive:
+reading and sampling the reads, laying them out in rows, finding mismatches and building
+the coverage bigWig. GenomeFlow does not start without them; there is no slower Python
+copy. SAM and CRAM files are converted once (GenomeFlow asks first) to a sorted,
+indexed BAM beside them, `<name>.sorted.bam`, and read the same way. A BAM of the same
+name already in the folder (`<name>.sorted.bam` or `<name>.bam`) is opened instead.
 
 ```bash
-rust/build.sh        # once; needs Rust (https://rustup.rs)
+rust/build.sh                    # into this folder's .venv (needs https://rustup.rs)
+rust/build.sh /path/to/python    # into another Python
 ```
 
-Without it (or with `GENOMEFLOW_RUST=0`) GenomeFlow runs on Python alone, as before.
-More in [rust/README.md](rust/README.md).
+Run it again after changing `rust/src`. More in [rust/README.md](rust/README.md).
 
 ## Edit gene models
 
