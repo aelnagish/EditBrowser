@@ -12,8 +12,10 @@ Performance model
 -----------------
 Text formats (PAF, BLAST, SAM, GFF…) are read once into per-sequence interval
 indexes (sorted numpy arrays), so a window query is two binary searches,
-whatever the file size. Coverage comes from a fixed 64 bp bin profile built
-once per sequence with ``np.add.at``.
+whatever the file size. Annotation drawing follows IGV: at a crowded zoom
+every gene is still drawn, but as a bounds bar in one batched ``drawRects``
+(not exons, and not a density histogram). Coverage comes from a fixed 64 bp
+bin profile built once per sequence with ``np.add.at``.
 
 BAM / CRAM are never read whole when they are indexed: with pysam (macOS /
 Linux) only the visible window is fetched, padded and cached, and reads are

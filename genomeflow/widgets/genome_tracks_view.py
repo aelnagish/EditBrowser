@@ -90,6 +90,11 @@ GENE_REVERSE = QColor("#3f7fbf")
 GENE_SELECTED = QColor("#d6452f")
 GENE_EDGE_GRAB = 12       # px either side of an exon edge that drag it
 GENE_MARKS_SPAN = 2_000_000     # wider views: splice sites are not checked
+# IGVFeatureRenderer: a gene narrower than this (px) is one bar / line, not exons.
+# Above ANN_BATCH_FEATURES in the window, every gene uses that glyph and one
+# drawRects per colour (still real features — not a density histogram).
+ANN_DETAIL_PX = 3
+ANN_BATCH_FEATURES = 120
 # the Display section: how annotation tracks are drawn (one setting for all of them)
 ANN_STYLE_DEFAULT = {
     "label": "below",         # on the gene, below it (default), or off
@@ -3320,6 +3325,30 @@ class GenomeTracksMixin:
     def _paint_annotation_track(self, p, t, top, bp0, bp1, fg, *, shapes: bool = True,
                                 labels: bool = True) -> None:
         m = self.model
+        editable = _is_gene_edit(t)
+        # IGV at chromosome scale: still every gene, but as bounds bars in one batch —
+        # never a density histogram. Gene editing keeps the exon-level painter.
+        if not editable and m is not None \
+                and t.count_in(m.ref_id, bp0, bp1 + 1) >= ANN_BATCH_FEATURES:
+            if shapes:
+                if self._paint_annotation_igv(p, t, top, bp0, bp1, fg, labels=labels):
+                    return
+            elif labels and 50_000 * float(self.ppb) >= 24:
+                # labels-only pass after IGV bars (busy zoom): skip when none fit
+                st = self.ann_style()
+                if st["label"] != "off" and self._mode(t) != MODE_SQUISHED:
+                    rh = self._row_h(t)
+                    body_h = int(st["model_h"]) if self._mode(t) != MODE_SQUISHED else rh - 1
+                    cx0 = float(getattr(self, "_cx0", self.label_w))
+                    cx1 = getattr(self, "_cx1", None)
+                    if cx1 is None:
+                        cx1 = float(self.viewport().width())
+                    self._paint_annotation_igv_labels(
+                        p, t, top, bp0, bp1, rh, body_h, self._shown_rows(t), fg, st,
+                        cx0, float(cx1))
+                return
+            else:
+                return
         rh = self._row_h(t)
         max_rows = self._shown_rows(t)
         squished = self._mode(t) == MODE_SQUISHED
@@ -3336,7 +3365,6 @@ class GenomeTracksMixin:
             labels = False
         named: set = set()        # (row, name): one name per feature (and per gene's parts)
         placed: dict[int, list[tuple[float, float]]] = {}   # row -> names written there
-        editable = _is_gene_edit(t)
         fwd, rev = QColor(st["forward"]), QColor(st["reverse"])
         base = self.palette().color(self.palette().ColorRole.Base)
         # one junction scan for the whole view (not once per transcript name)
@@ -3373,7 +3401,8 @@ class GenomeTracksMixin:
                     color = PREVIEW_GREY        # predicted, not ticked: grey
             if shapes:
                 self._draw_feature(p, it, x0, x1, y, body_h, color, squished,
-                                   ticks=bool(st["arrows"]), x_of=x_of)
+                                   ticks=bool(st["arrows"]), x_of=x_of,
+                                   editable=editable)
             if editable and it.info.get("_preview") is not None \
                     and it.info["_preview"] == getattr(t, "preview_current", None) \
                     and not shapes:
@@ -4208,6 +4237,208 @@ class GenomeTracksMixin:
         self.viewport().update()
         self.geneSelectionChanged.emit()
 
+    def _paint_annotation_igv(self, p, t, top, bp0, bp1, fg, *, labels: bool) -> bool:
+        """IGV chromosome-scale genes: each feature is still drawn, as a bounds bar.
+
+        Returns True when this path ran. A close view (few features) returns False so
+        the exon-level painter is used. No density histogram.
+        """
+        m = self.model
+        if m is None:
+            return False
+        n_here = t.count_in(m.ref_id, bp0, bp1 + 1)
+        if n_here < ANN_BATCH_FEATURES:
+            return False
+        ix = t.index(m.ref_id)
+        if ix is None or not len(ix):
+            return False
+        rh = self._row_h(t)
+        max_rows = self._shown_rows(t)
+        squished = self._mode(t) == MODE_SQUISHED
+        st = self.ann_style()
+        body_h = int(st["model_h"]) if not squished else rh - 1
+        if st["label"] == "off":
+            labels = False
+        if self._wrap_origin is not None:
+            x_origin = self.label_w - self._wrap_origin * self.ppb
+        else:
+            x_origin = self.label_w - self._hval()
+        cx0 = float(getattr(self, "_cx0", self.label_w))
+        cx1 = getattr(self, "_cx1", None)
+        if cx1 is None:
+            cx1 = float(self.viewport().width())
+        else:
+            cx1 = float(cx1)
+        ppb = float(self.ppb)
+        rows_arr = self._ann_row_array(t, ix)
+        color_ids = self._ann_color_ids(ix)
+        lo, hi = ix.query_range(int(bp0), int(bp1) + 1)
+        if hi <= lo:
+            return True
+        starts = ix.starts[lo:hi]
+        ends = ix.ends[lo:hi]
+        rows = rows_arr[lo:hi]
+        cids = color_ids[lo:hi]
+        keep = (ends > bp0) & (rows < max_rows)
+        if not keep.any():
+            return True
+        starts, ends, rows, cids = starts[keep], ends[keep], rows[keep], cids[keep]
+        x0 = x_origin + starts.astype(np.float64) * ppb
+        x1 = x_origin + ends.astype(np.float64) * ppb
+        vis = (x1 > cx0) & (x0 < cx1)
+        if not vis.any():
+            return True
+        x0, x1, rows, cids = x0[vis], x1[vis], rows[vis], cids[vis]
+        # clip to the view; IGV draws integer pixels
+        x0 = np.maximum(x0, cx0)
+        x1 = np.minimum(x1, cx1)
+        w = np.maximum(1.0, x1 - x0)
+        # same-row genes that collapse to the same pixels become one bar (IGV look)
+        if len(x0) > 1:
+            x0, w, rows, cids = self._merge_ann_bars(x0, w, rows, cids)
+        st_fwd, st_rev = QColor(st["forward"]), QColor(st["reverse"])
+        custom = getattr(self, "type_colors", {}) or {}
+        names = getattr(ix, "_ann_kind_names", {})
+        # one QPainter.drawRects per colour — IGV reuses one Graphics2D per colour too
+        by_cid: dict[int, list] = {}
+        ybase, rh_f, body = float(top), float(rh), float(body_h)
+        for i in range(len(x0)):
+            by_cid.setdefault(int(cids[i]), []).append(
+                QRectF(float(x0[i]), ybase + float(rows[i]) * rh_f, float(w[i]), body))
+        p.setPen(Qt.PenStyle.NoPen)
+        for cid, rects in by_cid.items():
+            p.setBrush(self._ann_cid_color(cid, st_fwd, st_rev, names, custom))
+            p.drawRects(rects)
+        # names only when a mid-size gene is wide enough to hold one (chromosome
+        # view: skip the label pass — same look as IGV when nothing fits)
+        if (labels and not squished and st["label"] != "off"
+                and 50_000 * ppb >= 24):
+            self._paint_annotation_igv_labels(
+                p, t, top, bp0, bp1, rh, body_h, max_rows, fg, st, cx0, cx1)
+        return True
+
+    @staticmethod
+    def _merge_ann_bars(x0, w, rows, cids, gap: float = 0.75):
+        """Join same-row, same-colour bars that touch on screen (IGV look, fewer rects)."""
+        order = np.lexsort((x0, rows, cids))
+        x0, w, rows, cids = x0[order], w[order], rows[order], cids[order]
+        x1 = x0 + w
+        if len(x0) == 1:
+            return x0, w, rows.astype(np.int32, copy=False), cids.astype(np.int16, copy=False)
+        fresh = np.empty(len(x0), dtype=bool)
+        fresh[0] = True
+        fresh[1:] = ((cids[1:] != cids[:-1]) | (rows[1:] != rows[:-1])
+                     | (x0[1:] > x1[:-1] + gap))
+        run = np.cumsum(fresh) - 1
+        out_x1 = np.full(int(run[-1]) + 1, -np.inf, dtype=np.float64)
+        np.maximum.at(out_x1, run, x1)
+        at = np.flatnonzero(fresh)
+        return (x0[at], out_x1 - x0[at],
+                rows[at].astype(np.int32, copy=False), cids[at].astype(np.int16, copy=False))
+
+    def _ann_row_array(self, t, ix):
+        rows, _n = t._rows_of(ix, self.model.ref_id)
+        if getattr(ix, "_ann_row_src", None) is not rows:
+            ix._ann_row_arr = np.asarray(rows, dtype=np.int32)
+            ix._ann_row_src = rows
+        return ix._ann_row_arr
+
+    def _ann_color_ids(self, ix):
+        """0–3 strand/gene colours; higher ids are feature types (built once)."""
+        got = getattr(ix, "_ann_color_ids", None)
+        if got is not None and len(got) == len(ix.items):
+            return got
+        out = np.empty(len(ix.items), np.int16)
+        kind_id: dict[str, int] = {}
+        names: dict[int, str] = {}
+        nxt = 4
+        for i, it in enumerate(ix.items):
+            kind = it.kind or "feature"
+            low = kind.lower()
+            geneish = (low in _GENE_KINDS or low in _TRANSCRIPT_KINDS
+                       or bool(it.blocks and it.thick))
+            if geneish and it.strand in "+-":
+                gene = "_gid" in it.info or low in _GENE_KINDS
+                if it.strand == "-":
+                    out[i] = 3 if gene else 1
+                else:
+                    out[i] = 2 if gene else 0
+            else:
+                cid = kind_id.get(kind)
+                if cid is None:
+                    cid = nxt
+                    nxt += 1
+                    kind_id[kind] = cid
+                    names[cid] = kind
+                out[i] = cid
+        ix._ann_color_ids = out
+        ix._ann_kind_names = names
+        return out
+
+    def _ann_cid_color(self, cid: int, fwd: QColor, rev: QColor, names, custom) -> QColor:
+        if cid == 0:
+            return fwd
+        if cid == 1:
+            return rev
+        if cid == 2:
+            return _shade(fwd, "d", 135)
+        if cid == 3:
+            return _shade(rev, "d", 135)
+        return _type_color(names.get(cid, "feature"), custom)
+
+    def _paint_annotation_igv_labels(self, p, t, top, bp0, bp1, rh, body_h, max_rows,
+                                     fg, st, cx0, cx1) -> None:
+        """Names where they fit (IGV skips names that collide on a row)."""
+        font = QFont(p.font())
+        font.setPointSize(int(st["label_pt"]))
+        font.setBold(False)
+        p.setFont(font)
+        fm = QFontMetrics(font)
+        widths = _text_widths(font, fm)
+        base = self.palette().color(self.palette().ColorRole.Base)
+        below = st["label"] == "below"
+        placed: dict[int, list[tuple[float, float]]] = {}
+        named: set = set()
+        x_of = self._x_mapper()
+        fwd, rev = QColor(st["forward"]), QColor(st["reverse"])
+        for it, row in t.fetch(self.model.ref_id, bp0, bp1 + 1):
+            if row >= max_rows or not it.name or (row, it.name) in named:
+                continue
+            xa, xb = x_of(it.start), x_of(it.end)
+            vis0, vis1 = max(xa, cx0), min(xb, cx1)
+            # too narrow for a name at this zoom (most chromosome-scale genes)
+            if vis1 - vis0 < max(ANN_DETAIL_PX, 8):
+                continue
+            text_w = widths.get(it.name)
+            if text_w is None:
+                text_w = widths[it.name] = fm.horizontalAdvance(it.name)
+            y = top + row * rh
+            if below:
+                cx = max(vis0 + text_w / 2, min((vis0 + vis1) / 2, vis1 - text_w / 2)) \
+                    if vis1 - vis0 > text_w else (vis0 + vis1) / 2
+                rect = QRectF(round(cx - text_w / 2 - 2), round(y + body_h + 1),
+                              text_w + 4, st["label_pt"] + 4)
+                a, b = rect.left() - 4, rect.right() + 4
+                if any(u < b and a < v for u, v in placed.get(row, ())):
+                    continue
+                placed.setdefault(row, []).append((a, b))
+                p.fillRect(rect, base)
+                p.setPen(fg)
+                p.drawText(rect, Qt.AlignmentFlag.AlignCenter, it.name)
+            elif vis1 - vis0 > text_w + 10:
+                cx = (vis0 + vis1) / 2
+                patch = QRectF(round(cx - text_w / 2 - 2), round(y + 1),
+                               text_w + 4, body_h)
+                color = rev if it.strand == "-" else fwd
+                if "_gid" in it.info or (it.kind or "").lower() in _GENE_KINDS:
+                    color = _shade(color, "d", 135)
+                p.fillRect(patch, color)
+                p.setPen(QColor("#ffffff") if color.lightness() < 150 else QColor("#000000"))
+                p.drawText(patch, Qt.AlignmentFlag.AlignCenter, it.name)
+            else:
+                continue
+            named.add((row, it.name))
+
     def _x_mapper(self):
         """``x_of`` for one draw: the scroll position read once, not per call (a gene
         track zoomed out maps millions of positions while zooming). Same arithmetic."""
@@ -4218,9 +4449,13 @@ class GenomeTracksMixin:
 
     def _draw_feature(self, p, it, x0: float, x1: float, y: float, body_h: float,
                       color: QColor, squished: bool, ticks: bool = True,
-                      x_of=None) -> None:
+                      x_of=None, *, editable: bool = False) -> None:
         if x_of is None:
             x_of = self.x_of
+        # IGV drawFeatureBounds: under a few pixels, one mark for the whole gene
+        if not editable and (x1 - x0) < ANN_DETAIL_PX:
+            p.fillRect(QRectF(x0, y + 1, max(1.0, x1 - x0), body_h), color)
+            return
         if it.blocks:
             # gene model: line through introns, exons thin, CDS full height
             mid_y = y + 1 + body_h / 2

@@ -3236,6 +3236,36 @@ def test_holding_s_does_not_flicker_select_mode(qapp, genome):
     panel.close()
 
 
+def test_annotation_igv_bars_draw_real_genes_not_density(qapp, genome, monkeypatch):
+    """Crowded view: IGV bounds bars for every gene — not a coverage histogram."""
+    import numpy as np
+
+    from genomeflow.widgets import genome_tracks_view as gtv
+
+    _session, panel = _browser(qapp, genome)
+    c = panel.canvas
+    monkeypatch.setattr(gtv, "ANN_BATCH_FEATURES", 1)
+    used = []
+    real = c._paint_annotation_igv
+
+    def watch(*a, **k):
+        used.append(True)
+        return real(*a, **k)
+
+    monkeypatch.setattr(c, "_paint_annotation_igv", watch)
+    c.show_range(0, 9000)
+    panel.grab()
+    assert used
+    x0 = np.array([0.0, 2.0, 10.0], np.float64)
+    w = np.array([2.5, 1.0, 3.0], np.float64)
+    rows = np.array([0, 0, 1], np.int32)
+    cids = np.array([0, 0, 0], np.int16)
+    mx, mw, mr, mc = gtv.GenomeTracksMixin._merge_ann_bars(x0, w, rows, cids)
+    assert list(mr) == [0, 1] and list(mc) == [0, 0]
+    assert abs(float(mx[0]) - 0.0) < 1e-6 and abs(float(mw[0]) - 3.0) < 1e-6
+    panel.close()
+
+
 def test_layout_section_changes_annotation_drawing(qapp, genome):
     _session, panel = _browser(qapp, genome)
     c = panel.canvas
