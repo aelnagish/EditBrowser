@@ -12,10 +12,10 @@ Performance model
 -----------------
 Text formats (PAF, BLAST, SAM, GFF…) are read once into per-sequence interval
 indexes (sorted numpy arrays), so a window query is two binary searches,
-whatever the file size. Annotation drawing follows IGV: at a crowded zoom
-every gene is still drawn, but as a bounds bar in one batched ``drawRects``
-(not exons, and not a density histogram). Coverage comes from a fixed 64 bp
-bin profile built once per sequence with ``np.add.at``.
+whatever the file size. Annotation tracks (including gene editing) draw the
+same exon-level gene models; smooth pan comes from blitting baked tiles, not
+from skipping transcripts. Coverage comes from a fixed 64 bp bin profile built
+once per sequence with ``np.add.at``.
 
 BAM / CRAM are never read whole when they are indexed: with pysam (macOS /
 Linux) only the visible window is fetched, padded and cached, and reads are
@@ -131,6 +131,14 @@ def _i64(a) -> np.ndarray:
 
 _CHILD_TYPES = {"exon", "cds", "five_prime_utr", "three_prime_utr", "utr", "start_codon",
                 "stop_codon", "5utr", "3utr"}
+# NCBI genomic GFFs also carry chromosome "region" / match lines. The gene editor
+# never loads them; the plain GFF track used to, and every window hit those
+# chromosome-spanning rows — that is why editing scrolled smoothly and GFF did not.
+_SKIP_WITH_GENES = {
+    "region", "biological_region", "sequence_feature", "chromosome", "contig",
+    "supercontig", "match", "cdna_match", "expressed_sequence_match",
+    "protein_match", "nucleotide_match", "golden_path", "golden_path_frag",
+}
 
 
 class TrackError(RuntimeError):
@@ -627,12 +635,16 @@ class Track:
         return window_profile(ix.coverage_profile(), COV_BIN, start, end, n)
 
     def count_in(self, ref_id: str, start: int, end: int) -> int:
-        """Upper bound of the items overlapping [start, end) (no item is read)."""
+        """How many items overlap [start, end) (no TrackItem is built)."""
         ix = self.index(ref_id)
         if ix is None:
             return 0
         lo, hi = ix.query_range(start, end)
-        return hi - lo
+        if hi <= lo:
+            return 0
+        # query_range is only a bound: long genes earlier on the chromosome keep
+        # max_end high, so hi-lo alone looked like thousands in a small window
+        return int(np.count_nonzero(ix.ends[lo:hi] > start))
 
     def layout_version(self, ref_id: str, start: int, end: int):
         """Changes when the rows of the items move (drawn tiles are then redrawn)."""
@@ -706,6 +718,7 @@ def _open_text(path: Path):
 class AnnotationTrack(Track):
     kind = KIND_ANNOTATION
     format = "annotation"
+    GENE_GAP = 2
 
     def __init__(self, path: Path, name: str | None = None) -> None:
         super().__init__(path, name)
@@ -721,7 +734,11 @@ class AnnotationTrack(Track):
         by_chrom: dict[str, list[TrackItem]] = {}
         for chrom, item in fold_gene_models(feats):
             by_chrom.setdefault(chrom, []).append(item)
-        self._chroms = {c: ChromIndex(v) for c, v in by_chrom.items()}
+        # Same idea as the editing track: gene models (+ TEs etc.), not NCBI clutter
+        self._chroms = {c: ChromIndex(_annotation_items_for_display(v))
+                        for c, v in by_chrom.items()}
+        self._gene_rows: dict = {}
+        self._gene_base: dict[str, int] = {}
 
     def feature_types(self) -> list[str]:
         seen: dict[str, None] = {}
@@ -729,6 +746,13 @@ class AnnotationTrack(Track):
             for it in ix.items:
                 seen.setdefault(it.kind, None)
         return list(seen)
+
+    def _rows_of(self, ix: ChromIndex, ref_id: str) -> tuple[list[int], int]:
+        """Gene + its transcripts as one block (editing track), else ordinary packing."""
+        if any("_gid" in it.info for it in ix.items):
+            return pack_gene_model_rows(ix.items, self._gene_rows, self._gene_base,
+                                        gap=self.GENE_GAP)
+        return super()._rows_of(ix, ref_id)
 
 
 def _parse_gz_annotation(path: Path):
@@ -748,6 +772,8 @@ def _parse_gz_annotation(path: Path):
 def fold_gene_models(feats) -> list[tuple[str, TrackItem]]:
     """GffFeatures → (seqid, item). Exons / CDS / UTRs become blocks of their parent
     transcript (GFF3 ``Parent`` or GTF ``transcript_id``); the rest stay as they are."""
+    from genomeflow.backends.gene_models import GENE_TYPES, TRANSCRIPT_TYPES
+
     parents: dict[tuple[str, str], TrackItem] = {}
     out: list[tuple[str, TrackItem]] = []
     children = []
@@ -759,9 +785,13 @@ def fold_gene_models(feats) -> list[tuple[str, TrackItem]]:
             continue
         item = TrackItem(f.start - 1, f.end, f.strand if f.strand in "+-" else ".",
                          f.label(), ftype, info=dict(attrs))
+        low = ftype.lower()
+        if low in GENE_TYPES:
+            # same tag the editing track uses so gene-block packing applies
+            item.info["_gid"] = attrs.get("ID") or item.name or f"gene:{f.start}"
         out.append((f.seqid, item))
         for key in (attrs.get("ID"), attrs.get("transcript_id")):
-            if key and ftype.lower() not in ("gene",):
+            if key and low not in GENE_TYPES:
                 parents[(f.seqid, key)] = item
     orphans: dict[tuple[str, str], TrackItem] = {}
     for f in children:
@@ -797,7 +827,114 @@ def fold_gene_models(feats) -> list[tuple[str, TrackItem]]:
         if t.blocks:
             t.blocks = _merge_blocks(t.blocks)
         t.thick.sort()
+        # transcripts under a gene: Parent already set; keep for gene-block packing
+        low = (t.kind or "").lower()
+        if low in TRANSCRIPT_TYPES or (t.blocks and "Parent" in t.info):
+            parent = (t.info.get("Parent") or "").split(",")[0]
+            if parent:
+                t.info["Parent"] = parent
     return out
+
+
+def _annotation_items_for_display(items: list[TrackItem]) -> list[TrackItem]:
+    """Drop NCBI clutter the gene editor never shows; keep genes, transcripts, TEs."""
+    from genomeflow.backends.gene_models import GENE_TYPES, TRANSCRIPT_TYPES
+
+    if not any((it.kind or "").lower() in GENE_TYPES or "_gid" in it.info for it in items):
+        return items
+    keep: list[TrackItem] = []
+    for it in items:
+        low = (it.kind or "").lower()
+        if low in _SKIP_WITH_GENES:
+            continue
+        if low in GENE_TYPES or "_gid" in it.info:
+            keep.append(it)
+        elif low in TRANSCRIPT_TYPES or it.blocks or it.thick:
+            keep.append(it)
+        elif low not in _SKIP_WITH_GENES:
+            # TE / repeat / custom types still show beside gene models
+            keep.append(it)
+    return keep or items
+
+
+def pack_gene_model_rows(items: list[TrackItem], cache: dict, memory: dict[str, int],
+                         gap: int = 2) -> tuple[list[int], int]:
+    """Editing-track packing: each gene and its transcripts are one non-overlapping block."""
+    got = cache.get(id(items))
+    if got is not None:
+        return got
+    genes = [it for it in items if "_gid" in it.info]
+    if not genes:
+        rows, n = pack_rows(
+            np.fromiter((it.start for it in items), dtype=np.int64, count=len(items)),
+            np.fromiter((it.end for it in items), dtype=np.int64, count=len(items)), gap)
+        cache[id(items)] = (rows, n)
+        return rows, n
+    sizes: dict[str, int] = {}
+    for it in items:
+        if "_gid" not in it.info:
+            parent = it.info.get("Parent")
+            if parent:
+                sizes[parent] = sizes.get(parent, 0) + 1
+    taken: list[list[tuple[int, int]]] = []
+
+    def free(r: int, h: int, a: int, b: int) -> bool:
+        for k in range(r, r + h):
+            if k < len(taken) and any(s < b and a < e for s, e in taken[k]):
+                return False
+        return True
+
+    def put(r: int, h: int, a: int, b: int) -> None:
+        while len(taken) < r + h:
+            taken.append([])
+        for k in range(r, r + h):
+            taken[k].append((a, b))
+
+    base: dict[str, int] = {}
+    known = sorted((g for g in genes if g.info["_gid"] in memory),
+                   key=lambda g: (memory[g.info["_gid"]], g.start))
+    fresh = sorted((g for g in genes if g.info["_gid"] not in memory),
+                   key=lambda g: (g.start, g.end))
+    for g in known + fresh:
+        gid = g.info["_gid"]
+        h = 1 + sizes.get(gid, 0)
+        a, b = g.start, g.end + gap
+        r = memory.get(gid, 0)
+        if not free(r, h, a, b):
+            r = 0
+            while not free(r, h, a, b):
+                r += 1
+        put(r, h, a, b)
+        base[gid] = r
+        memory[gid] = r
+    # non-gene leftovers (TEs…): pack into free rows below / beside
+    other = [it for it in items if "_gid" not in it.info and "Parent" not in it.info]
+    other_rows: dict[int, int] = {}
+    if other:
+        ostarts = np.fromiter((it.start for it in other), dtype=np.int64, count=len(other))
+        oends = np.fromiter((it.end for it in other), dtype=np.int64, count=len(other))
+        orows, _n = pack_rows(ostarts, oends, gap)
+        # shift below the gene blocks so they do not cover gene rows
+        shift = len(taken)
+        for i, it in enumerate(other):
+            other_rows[id(it)] = shift + int(orows[i])
+        while len(taken) < shift + max(orows) + 1:
+            taken.append([])
+    order: dict[str, int] = {}
+    rows: list[int] = []
+    for it in items:
+        if "_gid" in it.info:
+            rows.append(base[it.info["_gid"]])
+        elif "Parent" in it.info:
+            gid = it.info["Parent"]
+            k = order.get(gid, 0)
+            order[gid] = k + 1
+            rows.append(base.get(gid, 0) + 1 + k)
+        else:
+            rows.append(other_rows.get(id(it), 0))
+    n = (max(rows) + 1) if rows else 0
+    got = cache[id(items)] = (rows, n)
+    return got
 
 
 def _merge_blocks(blocks: list[tuple[int, int, int]]) -> list[tuple[int, int, int]]:

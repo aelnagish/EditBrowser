@@ -3236,14 +3236,16 @@ def test_holding_s_does_not_flicker_select_mode(qapp, genome):
     panel.close()
 
 
-def test_annotation_igv_bars_draw_real_genes_not_density(qapp, genome, monkeypatch):
-    """Crowded view: IGV bounds bars for every gene — not a coverage histogram."""
+def test_gff_track_bakes_exons_like_editing_not_solid_bars(qapp, genome, monkeypatch):
+    """Settled GFF tiles use the exon painter (like editing). Bars only for overview LOD."""
     import numpy as np
+    from PySide6.QtGui import QPainter, QImage
 
     from genomeflow.widgets import genome_tracks_view as gtv
 
     _session, panel = _browser(qapp, genome)
     c = panel.canvas
+    t = next(x for x in c.tracks if x.kind == gt.KIND_ANNOTATION)
     monkeypatch.setattr(gtv, "ANN_BATCH_FEATURES", 1)
     used = []
     real = c._paint_annotation_igv
@@ -3254,8 +3256,17 @@ def test_annotation_igv_bars_draw_real_genes_not_density(qapp, genome, monkeypat
 
     monkeypatch.setattr(c, "_paint_annotation_igv", watch)
     c.show_range(0, 9000)
-    panel.grab()
-    assert used
+    img = QImage(400, 80, QImage.Format.Format_ARGB32_Premultiplied)
+    img.fill(0)
+    p = QPainter(img)
+    # settled / tile bake: same path as the editing track (transcripts, not bars)
+    c._paint_annotation_track(p, t, 0, 0, 9000, c.palette().color(c.palette().ColorRole.Text))
+    assert not used, "settled GFF paint must not use overview bars"
+    # overview LOD while tiles catch up: bars OK
+    monkeypatch.setattr(c, "ppb", 1e-4)
+    c._paint_tile_lod(p, t, 0, 0, 9000)
+    p.end()
+    assert used, "chromosome-scale LOD may use IGV bars until tiles arrive"
     x0 = np.array([0.0, 2.0, 10.0], np.float64)
     w = np.array([2.5, 1.0, 3.0], np.float64)
     rows = np.array([0, 0, 1], np.int32)
@@ -3264,6 +3275,19 @@ def test_annotation_igv_bars_draw_real_genes_not_density(qapp, genome, monkeypat
     assert list(mr) == [0, 1] and list(mc) == [0, 0]
     assert abs(float(mx[0]) - 0.0) < 1e-6 and abs(float(mw[0]) - 3.0) < 1e-6
     panel.close()
+
+
+def test_count_in_is_exact_overlaps_not_query_bound(tmp_path):
+    """Long early genes must not make a distant window look crowded."""
+    items = [gt.TrackItem(0, 1_000_000, name="long"),
+             gt.TrackItem(500, 600, name="near"),
+             gt.TrackItem(900_000, 900_100, name="far")]
+    ix = gt.ChromIndex(items)
+    t = gt.Track(tmp_path / "x.gff3", "x")
+    t._chroms = {"chr1": ix}
+    assert t.count_in("chr1", 900_000, 900_200) == 2   # long + far
+    assert t.count_in("chr1", 500, 600) == 2            # long + near
+    assert t.count_in("chr1", 2_000_000, 2_000_100) == 0
 
 
 def test_layout_section_changes_annotation_drawing(qapp, genome):

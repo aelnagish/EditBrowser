@@ -90,11 +90,12 @@ GENE_REVERSE = QColor("#3f7fbf")
 GENE_SELECTED = QColor("#d6452f")
 GENE_EDGE_GRAB = 12       # px either side of an exon edge that drag it
 GENE_MARKS_SPAN = 2_000_000     # wider views: splice sites are not checked
-# IGVFeatureRenderer: a gene narrower than this (px) is one bar / line, not exons.
-# Above ANN_BATCH_FEATURES in the window, every gene uses that glyph and one
-# drawRects per colour (still real features — not a density histogram).
+# While the camera moves over a chromosome-scale view, missing tiles use IGV
+# bounds bars. Settled tiles (and the editing track) always draw real transcripts;
+# pan then only blits those pictures — that is why the editor feels smooth.
 ANN_DETAIL_PX = 3
-ANN_BATCH_FEATURES = 120
+ANN_BAR_GENE_BP = 2000          # overview LOD when this many bp are still < ANN_DETAIL_PX
+ANN_BATCH_FEATURES = 120        # overview LOD only when at least this many features
 # the Display section: how annotation tracks are drawn (one setting for all of them)
 ANN_STYLE_DEFAULT = {
     "label": "below",         # on the gene, below it (default), or off
@@ -2386,9 +2387,10 @@ class GenomeTracksMixin:
                     self._cx1 = float(self.label_w + (ks[-1] + 1) * tw - hval)
                     self._paint_tile_lod(p, t, top, a, b)
                 self._cx0, self._cx1 = float(self.label_w), float(w)
-                pal = self.palette()
-                self._paint_annotation_track(
-                    p, t, top, bp0, bp1, pal.color(pal.ColorRole.Text), shapes=False)
+                if _is_gene_edit(t):
+                    pal = self.palette()
+                    self._paint_annotation_track(
+                        p, t, top, bp0, bp1, pal.color(pal.ColorRole.Text), shapes=False)
                 if pan_live:
                     self._enqueue_tile_range(
                         t, base_key, top, tile_h, tw, dpr, hval, vis_k0, vis_k1, peak,
@@ -2518,7 +2520,10 @@ class GenomeTracksMixin:
             self._enqueue_tile_range(
                 t, base_key, top, tile_h, tw, dpr, hval, k0, k1, peak, epoch, p.font())
         self._cx0, self._cx1 = float(self.label_w), float(w)
-        if t.kind == gt.KIND_ANNOTATION:
+        # Editing: names / flags change live, so they are drawn over the tiles.
+        # Plain GFF: names are baked into the tiles (like the editor's look without
+        # the per-frame walk that made a dense GFF hitch on every pan).
+        if t.kind == gt.KIND_ANNOTATION and _is_gene_edit(t):
             pal = self.palette()
             self._paint_annotation_track(p, t, top, bp0, bp1, pal.color(pal.ColorRole.Text),
                                          shapes=False)
@@ -2571,8 +2576,16 @@ class GenomeTracksMixin:
         a column; a sideways scroll now waits for the drawn tiles instead."""
         if t.kind == gt.KIND_ANNOTATION:
             pal = self.palette()
-            self._paint_annotation_track(p, t, top, a, b, pal.color(pal.ColorRole.Text),
-                                         labels=False)
+            fg = pal.color(pal.ColorRole.Text)
+            # Editing stays on exons here too (few genes in a close view). A plain
+            # GFF at chromosome scale uses IGV bars until the exon tiles arrive.
+            if (not _is_gene_edit(t)
+                    and ANN_BAR_GENE_BP * float(self.ppb) < ANN_DETAIL_PX
+                    and self.model is not None
+                    and t.count_in(self.model.ref_id, a, b + 1) >= ANN_BATCH_FEATURES
+                    and self._paint_annotation_igv(p, t, top, a, b, fg, labels=False)):
+                return
+            self._paint_annotation_track(p, t, top, a, b, fg, labels=False)
             return
         band = self._aln_cov_band(t)
         if band:
@@ -2664,8 +2677,11 @@ class GenomeTracksMixin:
         tp.translate(-x, -top)
         self._cx0, self._cx1 = float(x), float(x + tw)
         sink = self._label_sink = _new_label_sink(top)
+        # Plain GFF: bake names into the tile (pan only blits). Editing keeps
+        # labels live over the tiles for selection / splice flags.
+        ann_labels = t.kind == gt.KIND_ANNOTATION and not _is_gene_edit(t)
         try:
-            self._draw_body(tp, t, top, a, b, labels=False)
+            self._draw_body(tp, t, top, a, b, labels=ann_labels)
         finally:
             tp.end()
             self._tile_peak = old_peak
@@ -2745,8 +2761,9 @@ class GenomeTracksMixin:
             tp.setFont(font)
             tp.translate(-x, -top)
             sink = self._label_sink = _new_label_sink(top)
+            ann_labels = t.kind == gt.KIND_ANNOTATION and not _is_gene_edit(t)
             try:
-                self._draw_body(tp, t, top, a, b, labels=False)
+                self._draw_body(tp, t, top, a, b, labels=ann_labels)
             finally:
                 tp.end()
             if bridge is not None:
@@ -3324,31 +3341,10 @@ class GenomeTracksMixin:
 
     def _paint_annotation_track(self, p, t, top, bp0, bp1, fg, *, shapes: bool = True,
                                 labels: bool = True) -> None:
+        # Same gene-model painter as the editing track. Smooth left/right scroll
+        # comes from blitting tiles (see _paint_body), not from skipping exons.
         m = self.model
         editable = _is_gene_edit(t)
-        # IGV at chromosome scale: still every gene, but as bounds bars in one batch —
-        # never a density histogram. Gene editing keeps the exon-level painter.
-        if not editable and m is not None \
-                and t.count_in(m.ref_id, bp0, bp1 + 1) >= ANN_BATCH_FEATURES:
-            if shapes:
-                if self._paint_annotation_igv(p, t, top, bp0, bp1, fg, labels=labels):
-                    return
-            elif labels and 50_000 * float(self.ppb) >= 24:
-                # labels-only pass after IGV bars (busy zoom): skip when none fit
-                st = self.ann_style()
-                if st["label"] != "off" and self._mode(t) != MODE_SQUISHED:
-                    rh = self._row_h(t)
-                    body_h = int(st["model_h"]) if self._mode(t) != MODE_SQUISHED else rh - 1
-                    cx0 = float(getattr(self, "_cx0", self.label_w))
-                    cx1 = getattr(self, "_cx1", None)
-                    if cx1 is None:
-                        cx1 = float(self.viewport().width())
-                    self._paint_annotation_igv_labels(
-                        p, t, top, bp0, bp1, rh, body_h, self._shown_rows(t), fg, st,
-                        cx0, float(cx1))
-                return
-            else:
-                return
         rh = self._row_h(t)
         max_rows = self._shown_rows(t)
         squished = self._mode(t) == MODE_SQUISHED

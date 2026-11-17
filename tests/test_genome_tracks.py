@@ -65,22 +65,30 @@ def test_gff_gene_models(tmp_path):
     gff = tmp_path / "a.gff3"
     gff.write_text(
         "##gff-version 3\n"
+        "c1\t.\tregion\t1\t999999\t.\t.\t.\tID=c1\n"
         "c1\t.\tgene\t101\t1000\t.\t+\t.\tID=g1;Name=GeneA\n"
         "c1\t.\tmRNA\t101\t1000\t.\t+\t.\tID=t1;Parent=g1;Name=GeneA.1\n"
         "c1\t.\texon\t101\t300\t.\t+\t.\tParent=t1\n"
         "c1\t.\texon\t701\t1000\t.\t+\t.\tParent=t1\n"
         "c1\t.\tCDS\t201\t300\t.\t+\t0\tParent=t1\n"
         "c1\t.\tCDS\t701\t800\t.\t+\t2\tParent=t1\n"
-        "c1\t.\tLTR_retrotransposon\t2001\t7000\t.\t-\t.\tID=te1;Name=Gypsy-1\n")
+        "c1\t.\tLTR_retrotransposon\t2001\t7000\t.\t-\t.\tID=te1;Name=Gypsy-1\n"
+        "c1\t.\tmatch\t50\t9000\t.\t+\t.\tID=aln1\n")
     t = gt.open_track(gff)
     assert t.kind == gt.KIND_ANNOTATION
     got = {it.name: it for it, _row in t.fetch("c1", 0, 10_000)}
+    # region / match dropped like the editing track; genes + TE kept
     assert set(got) == {"GeneA", "GeneA.1", "Gypsy-1"}
+    assert got["GeneA"].info.get("_gid") == "g1"
     tx = got["GeneA.1"]
     assert tx.blocks == [(100, 300, 0), (700, 1000, 0)]
     assert tx.thick == [(200, 300), (700, 800)]
     assert got["Gypsy-1"].strand == "-"
     assert t.find("gypsy")[0][1].name == "Gypsy-1"
+    # gene block packing: gene on a row, its transcript on the next
+    rows = {name: row for name, (_it, row) in
+            ((it.name, (it, row)) for it, row in t.fetch("c1", 0, 10_000))}
+    assert rows["GeneA.1"] == rows["GeneA"] + 1
 
 
 def test_gtf_without_transcript_lines(tmp_path):
