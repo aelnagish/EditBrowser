@@ -581,6 +581,45 @@ def test_a_selected_transcript_drags_without_a_key(qapp, browser):
     assert abs(t.doc.find("t1")[1].exons[0][1] - 1260) <= 1
 
 
+def test_click_switches_isoform_even_on_green_guide(qapp, browser, tmp_path):
+    """A gene with two isoforms: green guides of the selected one must not block
+    clicking the other when their exon edges share an X column."""
+    fa = tmp_path / "iso.fa"
+    fa.write_text(">chr1\n" + ("C" * 2000) + "\n")
+    ann = tmp_path / "iso.gff3"
+    ann.write_text(
+        "chr1\t.\tgene\t101\t900\t.\t+\t.\tID=g1;Name=GeneA\n"
+        "chr1\t.\tmRNA\t101\t900\t.\t+\t.\tID=t1;Parent=g1;Name=T1\n"
+        "chr1\t.\texon\t101\t300\t.\t+\t.\tParent=t1\n"
+        "chr1\t.\texon\t701\t900\t.\t+\t.\tParent=t1\n"
+        "chr1\t.\tmRNA\t201\t900\t.\t+\t.\tID=t2;Parent=g1;Name=T2\n"
+        "chr1\t.\texon\t201\t300\t.\t+\t.\tParent=t2\n"
+        "chr1\t.\texon\t701\t900\t.\t+\t.\tParent=t2\n")
+    session = tmp_path / "iso.fa_browser.rvgb"
+    gt.write_session(session, fa, [{"path": str(ann), "settings": {"editable": True}}])
+    panel = cv.ContigViewPanel(session)
+    panel.resize(1200, 700)
+    panel.show()
+    _wait(qapp, panel, 1)
+    c = panel.canvas
+    c.show_range(50, 1000)
+    qapp.processEvents()
+    t = next(x for x in c.tracks if getattr(x, "editable", False))
+    t.select("t1")
+    y2 = _row_y(panel, t, "t2")
+    # shared exon end at 300 — same green-guide column as selected t1
+    pos = QPointF(c.x_of(300), y2)
+    assert c.gene_edge_at(pos) is None or c.gene_edge_at(pos)[1] != "t1"
+    assert c.tracks_hover_cursor(pos) != Qt.CursorShape.SizeHorCursor
+    c.mousePressEvent(_mouse(c, QEvent.Type.MouseButtonPress, pos))
+    assert c._gene_drag is None
+    c.mouseReleaseEvent(_mouse(c, QEvent.Type.MouseButtonRelease, pos))
+    assert t.selected == ["t2"]
+    # own row still drags the newly selected isoform
+    assert c.tracks_hover_cursor(pos) == Qt.CursorShape.SizeHorCursor
+    panel.close()
+
+
 def test_exon_edge_keeps_the_left_right_arrow(qapp, browser):
     """Changing an exon edge shows a left-right arrow, and a tooltip cannot take it."""
     from PySide6.QtCore import QPoint

@@ -4073,12 +4073,30 @@ class GenomeTracksMixin:
         bases = fetch(pos - 2, pos) if side == "start" else fetch(pos, pos + 2)
         return gm.reverse_complement(bases) if tr.strand == "-" else bases
 
+    def _row_has_other_transcript(self, t, ref_id: str, row: int,
+                                  selected: set[str]) -> bool:
+        """True when ``row`` draws a transcript that is not in ``selected``.
+
+        Used so green guide lines of the selected isoform do not steal clicks meant
+        to select a sibling transcript of the same gene.
+        """
+        span = self.visible_span()
+        if span is None or row < 0:
+            return False
+        for it, r in t.fetch(ref_id, span[0], span[1] + 1):
+            if r != row:
+                continue
+            tid = it.info.get("_tid")
+            if tid is not None and tid not in selected:
+                return True
+        return False
+
     def gene_edge_at(self, pos: QPointF):
         """(track index, transcript, exon index, "start" / "end") of the exon edge under
         the pointer on a curated track, or None. A selected transcript goes first.
 
-        Selected edges are hit by X alone anywhere in that curated track's band (the
-        green guide lines make the border look active over the whole track height).
+        Selected edges are hit by X alone in that curated track's band (green guides),
+        except on another isoform's row — there a click must select that transcript.
         """
         m = self.model
         if hasattr(self, "_track_y"):
@@ -4099,8 +4117,8 @@ class GenomeTracksMixin:
             if best is None or rank < best[0]:
                 best = (rank, (i, tid, k, side))
 
-        # 1) Selected transcripts on any curated track: X near an exon edge and Y
-        #    inside that track (not only the one transcript row — green bars span it).
+        # 1) Selected transcripts: X near an exon edge and Y inside that track band
+        #    (guides span empty rows / the gene bar). Skip sibling isoform rows.
         for i, t in enumerate(self.tracks):
             if not _is_gene_edit(t) or not t.selected:
                 continue
@@ -4108,6 +4126,10 @@ class GenomeTracksMixin:
                 continue
             top, th = self._extra_spans[i]
             if th <= 0 or not (top <= y < top + th):
+                continue
+            rh = self._row_h(t)
+            row = int((y - top) // rh) if rh > 0 else 0
+            if self._row_has_other_transcript(t, m.ref_id, row, set(t.selected)):
                 continue
             for tid in t.selected:
                 found = t.doc.find(tid)
@@ -5669,11 +5691,22 @@ class GenomeTracksMixin:
                                  or _edit_modifier(QApplication.keyboardModifiers())):
             self._resize_hover = None
             return Qt.CursorShape.SizeHorCursor
-        # Green guide lines run through every track: still show the left-right arrow
-        # when the pointer is on that column, even over a BAM row under the gene track.
+        # Green guides: left-right arrow over BAM / empty rows, but not over a
+        # sibling isoform (that click must select the other transcript).
         if pos.x() >= self.label_w and self._selected_exon_edge_x(pos.x()) is not None:
-            self._resize_hover = None
-            return Qt.CursorShape.SizeHorCursor
+            hy = self._header_y(pos)
+            hi = self.track_at_y(hy) if hy is not None else -1
+            steal = False
+            if hi >= 0 and _is_gene_edit(self.tracks[hi]) and self.model is not None:
+                ht = self.tracks[hi]
+                htop, _hh = self._extra_spans[hi]
+                hrh = self._row_h(ht)
+                hrow = int((hy - htop) // hrh) if hrh > 0 else 0
+                steal = self._row_has_other_transcript(
+                    ht, self.model.ref_id, hrow, set(ht.selected))
+            if not steal:
+                self._resize_hover = None
+                return Qt.CursorShape.SizeHorCursor
         if self.resize_edge_at(pos) >= 0:
             return Qt.CursorShape.SplitVCursor
         if getattr(self, "select_mode", False) and pos.x() >= self.label_w:
