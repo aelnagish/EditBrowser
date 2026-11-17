@@ -1,7 +1,7 @@
 """The browser window: reference FASTAs with annotation and alignment tracks.
 
 Several genomes can be open in one window, one tab each (``Csat_v2 | Ccart_v1``);
-every tab is a contig view in browser mode with its own session file. The tabs can be
+every tab is one genome with its own session file. The tabs can be
 split into two sides, left and right, to look at two genomes (or two sessions) at once;
 the two sides can follow each other's place (View > Link navigation).
 
@@ -16,15 +16,19 @@ import json
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QSettings, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QEventLoop, QObject, QSettings, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QGuiApplication, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
+    QDialog,
     QFileDialog,
+    QHBoxLayout,
     QLabel,
     QMainWindow,
     QMenu,
     QMessageBox,
+    QProgressBar,
+    QPushButton,
     QSplitter,
     QTabWidget,
     QToolButton,
@@ -115,10 +119,10 @@ def session_reference(session: Path) -> Path | None:
     return Path(ref) if ref and Path(ref).is_file() else None
 
 
-def session_for(path: Path) -> tuple[Path, Path]:
+def session_for(path: Path, parent: QWidget | None = None) -> tuple[Path, Path]:
     """``(session, reference)`` for a session file or a reference FASTA (whose own
     ``<fasta>_browser.rvgb`` is made when there is none yet). Raises TrackError /
-    OSError when it cannot be opened."""
+    OSError when it cannot be opened, and IndexCancelled when indexing is cancelled."""
     from genomeflow.backends import genome_tracks as gt
 
     path = Path(path).expanduser()
@@ -126,12 +130,133 @@ def session_for(path: Path) -> tuple[Path, Path]:
         ref = session_reference(path)
         if ref is None:
             raise gt.TrackError(f"The reference of {path.name} cannot be found.")
+        index_reference(ref, parent)
         return path, ref
-    gt.fasta_index(path)
+    index_reference(path, parent)
     session = path.with_name(path.name + "_browser" + gt.SESSION_SUFFIX)
     if not session.is_file():
         gt.write_session(session, path, [])
     return session, path
+
+
+def index_reference(path: Path, parent: QWidget | None = None) -> None:
+    """Build ``<fasta>.fai`` when it is missing or older than the FASTA.
+
+    An up-to-date index is read with no dialog. Building one shows the same progress
+    window the browser uses for coverage. pysam is not used."""
+    from genomeflow.backends import genome_tracks as gt
+
+    path = Path(path)
+    if gt.fai_is_current(path):
+        gt.fasta_index(path)
+        return
+    if QApplication.instance() is None:
+        gt.fasta_index(path)
+        return
+    _index_with_dialog(path, parent)
+
+
+def _index_with_dialog(path: Path, parent: QWidget | None) -> None:
+    from genomeflow.backends import genome_tracks as gt
+
+    dlg = QDialog(parent)
+    dlg.setWindowTitle("Index reference")
+    dlg.setWindowModality(Qt.WindowModality.ApplicationModal if parent is None
+                          else Qt.WindowModality.WindowModal)
+    dlg.setFixedWidth(420)
+    root = QVBoxLayout(dlg)
+    root.setContentsMargins(20, 18, 20, 16)
+    root.setSpacing(10)
+    title = QLabel("Indexing reference")
+    title.setStyleSheet("font-size: 13px; font-weight: 600;")
+    root.addWidget(title)
+    file_lbl = QLabel(Path(path).name)
+    file_lbl.setWordWrap(True)
+    file_lbl.setStyleSheet("color: #5a6570; font-size: 12px;")
+    root.addWidget(file_lbl)
+    row = QHBoxLayout()
+    status = QLabel("Reading the FASTA…")
+    status.setStyleSheet("color: #8a949e; font-size: 11px;")
+    pct = QLabel("0%")
+    pct.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+    pct.setStyleSheet("color: #3d7be0; font-size: 11px; font-weight: 600;")
+    row.addWidget(status, 1)
+    row.addWidget(pct)
+    root.addLayout(row)
+    bar = QProgressBar()
+    bar.setRange(0, 1000)
+    bar.setValue(0)
+    bar.setTextVisible(False)
+    bar.setFixedHeight(8)
+    bar.setStyleSheet(
+        "QProgressBar { background: #e8ecf1; border: none; border-radius: 4px; }"
+        "QProgressBar::chunk { background: #3d7be0; border-radius: 4px; }"
+    )
+    root.addWidget(bar)
+    cancel_btn = QPushButton("Cancel")
+    cancel_btn.setFixedHeight(28)
+    root.addWidget(cancel_btn, 0, Qt.AlignmentFlag.AlignRight)
+
+    class _Job(QThread):
+        tick = Signal(int)
+        failed = Signal(str)
+
+        def __init__(self, fasta: Path) -> None:
+            super().__init__()
+            self.fasta = fasta
+            self._cancel = False
+
+        def run(self) -> None:
+            try:
+                def on_progress(done: int, total: int) -> None:
+                    if self._cancel:
+                        raise gt.IndexCancelled("Indexing cancelled.")
+                    self.tick.emit(0 if total <= 0 else int(done * 1000 / total))
+
+                gt.fasta_index(self.fasta, progress=on_progress,
+                               cancel=lambda: self._cancel)
+            except gt.IndexCancelled:
+                self.failed.emit("")
+            except (gt.TrackError, OSError, ValueError) as exc:
+                self.failed.emit(str(exc))
+
+    job = _Job(Path(path))
+    loop = QEventLoop()
+    outcome: dict[str, str | None] = {"error": None}
+
+    def on_tick(value: int) -> None:
+        bar.setValue(max(0, min(1000, value)))
+        pct.setText(f"{value // 10}%")
+
+    def on_failed(message: str) -> None:
+        outcome["error"] = message
+        loop.quit()
+
+    def on_finished() -> None:
+        loop.quit()
+
+    def on_cancel() -> None:
+        job._cancel = True
+        cancel_btn.setEnabled(False)
+        status.setText("Cancelling…")
+
+    job.tick.connect(on_tick)
+    job.failed.connect(on_failed)
+    job.finished.connect(on_finished)
+    cancel_btn.clicked.connect(on_cancel)
+    dlg.show()
+    QApplication.processEvents()
+    job.start()
+    loop.exec()
+    job.wait()
+    dlg.close()
+    error = outcome["error"]
+    if error is None and job._cancel:
+        raise gt.IndexCancelled("Indexing cancelled.")
+    if error == "":
+        raise gt.IndexCancelled("Indexing cancelled.")
+    if error:
+        raise gt.TrackError(error)
 
 
 def saved_layout() -> dict:
@@ -512,6 +637,7 @@ class GenomeBrowserWindow(QMainWindow):
         panel.openRequested.connect(self.openRequested)
         panel.fileWritten.connect(self.fileWritten)
         panel._crumbs.set_genome(tab.reference.name, self.genome_menu)
+        panel._set_browser_tabs(True)
         holder = tab.holder
         panel.canvas.viewChanged.connect(lambda h=holder: self._on_view_changed(h))
         if tab.placeholder is not None:
@@ -658,7 +784,9 @@ class GenomeBrowserWindow(QMainWindow):
         from genomeflow.backends import genome_tracks as gt
 
         try:
-            session, reference = session_for(Path(path))
+            session, reference = session_for(Path(path), self)
+        except gt.IndexCancelled:
+            return None
         except (gt.TrackError, OSError) as exc:
             QMessageBox.warning(self, "GenomeFlow", f"Cannot open {Path(path).name}:\n{exc}")
             return None

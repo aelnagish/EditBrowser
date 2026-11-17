@@ -1,4 +1,4 @@
-"""Application startup, and the windows of the genomes and mapping results."""
+"""Application startup, and the genome browser windows."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from genomeflow.qt_runtime import (
 configure_qt_runtime()
 
 from PySide6.QtCore import QObject, Qt, QUrl
-from PySide6.QtGui import QDesktopServices, QGuiApplication
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QApplication, QFileDialog, QMainWindow, QMessageBox, QWidget
 
 from genomeflow.backends import genome_tracks as gt
@@ -69,13 +69,16 @@ class WindowManager(QObject):
         return bool(name) and self.open_reference(Path(name), replace_window)
 
     def open_path(self, path: Path) -> bool:
-        """A reference FASTA, a browser session or a mapping result."""
+        """A reference FASTA or a browser session."""
         from genomeflow.widgets.genome_browser_window import session_reference
 
         path = Path(path).expanduser()
         suffix = path.suffix.lower()
         if suffix == ".rvmap":
-            return self.show_mapping(path)
+            QMessageBox.warning(
+                None, APP_NAME,
+                f"{path.name} is a mapping result. GenomeFlow opens genomes and browser sessions.")
+            return False
         if suffix == gt.SESSION_SUFFIX:
             reference = session_reference(path)
             if reference is None:
@@ -91,7 +94,9 @@ class WindowManager(QObject):
 
         try:
             # reopen the existing session of this reference (its tracks), else start one
-            session, reference = session_for(reference)
+            session, reference = session_for(reference, replace_window)
+        except gt.IndexCancelled:
+            return False
         except (gt.TrackError, OSError) as exc:
             QMessageBox.warning(replace_window, APP_NAME, f"Cannot open {reference.name}:\n{exc}")
             return False
@@ -155,27 +160,6 @@ class WindowManager(QObject):
             return
         win.open_genome_in(Path(path))
 
-    def show_mapping(self, path: Path) -> bool:
-        """A Map to Reference result from RepeatViewer."""
-        from genomeflow.widgets.contig_view import ContigViewPanel
-
-        win = QMainWindow()
-        win.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
-        win.setWindowTitle(f"{APP_NAME} — {path.name}")
-        win.setStyleSheet(self._style())
-        panel = ContigViewPanel(None, win)
-        panel.openRequested.connect(self._open_file)
-        win.setCentralWidget(panel)
-        screen = QGuiApplication.primaryScreen()
-        if screen is not None:
-            area = screen.availableGeometry()
-            win.resize(int(area.width() * 0.85), int(area.height() * 0.85))
-        win.destroyed.connect(self._on_window_destroyed)
-        self.windows.append(win)
-        win.show()
-        panel.load(path)
-        return True
-
     def _on_window_destroyed(self, *_args) -> None:
         """Last browser gone: drop the offscreen GPU widget and leave the dock."""
         self.windows = [w for w in self.windows if w is not None]
@@ -196,7 +180,7 @@ class WindowManager(QObject):
 
     def _open_file(self, path) -> None:
         path = Path(path)
-        if path.suffix.lower() in (".rvmap", gt.SESSION_SUFFIX):
+        if path.suffix.lower() == gt.SESSION_SUFFIX:
             self.open_path(path)
         else:
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))

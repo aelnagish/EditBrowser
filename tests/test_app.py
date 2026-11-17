@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
-import json
-
 from PySide6.QtCore import QLoggingCategory
 from PySide6.QtWidgets import QMessageBox
 
 from genomeflow.app import WindowManager
 from genomeflow.backends import genome_tracks as gt
-from genomeflow.backends import rvmap as mr
 
 
 def _fasta(tmp_path):
@@ -40,17 +37,6 @@ def test_closing_the_last_window_shuts_down_the_gpu_widget(qapp, tmp_path, monke
     win.close()
     qapp.processEvents()
     assert stopped
-
-
-def test_rvmap_opens_in_a_window(qapp, tmp_path):
-    path = tmp_path / "x.rvmap"
-    path.write_text(json.dumps({"format": mr.RVMAP_FORMAT, "version": 1, "title": "x to ref",
-                                "summary": {}, "contigs": [], "unused": []}))
-    manager = WindowManager()
-    assert manager.show_mapping(path)
-    win = manager.windows[0]
-    assert win.windowTitle() == "GenomeFlow — x.rvmap"
-    win.close()
 
 
 def test_session_without_its_reference_says_so(qapp, tmp_path, monkeypatch):

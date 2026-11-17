@@ -135,6 +135,10 @@ class TrackError(RuntimeError):
     """A track file that cannot be read; the message is shown to the user."""
 
 
+class IndexCancelled(TrackError):
+    """The user cancelled building a FASTA index."""
+
+
 # --------------------------------------------------------------------------
 # Items and interval index
 # --------------------------------------------------------------------------
@@ -4537,26 +4541,44 @@ class FaiEntry:
     line_bytes: int
 
 
-def fasta_index(path: Path) -> dict[str, FaiEntry]:
+def fai_path(path: Path) -> Path:
+    path = Path(path)
+    return path.with_name(path.name + ".fai")
+
+
+def fai_is_current(path: Path) -> bool:
+    """True when ``<fasta>.fai`` exists and is at least as new as the FASTA."""
+    path = Path(path)
+    fai = fai_path(path)
+    try:
+        return fai.is_file() and fai.stat().st_size > 0 and fai.stat().st_mtime >= path.stat().st_mtime
+    except OSError:
+        return False
+
+
+def fasta_index(path: Path, progress=None, cancel=None) -> dict[str, FaiEntry]:
     """Read ``<fasta>.fai`` when current, otherwise build it in one pass (and save it
-    next to the FASTA when the folder is writable). Gzipped FASTA is not indexable."""
+    next to the FASTA when the folder is writable). Gzipped FASTA is not indexable.
+
+    ``progress(done_bytes, total_bytes)`` is called while a new index is built.
+    ``cancel()`` returning true raises ``IndexCancelled`` and writes nothing.
+    Indexing is this one pass over the file; it does not call pysam."""
     path = Path(path)
     if path.name.lower().endswith(".gz"):
         raise TrackError("A gzipped reference cannot be browsed; decompress it first.")
-    fai = path.with_name(path.name + ".fai")
-    try:
-        if fai.is_file() and fai.stat().st_mtime >= path.stat().st_mtime:
-            out = {}
-            for line in fai.read_text(encoding="utf-8").splitlines():
-                c = line.split("\t")
-                if len(c) >= 5:
-                    out[c[0]] = FaiEntry(c[0], int(c[1]), int(c[2]), int(c[3]), int(c[4]))
+    fai = fai_path(path)
+    if fai_is_current(path):
+        try:
+            out = _read_fai(fai)
             if out:
                 return out
-    except (OSError, ValueError):
-        pass
+        except (OSError, ValueError):
+            pass
+    total = path.stat().st_size
     out: dict[str, FaiEntry] = {}
     cur: FaiEntry | None = None
+    step = max(1, total // 200) if total else 1
+    next_report = step
     with path.open("rb") as fh:
         pos = 0
         for raw in fh:
@@ -4572,11 +4594,30 @@ def fasta_index(path: Path) -> dict[str, FaiEntry]:
                     cur.line_bases, cur.line_bytes = bases, n
                 cur.length += bases
             pos += n
+            if pos >= next_report:
+                if cancel is not None and cancel():
+                    raise IndexCancelled("Indexing cancelled.")
+                if progress is not None:
+                    progress(pos, total)
+                next_report = pos + step
+    if cancel is not None and cancel():
+        raise IndexCancelled("Indexing cancelled.")
+    if progress is not None:
+        progress(total, total)
     try:
         fai.write_text("".join(f"{e.name}\t{e.length}\t{e.offset}\t{e.line_bases}\t"
                                f"{e.line_bytes}\n" for e in out.values()), encoding="utf-8")
     except OSError:
         pass
+    return out
+
+
+def _read_fai(fai: Path) -> dict[str, FaiEntry]:
+    out: dict[str, FaiEntry] = {}
+    for line in Path(fai).read_text(encoding="utf-8").splitlines():
+        c = line.split("\t")
+        if len(c) >= 5:
+            out[c[0]] = FaiEntry(c[0], int(c[1]), int(c[2]), int(c[3]), int(c[4]))
     return out
 
 

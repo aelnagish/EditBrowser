@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Launch GenomeFlow: ``./GenomeFlow.py [genome.fa | session.rvgb | result.rvmap]``.
+"""Launch GenomeFlow: ``./GenomeFlow.py [genome.fa | session.rvgb]``.
 
 Works from any shell. When this Python lacks the app's libraries or its compiled Rust
 helpers (``genomeflow_rs``, which GenomeFlow cannot run without), the project's own

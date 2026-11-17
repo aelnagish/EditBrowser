@@ -256,6 +256,30 @@ def test_session_roundtrip(tmp_path):
     assert gt.session_path_for(ref).name == "g.fa_browser_2.rvgb"
 
 
+def test_fasta_index_reports_progress_and_can_cancel(tmp_path):
+    fa = tmp_path / "g.fa"
+    fa.write_text(">c1\n" + "ACGT" * 4000 + "\n")
+    seen = []
+    gt.fasta_index(fa, progress=lambda done, total: seen.append((done, total)))
+    assert seen and seen[-1][0] == seen[-1][1] == fa.stat().st_size
+    # a current index is read as-is and does not build again
+    again = []
+    idx = gt.fasta_index(fa, progress=lambda done, total: again.append(done))
+    assert again == [] and idx["c1"].length == 16000
+
+    def cancel():
+        return True
+
+    (tmp_path / "g.fa.fai").unlink()
+    try:
+        gt.fasta_index(fa, cancel=cancel)
+    except gt.IndexCancelled:
+        pass
+    else:
+        raise AssertionError("cancel should stop the index")
+    assert not (tmp_path / "g.fa.fai").is_file()
+
+
 def test_fasta_index_and_fetch(tmp_path):
     fa = tmp_path / "g.fa"
     fa.write_text(">c1 desc\nACGTACGTAC\nGTACG\n>c2\nTTTT\nGG\n")
