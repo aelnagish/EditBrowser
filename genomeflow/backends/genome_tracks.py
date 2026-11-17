@@ -720,25 +720,50 @@ class AnnotationTrack(Track):
     format = "annotation"
     GENE_GAP = 2
 
-    def __init__(self, path: Path, name: str | None = None) -> None:
+    def __init__(self, path: Path, name: str | None = None, *,
+                 progress=None, cancel=None) -> None:
         super().__init__(path, name)
         from genomeflow.backends.gff_features import parse_annotation
 
+        def _check() -> None:
+            if cancel is not None and cancel():
+                raise TrackError("Cancelled.")
+
+        def on_read(done: int, total: int) -> None:
+            _check()
+            if progress is not None and total > 0:
+                # leave the last ~15% for folding / indexing
+                progress("Reading…", min(0.85, 0.85 * done / total))
+
         p = self.path
+        _check()
         if p.name.lower().endswith(".gz") and not p.name.lower().endswith(".vcf.gz"):
-            feats = _parse_gz_annotation(p)
+            feats = _parse_gz_annotation(p, progress=on_read, cancel=cancel)
         else:
-            feats = parse_annotation(p)
+            try:
+                feats = parse_annotation(p, progress=on_read, cancel=cancel)
+            except RuntimeError as exc:
+                if str(exc) == "Cancelled.":
+                    raise TrackError("Cancelled.") from exc
+                raise
+        _check()
         if not feats:
             raise TrackError(f"No features found in {p.name}.")
+        if progress is not None:
+            progress("Building gene models…", 0.88)
         by_chrom: dict[str, list[TrackItem]] = {}
         for chrom, item in fold_gene_models(feats):
             by_chrom.setdefault(chrom, []).append(item)
+        _check()
+        if progress is not None:
+            progress("Indexing…", 0.94)
         # Same idea as the editing track: gene models (+ TEs etc.), not NCBI clutter
         self._chroms = {c: ChromIndex(_annotation_items_for_display(v))
                         for c, v in by_chrom.items()}
         self._gene_rows: dict = {}
         self._gene_base: dict[str, int] = {}
+        if progress is not None:
+            progress("Done", 1.0)
 
     def feature_types(self) -> list[str]:
         seen: dict[str, None] = {}
@@ -755,7 +780,7 @@ class AnnotationTrack(Track):
         return super()._rows_of(ix, ref_id)
 
 
-def _parse_gz_annotation(path: Path):
+def _parse_gz_annotation(path: Path, progress=None, cancel=None):
     """GFF / GTF / BED compressed with gzip (the plain parsers read text files)."""
     import tempfile
 
@@ -764,17 +789,40 @@ def _parse_gz_annotation(path: Path):
     inner = path.name[:-3]
     with tempfile.TemporaryDirectory() as tmp:
         target = Path(tmp) / inner
+        if progress is not None:
+            progress(0, 2)   # first half: decompress
         with gzip.open(path, "rb") as src, target.open("wb") as dst:
-            shutil.copyfileobj(src, dst)
-        return parse_annotation(target)
+            while True:
+                if cancel is not None and cancel():
+                    raise TrackError("Cancelled.")
+                chunk = src.read(1 << 20)
+                if not chunk:
+                    break
+                dst.write(chunk)
+        if progress is not None:
+            progress(1, 2)
+
+        def on_parse(done: int, total: int) -> None:
+            if progress is None:
+                return
+            # second half: parse the decompressed file
+            frac = 0.0 if total <= 0 else done / total
+            progress(1 + frac, 2)
+
+        return parse_annotation(target, progress=on_parse, cancel=cancel)
 
 
 def fold_gene_models(feats) -> list[tuple[str, TrackItem]]:
     """GffFeatures → (seqid, item). Exons / CDS / UTRs become blocks of their parent
-    transcript (GFF3 ``Parent`` or GTF ``transcript_id``); the rest stay as they are."""
+    transcript (GFF3 ``Parent`` or GTF ``transcript_id``); the rest stay as they are.
+
+    Exons parented straight to a gene (no mRNA line) become one implied transcript —
+    same idea as the editing track — so they are not drawn as green exon ticks.
+    """
     from genomeflow.backends.gene_models import GENE_TYPES, TRANSCRIPT_TYPES
 
     parents: dict[tuple[str, str], TrackItem] = {}
+    gene_items: dict[tuple[str, str], TrackItem] = {}
     out: list[tuple[str, TrackItem]] = []
     children = []
     for f in feats:
@@ -788,12 +836,34 @@ def fold_gene_models(feats) -> list[tuple[str, TrackItem]]:
         low = ftype.lower()
         if low in GENE_TYPES:
             # same tag the editing track uses so gene-block packing applies
-            item.info["_gid"] = attrs.get("ID") or item.name or f"gene:{f.start}"
+            gid = attrs.get("ID") or item.name or f"gene:{f.start}"
+            item.info["_gid"] = gid
+            gene_items[(f.seqid, gid)] = item
         out.append((f.seqid, item))
         for key in (attrs.get("ID"), attrs.get("transcript_id")):
             if key and low not in GENE_TYPES:
                 parents[(f.seqid, key)] = item
     orphans: dict[tuple[str, str], TrackItem] = {}
+
+    def _implied_under_gene(seqid: str, gid: str, f) -> TrackItem | None:
+        gitem = gene_items.get((seqid, gid))
+        if gitem is None:
+            return None
+        key = (seqid, f"{gid}.t1")
+        t = orphans.get(key)
+        if t is None:
+            t = TrackItem(f.start - 1, f.end,
+                          f.strand if f.strand in "+-" else gitem.strand,
+                          f"{gitem.name}.t1" if gitem.name else f"{gid}.t1",
+                          "mRNA", info={"ID": f"{gid}.t1", "Parent": gid})
+            orphans[key] = t
+            out.append((seqid, t))
+            parents[key] = t
+        t.start, t.end = min(t.start, f.start - 1), max(t.end, f.end)
+        if t.strand not in "+-" and f.strand in "+-":
+            t.strand = f.strand
+        return t
+
     for f in children:
         attrs = f.attributes or {}
         keys = [k for k in (attrs.get("Parent", "").split(",") + [attrs.get("transcript_id", "")])
@@ -812,9 +882,15 @@ def fold_gene_models(feats) -> list[tuple[str, TrackItem]]:
             t.start, t.end = min(t.start, f.start - 1), max(t.end, f.end)
             targets = [t]
         if not targets:
-            out.append((f.seqid, TrackItem(f.start - 1, f.end,
-                                           f.strand if f.strand in "+-" else ".",
-                                           f.label(), str(f.feature_type), info=dict(attrs))))
+            # GFF3 exons / CDS directly under the gene (editing implies one mRNA)
+            for k in keys:
+                t = _implied_under_gene(f.seqid, k, f)
+                if t is not None:
+                    targets = [t]
+                    break
+        if not targets:
+            # unmatched child parts are dropped — drawing them as green ticks is what
+            # made the normal GFF look broken next to the editing track
             continue
         for t in targets:
             if f.feature_type.lower() == "cds":
@@ -845,13 +921,13 @@ def _annotation_items_for_display(items: list[TrackItem]) -> list[TrackItem]:
     keep: list[TrackItem] = []
     for it in items:
         low = (it.kind or "").lower()
-        if low in _SKIP_WITH_GENES:
+        if low in _SKIP_WITH_GENES or low in _CHILD_TYPES:
             continue
         if low in GENE_TYPES or "_gid" in it.info:
             keep.append(it)
         elif low in TRANSCRIPT_TYPES or it.blocks or it.thick:
             keep.append(it)
-        elif low not in _SKIP_WITH_GENES:
+        else:
             # TE / repeat / custom types still show beside gene models
             keep.append(it)
     return keep or items
@@ -4535,10 +4611,19 @@ def _open_alignment_track(path: Path, *, kind: str,
 
 
 def open_track(path: Path, *, reference_names: Iterable[str] = (),
-               reference_fasta: Path | None = None, settings: dict | None = None) -> Track:
+               reference_fasta: Path | None = None, settings: dict | None = None,
+               progress=None, cancel=None) -> Track:
+    """Open a track file.
+
+    ``progress(status, frac)`` reports 0..1 for the current file (annotation parses
+    stream with byte progress). ``cancel()`` returning True aborts with
+    ``TrackError("Cancelled.")``.
+    """
     path = Path(path)
     if not path.is_file():
         raise TrackError(f"{path} does not exist.")
+    if cancel is not None and cancel():
+        raise TrackError("Cancelled.")
     kind = track_kind_for(path)
     if kind == "sam" or path.name.lower().endswith(".cram"):
         # SAM (text, no index) and CRAM (not read by the Rust reader) are converted
@@ -4555,27 +4640,45 @@ def open_track(path: Path, *, reference_names: Iterable[str] = (),
         track = CoverageTrack(path, reference_fasta=reference_fasta)
         track.settings.update(settings or {})
         return track
+    if progress is not None:
+        progress("Opening…", 0.0)
     if kind == "annotation" and (settings or {}).get("editable"):
         from genomeflow.backends.gene_models import GeneEditTrack
 
         track = GeneEditTrack(path)
+        if progress is not None:
+            progress("Done", 1.0)
     elif kind == "annotation":
-        track = AnnotationTrack(path)
+        track = AnnotationTrack(path, progress=progress, cancel=cancel)
     elif kind == "paf":
         track = PafTrack(path)
+        if progress is not None:
+            progress("Done", 1.0)
     elif kind in ("sam", "bam"):
         track = _open_alignment_track(path, kind=kind, reference_fasta=reference_fasta)
+        if progress is not None:
+            progress("Done", 1.0)
     elif kind == "vcf":
         track = VariantTrack(path)
+        if progress is not None:
+            progress("Done", 1.0)
     elif kind == "bigwig":
         track = BigWigTrack(path)
+        if progress is not None:
+            progress("Done", 1.0)
     elif kind == "bedgraph":
         track = BedGraphTrack(path)
+        if progress is not None:
+            progress("Done", 1.0)
     elif kind == "repeatmasker":
         track = RepeatMaskerTrack(path)
+        if progress is not None:
+            progress("Done", 1.0)
     elif kind == "blast":
         track = BlastTrack(path, genome_side=(settings or {}).get("genome_side", "auto"),
                            reference_names=reference_names)
+        if progress is not None:
+            progress("Done", 1.0)
     else:
         raise TrackError(f"{path.name}: unknown track format. Use GFF/GTF/BED/VCF, PAF, SAM, "
                          "BAM, bigWig, bedGraph, RepeatMasker (.out) or BLAST tabular "

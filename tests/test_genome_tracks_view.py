@@ -979,6 +979,32 @@ def test_added_gene_track_goes_above_the_reads(qapp, genome, tmp_path):
     assert saved[0] == "a.gff3"
 
 
+def test_loading_tracks_shows_progress_dialog(qapp, genome, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QDialog
+
+    _session, panel = _browser(qapp, genome)
+    shown: list[str] = []
+    real = panel._track_load_progress_dialog
+
+    def wrap():
+        dlg = real()
+        shown.append(dlg.windowTitle())
+        return dlg
+
+    monkeypatch.setattr(panel, "_track_load_progress_dialog", wrap)
+    gff = tmp_path / "slow.gff3"
+    gff.write_text(
+        "##gff-version 3\n"
+        + "".join(f"c1\t.\tgene\t{i+1}\t{i+5}\t.\t+\t.\tID=g{i};Name=G{i}\n"
+                  for i in range(80)))
+    panel._load_tracks([gff])
+    qapp.processEvents()
+    assert shown == ["Loading tracks"]
+    _wait_tracks(qapp, panel, 1)
+    assert panel.canvas.tracks[0].kind == gt.KIND_ANNOTATION
+    assert panel._tracks_btn.isEnabled()
+
+
 def test_dragging_a_track_near_the_bottom_scrolls(qapp, genome, tmp_path):
     from PySide6.QtCore import QPoint, Qt
     from PySide6.QtTest import QTest

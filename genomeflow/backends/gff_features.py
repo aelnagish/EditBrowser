@@ -140,85 +140,111 @@ def _parse_attributes(raw: str) -> dict[str, str]:
     return attrs
 
 
-def parse_gff(path: Path) -> list[GffFeature]:
+def _report_parse_progress(progress, cancel, pos: int, total: int, last: list[int]) -> None:
+    """Throttle progress callbacks (~0.1% steps) and honour cancel."""
+    if cancel is not None and cancel():
+        raise RuntimeError("Cancelled.")
+    if progress is None or total <= 0:
+        return
+    step = pos * 1000 // total
+    if step == last[0]:
+        return
+    last[0] = step
+    progress(pos, total)
+
+
+def parse_gff(path: Path, progress=None, cancel=None) -> list[GffFeature]:
     features: list[GffFeature] = []
+    total = 1
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        total = max(1, path.stat().st_size)
+        last = [-1]
+        # Binary read so fh.tell() works while iterating (text mode disables it).
+        with path.open("rb") as fh:
+            for raw in fh:
+                _report_parse_progress(progress, cancel, fh.tell(), total, last)
+                line = raw.decode("utf-8", errors="replace").strip()
+                if not line or line.startswith("#"):
+                    continue
+                cols = line.split("\t")
+                if len(cols) < 9:
+                    continue
+                try:
+                    start = int(cols[3])
+                    end = int(cols[4])
+                except ValueError:
+                    continue
+                features.append(
+                    GffFeature(
+                        seqid=cols[0],
+                        source=cols[1],
+                        feature_type=cols[2],
+                        start=start,
+                        end=end,
+                        strand=cols[6] if len(cols) > 6 else ".",
+                        score=cols[5] if len(cols) > 5 else ".",
+                        phase=cols[7] if len(cols) > 7 else ".",
+                        attributes=_parse_attributes(cols[8]),
+                    )
+                )
     except OSError:
         return features
-    for line in text.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        cols = line.split("\t")
-        if len(cols) < 9:
-            continue
-        try:
-            start = int(cols[3])
-            end = int(cols[4])
-        except ValueError:
-            continue
-        features.append(
-            GffFeature(
-                seqid=cols[0],
-                source=cols[1],
-                feature_type=cols[2],
-                start=start,
-                end=end,
-                strand=cols[6] if len(cols) > 6 else ".",
-                score=cols[5] if len(cols) > 5 else ".",
-                phase=cols[7] if len(cols) > 7 else ".",
-                attributes=_parse_attributes(cols[8]),
-            )
-        )
+    if progress is not None:
+        progress(total, total)
     return features
 
 
-def parse_bed(path: Path) -> list[GffFeature]:
+def parse_bed(path: Path, progress=None, cancel=None) -> list[GffFeature]:
     """Parse BED intervals (0-based start, exclusive end) into GffFeature rows."""
     features: list[GffFeature] = []
+    total = 1
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        total = max(1, path.stat().st_size)
+        last = [-1]
+        with path.open("rb") as fh:
+            for raw in fh:
+                _report_parse_progress(progress, cancel, fh.tell(), total, last)
+                line = raw.decode("utf-8", errors="replace").strip()
+                if not line or line.startswith("#"):
+                    continue
+                lower = line.lower()
+                if lower.startswith("track") or lower.startswith("browser"):
+                    continue
+                cols = line.split("\t")
+                if len(cols) < 3:
+                    continue
+                try:
+                    start0 = int(cols[1])
+                    end0 = int(cols[2])
+                except ValueError:
+                    continue
+                if end0 <= start0:
+                    continue
+                name = cols[3].strip() if len(cols) > 3 else "."
+                score = cols[4].strip() if len(cols) > 4 else "."
+                strand = cols[5].strip() if len(cols) > 5 else "."
+                if strand not in {"+", "-"}:
+                    strand = "."
+                attrs: dict[str, str] = {}
+                if name and name != ".":
+                    attrs["Name"] = name
+                features.append(
+                    GffFeature(
+                        seqid=cols[0],
+                        source="bed",
+                        feature_type="gene",
+                        start=start0 + 1,
+                        end=end0,
+                        strand=strand,
+                        score=score,
+                        phase=".",
+                        attributes=attrs,
+                    )
+                )
     except OSError:
         return features
-    for line in text.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        lower = line.lower()
-        if lower.startswith("track") or lower.startswith("browser"):
-            continue
-        cols = line.split("\t")
-        if len(cols) < 3:
-            continue
-        try:
-            start0 = int(cols[1])
-            end0 = int(cols[2])
-        except ValueError:
-            continue
-        if end0 <= start0:
-            continue
-        name = cols[3].strip() if len(cols) > 3 else "."
-        score = cols[4].strip() if len(cols) > 4 else "."
-        strand = cols[5].strip() if len(cols) > 5 else "."
-        if strand not in {"+", "-"}:
-            strand = "."
-        attrs: dict[str, str] = {}
-        if name and name != ".":
-            attrs["Name"] = name
-        features.append(
-            GffFeature(
-                seqid=cols[0],
-                source="bed",
-                feature_type="gene",
-                start=start0 + 1,
-                end=end0,
-                strand=strand,
-                score=score,
-                phase=".",
-                attributes=attrs,
-            )
-        )
+    if progress is not None:
+        progress(total, total)
     return features
 
 
@@ -310,13 +336,17 @@ def parse_vcf(path: Path) -> list[GffFeature]:
     return features
 
 
-def parse_annotation(path: Path) -> list[GffFeature]:
-    """Parse GFF/GTF, BED intervals, or VCF variants from an annotation file."""
+def parse_annotation(path: Path, progress=None, cancel=None) -> list[GffFeature]:
+    """Parse GFF/GTF, BED intervals, or VCF variants from an annotation file.
+
+    ``progress(done_bytes, total_bytes)`` is optional; ``cancel()`` returning True
+    aborts with ``RuntimeError("Cancelled.")``.
+    """
     if path.name.lower().endswith(".bed"):
-        return parse_bed(path)
+        return parse_bed(path, progress=progress, cancel=cancel)
     if _is_vcf_path(path):
         return parse_vcf(path)
-    return parse_gff(path)
+    return parse_gff(path, progress=progress, cancel=cancel)
 
 
 def list_feature_types_in_annotation(path: Path, *, max_lines: int = 200_000) -> list[str]:

@@ -3386,9 +3386,11 @@ class GenomeTracksMixin:
             color = kind_color.get(it.kind)
             if color is None:
                 color = kind_color[it.kind] = _type_color(it.kind, colors)
-            if editable or (it.strand in ("+", "-") and _is_gene_model(it)):
-                # one colour system for gene models: amber + strand, blue - strand, the
-                # gene's own bar darker than its transcripts
+            # Same strand colours as the editing track for gene / transcript models
+            # (plain GFF used to keep type greens for mRNA / exon leftovers).
+            geneish = (editable or _is_gene_model(it)
+                       or "_gid" in it.info or "Parent" in it.info)
+            if geneish and it.strand in ("+", "-"):
                 color = rev if it.strand == "-" else fwd
                 if "_gid" in it.info or it.kind.lower() in _GENE_KINDS:
                     color = _shade(color, "d", 135)
@@ -3398,7 +3400,7 @@ class GenomeTracksMixin:
             if shapes:
                 self._draw_feature(p, it, x0, x1, y, body_h, color, squished,
                                    ticks=bool(st["arrows"]), x_of=x_of,
-                                   editable=editable)
+                                   editable=editable or geneish)
             if editable and it.info.get("_preview") is not None \
                     and it.info["_preview"] == getattr(t, "preview_current", None) \
                     and not shapes:
@@ -4448,8 +4450,10 @@ class GenomeTracksMixin:
                       x_of=None, *, editable: bool = False) -> None:
         if x_of is None:
             x_of = self.x_of
-        # IGV drawFeatureBounds: under a few pixels, one mark for the whole gene
-        if not editable and (x1 - x0) < ANN_DETAIL_PX:
+        # IGV drawFeatureBounds: under a few pixels, one mark — but never for gene
+        # models (plain GFF used this on short exons and painted green ticks).
+        if (not editable and (x1 - x0) < ANN_DETAIL_PX
+                and not it.blocks and not _is_gene_model(it)):
             p.fillRect(QRectF(x0, y + 1, max(1.0, x1 - x0), body_h), color)
             return
         if it.blocks:

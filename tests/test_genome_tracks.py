@@ -61,6 +61,41 @@ def test_parse_locus():
     assert gt.parse_locus("hello") is None
 
 
+def test_gff_exons_under_gene_become_implied_transcript(tmp_path):
+    """NCBI-style exons parented to the gene must not draw as green exon ticks."""
+    gff = tmp_path / "implied.gff3"
+    gff.write_text(
+        "##gff-version 3\n"
+        "c1\t.\tgene\t101\t1000\t.\t+\t.\tID=g1;Name=GeneA\n"
+        "c1\t.\texon\t101\t300\t.\t+\t.\tParent=g1\n"
+        "c1\t.\texon\t701\t1000\t.\t+\t.\tParent=g1\n"
+        "c1\t.\tCDS\t201\t300\t.\t+\t0\tParent=g1\n"
+        "c1\t.\tCDS\t701\t800\t.\t+\t2\tParent=g1\n")
+    t = gt.open_track(gff)
+    got = {it.name: it for it, _row in t.fetch("c1", 0, 10_000)}
+    assert "GeneA" in got
+    assert not any((it.kind or "").lower() == "exon" for it, _ in t.fetch("c1", 0, 10_000))
+    tx = next(it for it, _ in t.fetch("c1", 0, 10_000) if it.blocks)
+    assert tx.blocks == [(100, 300, 0), (700, 1000, 0)]
+    assert tx.thick == [(200, 300), (700, 800)]
+    assert tx.info.get("Parent") == "g1"
+
+
+def test_gff_open_reports_progress(tmp_path):
+    gff = tmp_path / "prog.gff3"
+    lines = ["##gff-version 3\n"]
+    for i in range(200):
+        lines.append(f"c1\t.\tgene\t{i * 10 + 1}\t{i * 10 + 8}\t.\t+\t.\tID=g{i};Name=G{i}\n")
+    gff.write_text("".join(lines))
+    seen: list[tuple[str, float]] = []
+    t = gt.open_track(gff, progress=lambda status, frac: seen.append((status, frac)))
+    assert t.kind == gt.KIND_ANNOTATION
+    assert seen[0][0] == "Opening…"
+    assert any(s == "Reading…" for s, _ in seen)
+    assert seen[-1] == ("Done", 1.0)
+    assert max(f for _s, f in seen) == 1.0
+
+
 def test_gff_gene_models(tmp_path):
     gff = tmp_path / "a.gff3"
     gff.write_text(

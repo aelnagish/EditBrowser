@@ -6101,15 +6101,12 @@ class ContigViewPanel(QWidget):
 
     def _index_progress_dialog(self) -> QDialog:
         """Same look as coverage indexing: fixed width, file + status + bar."""
-        from PySide6.QtWidgets import QLabel
+        return self._status_progress_dialog(
+            "Sort and index", "Sorting and indexing alignments")
 
-        dlg = self._coverage_progress_dialog()
-        dlg.setWindowTitle("Sort and index")
-        for child in dlg.findChildren(QLabel):
-            if child.text().startswith("Computing coverage"):
-                child.setText("Sorting and indexing alignments")
-                break
-        return dlg
+    def _track_load_progress_dialog(self) -> QDialog:
+        return self._status_progress_dialog(
+            "Loading tracks", "Opening track files")
 
     def _index_then_load(self, paths: list[Path], settings: list[dict],
                         need_i: list[int], *, remember: bool,
@@ -6215,18 +6212,47 @@ class ContigViewPanel(QWidget):
 
         names = self._reference_names()
         ref = self._reference_fasta()
+        n_files = max(1, len(paths))
+        dlg = self._track_load_progress_dialog()
+        dlg.show()
 
         class _Loader(QThread):
             done = Signal(list, list)
+            tick = Signal(str, str, float)  # file, status, overall 0..1
+
+            def __init__(self_inner, parent=None) -> None:
+                super().__init__(parent)
+                self_inner._cancel = False
+
+            def cancel(self_inner) -> None:
+                self_inner._cancel = True
 
             def run(self_inner) -> None:
                 ok, errors = [], []
-                for pth, st in zip(paths, settings):
+                for i, (pth, st) in enumerate(zip(paths, settings)):
+                    if self_inner._cancel:
+                        errors.append(f"{Path(pth).name}: Cancelled.")
+                        break
+                    base = i / n_files
+                    span = 1.0 / n_files
+                    name = Path(pth).name
+                    self_inner.tick.emit(name, "Opening…", base)
+
+                    def on_prog(status: str, frac: float, b=base, s=span,
+                                fname=name) -> None:
+                        self_inner.tick.emit(fname, status, b + s * max(0.0, min(1.0, frac)))
+
                     try:
-                        ok.append(gt.open_track(pth, reference_names=names, reference_fasta=ref,
-                                                settings=st))
+                        ok.append(gt.open_track(
+                            pth, reference_names=names, reference_fasta=ref,
+                            settings=st, progress=on_prog,
+                            cancel=lambda: self_inner._cancel))
+                        self_inner.tick.emit(name, "Done", base + span)
                     except (gt.TrackError, OSError, ValueError) as exc:
-                        errors.append(f"{Path(pth).name}: {exc}")
+                        if str(exc) == "Cancelled." or self_inner._cancel:
+                            errors.append(f"{name}: Cancelled.")
+                            break
+                        errors.append(f"{name}: {exc}")
                 self_inner.done.emit(ok, errors)
 
         loader = _Loader(self)
@@ -6234,7 +6260,20 @@ class ContigViewPanel(QWidget):
         self._tracks_btn.setText("Loading…")
         self._tracks_btn.setEnabled(False)
 
+        def on_tick(fname: str, status: str, frac: float) -> None:
+            if dlg._canceled:  # noqa: SLF001
+                loader.cancel()
+                return
+            if fname:
+                dlg._file_lbl.setText(fname)  # noqa: SLF001
+            dlg._chrom_lbl.setText(status)  # noqa: SLF001
+            pct = max(0, min(100, int(round(frac * 100))))
+            dlg._pct_lbl.setText(f"{pct}%")  # noqa: SLF001
+            dlg._bar.setValue(max(0, min(1000, int(round(frac * 1000)))))  # noqa: SLF001
+
         def finished(ok: list, errors: list) -> None:
+            dlg.close()
+            dlg.deleteLater()
             self._tracks_btn.setText("Tracks ▾")
             self._tracks_btn.setEnabled(True)
             for t in ok:
@@ -6268,12 +6307,16 @@ class ContigViewPanel(QWidget):
             if remember:
                 self._remember_tracks()
             self.genes.refresh()
-            if errors:
+            # cancel is expected; only show real open failures
+            real_errors = [e for e in errors if not e.endswith(": Cancelled.")]
+            if real_errors:
                 from PySide6.QtWidgets import QMessageBox
 
-                QMessageBox.warning(self, "Add tracks", "\n\n".join(errors))
+                QMessageBox.warning(self, "Add tracks", "\n\n".join(real_errors))
 
+        loader.tick.connect(on_tick)
         loader.done.connect(finished)
+        dlg._cancel_btn.clicked.connect(loader.cancel)  # noqa: SLF001
         loader.finished.connect(loader.deleteLater)
         loader.start()
 
@@ -6567,11 +6610,15 @@ class ContigViewPanel(QWidget):
         self.genes.refresh()
 
     def _coverage_progress_dialog(self) -> QDialog:
+        return self._status_progress_dialog(
+            "Coverage and junctions", "Computing coverage and junctions")
+
+    def _status_progress_dialog(self, title: str, heading: str) -> QDialog:
         """Fixed-width modern progress UI (label length must not resize the bar)."""
         from PySide6.QtWidgets import QProgressBar, QPushButton
 
         dlg = QDialog(self)
-        dlg.setWindowTitle("Coverage and junctions")
+        dlg.setWindowTitle(title)
         dlg.setWindowModality(Qt.WindowModality.WindowModal)
         dlg.setFixedWidth(420)
         dlg.setMinimumHeight(132)
@@ -6579,9 +6626,9 @@ class ContigViewPanel(QWidget):
         root.setContentsMargins(20, 18, 20, 16)
         root.setSpacing(10)
 
-        title = QLabel("Computing coverage and junctions")
-        title.setStyleSheet("font-size: 13px; font-weight: 600;")
-        root.addWidget(title)
+        head = QLabel(heading)
+        head.setStyleSheet("font-size: 13px; font-weight: 600;")
+        root.addWidget(head)
 
         file_lbl = QLabel("…")
         file_lbl.setWordWrap(True)
