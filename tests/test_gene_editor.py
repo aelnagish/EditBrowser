@@ -121,6 +121,59 @@ def test_track_menu_offers_editing_only_for_gene_files(browser, tmp_path):
     assert "Edit gene models" not in [a.text() for a in menu.actions()]
 
 
+def test_normal_gff_context_menu_has_no_new_gene_from(browser):
+    """Right-click on the source GFF must not offer New gene from …."""
+    c = browser.canvas
+    src = next(x for x in c.tracks if x.kind == gt.KIND_ANNOTATION
+               and not getattr(x, "editable", False))
+    i = c.tracks.index(src)
+    top, _h = c._extra_spans[i]
+    it, row = next(iter(src.fetch(c.model.ref_id, 1000, 1600)))
+    rh = c._row_h(src)
+    y = top + row * rh + 3
+    # map page y to viewport y
+    for vy in range(0, 600):
+        hit = c._header_y(QPointF(c.label_w + 5, vy))
+        if hit is not None and c.track_at_y(hit) == i and abs(hit - y) < rh:
+            y = float(vy)
+            break
+    c.track_menu_bp = (it.start + it.end) // 2
+    c.track_menu_pos = QPointF(c.x_of(c.track_menu_bp), y)
+    menu = QMenu()
+    browser.genes.fill_context_menu(menu, i)
+    labels = [a.text() for a in menu.actions()]
+    assert not any(t.startswith("New gene from ") for t in labels)
+
+
+def test_normal_gff_offers_get_sequence(browser, monkeypatch):
+    c = browser.canvas
+    src = next(x for x in c.tracks if x.kind == gt.KIND_ANNOTATION
+               and not getattr(x, "editable", False))
+    i = c.tracks.index(src)
+    # prefer a transcript with exons if present
+    it = next((x for x, _r in src.fetch(c.model.ref_id, 1000, 1600) if x.blocks), None)
+    if it is None:
+        it, _r = next(iter(src.fetch(c.model.ref_id, 1000, 1600)))
+    c.track_menu_bp = (it.start + it.end) // 2
+    c.track_menu_pos = QPointF(c.x_of(c.track_menu_bp), _row_y(browser, src) if False else 40)
+    # position only needed for hits; stub track_items_at
+    monkeypatch.setattr(c, "track_items_at", lambda _pos: (i, [it], None))
+    menu = QMenu()
+    browser.genes.fill_context_menu(menu, i)
+    titles = [a.text() for a in menu.actions() if a.text()]
+    assert "Get sequence" in titles
+    got = []
+    monkeypatch.setattr(browser.genes, "copy_track_item_sequence",
+                        lambda item, kind: got.append((item.name, kind)))
+    sub = next(a.menu() for a in menu.actions() if a.text() == "Get sequence")
+    labels = [a.text() for a in sub.actions()]
+    assert labels[0] == "Genomic"
+    if it.blocks or it.thick:
+        assert labels == ["Genomic", "cDNA (spliced)", "CDS", "Protein"]
+    sub.actions()[0].trigger()
+    assert got and got[0][1] == "genomic"
+
+
 def test_click_selects_and_fills_the_panel(browser):
     c = browser.canvas
     t = _track(browser)

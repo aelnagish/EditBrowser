@@ -2045,6 +2045,40 @@ class GeneEditor(QObject):
             seq = tr.protein(fetch) if kind == "protein" else tr.sequence(fetch, kind)
         QGuiApplication.clipboard().setText(f">{tr.id}\n{seq}\n")
 
+    def copy_track_item_sequence(self, item, kind: str) -> None:
+        """Clipboard FASTA for a normal GFF/BED feature (same kinds as Get sequence)."""
+        fetch = self._fetch()
+        if fetch is None or item is None:
+            return
+        name = item.name or item.info.get("ID") or item.info.get("_tid") or "feature"
+        if kind == "genomic":
+            seq = fetch(item.start, item.end)
+            seq = gm.reverse_complement(seq) if item.strand == "-" else seq
+        else:
+            parts = ([(s, e) for s, e in item.thick] if kind in ("cds", "protein")
+                     else [(s, e) for s, e, *_q in (item.blocks or [])])
+            if not parts and kind in ("cds", "protein"):
+                return
+            if not parts:
+                parts = [(item.start, item.end)]
+            seq = "".join(fetch(s, e) for s, e in sorted(parts))
+            seq = gm.reverse_complement(seq) if item.strand == "-" else seq
+            if kind == "protein":
+                seq = gm.translate(seq)
+        QGuiApplication.clipboard().setText(f">{name}\n{seq}\n")
+
+    def _add_get_sequence_menu(self, menu: QMenu, item) -> None:
+        """Get sequence submenu on a normal GFF feature (mirrors the editing track)."""
+        copy = menu.addMenu("Get sequence")
+        copy.addAction("Genomic",
+                       lambda: self.copy_track_item_sequence(item, "genomic"))
+        # Gene bars have no exons; transcripts get the same four options as editing
+        if item.blocks or item.thick:
+            for label, kind in (("cDNA (spliced)", "exon"), ("CDS", "cds"),
+                                ("Protein", "protein")):
+                copy.addAction(label,
+                               lambda k=kind: self.copy_track_item_sequence(item, k))
+
     def _seq_rank(self, t) -> dict:
         """Sequence -> its place in the genome (the order of the sequence list), for
         stepping from one sequence to the next."""
@@ -2666,7 +2700,13 @@ class GeneEditor(QObject):
             menu.addSeparator()
             self.owner._fill_track_menu(menu.addMenu("Track"), i)
             return True
-        if hits and self.tracks():
+        if t.kind == gt.KIND_ANNOTATION and hits:
+            # Same Get sequence as the editing track (genomic / cDNA / CDS / protein)
+            self._add_get_sequence_menu(menu, hits[0])
+            menu.addSeparator()
+        # Reads / alignments can seed a new gene; a normal GFF is not offered as
+        # "New gene from …" (Edit gene models is the way into curation).
+        if hits and self.tracks() and t.kind != gt.KIND_ANNOTATION:
             it = hits[0]
             label = it.name or "this"
             menu.addAction(f"New gene from {label}", lambda: self.add_evidence(it, False))

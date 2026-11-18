@@ -335,9 +335,14 @@ class SessionsPanel(QWidget):
         if name is None:
             stem = path.name[:-len(gt.SESSION_SUFFIX)] if path.name.endswith(
                 gt.SESSION_SUFFIX) else path.stem
-            name, ok = QInputDialog.getText(self, "Rename session", "Name:", text=stem)
-            if not ok:
+            dlg = QInputDialog(self)
+            dlg.setWindowTitle("Rename session")
+            dlg.setLabelText("Name:")
+            dlg.setTextValue(stem)
+            dlg.setMinimumWidth(480)
+            if dlg.exec() != QInputDialog.DialogCode.Accepted:
                 return None
+            name = dlg.textValue()
         name = (name or "").strip()
         if not name or "/" in name or "\\" in name:
             return None

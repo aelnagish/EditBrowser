@@ -833,12 +833,9 @@ def test_feature_popup_copies_its_sequence_and_files_drop_in_as_tracks(qapp, gen
     gene = next(it for it, _r in panel.canvas.tracks[0].fetch("chr1", 0, 10000)
                 if it.name == "GeneA")
     pop = TrackItemPopup(gene, chrom="chr1", fetch=panel._reference_fetcher())
-    assert pop.copy_seq.isEnabled()
-    fasta = pop.feature_fasta()
-    assert fasta.startswith(">GeneA chr1:101-900(+)\n")
-    assert "".join(fasta.splitlines()[1:]) == ("ACGT" * 2500)[100:900]
-    pop.copy_seq.click()
-    assert QGuiApplication.clipboard().text() == fasta
+    assert [b.text() for b in (pop.copy_name, pop.copy_all)] == ["Copy name", "Copy details"]
+    pop.copy_name.click()
+    assert QGuiApplication.clipboard().text() == "GeneA"
 
 
 def test_duplicate_add_warns_and_junction_alone_does_not_block_bam(

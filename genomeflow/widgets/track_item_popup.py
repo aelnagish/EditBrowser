@@ -810,35 +810,8 @@ class TrackItemPopup(QFrame):
         self.copy_name = QPushButton("Copy name", self)
         self.copy_name.clicked.connect(lambda: self._copy(getattr(item, "name", "") or ""))
         buttons.addWidget(self.copy_name)
-        seq = getattr(item, "seq", "") or ""
-        self.copy_seq = QPushButton("Copy sequence", self)
         self.fetch = fetch
-        if seq:
-            self.copy_seq.setToolTip("The read's bases")
-            self.copy_seq.clicked.connect(lambda: self._copy(seq))
-        elif fetch is not None:
-            choices = style.feature_sequences(item, fetch)
-            strand = " (reverse complement)" if getattr(item, "strand", "+") == "-" else ""
-            if len(choices) == 1:
-                self.copy_seq.setToolTip(f"Reference bases of the feature{strand}")
-                self.copy_seq.clicked.connect(lambda: self._copy_feature("genomic"))
-            else:
-                from PySide6.QtWidgets import QMenu
-
-                self.copy_seq.setText("Copy sequence ▾")
-                menu = QMenu(self.copy_seq)
-                for key, label, n in choices:
-                    menu.addAction(f"{label} ({n:,} bp){strand}",
-                                   lambda k=key: self._copy_feature(k))
-                self.copy_seq.clicked.connect(
-                    lambda: menu.exec(self.copy_seq.mapToGlobal(
-                        self.copy_seq.rect().bottomLeft())))
-                self.seq_menu = menu
-        else:
-            self.copy_seq.setEnabled(False)
-            self.copy_seq.setToolTip("No bases: the file has no sequence for it and the "
-                                     "reference is not loaded")
-        buttons.addWidget(self.copy_seq)
+        # Sequence copy lives on the track right-click (Get sequence), not here.
         self.copy_all = QPushButton("Copy details", self)
         self.copy_all.clicked.connect(lambda: self._copy(self.details_text()))
         buttons.addWidget(self.copy_all)
