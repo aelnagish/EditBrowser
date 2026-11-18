@@ -811,7 +811,7 @@ class TrackItemPopup(QFrame):
         self.copy_name.clicked.connect(lambda: self._copy(getattr(item, "name", "") or ""))
         buttons.addWidget(self.copy_name)
         self.fetch = fetch
-        # Sequence copy lives on the track right-click (Get sequence), not here.
+        # Sequence copy lives on the track right-click (Copy sequence), not here.
         self.copy_all = QPushButton("Copy details", self)
         self.copy_all.clicked.connect(lambda: self._copy(self.details_text()))
         buttons.addWidget(self.copy_all)

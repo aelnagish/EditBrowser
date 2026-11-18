@@ -2046,7 +2046,7 @@ class GeneEditor(QObject):
         QGuiApplication.clipboard().setText(f">{tr.id}\n{seq}\n")
 
     def copy_track_item_sequence(self, item, kind: str) -> None:
-        """Clipboard FASTA for a normal GFF/BED feature (same kinds as Get sequence)."""
+        """Clipboard FASTA for a normal GFF/BED feature (same kinds as Copy sequence)."""
         fetch = self._fetch()
         if fetch is None or item is None:
             return
@@ -2068,8 +2068,8 @@ class GeneEditor(QObject):
         QGuiApplication.clipboard().setText(f">{name}\n{seq}\n")
 
     def _add_get_sequence_menu(self, menu: QMenu, item) -> None:
-        """Get sequence submenu on a normal GFF feature (mirrors the editing track)."""
-        copy = menu.addMenu("Get sequence")
+        """Copy sequence submenu on a normal GFF feature (mirrors the editing track)."""
+        copy = menu.addMenu("Copy sequence")
         copy.addAction("Genomic",
                        lambda: self.copy_track_item_sequence(item, "genomic"))
         # Gene bars have no exons; transcripts get the same four options as editing
@@ -2535,7 +2535,7 @@ class GeneEditor(QObject):
         tags.addAction("Other…", lambda: self.set_tag(None))
         tags.addSeparator()
         tags.addAction("Clear status", lambda: self.set_tag(""))
-        copy = menu.addMenu("Get sequence")
+        copy = menu.addMenu("Copy sequence")
         for label, kind in (("Genomic", "genomic"), ("cDNA (spliced)", "exon"),
                             ("CDS", "cds"), ("Protein", "protein")):
             copy.addAction(label, lambda k=kind: self.copy_sequence(k))
@@ -2598,7 +2598,7 @@ class GeneEditor(QObject):
         self._add(menu, "rename", "flip", "split_t", "merge_t")
         self._types_menu(menu)
         self._status_menu(menu)
-        copy = menu.addMenu("Get sequence")
+        copy = menu.addMenu("Copy sequence")
         for label, kind in (("Genomic", "genomic"), ("cDNA (spliced)", "exon"),
                             ("CDS", "cds"), ("Protein", "protein")):
             copy.addAction(label, lambda k=kind: self.copy_sequence(k))
@@ -2701,7 +2701,7 @@ class GeneEditor(QObject):
             self.owner._fill_track_menu(menu.addMenu("Track"), i)
             return True
         if t.kind == gt.KIND_ANNOTATION and hits:
-            # Same Get sequence as the editing track (genomic / cDNA / CDS / protein)
+            # Same Copy sequence as the editing track (genomic / cDNA / CDS / protein)
             self._add_get_sequence_menu(menu, hits[0])
             menu.addSeparator()
         # Reads / alignments can seed a new gene; a normal GFF is not offered as

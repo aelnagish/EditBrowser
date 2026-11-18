@@ -120,23 +120,35 @@ def _browser(qapp, genome):
 
 
 def test_drag_track_name_reorders_and_is_saved(qapp, genome):
-    from PySide6.QtCore import QPoint, Qt
-    from PySide6.QtTest import QTest
+    from PySide6.QtCore import QEvent, QPointF
+
+    from genomeflow.widgets.genome_tracks_view import TRACK_DRAG_THRESH
 
     session, panel = _browser(qapp, genome)
     c = panel.canvas
-    vp = c.viewport()
-    (top0, _h0), (top1, h1) = c._extra_spans
-    QTest.mousePress(vp, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
-                     QPoint(20, top0 + 5))
-    QTest.mouseMove(vp, QPoint(20, top1 + h1 - 3))
-    QTest.mouseRelease(vp, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
-                       QPoint(20, top1 + h1 - 3))
-    assert [t.name for t in c.tracks] == ["r.paf", "a.gff3"]
-    assert [p_["path"].rsplit("/", 1)[-1] for p_ in gt.read_session(session)["tracks"]] == \
-        ["r.paf", "a.gff3"]
-    c.move_track(1, 0)
-    assert [t.name for t in c.tracks] == ["a.gff3", "r.paf"]
+    i_gff = next(i for i, t in enumerate(c.tracks) if t.name == "a.gff3")
+    i_paf = next(i for i, t in enumerate(c.tracks) if t.name == "r.paf")
+    # drag the upper of the two below the lower (past the click threshold)
+    src, dst_i = (i_gff, i_paf) if i_gff < i_paf else (i_paf, i_gff)
+    top_s, _ = c._extra_spans[src]
+    top_d, h_d = c._extra_spans[dst_i]
+    start = QPointF(20, top_s + 5)
+    end = QPointF(20, top_d + h_d - 3)
+    c.mousePressEvent(_mouse_at(c, QEvent.Type.MouseButtonPress, start))
+    mid = QPointF(start.x(), start.y() + (TRACK_DRAG_THRESH + 2) * (1 if end.y() > start.y() else -1))
+    c.mouseMoveEvent(_mouse_at(c, QEvent.Type.MouseMove, mid))
+    c.mouseMoveEvent(_mouse_at(c, QEvent.Type.MouseMove, end))
+    c.mouseReleaseEvent(_mouse_at(c, QEvent.Type.MouseButtonRelease, end))
+    names = [t.name for t in c.tracks]
+    assert names.index("r.paf" if src == i_gff else "a.gff3") < names.index(
+        "a.gff3" if src == i_gff else "r.paf")
+    saved = [p_["path"].rsplit("/", 1)[-1] for p_ in gt.read_session(session)["tracks"]]
+    assert saved.index("r.paf" if src == i_gff else "a.gff3") < saved.index(
+        "a.gff3" if src == i_gff else "r.paf")
+    # move_track still restores a known order
+    ig = next(i for i, t in enumerate(c.tracks) if t.name == "a.gff3")
+    c.move_track(ig, 0)
+    assert c.tracks[0].name == "a.gff3"
 
 
 def test_move_tracks_block_keeps_order_and_selection(qapp, genome):
@@ -3311,8 +3323,52 @@ def test_grouped_more_rows_expands_each_strand_then_resets(qapp, tmp_path):
     panel.close()
 
 
+def test_name_column_click_selects_without_drop_line_or_resize_steal(qapp, genome):
+    """A name-column click (with small jitter) selects on press with a soft wash,
+    never shows the full-width blue reorder line; the height latch does not steal."""
+    from PySide6.QtCore import QEvent, QPointF, Qt
+    from PySide6.QtGui import QColor, QPainter
+
+    _session, panel = _browser(qapp, genome)
+    c = panel.canvas
+    qapp.processEvents()
+    top, h = c._extra_spans[0]
+    # near the bottom of the name column — used to hit the height latch instead
+    pos = QPointF(20, top + h - 3)
+    assert c.tracks_hover_cursor(pos) != Qt.CursorShape.SplitVCursor
+    c.mousePressEvent(_mouse_at(c, QEvent.Type.MouseButtonPress, pos))
+    assert c._track_drag == 0 and c._track_drop is None
+    assert c.selected_track == 0                  # selected on press
+    # 2 px jitter: still a click, no drop line
+    jitter = QPointF(pos.x() + 2, pos.y() + 2)
+    c.mouseMoveEvent(_mouse_at(c, QEvent.Type.MouseMove, jitter))
+    assert c._track_drop is None
+    drops, washes = [], []
+    orig = QPainter.fillRect
+
+    def spy(self, *a):
+        colour = a[1] if len(a) >= 2 else None
+        if isinstance(colour, QColor):
+            if colour.name() == "#1f5fbf":
+                drops.append(a[0])
+            elif colour.name() == "#3d7be0" and colour.alpha() == c.NAME_SEL_ALPHA:
+                washes.append(a[0])
+        return orig(self, *a)
+
+    QPainter.fillRect = spy
+    try:
+        c.viewport().repaint()
+    finally:
+        QPainter.fillRect = orig
+    assert drops == [] and washes
+    assert all(r.width() >= c.label_w - 2 for r in washes)   # full name column, not a bar
+    c.mouseReleaseEvent(_mouse_at(c, QEvent.Type.MouseButtonRelease, jitter))
+    assert c.selected_track == 0 and c._track_drag is None
+    panel.close()
+
+
 def test_track_highlight_stays_below_the_pinned_rows_and_sequence_rows_select(qapp, genome):
-    """Plain name-column selection has no tint; menu-open tint stays below pinned rows.
+    """Plain selection washes the name column; menu tint stays below pinned rows.
     Sequence-row names still select SEQUENCE_ROWS."""
     from PySide6.QtCore import QEvent, QPointF
     from PySide6.QtGui import QColor, QPainter
@@ -3326,20 +3382,29 @@ def test_track_highlight_stays_below_the_pinned_rows_and_sequence_rows_select(qa
     c.verticalScrollBar().setValue(c.verticalScrollBar().maximum())
     v = c.verticalScrollBar().value()
     assert v > 0
-    # selected, no menu: name column must not get the blue selection wash
+    # selected, no menu: soft wash (no left accent bar)
     c.set_selected_track(1)
     c.set_menu_track(None)
-    img = c.viewport().grab().toImage()
-    top, hh = c._extra_spans[1]
-    y = int(max(top, v + c.browser_pinned_h()) + 8 - v)
-    x = 20
-    assert 0 <= y < img.height()
-    sel = img.pixelColor(x, y)
-    # no translucent #3d7be0 wash (alpha 30 / 45 over the window colour)
-    assert sel.alpha() == 255 and sel.blue() - sel.red() < 40
-    # menu open: tint appears, clipped below the pinned rows
-    fills = []
+    washes, bars = [], []
     orig = QPainter.fillRect
+
+    def spy_sel(self, *a):
+        colour = a[1] if len(a) >= 2 else None
+        if isinstance(colour, QColor) and colour.name() == "#3d7be0":
+            if colour.alpha() == c.NAME_SEL_ALPHA:
+                washes.append(a[0])
+            elif colour.alpha() == 255 and a[0].width() <= 4:
+                bars.append(a[0])
+        return orig(self, *a)
+
+    QPainter.fillRect = spy_sel
+    try:
+        c.viewport().repaint()
+    finally:
+        QPainter.fillRect = orig
+    assert bars == []
+    # menu open: stronger tint appears, clipped below the pinned rows
+    fills = []
 
     def spy(self, *a):
         colour = a[1] if len(a) >= 2 else None
@@ -3749,9 +3814,41 @@ def test_sideways_scroll_waits_for_reads(qapp, genome, tmp_path, monkeypatch):
     panel.close()
 
 
+def test_drawn_frontier_only_counts_current_tile_keys(qapp, genome, tmp_path):
+    """Scroll wait must not treat leftover tiles (same scale, old layout key) as
+    drawn — that made the % look broken while panning."""
+    from PySide6.QtGui import QPixmap
+
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    c = panel.canvas
+    t = c.tracks[0]
+    c.show_range(100, 400)
+    _wait_reads(qapp, c)
+    panel.grab()
+    qapp.processEvents()
+    bk = c._col_keys[id(t)]
+    tw = c.TILE_PX
+    hval = c.horizontalScrollBar().value()
+    k0 = int(hval // tw)
+    k1 = int((hval + c._data_w()) // tw)
+    # current-key tiles only through k0; a stale key covers far ahead
+    stale = (*bk[:7], "stale-layout", *bk[8:])
+    pm = QPixmap(8, 8)
+    cache = {(*bk, k0): pm}
+    cache.update({(*stale, k): pm for k in range(k0, k1 + 20)})
+    c._tile_cache = cache
+    edge = c._drawn_frontier(t, hval, +1)
+    assert edge is not None and edge == float((k0 + 1) * tw)
+    # with current-key tiles through the view, frontier is past the right edge
+    c._tile_cache = {(*bk, k): pm for k in range(k0, k1 + 1)}
+    edge = c._drawn_frontier(t, hval, +1)
+    assert edge is not None and edge >= float((k1 + 1) * tw)
+    panel.close()
+
+
 def test_sideways_scroll_may_run_ahead_of_the_reads_by_the_setting(qapp, genome, tmp_path,
                                                                    monkeypatch):
-    """Display > Reads drawn: 60 % lets the view scroll until 40 % of its width is
+    """Display > Scroll wait: 60 % lets the view scroll until 40 % of its width is
     past the reads; 0 % never waits."""
     _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
     c = panel.canvas

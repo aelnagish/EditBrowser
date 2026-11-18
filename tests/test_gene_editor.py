@@ -161,11 +161,11 @@ def test_normal_gff_offers_get_sequence(browser, monkeypatch):
     menu = QMenu()
     browser.genes.fill_context_menu(menu, i)
     titles = [a.text() for a in menu.actions() if a.text()]
-    assert "Get sequence" in titles
+    assert "Copy sequence" in titles
     got = []
     monkeypatch.setattr(browser.genes, "copy_track_item_sequence",
                         lambda item, kind: got.append((item.name, kind)))
-    sub = next(a.menu() for a in menu.actions() if a.text() == "Get sequence")
+    sub = next(a.menu() for a in menu.actions() if a.text() == "Copy sequence")
     labels = [a.text() for a in sub.actions()]
     assert labels[0] == "Genomic"
     if it.blocks or it.thick:
@@ -332,7 +332,7 @@ def test_right_click_menu(qapp, browser):
     assert browser.genes.fill_context_menu(menu, c.tracks.index(t))
     assert t.selected == ["t1"]
     titles = [a.text() for a in menu.actions()]
-    assert {"Exon", "CDS", "Status", "Get sequence", "Track"} <= set(titles)
+    assert {"Exon", "CDS", "Status", "Copy sequence", "Track"} <= set(titles)
     assert titles[0] == "Details…"
     assert not any(x.startswith("Information editor") for x in titles)   # in Genes menu
 

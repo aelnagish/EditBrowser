@@ -1906,7 +1906,13 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         event.accept()
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
-        if event.button() == Qt.MouseButton.LeftButton and self._on_edge(event.position().x()):
+        pos = event.position()
+        # Name-column track select wins over the label-edge grip: a click near the
+        # divider on a track name used to start a width drag and never select.
+        if (event.button() == Qt.MouseButton.LeftButton and self._on_edge(pos.x())
+                and not (self.model is not None and self.model.browser
+                         and pos.x() < self.label_w
+                         and self.track_at_y(self._header_y(pos) or -1) >= 0)):
             self._edge_drag = True
             event.accept()
             return
@@ -1915,13 +1921,13 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             return
         if (self.model is not None and self.model.browser
                 and event.button() == Qt.MouseButton.LeftButton
-                and event.position().x() >= self.label_w and self.region_sel is not None):
+                and pos.x() >= self.label_w and self.region_sel is not None):
             self.set_region_selection(None)      # a click below the tracks clears it too
         if (self.model is not None and self.model.browser
                 and event.button() == Qt.MouseButton.LeftButton
                 and self.selected_tracks):
             self.set_selected_track(None)        # click away from the name column
-        i = self.read_at(event.position())
+        i = self.read_at(pos)
         mods = event.modifiers()
         if i >= 0:
             if event.button() == Qt.MouseButton.RightButton:

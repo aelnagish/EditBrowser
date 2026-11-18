@@ -58,6 +58,7 @@ DEFAULT_ALN_TRACK_H = 320   # a BAM / SAM track is at most this tall unless resi
 SHOW_ALL_MAX_H = 12_000     # Track height > Show all: as tall as the rows need, up to this
 MIN_ROWS_H = 12           # a track dragged shorter still keeps one row
 RESIZE_GRAB = 4           # px either side of a track's bottom line that resize it
+TRACK_DRAG_THRESH = 6     # px before a name-column press shows the reorder drop line
 MAX_DRAWN = 30_000        # above this, paint only the rows on screen (not every read)
 MISMATCH_MIN_PPB = 0.5    # draw mismatches from 2 bp per pixel
 MISMATCH_WINDOW_BP = 200_000  # and in views up to this wide (Display > Mismatches)
@@ -620,6 +621,7 @@ class GenomeTracksMixin:
         self._sel_chip = None
         self._track_drag: int | None = None                   # track being moved
         self._track_drag_mods = Qt.KeyboardModifier.NoModifier
+        self._track_drag_origin: QPointF | None = None        # press point; drop line after thresh
         self._track_resize: tuple[int, float, int] | None = None  # (track, y0, rows_h0)
         self._resize_hover: int | None = None                 # latched height-line track
         self._split_v_override = False                       # an app override cursor is up
@@ -2594,17 +2596,19 @@ class GenomeTracksMixin:
             self._store_zoom_snapshot(t, cache, base_key, top, height, hval, vis_k0, vis_k1)
 
     def _drawn_frontier(self, t, hval: float, dx: int) -> float | None:
-        """Scroll position (px) up to which this read track has a picture (its tiles
-        at this scale, or the last ones drawn there), going right (dx > 0: the right
-        edge) or left (dx < 0: the left edge) from the view at ``hval``."""
-        want = getattr(self, "_blit_geom", {}).get(id(t))
+        """Scroll position (px) up to which this read track has tiles for the
+        *current* column key (``_col_keys``), going right (dx > 0: the right edge)
+        or left (dx < 0: the left edge) from the view at ``hval``.
+
+        Only exact current-key tiles count. Matching only scale/height (``_blit_geom``)
+        treated leftover pictures as drawn, so Display > Scroll wait looked like a
+        no-op while panning into columns that still needed a bake."""
         cache = getattr(self, "_tile_cache", None)
-        if want is None or cache is None or want[1] != self.ppb:
+        bk = getattr(self, "_col_keys", {}).get(id(t))
+        if cache is None or bk is None or bk[2] != self.ppb:
             return None
-        tid = id(t)
-        have = {key[-1] for key in cache
-                if len(key) > 9 and key[0] == tid and key[1] == want[0]
-                and key[2] == want[1] and key[5] == want[2] and key[9] == want[3]}
+        n = len(bk)
+        have = {key[-1] for key in cache if len(key) == n + 1 and key[:n] == bk}
         tw = self.TILE_PX
         if dx > 0:
             k = int((hval + self._data_w()) // tw)
@@ -5625,9 +5629,38 @@ class GenomeTracksMixin:
             self._apply_resize_cursor(Qt.CursorShape.SizeHorCursor)
             self.viewport().update()
             return True
+        # Name column first: a click selects; a drag past TRACK_DRAG_THRESH reorders.
+        # Height resize is only from the data side of the rule — the latch used to
+        # steal clicks on the legend / name and make selection feel dead.
+        if browser and pos.x() < self.label_w and self._in_sequence_rows(pos):
+            # the names of the sequence rows: highlighted like a track's
+            self.set_selected_track(self.SEQUENCE_ROWS)
+            return True
+        if self.tracks and pos.x() < self.label_w and self.in_header(pos):
+            y = self._header_y(pos)
+            k = self.track_at_y(y) if y is not None else -1
+            if k >= 0:
+                # Drop slot stays unset until the pointer moves past the threshold,
+                # so a click (or 1–2 px jitter) never flashes the full-width blue line.
+                self._track_drag = k
+                self._track_drag_mods = event.modifiers()
+                self._track_drag_origin = QPointF(pos)
+                self._track_drop = None
+                self.setFocus(Qt.FocusReason.MouseFocusReason)
+                mods = event.modifiers()
+                add = bool(mods & (Qt.KeyboardModifier.ControlModifier
+                                   | Qt.KeyboardModifier.MetaModifier))
+                extend = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+                # Select on press so the left accent appears immediately. A plain
+                # press on one track of a multi-selection keeps the block until
+                # release (so a drag can still move every selected track).
+                selected = [i for i in self.selected_tracks if i >= 0]
+                if add or extend or not (len(selected) > 1 and k in selected):
+                    self.set_selected_track(k, add=add, extend=extend)
+                return True
         k = self.resize_edge_at(pos)
-        if k >= 0:
-            # drag a track's bottom line to set its height
+        if k >= 0 and pos.x() >= self.label_w:
+            # drag a track's bottom line to set its height (data area only)
             self.set_selected_track(None)
             self._track_resize = (k, pos.y(), self._rows_area_h(self.tracks[k]))
             self._apply_resize_cursor(True)
@@ -5640,22 +5673,6 @@ class GenomeTracksMixin:
                 # name-column selection (same idea as Esc).
                 self.set_selected_track(None)
                 self._body_press = (pos.x(), self.horizontalScrollBar().value(), False)
-                return True
-        if browser and pos.x() < self.label_w and self._in_sequence_rows(pos):
-            # the names of the sequence rows: highlighted like a track's
-            self.set_selected_track(self.SEQUENCE_ROWS)
-            return True
-        if self.tracks and pos.x() < self.label_w and self.in_header(pos):
-            y = self._header_y(pos)
-            k = self.track_at_y(y) if y is not None else -1
-            if k >= 0:
-                # a drag moves the track; a click without moving selects it
-                # (Cmd / Ctrl adds, Shift extends; Delete removes the selection).
-                # Drop slot stays unset until the pointer moves, so a click does not
-                # flash the full-width blue reorder line.
-                self._track_drag = k
-                self._track_drag_mods = event.modifiers()
-                self._track_drop = None
                 return True
         # Empty chrome (below tracks, gaps): clear the name-column highlight.
         if self.selected_tracks:
@@ -5697,6 +5714,11 @@ class GenomeTracksMixin:
             return True
         if self._track_drag is not None:
             self._drag_pos = QPointF(pos)
+            origin = getattr(self, "_track_drag_origin", None)
+            if origin is not None and (
+                    abs(pos.x() - origin.x()) < TRACK_DRAG_THRESH
+                    and abs(pos.y() - origin.y()) < TRACK_DRAG_THRESH):
+                return True                 # still a click: no drop line yet
             self._update_track_drop()
             if not getattr(self, "_autoscrolling", False):
                 self._drag_autoscroll()
@@ -5840,7 +5862,8 @@ class GenomeTracksMixin:
             if not steal:
                 self._resize_hover = None
                 return Qt.CursorShape.SizeHorCursor
-        if self.resize_edge_at(pos) >= 0:
+        # height latch: data side only (name column is for select / reorder)
+        if pos.x() >= self.label_w and self.resize_edge_at(pos) >= 0:
             return Qt.CursorShape.SplitVCursor
         if getattr(self, "select_mode", False) and pos.x() >= self.label_w:
             return Qt.CursorShape.CrossCursor
@@ -5942,10 +5965,12 @@ class GenomeTracksMixin:
             src, dst = self._track_drag, self._track_drop
             mods = getattr(self, "_track_drag_mods", Qt.KeyboardModifier.NoModifier)
             self._track_drag = self._track_drop = None
+            self._track_drag_origin = None
             self._track_drag_mods = Qt.KeyboardModifier.NoModifier
             self.viewport().unsetCursor()
             selected = [k for k in self.selected_tracks if 0 <= k < len(self.tracks)]
             multi = len(selected) > 1 and src in selected
+            # dst stays None until the press moves past TRACK_DRAG_THRESH (no blue line)
             if dst is None or dst in (src, src + 1):
                 # a click without moving selects the track (no name-column tint);
                 # Cmd / Ctrl adds to the selection, Shift extends a range; menu on right-click.
@@ -6100,8 +6125,8 @@ class GenomeTracksMixin:
                            extend: bool = False) -> None:
         """Select a track name (for Delete / move / multi-select). ``add`` (Cmd / Ctrl)
         toggles it in the selection; ``extend`` (Shift) selects the range from the
-        primary selection to ``index``. None clears it. The name column is not tinted
-        for a plain selection — only while a track's menu is open."""
+        primary selection to ``index``. None clears it. A plain selection washes the
+        name column lightly (not a left bar or top line); the menu tint is stronger."""
         if index is None:
             new: list[int] = []
         elif index == self.SEQUENCE_ROWS:
@@ -6121,16 +6146,11 @@ class GenomeTracksMixin:
 
     SEQUENCE_ROWS = -1      # selected_track for the reference / reverse complement /
                             # translation rows
+    NAME_SEL_ALPHA = 30     # soft name-column wash when selected (menu uses 45)
 
-    def _paint_menu_track(self, p: QPainter) -> None:
-        """Tint the name column of the track whose menu is open (not a plain click
-        selection). While the tracks scroll under the pinned ruler and sequence rows,
-        the tint stays below them (the pinned pass draws stuck frozen tracks)."""
+    def _name_column_band(self, k: int) -> tuple[float, float] | None:
+        """Page y-range ``(y0, y1)`` for a name-column highlight, or None if hidden."""
         spans = getattr(self, "_extra_spans", [])
-        menu = getattr(self, "menu_track", None)
-        if menu is None:
-            return
-        accent = QColor("#3d7be0")
         pinned = getattr(self, "_pinned_pass", False)
         only = getattr(self, "_frozen_pin_i", None)
         m = self.model
@@ -6138,31 +6158,57 @@ class GenomeTracksMixin:
         if not pinned and m is not None and m.browser and not self.wrap_active():
             v = self.verticalScrollBar().value()
             if v > 0:
-                floor = v + self.browser_pinned_h()     # page y where the pinned rows end
-        p.save()
-        p.setClipping(False)
-        k, alpha = menu, 45
+                floor = v + self.browser_pinned_h()
         if k == self.SEQUENCE_ROWS:
             got = self._sequence_rows_span()
             if got is None or (floor and not pinned):
-                p.restore()
-                return                      # scrolled: the pinned pass draws it
+                return None
             top, hh = got
         elif only is not None:
             if k != only or not 0 <= k < len(spans):
-                p.restore()
-                return
+                return None
             top, hh = spans[k]
         elif not 0 <= k < len(spans) or pinned:
-            p.restore()
-            return
+            return None
         else:
             top, hh = spans[k]
         y0, y1 = max(top, floor), top + hh - 1
-        if y1 > y0:
-            fill = QColor(accent)
-            fill.setAlpha(alpha)
+        return (y0, y1) if y1 > y0 else None
+
+    def _paint_selected_track_names(self, p: QPainter) -> None:
+        """Soft wash over the whole name column of selected tracks — not a left
+        accent bar and not a top drop line."""
+        if not self.selected_tracks:
+            return
+        fill = QColor("#3d7be0")
+        fill.setAlpha(self.NAME_SEL_ALPHA)
+        p.save()
+        p.setClipping(False)
+        for k in self.selected_tracks:
+            band = self._name_column_band(k)
+            if band is None:
+                continue
+            y0, y1 = band
             p.fillRect(QRectF(0, y0, self.label_w - 1, y1 - y0), fill)
+        p.restore()
+
+    def _paint_menu_track(self, p: QPainter) -> None:
+        """Name-column selection wash, then a stronger tint while a track menu is
+        open. While tracks scroll under the pinned ruler, highlights stay below
+        it (the pinned pass draws stuck frozen tracks)."""
+        self._paint_selected_track_names(p)
+        menu = getattr(self, "menu_track", None)
+        if menu is None:
+            return
+        band = self._name_column_band(menu)
+        if band is None:
+            return
+        y0, y1 = band
+        fill = QColor("#3d7be0")
+        fill.setAlpha(45)
+        p.save()
+        p.setClipping(False)
+        p.fillRect(QRectF(0, y0, self.label_w - 1, y1 - y0), fill)
         p.restore()
 
     def _paint_bookmarks(self, p: QPainter, h: float) -> None:

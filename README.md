@@ -116,8 +116,8 @@ status, with how many are approved).
      selected exon take its 5′ end, 3′ end or both ends.
    - Right-click the transcript: Exon (add, delete, **Split exon** at the best GT…AG near
      the click, merge), CDS (predict the longest ORF, start / end here, remove), Transcript,
-     Change annotation type (coding, pseudogene, ncRNA, tRNA…), Get sequence.
-4. Check the protein (Get sequence > Protein) against a database when in doubt.
+     Change annotation type (coding, pseudogene, ncRNA, tRNA…), Copy sequence.
+4. Check the protein (Copy sequence > Protein) against a database when in doubt.
 5. Record it: **Information editor** (Alt+E) for name, symbol, description, status,
    comments (with standard ones), cross-references and GO terms. Then **Approve and next**
    (Alt+A) moves on to the next transcript.

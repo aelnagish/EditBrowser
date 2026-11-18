@@ -45,9 +45,10 @@ DISPLAY_HELP = (
     "<br><b>Row spacing</b>: the gap between rows of an annotation track."
     "<br><b>Strand + / −</b>: the colours of genes on the + and − strand in the "
     "editing track. Click one to change it."
-    "<br><b>Reads drawn</b>: scrolling sideways at read zoom waits until this share "
-    "of the read columns in view is drawn. 100 %: never a column without its reads "
-    "(scrolling slows to the reading speed); 0 %: never waits."
+    "<br><b>Scroll wait</b>: scrolling sideways at read zoom waits until this share "
+    "of the read columns in view has its read tiles. 100 %: never a column without "
+    "its reads (scrolling slows to the bake speed); 0 %: never waits. This does not "
+    "thin which reads are packed — only how far you may scroll ahead of drawn tiles."
     "<br><b>Reads up to</b>: the widest view that shows reads and splice junctions "
     "from reads. Wider views show the coverage only."
     "<br><b>Max reads</b>: the most reads one view may hold, in thousands, counting "
@@ -181,9 +182,10 @@ class LayoutPanel(QWidget):
         self._hints.bind(
             self.scroll_reads,
             "Scrolling sideways at read zoom waits until this share of the read "
-            "columns in view is drawn. 100 %: never a column without its reads "
-            "(scrolling slows to the reading speed); 0 %: never waits.")
-        form.addRow("Reads drawn", self.scroll_reads)
+            "columns in view has its tiles. 100 %: never a blank read column "
+            "(scroll follows bake speed); 0 %: never waits. Does not change how "
+            "many reads are packed in a still view.")
+        form.addRow("Scroll wait", self.scroll_reads)
         self.read_window = NoWheelSpinBox(self)
         self.read_window.setRange(10, 1000)
         self.read_window.setSingleStep(50)
