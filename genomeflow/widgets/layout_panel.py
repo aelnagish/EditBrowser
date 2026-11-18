@@ -258,8 +258,9 @@ class LayoutPanel(QWidget):
         self.ins_over.setValue(INDEL_OVER_DEFAULT)
         threshold_row(
             "Insertions", self.ins_over,
-            "Only insertions longer than this are marked (purple). 0: every one. "
-            "On/off is on the track menu.")
+            "Only insertions longer than this are marked (purple tick whenever "
+            "reads are shown; the length number appears when zoomed in closer). "
+            "0: every one. On/off is on the track menu.")
         self.gap_over = NoWheelSpinBox(self)
         self.gap_over.setRange(0, 100_000)
         self.gap_over.setPrefix("> ")

@@ -148,16 +148,22 @@ def test_paf_track_and_cs(tmp_path):
     paf = tmp_path / "a.paf"
     paf.write_text(
         "r1\t30\t0\t30\t+\tc1\t1000\t100\t130\t27\t30\t60\ttp:A:P\tcs:Z::10*ag:5-tt:5+c:8\n"
-        "r2\t50\t0\t50\t-\tc1\t1000\t500\t550\t50\t50\t0\ttp:A:S\n")
+        "r2\t50\t0\t50\t-\tc1\t1000\t500\t550\t50\t50\t0\ttp:A:S\n"
+        "r3\t40\t0\t40\t+\tc1\t1000\t200\t320\t40\t40\t60\ttp:A:P\t"
+        "cs:Z::10~gt100ac:10-aaaa:10\n")
     t = gt.open_track(paf)
-    items = [i for i, _r in t.fetch("c1", 0, 1000)]
-    r1 = items[0]
+    by_name = {i.name: i for i, _r in t.fetch("c1", 0, 1000)}
+    r1, r2, r3 = by_name["r1"], by_name["r2"], by_name["r3"]
     assert r1.score == pytest.approx(0.9) and r1.mapq == 60 and not r1.secondary
-    assert items[1].secondary and items[1].strand == "-"
+    assert r2.secondary and r2.strand == "-"
     gt.cs_details(r1)
     assert r1.mism == [(110, "G")]
     assert r1.ins == [123]
     assert r1.blocks == [(100, 116, 0), (118, 131, 0)]
+    assert r1._nst == frozenset()                 # only a deletion (-), not a splice
+    gt.cs_details(r3)
+    assert r3._nst == frozenset({210})            # ~ intron start; - deletion is not
+    assert r3.blocks == [(200, 210, 0), (310, 320, 0), (324, 334, 0)]
     cov = t.coverage("c1", 0, 1000, 1000)
     assert cov[105] == 1 and cov[300] == 0 and cov[520] == 1
 

@@ -286,7 +286,9 @@ def test_colour_by_settings_are_saved_and_drawn(qapp, genome):
     menu = QMenu()
     panel._fill_track_menu(menu, i)
     labels = [a.text() for a in menu.actions()]
-    assert "Colour by" in labels and "Shade MAPQ 0 reads" in labels
+    assert "Colour by" in labels and "Marks on reads" in labels
+    marks = next(a.menu() for a in menu.actions() if a.text() == "Marks on reads")
+    assert "Shade MAPQ 0 reads" in [a.text() for a in marks.actions()]
 
 
 def test_browser_has_the_navigator_rail_not_the_side_panel(qapp, genome):
@@ -485,6 +487,75 @@ def test_back_forward_recent_and_gene_chip(qapp, genome):
     panel._go_to()
     assert panel._goto.text() == ""
     assert panel._recent[0].label.startswith("Gypsy")
+
+
+def test_ruler_right_click_steps_back_through_view_history(qapp, genome):
+    """Ruler right-click walks several remembered zooms; when history is empty it
+    keeps zooming out (and does not undo that zoom on the next click)."""
+    from PySide6.QtCore import QEvent, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+
+    _session, panel = _browser(qapp, genome)
+    c = panel.canvas
+    c.fit()
+    qapp.processEvents()
+    fit_ppb = c.ppb
+    # three spaced zooms so each is a history stop (gesture window does not coalesce)
+    c._view_mark_t = 0.0
+    c.show_range(1000, 5000)
+    c._view_mark_t = 0.0
+    c.show_range(2000, 3000)
+    c._view_mark_t = 0.0
+    c.show_range(2200, 2600)
+    mid = c.visible_span()
+    assert mid[1] - mid[0] < 800
+
+    def right_on_ruler() -> None:
+        x = float(c.x_of(2400))
+        ev = QMouseEvent(QEvent.Type.MouseButtonPress, QPointF(x, 8.0),
+                         Qt.MouseButton.RightButton, Qt.MouseButton.RightButton,
+                         Qt.KeyboardModifier.NoModifier)
+        assert c.ruler_zoom_out_click(ev)
+
+    right_on_ruler()
+    assert abs(c.visible_span()[0] - 2000) < 150
+    right_on_ruler()
+    assert abs(c.visible_span()[0] - 1000) < 150
+    right_on_ruler()
+    # back to fit (or the first remembered overview)
+    assert c.visible_span()[1] - c.visible_span()[0] > 5000
+    ppb_before = c.ppb
+    right_on_ruler()                       # history empty: zoom out 2x (no-op at fit)
+    right_on_ruler()
+    # must not jump back into a tight zoom (old bug: fallback zoom was remembered)
+    assert c.visible_span()[1] - c.visible_span()[0] > 5000
+    assert c.ppb <= ppb_before + 1e-12 or abs(c.ppb - fit_ppb) < 1e-9
+    panel.close()
+
+
+def test_back_forward_keyboard_shortcuts(qapp, genome):
+    """⌘[ / ⌘] (Meta on macOS; Ctrl elsewhere) drive Back / Forward — not only the buttons."""
+    import sys
+
+    from PySide6.QtGui import QKeySequence, QShortcut
+
+    _session, panel = _browser(qapp, genome)
+    c = panel.canvas
+    panel._nav_go("chr1", 1000, 2000, "first")
+    panel._nav_go("chr1", 5000, 6000, "second")
+    # macOS: tooltip is ⌘[ but QShortcut needs Meta+[ (Ctrl+[ is the Control key)
+    want_back = "Meta+[" if sys.platform == "darwin" else "Ctrl+["
+    want_fwd = "Meta+]" if sys.platform == "darwin" else "Ctrl+]"
+    seqs = {sc.key().toString(QKeySequence.SequenceFormat.PortableText): sc
+            for sc in panel.findChildren(QShortcut)}
+    assert want_back in seqs and want_fwd in seqs
+    seqs[want_back].activated.emit()
+    qapp.processEvents()
+    assert abs(c.visible_span()[0] - 1000) < 100
+    seqs[want_fwd].activated.emit()
+    qapp.processEvents()
+    assert abs(c.visible_span()[0] - 5000) < 100
+    panel.close()
 
 
 def test_bookmarks_are_flagged_and_saved(qapp, genome, monkeypatch):
@@ -1710,10 +1781,10 @@ def test_rail_sessions_under_gene_editor(qapp, genome, tmp_path, monkeypatch):
 
 def test_sessions_list_current_on_top_filter_rename_remove(qapp, genome, tmp_path,
                                                           monkeypatch):
-    """Sessions: New / Save / Load, the current session tinted on top, a filter,
-    Rename… and Remove from list on the right-click menu."""
+    """Sessions: New / Save / Load, count + Sort like Sequences, current bold on
+    top for Recent, a filter, Rename… and Remove from list on the right-click menu."""
     from genomeflow.widgets import genome_browser_window as gbw
-    from genomeflow.widgets.sessions_panel import SessionsPanel
+    from genomeflow.widgets.sessions_panel import SORT_NAME, SessionsPanel
 
     monkeypatch.setattr(gbw, "_settings", lambda: _MemSettings())
     paths = []
@@ -1735,8 +1806,15 @@ def test_sessions_list_current_on_top_filter_rename_remove(qapp, genome, tmp_pat
     assert rows[0].title.full_text() == "s1.rvgb" and rows[0].property("current")
     # only the current session's name is bold
     assert rows[0].title.font().weight() > rows[1].title.font().weight()
-    assert sp.filter.isVisible() and sp.count.text() == "5"
+    assert sp.filter.isVisible() and sp.count.text() == "5 sessions"
+    assert sp.sort.text().startswith("Sort: Recent")
     assert "rgba" not in rows[0].styleSheet()       # no tint for the current one
+    # Sort by name: alphabetical, current stays bold but need not be first
+    sp.set_sort(SORT_NAME)
+    assert sp.sort.text().startswith("Sort: Name")
+    named = [sp._list.itemAt(i).widget().title.full_text() for i in range(sp._list.count())]
+    assert named == sorted(named, key=str.lower)
+    sp.set_sort("recent")
     # Cmd-click two sessions, then Delete: both off the list, files kept
     from unittest import mock
 
@@ -1752,15 +1830,15 @@ def test_sessions_list_current_on_top_filter_rename_remove(qapp, genome, tmp_pat
     QTest.keyClick(sp, _Qt.Key.Key_Delete)
     assert paths[3] not in gbw.recent_sessions() and paths[4] not in gbw.recent_sessions()
     assert paths[3].is_file() and sp._selected == []
-    assert sp.count.text() == "3"
+    assert sp.count.text() == "3 sessions"
     # every window's list is the same: a second list follows the first one's change
     other = SessionsPanel()
     other.refresh(None)
-    assert other.count.text() == "3"
+    assert other.count.text() == "3 sessions"
     gbw.forget_session(paths[0])
-    assert sp.count.text() == "2" and other.count.text() == "2"
+    assert sp.count.text() == "2 sessions" and other.count.text() == "2 sessions"
     gbw.remember_session(paths[0])
-    assert other.count.text() == "3"
+    assert other.count.text() == "3 sessions"
     other.close()
     # Shift-click picks the range from the last clicked session
     with mock.patch.object(_QA, "keyboardModifiers",
@@ -1772,7 +1850,7 @@ def test_sessions_list_current_on_top_filter_rename_remove(qapp, genome, tmp_pat
     assert sp._selected == sp._shown_paths()[:3]
     sp.select_sessions([])
     sp.filter.setText("s2")
-    assert sp._list.count() == 1 and sp.count.text() == "1 of 3"
+    assert sp._list.count() == 1 and sp.count.text() == "1 of 3 sessions"
     sp.filter.clear()
     menu = sp.session_menu(paths[2], more=True)
     assert [a.text() for a in menu.actions() if a.text()] == [
@@ -3197,6 +3275,8 @@ def test_grouped_more_rows_expands_each_strand_then_resets(qapp, tmp_path):
 
 
 def test_track_highlight_stays_below_the_pinned_rows_and_sequence_rows_select(qapp, genome):
+    """Plain name-column selection has no tint; menu-open tint stays below pinned rows.
+    Sequence-row names still select SEQUENCE_ROWS."""
     from PySide6.QtCore import QEvent, QPointF
     from PySide6.QtGui import QColor, QPainter
 
@@ -3206,26 +3286,40 @@ def test_track_highlight_stays_below_the_pinned_rows_and_sequence_rows_select(qa
     c.set_track_height(1, 600)
     c.show_range(100, 1600)
     qapp.processEvents()
-    c.set_selected_track(0)
+    c.verticalScrollBar().setValue(c.verticalScrollBar().maximum())
+    v = c.verticalScrollBar().value()
+    assert v > 0
+    # selected, no menu: name column must not get the blue selection wash
+    c.set_selected_track(1)
+    c.set_menu_track(None)
+    img = c.viewport().grab().toImage()
+    top, hh = c._extra_spans[1]
+    y = int(max(top, v + c.browser_pinned_h()) + 8 - v)
+    x = 20
+    assert 0 <= y < img.height()
+    sel = img.pixelColor(x, y)
+    # no translucent #3d7be0 wash (alpha 30 / 45 over the window colour)
+    assert sel.alpha() == 255 and sel.blue() - sel.red() < 40
+    # menu open: tint appears, clipped below the pinned rows
     fills = []
     orig = QPainter.fillRect
 
     def spy(self, *a):
-        if len(a) == 2 and isinstance(a[1], QColor) and a[1].alpha() == 30:
+        colour = a[1] if len(a) >= 2 else None
+        if isinstance(colour, QColor) and colour.alpha() == 45:
             fills.append((a[0], self.transform().dy()))
         return orig(self, *a)
 
+    c.set_menu_track(1)
     QPainter.fillRect = spy
     try:
-        c.verticalScrollBar().setValue(c.verticalScrollBar().maximum())
-        assert c.verticalScrollBar().value() > 0
         c.viewport().repaint()
     finally:
         QPainter.fillRect = orig
+        c.set_menu_track(None)
     pin = c.browser_pinned_h()
-    for rect, dy in fills:                       # on screen, never over the pinned rows
+    for rect, dy in fills:
         assert rect.top() + dy >= pin - 1
-    v = c.verticalScrollBar().value()
     c.verticalScrollBar().setValue(0)
     qapp.processEvents()
     y = c._track_y()["reference"] + 3
@@ -3892,8 +3986,9 @@ def test_track_menu_ticks_turn_off_and_on(qapp, genome, tmp_path):
 
 
 def test_mismatches_show_at_wide_zoom_up_to_the_display_setting(qapp, genome, tmp_path):
-    """Display > Mismatches (kb): mismatches (and insertions) are marked on the reads
-    in wide views and in squished mode too (IGV); 0 = close zoom only, as before.
+    """Display > Mismatches (kb): mismatches are marked on the reads in wide views
+    and in squished mode too (IGV); 0 = close zoom only. Insertions longer than the
+    Insertions size show whenever reads are drawn (not only in the mismatch window).
     Display sets the sizes; the track menu turns marks on or off for one track."""
     import unittest.mock as um
 
@@ -3959,11 +4054,15 @@ def test_mismatches_show_at_wide_zoom_up_to_the_display_setting(qapp, genome, tm
         t.settings["show_gaps"] = False
         assert t.settings["show_gaps"] is False
         t.settings.pop("show_gaps", None)
-        lp.mismatch_window.setValue(0)               # close zoom only
-        assert not c._mismatches_wide() and drawn() == (set(), {})
+        lp.mismatch_window.setValue(0)               # mismatches: close zoom only
+        assert not c._mismatches_wide()
+        got, kw = drawn()
+        assert got == set() and kw["insertions"] is True   # insertions still at read level
         assert lp.mismatch_window.text() == "Close zoom"
         lp.mismatch_window.setValue(5)               # narrower than this view
         assert not c._mismatches_wide()
+        got, kw = drawn()
+        assert got == set() and kw["insertions"] is True
     finally:
         panel._apply_marks(READ_MARKS_DEFAULT)
         t.settings["mode"] = gtv.MODE_EXPANDED
@@ -3976,19 +4075,23 @@ def test_track_menu_can_hide_mismatches_and_insertions(qapp, genome, tmp_path):
     _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
     i = next(k for k, x in enumerate(panel.canvas.tracks) if x.kind == gt.KIND_ALIGNMENT)
     t = panel.canvas.tracks[i]
+    def _mark_act(menu: QMenu, label: str):
+        marks = next(a.menu() for a in menu.actions() if a.text() == "Marks on reads")
+        return next(a for a in marks.actions() if a.text() == label)
+
     for label, key in (("Show mismatches", "show_mismatches"),
                        ("Show insertions", "show_insertions"),
-                       ("Show gaps", "show_gaps"),
+                       ("Highlight gap", "show_gaps"),
                        ("Shade secondary alignments", "shade_secondary")):
         menu = QMenu()
         panel._fill_track_menu(menu, i)
-        act = next(a for a in menu.actions() if a.text() == label)
+        act = _mark_act(menu, label)
         assert act.isCheckable() and act.isChecked()
         act.toggle()
         assert t.settings.get(key) is False
         menu = QMenu()
         panel._fill_track_menu(menu, i)
-        act = next(a for a in menu.actions() if a.text() == label)
+        act = _mark_act(menu, label)
         assert not act.isChecked()
         act.toggle()
         assert t.settings.get(key) is True
@@ -3998,7 +4101,7 @@ def test_track_menu_can_hide_mismatches_and_insertions(qapp, genome, tmp_path):
 def test_gap_lines_are_drawn_only_in_the_gaps(qapp, genome, tmp_path):
     """Gaps: a read's deletions (dark line) and splices (thin blue line) are drawn per
     gap, never across its blocks (that showed through faded MAPQ 0 bars as a line
-    over the read); the track menu Show gaps turns them off."""
+    over the read); the track menu Highlight gap turns them off."""
     import unittest.mock as um
 
     from PySide6.QtCore import QLineF
@@ -4066,6 +4169,52 @@ def test_splice_starts_come_from_the_cigar():
         start, seg, _nst = 1000, Seg(), None
 
     assert _splice_starts(It()) == frozenset({1018})
+
+
+def test_paf_cs_gaps_highlight_like_bam_without_mismatches(qapp, genome, tmp_path):
+    """PAF cs gaps (deletion / intron) use the same Highlight gap path as BAM CIGAR,
+    even when Show mismatches is off (cs used to expand only for mismatch paint)."""
+    import unittest.mock as um
+
+    from PySide6.QtCore import QLineF
+    from PySide6.QtGui import QImage, QPainter
+
+    from genomeflow.widgets import genome_tracks_view as gtv
+
+    paf = tmp_path / "gaps.paf"
+    # 10 match, 20 bp deletion (-), 10 match, 100 bp intron (~), 10 match
+    paf.write_text(
+        "r1\t50\t0\t50\t+\tchr1\t10000\t100\t250\t50\t50\t60\ttp:A:P\t"
+        "cs:Z::10-aaaaaaaaaaaaaaaaaaaa:10~gt100ac:10\n")
+    _session, panel = _browser(qapp, genome)
+    c = panel.canvas
+    t = gt.open_track(paf)
+    c.add_track(t)
+    c.show_range(90, 260)
+    qapp.processEvents()
+    it = next(i for i, _r in t.fetch("chr1", 90, 260))
+    t.settings["show_mismatches"] = False
+    t.settings["show_gaps"] = True
+    c.gap_over = 5
+    got: dict = {}
+    img = QImage(1000, 400, QImage.Format.Format_ARGB32_Premultiplied)
+    p = QPainter(img)
+    orig = QPainter.drawLines
+
+    def grab(self, ls, *a):
+        if isinstance(ls, list) and ls and isinstance(ls[0], QLineF):
+            got.setdefault(self.pen().color().name(), []).extend(
+                (round(ln.x1()), round(ln.x2())) for ln in ls)
+        return orig(self, ls, *a)
+
+    with um.patch.object(c, "_placed", lambda *a, **k: [(it, 0)]), \
+            um.patch.object(QPainter, "drawLines", grab):
+        c._paint_alignment_rows(p, t, 0, 90, 260)
+    p.end()
+    x = lambda bp: round(c.x_of(bp))  # noqa: E731
+    assert got[gtv._DEL_LINE.name()] == [(x(110), x(130))]
+    assert got[gtv._INTRON_LINE.name()] == [(x(140), x(240))]
+    panel.close()
 
 
 RM_OUT = """   SW   perc perc perc  query      position in query           matching       repeat              position in  repeat

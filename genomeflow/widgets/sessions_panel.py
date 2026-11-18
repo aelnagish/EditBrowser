@@ -1,9 +1,9 @@
 """Sessions section of the navigator rail: store the current view, load a saved one.
 
-Lists recent ``.rvgb`` sessions under Gene editor. Store / Load open the same
-dialogs as File > Save Session… / Open Session…; clicking a recent name opens it in
-place of the genome in front, a middle click opens it in a new tab, and its right-click
-menu also opens it on the other side of a split window.
+Lists ``.rvgb`` sessions under Gene editor. Store / Load open the same dialogs as
+File > Save Session… / Open Session…; clicking a name opens it in place of the
+genome in front, a middle click opens it in a new tab, and its right-click menu
+also opens it on the other side of a split window.
 """
 
 from __future__ import annotations
@@ -11,7 +11,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QActionGroup, QFont
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -23,16 +23,20 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSizePolicy,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
-from genomeflow.widgets.genome_navigator import (RAIL_FIELD_H, _fit_list_scroll, _ListRow,
-                                                 _palette_colors, _PixelScrollArea,
+from genomeflow.widgets.genome_navigator import (RAIL_FIELD_H, _fit_list_scroll, _flat_sort_style,
+                                                 _ListRow, _palette_colors, _PixelScrollArea,
                                                  _search_icon, _small_font, rail_button_qss)
 
-SESSION_LIST_ROWS = 30      # recent sessions shown before the list scrolls
+SESSION_LIST_ROWS = 30      # sessions shown before the list scrolls
 SESSION_ROW_H = 36          # one session row: name, folder under it
+
+SORT_RECENT, SORT_NAME, SORT_SAVED = "recent", "name", "saved"
+SORT_CHOICES = (("Recent", SORT_RECENT), ("Name", SORT_NAME), ("Saved date", SORT_SAVED))
 
 
 def session_tip_lines(path: Path) -> list[str]:
@@ -64,8 +68,8 @@ def session_tip_lines(path: Path) -> list[str]:
 
 
 class SessionsPanel(QWidget):
-    """New / Save / Load, then the recent ``.rvgb`` sessions: the current one on top
-    and tinted, a filter, and right-click to open elsewhere, rename or remove."""
+    """New / Save / Load, then the ``.rvgb`` sessions: count + sort like Sequences,
+    a filter, current session bold, and right-click to open elsewhere, rename or remove."""
 
     loadRequested = Signal(object)   # Path | None (None → pick a file)
     storeRequested = Signal(object)  # Path | None (None → pick a file)
@@ -128,18 +132,37 @@ class SessionsPanel(QWidget):
         self.current = QLabel("", self)
         self.current.hide()
 
-        head_row = QHBoxLayout()
-        head_row.setContentsMargins(0, 0, 0, 0)
-        head = QLabel("Recent", self)
-        head.setFont(_small_font(head.font()))
-        head.setStyleSheet(f"color: {muted};")
-        head_row.addWidget(head)
-        head_row.addStretch(1)
+        # same row as Sequences: "N sessions" on the left, Sort on the right
+        small = _small_font(self.font())
+        count_row = QHBoxLayout()
+        count_row.setContentsMargins(0, 0, 0, 0)
         self.count = QLabel("", self)
-        self.count.setFont(_small_font(self.count.font()))
+        self.count.setFont(small)
         self.count.setStyleSheet(f"color: {muted};")
-        head_row.addWidget(self.count)
-        box.addLayout(head_row)
+        count_row.addWidget(self.count)
+        count_row.addStretch(1)
+        self.sort = QToolButton(self)
+        self.sort.setObjectName("sessOrderBtn")
+        self.sort.setText("Sort: Recent ▾")
+        _flat_sort_style(self.sort, muted, small)
+        self._hints.bind(self.sort, "Order of the sessions")
+        sort_menu = QMenu(self.sort)
+        self._sort_group = QActionGroup(sort_menu)
+        self._sort_group.setExclusive(True)
+        self._sort_actions: dict[str, object] = {}
+        self._sort_key = SORT_RECENT
+        for label, key in SORT_CHOICES:
+            act = sort_menu.addAction(label)
+            act.setCheckable(True)
+            act.setData(key)
+            self._sort_group.addAction(act)
+            self._sort_actions[key] = act
+            if key == SORT_RECENT:
+                act.setChecked(True)
+        self._sort_group.triggered.connect(self._sort_picked)
+        self.sort.setMenu(sort_menu)
+        count_row.addWidget(self.sort)
+        box.addLayout(count_row)
         list_body = QWidget(self)
         self._list = QVBoxLayout(list_body)
         self._list.setContentsMargins(0, 0, 0, 0)
@@ -169,7 +192,7 @@ class SessionsPanel(QWidget):
 
     def refresh(self, current: Path | None = None,
                 recent: list[Path] | None = None) -> None:
-        """Update the current session and the recent list."""
+        """Update the current session and the session list."""
         from genomeflow.widgets import genome_browser_window as gbw
 
         self._current_path = Path(current) if current else None
@@ -179,7 +202,7 @@ class SessionsPanel(QWidget):
         else:
             self.current.clear()
         paths = list(recent) if recent is not None else gbw.recent_sessions()
-        # the current session at the top of the list
+        # recent order with the current session first (Sort: Recent)
         shown: list[Path] = []
         if cur is not None and cur.is_file():
             shown.append(cur)
@@ -193,6 +216,22 @@ class SessionsPanel(QWidget):
     def _recent_changed(self) -> None:
         if not getattr(self, "_refreshing", False):
             self.refresh(self._current_path)
+
+    def _sort_picked(self, action) -> None:
+        key = str(action.data() or SORT_RECENT)
+        self._sort_key = key if key in self._sort_actions else SORT_RECENT
+        act = self._sort_actions.get(self._sort_key)
+        if act is not None:
+            act.setChecked(True)
+        label = dict((k, t) for t, k in SORT_CHOICES).get(self._sort_key, "Recent")
+        self.sort.setText(f"Sort: {label} ▾")
+        self._rebuild()
+
+    def set_sort(self, key: str) -> None:
+        """Pick a sort from code (tests / callers); same keys as the Sort menu."""
+        act = self._sort_actions.get(key) or self._sort_actions.get(SORT_RECENT)
+        if act is not None:
+            self._sort_picked(act)
 
     def _rebuild(self) -> None:
         while self._list.count():
@@ -228,7 +267,14 @@ class SessionsPanel(QWidget):
         _fit_list_scroll(self.scroll, len(rows), row_h + self._list.spacing(),
                          max_rows=SESSION_LIST_ROWS)
         n = len(self._paths)
-        self.count.setText("" if n < 2 else (f"{len(rows):,} of {n:,}" if q else f"{n:,}"))
+        if n < 1:
+            self.count.setText("")
+        elif q:
+            self.count.setText(f"{len(rows):,} of {n:,} sessions")
+        elif n == 1:
+            self.count.setText("1 session")
+        else:
+            self.count.setText(f"{n:,} sessions")
         self.empty.setText("Nothing matches." if q and not rows else
                            "No stored sessions yet. Save the current view, or Load… "
                            "a .rvgb file.")
@@ -260,9 +306,24 @@ class SessionsPanel(QWidget):
             return
         self.setFocus(Qt.FocusReason.MouseFocusReason)
 
+    def _ordered_paths(self) -> list[Path]:
+        """Paths in the active Sort order (Recent keeps current first)."""
+        paths = list(self._paths)
+        key = getattr(self, "_sort_key", SORT_RECENT) or SORT_RECENT
+        if key == SORT_NAME:
+            return sorted(paths, key=lambda p: p.name.lower())
+        if key == SORT_SAVED:
+            def _mtime(p: Path) -> float:
+                try:
+                    return p.stat().st_mtime
+                except OSError:
+                    return 0.0
+            return sorted(paths, key=_mtime, reverse=True)
+        return paths
+
     def _shown_paths(self) -> list[Path]:
         q = self.filter.text().strip().lower()
-        return [p for p in self._paths if not q or q in str(p).lower()]
+        return [p for p in self._ordered_paths() if not q or q in str(p).lower()]
 
     def select_sessions(self, paths: list[Path]) -> None:
         self._selected = [Path(p) for p in paths]

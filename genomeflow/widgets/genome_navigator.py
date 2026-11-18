@@ -2265,8 +2265,13 @@ class BreadcrumbBar(QWidget):
         lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(6)
-        self.back = self._round("‹", "Back (⌘[)", self.backRequested)
-        self.forward = self._round("›", "Forward (⌘])", self.forwardRequested)
+        from PySide6.QtGui import QKeySequence
+
+        # NativeText of Ctrl+[ is ⌘[ on macOS and Ctrl+[ elsewhere (the keys users expect)
+        back_tip = QKeySequence("Ctrl+[").toString(QKeySequence.SequenceFormat.NativeText)
+        fwd_tip = QKeySequence("Ctrl+]").toString(QKeySequence.SequenceFormat.NativeText)
+        self.back = self._round("‹", f"Back ({back_tip})", self.backRequested)
+        self.forward = self._round("›", f"Forward ({fwd_tip})", self.forwardRequested)
         lay.addWidget(self.back)
         lay.addWidget(self.forward)
         lay.addSpacing(4)

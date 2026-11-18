@@ -1152,7 +1152,12 @@ def parse_paf_record(line: str) -> tuple[str, TrackItem] | None:
 
 
 def cs_details(item: TrackItem) -> None:
-    """Mismatches, deletions (as blocks) and insertions from a cs tag, once."""
+    """Mismatches, deletions (as blocks) and insertions from a cs tag, once.
+
+    ``~`` introns are recorded on ``_nst`` (same as CIGAR N) so Highlight gap can
+    draw them as splices; ``-`` deletions stay deletions. Sets ``_nst`` even when
+    empty so a size heuristic does not re-label large cs deletions as splices.
+    """
     if item.mism is not None:
         return
     item.mism = []
@@ -1161,6 +1166,7 @@ def cs_details(item: TrackItem) -> None:
     pos = item.start
     blocks: list[tuple[int, int, int]] = []
     block_start = pos
+    splice_starts: list[int] = []
     for tok in _CS_TOKEN.findall(item.cs):
         op, body = tok[0], tok[1:]
         if op == "=":
@@ -1177,12 +1183,18 @@ def cs_details(item: TrackItem) -> None:
             n = len(body) if op == "-" else int(body[2:-2])
             if pos > block_start:
                 blocks.append((block_start, pos, 0))
+            if op == "~":
+                splice_starts.append(pos)
             pos += n
             block_start = pos
     if pos > block_start:
         blocks.append((block_start, pos, 0))
     if len(blocks) > 1:
         item.blocks = blocks
+    try:
+        item._nst = frozenset(splice_starts)
+    except AttributeError:
+        pass
 
 
 class PafTrack(Track):

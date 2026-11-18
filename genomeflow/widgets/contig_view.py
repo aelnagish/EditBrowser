@@ -1251,7 +1251,10 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
     def remember_view(self) -> None:
         """Keep the view as it is now, before a zoom or jump changes it, for
         ``back_to_previous_view`` (right-click / two-finger click on the ruler). The
-        steps of one wheel or pinch zoom keep only the view it started from."""
+        steps of one wheel or pinch zoom keep only the view it started from.
+
+        History is indexed: a new zoom drops any forward branch left by Back, so
+        repeated ruler right-clicks can step back through several stops."""
         import time
 
         m = self.model
@@ -1264,25 +1267,41 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         if now - last < self.VIEW_GESTURE_S:
             return
         hist = self.__dict__.setdefault("_view_history", [])
+        i = int(getattr(self, "_view_hist_i", len(hist)))
+        if i < len(hist):
+            del hist[i:]                 # new navigation clears the forward branch
         here = (m.ref_id, float(self.ppb), int(self.horizontalScrollBar().value()))
         if hist and hist[-1] == here:
+            self._view_hist_i = len(hist)
             return
         hist.append(here)
         del hist[:-self.VIEW_HISTORY]
+        self._view_hist_i = len(hist)
 
     def back_to_previous_view(self) -> bool:
-        """Back to the view before the last zoom or jump on this sequence. False when
-        there is none (the caller then zooms out as before)."""
+        """Back one stop in the ruler view history. False when there is none (the
+        caller then zooms out). Does not discard older stops, so another right-click
+        can go further back."""
         m = self.model
-        hist = self.__dict__.get("_view_history") or []
         if m is None or self.wrap_active():
             return False
-        while hist:
-            ref, ppb, hval = hist.pop()
+        hist = self.__dict__.setdefault("_view_history", [])
+        i = int(getattr(self, "_view_hist_i", len(hist)))
+        here = (m.ref_id, float(self.ppb), int(self.horizontalScrollBar().value()))
+        # Park the live view at the tip once, so the first Back leaves it behind and
+        # further Backs can walk the older stops (pop-based history only allowed one).
+        if i >= len(hist) and (not hist or hist[-1] != here):
+            hist.append(here)
+            del hist[:-self.VIEW_HISTORY]
+            i = len(hist)
+        while i > 0:
+            i -= 1
+            ref, ppb, hval = hist[i]
             if ref != m.ref_id:
                 continue
             if abs(ppb - self.ppb) < 1e-12 and hval == self.horizontalScrollBar().value():
                 continue                   # that is the view on screen now
+            self._view_hist_i = i
             self._restoring_view = True
             try:
                 self.ppb = ppb
@@ -1297,6 +1316,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             self.viewport().update()
             self.viewChanged.emit()
             return True
+        self._view_hist_i = i
         return False
 
     def _scroll_to(self, value: int) -> None:
@@ -5504,6 +5524,8 @@ class ContigViewPanel(QWidget):
             modes = []
             signal = True
             self._fill_coverage_menu(menu, i)
+
+        menu.addSection("Display")
         for label, value in modes:
             act = menu.addAction(label, lambda v=value: self._set_track_mode(i, v))
             act.setCheckable(True)
@@ -5544,6 +5566,7 @@ class ContigViewPanel(QWidget):
                 act.setCheckable(True)
                 act.setChecked(t.genome_side == value)
         if t.kind not in (gt.KIND_ANNOTATION, gt.KIND_VARIANT) and not signal:
+            menu.addSection("Arrange reads")
             has_c = self._has_coverage_track(t)
             self._fill_color_menu(menu.addMenu("Colour by"), i)
             self._fill_group_menu(menu.addMenu("Group by"), i)
@@ -5560,6 +5583,8 @@ class ContigViewPanel(QWidget):
             act.setChecked(bool(t.settings.get("pairs", False)))
             act.toggled.connect(lambda on: self._set_track_setting(i, "pairs", bool(on)))
             self._fill_filter_menu(menu.addMenu("Hide reads"), i)
+
+            menu.addSection("Linked tracks")
             act = menu.addAction("Show coverage")
             act.setCheckable(True)
             act.setChecked(has_c)
@@ -5570,14 +5595,16 @@ class ContigViewPanel(QWidget):
             act.setCheckable(True)
             act.setChecked(has_j)
             act.toggled.connect(lambda on: self._toggle_junction_track(i, bool(on)))
+
+            marks = menu.addMenu("Marks on reads")
             for label, key in (("Show mismatches", "show_mismatches"),
                                ("Show insertions", "show_insertions"),
-                               ("Show gaps", "show_gaps"),
+                               ("Highlight gap", "show_gaps"),
                                ("Shade MAPQ 0 reads", "shade_mapq"),
                                ("Shade secondary alignments", "shade_secondary"),
                                ("Fade low-quality bases", "shade_quality"),
                                ("Mark soft clips ≥ 20 bp", "flag_clips")):
-                act = menu.addAction(label)
+                act = marks.addAction(label)
                 act.setCheckable(True)
                 act.setChecked(bool(t.settings.get(key, True)))
                 # toggled carries the new state (addAction(text, slot) calls the slot
@@ -5585,6 +5612,7 @@ class ContigViewPanel(QWidget):
                 act.toggled.connect(
                     lambda on, k=key: self._set_track_setting(i, k, bool(on)))
             if self.canvas.model is not None and self.canvas.model.browser:
+                menu.addSection("Tools")
                 sel = getattr(self.canvas, "region_sel", None)
                 act = menu.addAction("Extract insertion sequences…",
                                      lambda: self._extract_insertions(i))
@@ -5593,7 +5621,8 @@ class ContigViewPanel(QWidget):
                                "region, as FASTA next to the BAM" if sel else
                                "Select a region first (drag on the ruler)")
                 menu.setToolTipsVisible(True)
-        menu.addSeparator()
+
+        menu.addSection("Order")
         n = len(self.canvas.tracks)
         targets = self._menu_targets(i)
         lo, hi = min(targets), max(targets)
@@ -5620,7 +5649,8 @@ class ContigViewPanel(QWidget):
                        "pass beneath it")
         act.triggered.connect(lambda: self._set_track_setting(
             i, "frozen", None if frozen else True))
-        menu.addSeparator()
+
+        menu.addSection("File")
         from genomeflow.ui.platform import reveal_in_file_manager
         import platform as _platform
 
@@ -7081,8 +7111,17 @@ class ContigViewPanel(QWidget):
         frames = _read_text("seq_frames", "off")
         self.canvas.seq_frames = frames if frames in ("off", "forward", "reverse", "all") \
             else "off"
-        for keys, slot in ((("Ctrl+[", QKeySequence.StandardKey.Back), self._nav_back),
-                           (("Ctrl+]", QKeySequence.StandardKey.Forward), self._nav_forward)):
+        # Back / Forward: tooltip says ⌘[ / ⌘] (NativeText of Ctrl+[). On macOS,
+        # QShortcut treats "Ctrl+" as the Control key, so Command must be Meta+[;
+        # also keep Ctrl+[ and the platform Back/Forward (Alt+Left / Alt+Right).
+        import sys
+
+        mac = sys.platform == "darwin"
+        back_keys = (("Meta+[", "Ctrl+[") if mac else ("Ctrl+[",)) + (
+            QKeySequence.StandardKey.Back,)
+        fwd_keys = (("Meta+]", "Ctrl+]") if mac else ("Ctrl+]",)) + (
+            QKeySequence.StandardKey.Forward,)
+        for keys, slot in ((back_keys, self._nav_back), (fwd_keys, self._nav_forward)):
             for k in keys:
                 sc = QShortcut(QKeySequence(k), self)
                 sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)

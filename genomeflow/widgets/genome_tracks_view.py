@@ -118,11 +118,18 @@ COVERAGE_EDGE_W = 10            # ... over this many bases on each side
 
 
 def _splice_starts(it) -> frozenset:
-    """Reference positions where the read's splice (CIGAR N) gaps start; other gaps
-    are deletions. Reads without a CIGAR: gaps of INTRON_MIN_GAP or more."""
+    """Reference positions where the read's splice gaps start (CIGAR N, or cs ``~``
+    after ``cs_details``); other gaps are deletions. Reads with neither CIGAR nor a
+    resolved cs tag: gaps of INTRON_MIN_GAP or more."""
     got = getattr(it, "_nst", None)
     if got is not None:
         return got
+    # PAF / cs: split blocks and mark ~ introns before falling back to size
+    if getattr(it, "cs", None):
+        gt.cs_details(it)
+        got = getattr(it, "_nst", None)
+        if got is not None:
+            return got
     seg = getattr(it, "seg", None)
     cig = getattr(seg, "cigartuples", None) if seg is not None else None
     if cig is None:
@@ -2847,13 +2854,17 @@ class GenomeTracksMixin:
     def _paint_read_labels(self, p, t, top: int, height: int) -> None:
         """Insertion and deletion lengths on a read track, drawn at screen size over
         its tiles each frame (like gene names), so a zoom never stretches the text.
-        The tiles keep the marks themselves; only the few labels that fit are drawn."""
+        The tiles keep the marks themselves; only the few labels that fit are drawn.
+
+        Insertion *numbers* only at closer zoom (``MISMATCH_MIN_PPB``); wider read
+        views keep a purple tick for insertions above the Insertions size, without
+        the length box."""
         if self._wrap_origin is not None or getattr(self, "_exporting", False):
             return
         ppb = self.ppb
         picked = self._label_tiles(t)
         if ppb < MISMATCH_MIN_PPB:
-            # no insertion boxes here; only deletions long enough for a tag
+            # no insertion number boxes here; only deletions long enough for a tag
             picked = [v for v in picked if v["d"] is not None and v["dmax"] * ppb >= 18]
         if not picked:
             return
@@ -2886,6 +2897,7 @@ class GenomeTracksMixin:
                       Qt.ClipOperation.IntersectClip)
         p.setFont(font)
         white = QColor("#ffffff")
+        # numbers only when zoomed in enough; ticks without text are drawn in the tile
         ins = joined("i") if ppb >= MISMATCH_MIN_PPB else None
         if ins is not None:
             ip, iy, il = ins
@@ -4657,9 +4669,12 @@ class GenomeTracksMixin:
         marks = close or self._mismatches_wide()
         # Display > Show mismatches / insertions, and the track's own menu ticks
         st = t.settings
-        # on/off from the track menu; Display only sets the size thresholds
+        # on/off from the track menu; Display only sets the size thresholds.
+        # Mismatches follow the zoom window. Insertions longer than the Insertions
+        # size: a purple tick whenever reads are drawn; the length number only when
+        # zoomed in closer (see _paint_read_details / _paint_read_labels).
         show_mism = marks and bool(st.get("show_mismatches", True))
-        show_ins = marks and bool(st.get("show_insertions", True))
+        show_ins = bool(st.get("show_insertions", True))
         ins_over = max(0, int(getattr(self, "ins_over", INDEL_OVER) or 0))
         # Gaps longer than the size are highlighted: deletions (dark line), splices
         # (thin blue line; a blue block in collapsed mode). Shorter ones stay open.
@@ -4711,9 +4726,11 @@ class GenomeTracksMixin:
             gt.prime_mismatches([it for it, y_ in placed
                                  if alleles is not None or y_ is not None], ref)
         for it, yoff in placed:
+            # cs (PAF / long-read tags): always expand blocks before gaps / marks so
+            # Highlight gap matches BAM (CIGAR) behaviour, not only when mismatches show
+            if getattr(it, "cs", None):
+                gt.cs_details(it)
             if ref and alleles is not None:
-                if it.cs:
-                    gt.cs_details(it)
                 for pos, base, _k in gt.mismatches_against(it, ref, a, b + 1, offsets=True):
                     d = alleles.setdefault(pos, {})
                     d[base] = d.get(base, 0) + 1
@@ -4721,8 +4738,6 @@ class GenomeTracksMixin:
                 continue
             y = rows_top + yoff
             if show_mism and ref:
-                if it.cs:
-                    gt.cs_details(it)
                 arr = _mismatch_arrays(it, ref, by_quality)
                 if arr is not None:
                     pos = arr[0]
@@ -5003,8 +5018,8 @@ class GenomeTracksMixin:
         ix = x_base + ip * ppb
         sink = getattr(self, "_label_sink", None)
         if sink is not None:
-            # a tile: lines only; the boxes with their lengths are drawn over the
-            # tiles at screen size, and kept a little wider out so a zoom in has them
+            # a tile: always the purple tick; length boxes only when zoomed in enough
+            # (drawn over tiles at screen size — see _paint_read_labels)
             if body >= 7 and ppb >= MISMATCH_MIN_PPB / 2:
                 big = il > 1
                 if big.any():
@@ -5021,6 +5036,7 @@ class GenomeTracksMixin:
             p.drawLines([QLineF(x, y + d, x, y + body - d)
                          for x, y, d in zip(ix.tolist(), iy.tolist(), inset.tolist())])
             return
+        # live (non-tile) paint: numbers only at closer zoom; otherwise a tick only
         labelled = ppb >= MISMATCH_MIN_PPB and body >= 7
         boxed = (il > 1) & ((il >= 20) if ppb < 2 else True) if labelled \
             else np.zeros(len(ip), dtype=bool)
@@ -5546,10 +5562,12 @@ class GenomeTracksMixin:
             k = self.track_at_y(y) if y is not None else -1
             if k >= 0:
                 # a drag moves the track; a click without moving selects it
-                # (Cmd / Ctrl adds, Shift extends; Delete removes the selection)
+                # (Cmd / Ctrl adds, Shift extends; Delete removes the selection).
+                # Drop slot stays unset until the pointer moves, so a click does not
+                # flash the full-width blue reorder line.
                 self._track_drag = k
                 self._track_drag_mods = event.modifiers()
-                self._track_drop = k        # the arrow stays: the drop line shows where
+                self._track_drop = None
                 return True
         # Empty chrome (below tracks, gaps): clear the name-column highlight.
         if self.selected_tracks:
@@ -5631,8 +5649,11 @@ class GenomeTracksMixin:
 
     def ruler_zoom_out_click(self, event) -> bool:
         """Right-click (a two-finger click on a trackpad) on the genome browser's
-        ruler: back to the view before the last zoom or jump (zoom out 2x when there
-        is none). Shift + click: zoom out, keeping the clicked place under the mouse."""
+        ruler: back one stop in the view history (zoom out 2x when there is none).
+        Shift + click: zoom out, keeping the clicked place under the mouse.
+
+        The fallback zoom-out does not push history, so another right-click zooms
+        out again instead of jumping back to the view that was just left."""
         m = self.model
         pos = event.position()
         if m is None or not m.browser or not self._in_ruler(pos):
@@ -5645,7 +5666,11 @@ class GenomeTracksMixin:
         back = getattr(self, "back_to_previous_view", None)
         if right and back is not None and back():
             return True
-        self.zoom(0.5, pos.x())
+        self._restoring_view = True
+        try:
+            self.zoom(0.5, pos.x())
+        finally:
+            self._restoring_view = False
         return True
 
     def ruler_double_click(self, pos: QPointF) -> bool:
@@ -5814,7 +5839,7 @@ class GenomeTracksMixin:
             selected = [k for k in self.selected_tracks if 0 <= k < len(self.tracks)]
             multi = len(selected) > 1 and src in selected
             if dst is None or dst in (src, src + 1):
-                # a click without moving selects the track (its name is highlighted);
+                # a click without moving selects the track (no name-column tint);
                 # Cmd / Ctrl adds to the selection, Shift extends a range; menu on right-click.
                 # A plain click inside a multi-selection selects only the clicked track.
                 add = bool(mods & (Qt.KeyboardModifier.ControlModifier
@@ -5965,9 +5990,10 @@ class GenomeTracksMixin:
 
     def set_selected_track(self, index: int | None, *, add: bool = False,
                            extend: bool = False) -> None:
-        """Select a track name (highlighted in the label column). ``add`` (Cmd / Ctrl)
+        """Select a track name (for Delete / move / multi-select). ``add`` (Cmd / Ctrl)
         toggles it in the selection; ``extend`` (Shift) selects the range from the
-        primary selection to ``index``. None clears it."""
+        primary selection to ``index``. None clears it. The name column is not tinted
+        for a plain selection — only while a track's menu is open."""
         if index is None:
             new: list[int] = []
         elif index == self.SEQUENCE_ROWS:
@@ -5989,11 +6015,13 @@ class GenomeTracksMixin:
                             # translation rows
 
     def _paint_menu_track(self, p: QPainter) -> None:
-        """The selected track(s) and the one whose menu is open: only the name column is
-        tinted, the reads and features stay as they are. While the tracks scroll under
-        the pinned ruler and sequence rows, a track's tint stays below them (the pinned
-        pass draws sequence rows and stuck frozen tracks)."""
+        """Tint the name column of the track whose menu is open (not a plain click
+        selection). While the tracks scroll under the pinned ruler and sequence rows,
+        the tint stays below them (the pinned pass draws stuck frozen tracks)."""
         spans = getattr(self, "_extra_spans", [])
+        menu = getattr(self, "menu_track", None)
+        if menu is None:
+            return
         accent = QColor("#3d7be0")
         pinned = getattr(self, "_pinned_pass", False)
         only = getattr(self, "_frozen_pin_i", None)
@@ -6005,31 +6033,25 @@ class GenomeTracksMixin:
                 floor = v + self.browser_pinned_h()     # page y where the pinned rows end
         p.save()
         p.setClipping(False)
-        highlighted = [(k, 30) for k in self.selected_tracks]
-        menu = getattr(self, "menu_track", None)
-        if menu is not None:
-            highlighted.append((menu, 45))
-        seen: set[int] = set()
-        for k, alpha in highlighted:
-            if k in seen and k != menu:
-                continue
-            seen.add(k)
-            if k == self.SEQUENCE_ROWS:
-                got = self._sequence_rows_span()
-                if got is None or (floor and not pinned):
-                    continue                # scrolled: the pinned pass draws it
-                top, hh = got
-            elif only is not None:
-                if k != only or not 0 <= k < len(spans):
-                    continue
-                top, hh = spans[k]
-            elif not 0 <= k < len(spans) or pinned:
-                continue
-            else:
-                top, hh = spans[k]
-            y0, y1 = max(top, floor), top + hh - 1
-            if y1 <= y0:
-                continue
+        k, alpha = menu, 45
+        if k == self.SEQUENCE_ROWS:
+            got = self._sequence_rows_span()
+            if got is None or (floor and not pinned):
+                p.restore()
+                return                      # scrolled: the pinned pass draws it
+            top, hh = got
+        elif only is not None:
+            if k != only or not 0 <= k < len(spans):
+                p.restore()
+                return
+            top, hh = spans[k]
+        elif not 0 <= k < len(spans) or pinned:
+            p.restore()
+            return
+        else:
+            top, hh = spans[k]
+        y0, y1 = max(top, floor), top + hh - 1
+        if y1 > y0:
             fill = QColor(accent)
             fill.setAlpha(alpha)
             p.fillRect(QRectF(0, y0, self.label_w - 1, y1 - y0), fill)
