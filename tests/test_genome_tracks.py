@@ -982,6 +982,45 @@ def test_reads_are_limited_by_their_number_not_the_width(tmp_path, monkeypatch):
     monkeypatch.setattr(t, "_density_near", lambda s, e: None)       # not known yet
     assert t.reads_visible(0, gt.READS_UNKNOWN_DEPTH_SPAN)
     assert not t.reads_visible(0, gt.READS_UNKNOWN_DEPTH_SPAN + 1)
+    # zoom note uses the Display limit (not the 100 kb unknown-depth gate)
+    assert t.read_span_here(0, W) == W
+
+
+def test_zoom_note_span_stays_put_while_density_probes_catch_up(tmp_path, monkeypatch):
+    """Zooming a wide view used to flip 'Zoom in below 100 kb' ↔ depth limit while
+    probes for tiles across the view were still pending."""
+    t = gt.IndexedBamTrack(_many_reads_bam(tmp_path, n=2000, length=100_000))
+    t._view_key = "c1"
+    deep = 40.0
+    span = int(t.VIEW_READ_BUDGET / deep)
+    monkeypatch.setattr(t, "_density_near", lambda s, e: deep)
+    assert t.read_span_here(0, 500_000) == span
+    assert t.reads_limited_by_depth(0, 500_000)
+    # probes not ready on the next frame: keep the same note, never 100 kb
+    monkeypatch.setattr(t, "_density_near", lambda s, e: None)
+    assert t.read_span_here(0, 500_000) == span
+    assert t.reads_limited_by_depth(0, 500_000)
+    assert t.read_span_here(0, 500_000) != gt.READS_UNKNOWN_DEPTH_SPAN
+
+
+def test_density_near_uses_partial_probes_on_a_wide_view(tmp_path, monkeypatch):
+    """A view spanning many tiles must not forget known depth just because one
+    probe across it is still pending (that made the zoom note flicker)."""
+    t = gt.IndexedBamTrack(_many_reads_bam(tmp_path, n=2000, length=500_000))
+    t._view_key = "c1"
+    T = t.TILE
+    # one tile already measured; others would need probes
+    t._density[("c1", 0)] = 5.0
+    calls = []
+
+    def probe(key, tt):
+        calls.append(tt)
+        return None  # still pending
+
+    monkeypatch.setattr(t, "_probe_density", probe)
+    # > 4 tiles wide so the multi-probe branch runs
+    assert t._density_near(0, 6 * T) == 5.0
+    assert calls  # missing spots were queued
 
 
 def test_bam_rows_stay_put_when_tiles_come_in_at_the_edges():

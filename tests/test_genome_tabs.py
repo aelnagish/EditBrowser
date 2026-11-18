@@ -94,9 +94,9 @@ def test_closing_tabs(qapp, manager, genomes):
     manager.open_path(a)
     win = manager.windows[0]
     bar = win.tab_widget.tabBar()
-    plus = win.tab_widget.cornerWidget()
+    plus = win._new_tab_button(win.tab_widget)
     # one genome: no tab bar (nor its +); a second genome brings it back
-    assert bar.isHidden() and plus.isHidden()
+    assert bar.isHidden() and plus is not None and plus.isHidden()
     win.genomeRequested.emit(b)
     assert not bar.isHidden() and not plus.isHidden()
     win.close_tab(1)
@@ -105,6 +105,27 @@ def test_closing_tabs(qapp, manager, genomes):
     win.close_tab(0)
     qapp.processEvents()
     assert not manager._visible()
+
+
+def test_new_tab_plus_lines_up_with_the_tab_row(qapp, manager, genomes):
+    """The + used to sit above the tab baseline (QTabWidget corner widget). Hosted
+    in the tab bar it must share the tab row's vertical center."""
+    a, b, _c = genomes
+    manager.open_path(a)
+    win = manager.windows[0]
+    win.genomeRequested.emit(b)
+    win.show()
+    qapp.processEvents()
+    pane = win.tab_widget
+    bar = pane.tabBar()
+    plus = win._new_tab_button(pane)
+    assert plus is not None and not plus.isHidden()
+    bar._place_plus()
+    qapp.processEvents()
+    tab_cy = bar.tabRect(0).center().y()
+    plus_cy = plus.geometry().center().y()
+    assert abs(tab_cy - plus_cy) <= 1
+    assert plus.geometry().right() <= bar.width()
 
 
 def test_sessions_rail_opens_in_place_in_a_new_tab_or_to_the_side(qapp, manager, genomes):

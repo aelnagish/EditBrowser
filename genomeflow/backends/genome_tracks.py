@@ -2632,7 +2632,7 @@ class _ReadQueue:
                 fut.set_exception(exc)
 
 
-_READS = _ReadQueue(int(os.environ.get("GENOMEFLOW_READ_WORKERS", "1")))
+_READS = _ReadQueue(int(os.environ.get("GENOMEFLOW_READ_WORKERS", "5")))
 
 
 def _prepare_tile(items: list, s0: int, tile: int, keep=None) -> list:
@@ -2730,6 +2730,10 @@ class IndexedBamTrack(Track):
         self._probe_pool = None
         self._density: dict = {}    # (chromosome, tile) -> reads starting per base
         self._probes: dict = {}     # the same, guessed from a tile's first reads
+        # last known read-span / depth-limit note per chromosome: probes catching up
+        # after a zoom used to flip the zoom note between 100 kb and the depth limit
+        self._span_here_cache: dict = {}
+        self._depth_limited_cache: dict = {}
         self.on_tile_ready = None   # called (from a worker) when a tile is decoded
         self._region_lock = threading.RLock()
         self._layout_pool = None    # one worker laying out rows while the view draws
@@ -2881,16 +2885,17 @@ class IndexedBamTrack(Track):
         got = [d for tt in range(lo - 2, hi + 3)
                if (d := self._density.get((key, tt))) is not None]
         if hi - lo > 4:
-            # a wide view: its depth at a few places across it too (probes are ~1 ms,
-            # off the UI thread); None until they are all known
+            # a wide view: also sample depth at a few places across it (probes are
+            # ~1 ms, off the UI thread). Use whatever is known and queue the rest;
+            # requiring every probe used to return None on each zoom step and flip
+            # the "Zoom in below …" note between 100 kb and the depth limit.
             for tt in sorted({lo, lo + (hi - lo) // 4, (lo + hi) // 2,
                               lo + 3 * (hi - lo) // 4, hi}):
                 d = self._density.get((key, tt))
                 if d is None:
                     d = self._probe_density(key, tt)
-                if d is None:
-                    return None
-                got.append(d)
+                if d is not None:
+                    got.append(d)
         if got:
             return max(got)
         return self._probe_density(key, (lo + hi) // 2)
@@ -2974,19 +2979,41 @@ class IndexedBamTrack(Track):
             return end - start <= READS_UNKNOWN_DEPTH_SPAN
         return (end - start) * d <= self.VIEW_READ_BUDGET
 
+    def _span_cache_key(self) -> str | None:
+        if self._view_key is not None:
+            return self._view_key
+        if self._want:
+            return self._want[0]
+        if self._region is not None:
+            return self._region.key
+        return None
+
     def read_span_here(self, start: int, end: int) -> int:
         """Widest view (bp) that shows reads around here."""
         d = self._density_near(start, end)
+        key = self._span_cache_key()
         if d is None:
-            return min(self.read_window, READS_UNKNOWN_DEPTH_SPAN)
-        if not d:
+            # Keep the zoom note steady while probes catch up after a zoom: the
+            # unknown-depth gate (100 kb) is only for fetching, not the label.
+            if key is not None and key in self._span_here_cache:
+                return self._span_here_cache[key]
             return self.read_window
-        return int(min(self.read_window, self.VIEW_READ_BUDGET / d))
+        span = (self.read_window if not d
+                else int(min(self.read_window, self.VIEW_READ_BUDGET / d)))
+        if key is not None:
+            self._span_here_cache[key] = span
+        return span
 
     def reads_limited_by_depth(self, start: int, end: int) -> bool:
         """True when reads are hidden here for their number (not the width)."""
         d = self._density_near(start, end)
-        return bool(d) and self.VIEW_READ_BUDGET / d < self.read_window
+        key = self._span_cache_key()
+        if d is None:
+            return bool(key is not None and self._depth_limited_cache.get(key))
+        limited = bool(d) and self.VIEW_READ_BUDGET / d < self.read_window
+        if key is not None:
+            self._depth_limited_cache[key] = limited
+        return limited
 
     def _tile(self, key: str, t: int, deadline: float | None = None):
         """Tile ``t``'s reads. With a ``deadline`` (while the view draws) a tile that
