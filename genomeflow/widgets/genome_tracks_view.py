@@ -4821,14 +4821,18 @@ class GenomeTracksMixin:
         # Mismatches follow the zoom window. Insertions longer than the Insertions
         # size: a purple tick whenever reads are drawn; the length number only when
         # zoomed in closer (see _paint_read_details / _paint_read_labels).
-        show_mism = marks and bool(st.get("show_mismatches", True))
+        # Display > Mismatches 0 ("Not show"): none at any zoom (qian)
+        mism_off = int(getattr(self, "mismatch_window_bp", MISMATCH_WINDOW_BP) or 0) <= 0
+        show_mism = marks and not mism_off and bool(st.get("show_mismatches", True))
         show_ins = bool(st.get("show_insertions", True))
         ins_over = max(0, int(getattr(self, "ins_over", INDEL_OVER) or 0))
         # Gaps longer than the size are highlighted: deletions (dark line), splices
         # (thin blue line; a blue block in collapsed mode). Shorter ones stay open.
-        show_gaps = bool(st.get("show_gaps", True))
-        gap_over = max(0, int(getattr(self, "gap_over", INDEL_OVER) or 0)) \
-            if show_gaps else None
+        # Collapsed (qian): every gap, deletion or splice of any size, is always a
+        # light-blue block; Highlight gap and the Gaps size apply to the other modes.
+        show_gaps = collapsed or bool(st.get("show_gaps", True))
+        gap_over = 0 if collapsed else (
+            max(0, int(getattr(self, "gap_over", INDEL_OVER) or 0)) if show_gaps else None)
         del_lines: list = []
         del_labels: list = []
         faint_lines: list = []
@@ -4993,7 +4997,7 @@ class GenomeTracksMixin:
             x1 = x_base + ge * ppb
             ym = gy + body / 2
             if collapsed:
-                sel = gk == 1
+                sel = (gk == 0) | (gk == 1)
                 intron_rects.extend(zip(x0[sel].tolist(), gy[sel].tolist(),
                                         (x1 - x0)[sel].tolist(), [body] * int(sel.sum())))
             line_kinds = ((2, faint_lines),) if collapsed else \
@@ -5010,6 +5014,8 @@ class GenomeTracksMixin:
                 open_lines.extend(QLineF(u, v + body / 2, w_, v + body / 2) for u, w_, v in
                                   zip(ox0, ox1, oy))
             sel = gk == 0
+            if collapsed:
+                sel = np.zeros(len(gk), dtype=bool)     # blocks (above), no lines
             del_lines.extend(QLineF(u, v, w_, v) for u, w_, v in
                              zip(x0[sel].tolist(), x1[sel].tolist(), ym[sel].tolist()))
             sink = getattr(self, "_label_sink", None)

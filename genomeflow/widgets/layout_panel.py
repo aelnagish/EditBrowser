@@ -246,13 +246,13 @@ class LayoutPanel(QWidget):
         self.mismatch_window.setSingleStep(50)
         self.mismatch_window.setPrefix("up to ")
         self.mismatch_window.setSuffix(" kb")
-        self.mismatch_window.setSpecialValueText("Close zoom")
+        self.mismatch_window.setSpecialValueText("Not show")
         self.mismatch_window.setValue(MISMATCH_KB_DEFAULT)
         threshold_row(
             "Mismatches", self.mismatch_window,
             "Mismatches are marked in views up to this wide (a pixel coloured by "
-            "base). 0: only at close zoom. Turn marks on or off from the BAM track's "
-            "right-click menu.")
+            "base). 0 (Not show): no mismatches at any zoom. Turn marks on or off "
+            "per track from the BAM track's right-click menu.")
         self.ins_over = NoWheelSpinBox(self)
         self.ins_over.setRange(0, 10_000)
         self.ins_over.setPrefix("> ")

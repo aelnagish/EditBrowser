@@ -4188,11 +4188,11 @@ def test_mismatches_show_at_wide_zoom_up_to_the_display_setting(qapp, genome, tm
         t.settings["show_gaps"] = False
         assert t.settings["show_gaps"] is False
         t.settings.pop("show_gaps", None)
-        lp.mismatch_window.setValue(0)               # mismatches: close zoom only
+        lp.mismatch_window.setValue(0)               # mismatches: not shown at all
         assert not c._mismatches_wide()
         got, kw = drawn()
         assert got == set() and kw["insertions"] is True   # insertions still at read level
-        assert lp.mismatch_window.text() == "Close zoom"
+        assert lp.mismatch_window.text() == "Not show"
         lp.mismatch_window.setValue(5)               # narrower than this view
         assert not c._mismatches_wide()
         got, kw = drawn()
@@ -4607,3 +4607,70 @@ def test_zoom_to_bases_on_a_very_long_chromosome_keeps_the_scroll_bar_in_range(
     assert c.ppb * c.model.length <= cv.SCROLL_PX_MAX
     monkeypatch.undo()
     panel.close()
+
+
+def test_collapsed_reads_always_show_every_gap_as_a_blue_block(qapp, genome, tmp_path):
+    """Collapsed (qian): deletions and splices of any size are light-blue blocks,
+    whatever Highlight gap and the Gaps size say (those are for the other modes)."""
+    import unittest.mock as um
+
+    from PySide6.QtGui import QImage, QPainter
+
+    from genomeflow.widgets import genome_tracks_view as gtv
+
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    c = panel.canvas
+    t = next(x for x in c.tracks if x.kind == gt.KIND_ALIGNMENT)
+    c.show_range(100, 220)
+    _wait_reads(qapp, c)
+    it = c._placed(t, 100, 221, shown_only=True)[0][0]
+    blocks = ((100, 120, 0), (122, 150, 20), (170, 190, 30))     # a 2 bp deletion
+    t.settings["mode"] = gtv.MODE_COLLAPSED
+    t.settings["show_gaps"] = False
+    c.gap_over = 50
+    got = []
+    orig = gtv._fill_rects_fast
+
+    def spy(p, x, y, w, h, colors):
+        got.extend(zip(x.tolist(), w.tolist(), colors.tolist()))
+        return orig(p, x, y, w, h, colors)
+
+    img = QImage(1000, 600, QImage.Format.Format_ARGB32_Premultiplied)
+    p = QPainter(img)
+    with um.patch.object(type(it), "ref_blocks", blocks), \
+            um.patch.object(c, "_placed", lambda *a, **k: [(it, 0)]), \
+            um.patch.object(gtv, "_fill_rects_fast", spy):
+        c._paint_alignment_rows(p, t, 0, 100, 220)
+    p.end()
+    blue = [(round(x), round(x + w)) for x, w, col in got
+            if col == gtv._INTRON_FILL.rgba()]
+    x = lambda bp: round(c.x_of(bp))  # noqa: E731
+    assert blue == [(x(120), x(122)), (x(150), x(170))]
+
+
+def test_mismatches_set_to_not_show_are_hidden_even_at_close_zoom(qapp, genome, tmp_path):
+    """Display > Mismatches 0 reads "Not show" (qian): no mismatch marks at any zoom."""
+    import unittest.mock as um
+
+    from PySide6.QtGui import QImage, QPainter
+
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    c = panel.canvas
+    t = next(x for x in c.tracks if x.kind == gt.KIND_ALIGNMENT)
+    c.show_range(100, 160)                      # close zoom: letters
+    _wait_reads(qapp, c)
+    seen = []
+
+    def paint(window_bp):
+        seen.clear()
+        c.mismatch_window_bp = window_bp
+        img = QImage(1000, 600, QImage.Format.Format_ARGB32_Premultiplied)
+        p = QPainter(img)
+        with um.patch.object(c, "_paint_read_details",
+                             lambda _p, _t, mis, ins, *a, **k: seen.append(len(mis))):
+            c._paint_alignment_rows(p, t, 0, 100, 160)
+        p.end()
+        return sum(seen)
+
+    assert paint(100_000) > 0
+    assert paint(0) == 0
