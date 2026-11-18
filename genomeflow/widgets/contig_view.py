@@ -1870,6 +1870,10 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         if m is not None and m.browser and self._in_ruler(QPointF(event.pos())):
             event.accept()              # a right-click on the ruler zoomed out instead
             return
+        # S held: right-click on the tracking display backs one view (like the ruler)
+        if m is not None and m.browser and self._select_mode_data_area(QPointF(event.pos())):
+            event.accept()
+            return
         if m is not None and m.browser and event.pos().x() >= 0:
             y = self._header_y(QPointF(event.pos()))
             ys = self._track_y()
@@ -4349,7 +4353,9 @@ class ContigViewPanel(QWidget):
         sel.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         sel.setToolTip("Zoom to the region dragged on the ruler (S)\n"
                        "Ruler: double-click zooms to the bases there; right-click or "
-                       "Shift + click zooms out")
+                       "Shift + click zooms out\n"
+                       "With S held: double-click the tracks zooms to bases; "
+                       "right-click goes back one view")
         sel.clicked.connect(self.canvas.go_to_selection)
         fit = QPushButton("Fit", host)
         fit.setFixedWidth(ANNOTATION_FIT_BUTTON_RENDERED_WIDTH)

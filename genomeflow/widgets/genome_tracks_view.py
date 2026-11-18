@@ -75,6 +75,18 @@ MODE_COLLAPSED = "collapsed"      # reads as thin touching lines (alignment trac
 _SECONDARY_ALPHA = 90
 _COV_FILL = QColor("#a9a9a9")
 _INS = QColor("#8e44ad")
+# Zoomed-out insertion ticks by length class (px). >3 kb is half the old max (~9 → 4.5);
+# shorter classes step down from that so a 30 bp and a 2 kb insert stay distinct.
+INS_TICK_MIN = 1.5
+INS_TICK_MAX = 4.5
+INS_TICK_CLASSES = (          # (upper bound exclusive, width); last bound is open
+    (50, 1.5),                # 0–50
+    (100, 2.0),               # 50–100
+    (500, 2.5),               # 100–500
+    (1000, 3.2),              # 500–1000
+    (3000, 3.8),              # 1000–3000
+    (None, 4.5),              # > 3000
+)
 _CLIP = QColor("#d6452f")
 _MATE_LINE = QColor("#9aa0a8")
 _INTRON_LINE = QColor(61, 123, 224, 150)    # splice (N) gaps: a thin blue line
@@ -252,6 +264,49 @@ def _mismatch_arrays(it, ref: str, by_quality: bool):
         arr = (pos, code, step)
     _keep_on(it, "_mk", (ref, by_quality, arr))
     return arr
+
+
+def _ins_tick_width(n: float) -> float:
+    """Screen width of an insertion mark when zoomed out, by length class.
+
+    Classes: 0–50, 50–100, 100–500, 500–1000, 1000–3000, >3000 bp. The largest
+    class is ``INS_TICK_MAX`` (half the old continuous-scale max); smaller classes
+    step down from it."""
+    n = max(float(n), 0.0)
+    for hi, w in INS_TICK_CLASSES:
+        if hi is None or n < hi:
+            return float(w)
+    return float(INS_TICK_MAX)
+
+
+def _collapse_overlapping_ins(ip, il, iy, ix, widths, pad: float = 1.0):
+    """On each read row, when insertion marks would touch or overlap on screen, keep
+    only the longer insertion (its position and width). Two small neighbours must
+    never paint as one fat purple bar whose width looks like the sum of both."""
+    n = len(ip)
+    if n <= 1:
+        return ip, il, iy, ix, widths
+    order = np.lexsort((ix, iy))
+    ip, il, iy, ix, widths = (a[order] for a in (ip, il, iy, ix, widths))
+    keep = np.ones(n, dtype=bool)
+    max_w = float(np.max(widths)) if n else 0.0
+    for i in range(n):
+        if not keep[i]:
+            continue
+        for j in range(i + 1, n):
+            if iy[j] != iy[i]:
+                break
+            if not keep[j]:
+                continue
+            # edges within ``pad`` px → would read as one merged block
+            if abs(float(ix[j]) - float(ix[i])) < 0.5 * (float(widths[i]) + float(widths[j])) + pad:
+                if int(il[j]) > int(il[i]):
+                    keep[i] = False
+                    break
+                keep[j] = False
+            elif float(ix[j]) - float(ix[i]) >= 0.5 * (float(widths[i]) + max_w) + pad:
+                break                   # further along the row cannot overlap i
+    return ip[keep], il[keep], iy[keep], ix[keep], widths[keep]
 
 
 def _insertion_arrays(it):
@@ -2906,10 +2961,16 @@ class GenomeTracksMixin:
             if ppb < 2:
                 ok &= il >= 20
             ip, iy, il, xs = ip[ok], iy[ok], il[ok], xs[ok]
-            for j in unique(ip, iy).tolist():
-                label = f"{int(il[j]):,}"
-                tw = fm.horizontalAdvance(label) + 4
-                box = QRectF(float(xs[j]) - tw / 2, top + float(iy[j]), tw, body)
+            # dedupe tile overlap, then drop the shorter of any boxes that would merge
+            u = unique(ip, iy)
+            ip, iy, il, xs = ip[u], iy[u], il[u], xs[u]
+            labels = [f"{int(n):,}" for n in il.tolist()]
+            tws = np.fromiter((fm.horizontalAdvance(s) + 4 for s in labels),
+                              dtype=np.float64, count=len(labels))
+            ip, il, iy, xs, tws = _collapse_overlapping_ins(ip, il, iy, xs, tws)
+            for x, y, n, tw in zip(xs.tolist(), iy.tolist(), il.tolist(), tws.tolist()):
+                label = f"{int(n):,}"
+                box = QRectF(float(x) - tw / 2, top + float(y), tw, body)
                 p.fillRect(box, _INS)
                 p.setPen(white)
                 p.drawText(box, Qt.AlignmentFlag.AlignCenter, label)
@@ -5017,6 +5078,19 @@ class GenomeTracksMixin:
         ip, il, iy = ip[keep], il[keep], iy[keep]
         ix = x_base + ip * ppb
         sink = getattr(self, "_label_sink", None)
+        # Tick width by length class; neighbours that would merge on screen collapse
+        # to the longer insertion so two small ticks never look like one fat bar.
+        widths = np.fromiter((_ins_tick_width(float(n)) for n in il.tolist()),
+                             dtype=np.float64, count=len(il))
+        ip, il, iy, ix, widths = _collapse_overlapping_ins(ip, il, iy, ix, widths)
+        if len(ip) == 0:
+            return
+
+        def _tick_rects(mask, inset: float = 0.0):
+            return [QRectF(x - w_ / 2, y + inset, w_, body - 2 * inset)
+                    for x, y, w_ in zip(ix[mask].tolist(), iy[mask].tolist(),
+                                        widths[mask].tolist())]
+
         if sink is not None:
             # a tile: always the purple tick; length boxes only when zoomed in enough
             # (drawn over tiles at screen size — see _paint_read_labels)
@@ -5025,35 +5099,49 @@ class GenomeTracksMixin:
                 if big.any():
                     sink["i"].append((ip[big], iy[big] - sink["top"], il[big]))
                     sink["body"] = body
-            # where a box will cover it, the line stays inside the box (a square cap
-            # stuck out above and below it); a stretched zoom still shows a mark
+            # where a box will cover it, the tick is inset so a square end does not
+            # stick out above/below the length label
             boxed = (il > 1) & ((il >= 20) if ppb < 2 else True) \
                 if ppb >= MISMATCH_MIN_PPB and body >= 7 else np.zeros(len(ip), dtype=bool)
-            inset = np.where(boxed, 2.0, 0.0)
-            pen = QPen(_INS, 2 if ppb > 2 else 1)
-            pen.setCapStyle(Qt.PenCapStyle.FlatCap)
-            p.setPen(pen)
-            p.drawLines([QLineF(x, y + d, x, y + body - d)
-                         for x, y, d in zip(ix.tolist(), iy.tolist(), inset.tolist())])
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(_INS)
+            if (~boxed).any():
+                p.drawRects(_tick_rects(~boxed))
+            if boxed.any():
+                p.drawRects(_tick_rects(boxed, inset=2.0))
+            p.setBrush(Qt.BrushStyle.NoBrush)
             return
-        # live (non-tile) paint: numbers only at closer zoom; otherwise a tick only
+        # live (non-tile) paint: numbers only at closer zoom; otherwise a length-scaled tick
         labelled = ppb >= MISMATCH_MIN_PPB and body >= 7
         boxed = (il > 1) & ((il >= 20) if ppb < 2 else True) if labelled \
             else np.zeros(len(ip), dtype=bool)
         line = ~boxed
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(_INS)
         if line.any():
-            p.setPen(QPen(_INS, 2 if ppb > 2 else 1))
-            p.drawLines([QLineF(x, y, x, y + body)
-                         for x, y in zip(ix[line].tolist(), iy[line].tolist())])
+            p.drawRects(_tick_rects(line))
         if boxed.any():
+            # number boxes are wider than ticks — collapse again so two nearby labels
+            # do not fuse into one oversized purple block
+            bip, bil, biy, bix = ip[boxed], il[boxed], iy[boxed], ix[boxed]
+            labels = [f"{int(n):,}" for n in bil.tolist()]
+            tws = np.fromiter(
+                (max(fm.horizontalAdvance(s) + 4, float(w_))
+                 for s, w_ in zip(labels, widths[boxed].tolist())),
+                dtype=np.float64, count=len(labels))
+            bip, bil, biy, bix, tws = _collapse_overlapping_ins(
+                bip, bil, biy, bix, tws)
             white = QColor("#ffffff")
-            for x, y, n in zip(ix[boxed].tolist(), iy[boxed].tolist(), il[boxed].tolist()):
-                label = f"{n:,}"
-                tw = fm.horizontalAdvance(label) + 4
+            for x, y, n, tw in zip(bix.tolist(), biy.tolist(), bil.tolist(),
+                                   tws.tolist()):
+                label = f"{int(n):,}"
                 box = QRectF(x - tw / 2, y, tw, body)
                 p.fillRect(box, _INS)
                 p.setPen(white)
                 p.drawText(box, Qt.AlignmentFlag.AlignCenter, label)
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(_INS)
+        p.setBrush(Qt.BrushStyle.NoBrush)
 
     def _paint_allele_bars(self, p, t, cov_top, a, b, alleles) -> None:
         """Coverage bars split by base where enough reads differ from the reference
@@ -5647,19 +5735,35 @@ class GenomeTracksMixin:
             self._autoscrolling = True
             QTimer.singleShot(30, self._drag_autoscroll)
 
+    def _select_mode_data_area(self, pos: QPointF) -> bool:
+        """S held (vertical position line): the tracking data area, not the name
+        column — same place a drag marks a region."""
+        return (getattr(self, "select_mode", False)
+                and self.model is not None and self.model.browser
+                and not self.wrap_active()
+                and pos.x() >= self.label_w
+                and not self._in_ruler(pos))
+
     def ruler_zoom_out_click(self, event) -> bool:
         """Right-click (a two-finger click on a trackpad) on the genome browser's
         ruler: back one stop in the view history (zoom out 2x when there is none).
         Shift + click: zoom out, keeping the clicked place under the mouse.
 
+        With S held, right-click anywhere on the tracking display does the same
+        as on the position scale (ruler).
+
         The fallback zoom-out does not push history, so another right-click zooms
         out again instead of jumping back to the view that was just left."""
         m = self.model
         pos = event.position()
-        if m is None or not m.browser or not self._in_ruler(pos):
+        if m is None or not m.browser:
+            return False
+        in_ruler = self._in_ruler(pos)
+        if not (in_ruler or self._select_mode_data_area(pos)):
             return False
         right = event.button() == Qt.MouseButton.RightButton
-        shift = (event.button() == Qt.MouseButton.LeftButton
+        # Shift+click zoom-out stays ruler-only (tracks use Shift for selection)
+        shift = (in_ruler and event.button() == Qt.MouseButton.LeftButton
                  and event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
         if not (right or shift):
             return False
@@ -5674,9 +5778,13 @@ class GenomeTracksMixin:
         return True
 
     def ruler_double_click(self, pos: QPointF) -> bool:
-        """Double-click on the genome browser's ruler: zoom to the bases there."""
+        """Double-click on the genome browser's ruler: zoom to the bases there.
+
+        With S held, double-click anywhere on the tracking display does the same."""
         m = self.model
-        if m is None or not m.browser or not self._in_ruler(pos):
+        if m is None or not m.browser:
+            return False
+        if not (self._in_ruler(pos) or self._select_mode_data_area(pos)):
             return False
         self._ruler_drag = None
         bp = max(0, min(m.length - 1, self.bp_at(pos.x())))

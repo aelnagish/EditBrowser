@@ -3120,6 +3120,43 @@ def test_s_selects_anywhere_then_zooms(qapp, genome):
     assert not c.select_mode
     panel.close()
 
+
+def test_s_held_double_click_tracks_zooms_to_bases_right_click_goes_back(qapp, genome):
+    """With S held (vertical line), the tracking area matches the ruler: double-click
+    zooms to nucleotide level; right-click steps back one view."""
+    from PySide6.QtCore import QEvent, QPointF, Qt
+    from PySide6.QtGui import QKeyEvent
+
+    _session, panel = _browser(qapp, genome)
+    c = panel.canvas
+    c.show_range(0, 4000)
+    qapp.processEvents()
+    w0 = c.visible_span()[1] - c.visible_span()[0]
+
+    press = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_S, Qt.KeyboardModifier.NoModifier, "s")
+    c.keyPressEvent(press)
+    assert c.select_mode
+    top, h = c._extra_spans[-1]
+    y = top + h / 2 - c.verticalScrollBar().value()
+    x = c.x_of(1000)
+    pos = QPointF(x, y)
+    assert c._select_mode_data_area(pos)
+
+    c.mouseDoubleClickEvent(_mouse_at(c, QEvent.Type.MouseButtonDblClick, pos,
+                                      Qt.MouseButton.LeftButton))
+    assert c.letters()
+    s, e = c.visible_span()
+    assert s < 1000 < e and (e - s) < w0 / 10
+
+    c.mousePressEvent(_mouse_at(c, QEvent.Type.MouseButtonPress, pos,
+                                Qt.MouseButton.RightButton))
+    s2, e2 = c.visible_span()
+    assert (e2 - s2) > (e - s) * 1.5
+    c.keyReleaseEvent(QKeyEvent(QEvent.Type.KeyRelease, Qt.Key.Key_S,
+                                Qt.KeyboardModifier.NoModifier, "s"))
+    panel.close()
+
+
 def test_more_rows_mark_expands_here_until_the_view_moves(qapp, tmp_path):
     from PySide6.QtCore import QEvent, QPointF, Qt
 
@@ -4279,6 +4316,45 @@ def test_repeat_track_shows_its_types_colours_under_its_name(qapp, genome, tmp_p
     names = [n for _c, n in rows]
     assert set(names) == {"LTR", "Ty3_gypsy", "Helitron", "Other"} and names[-1] == "Other"
     assert dict((n, c) for c, n in rows)["Helitron"] == _type_color("helitron", {}).name()
+
+
+def test_ins_tick_width_uses_length_classes():
+    """Zoomed-out insertion marks: discrete length classes; >3 kb is the widest (4.5 px)."""
+    from genomeflow.widgets.genome_tracks_view import INS_TICK_MAX, _ins_tick_width
+
+    assert _ins_tick_width(30) == 1.5          # 0–50
+    assert _ins_tick_width(50) == 2.0          # 50–100
+    assert _ins_tick_width(200) == 2.5         # 100–500
+    assert _ins_tick_width(750) == 3.2         # 500–1000
+    assert _ins_tick_width(2000) == 3.8        # 1000–3000
+    assert _ins_tick_width(3000) == INS_TICK_MAX
+    assert _ins_tick_width(10_000) == INS_TICK_MAX
+    assert _ins_tick_width(30) < _ins_tick_width(200) < _ins_tick_width(2000) < \
+        _ins_tick_width(5000)
+
+
+def test_overlapping_insertion_ticks_keep_the_larger_one():
+    """Two nearby small insertions on one read must not paint as one fat bar: keep
+    the longer insertion's mark only (not a sum of widths)."""
+    import numpy as np
+
+    from genomeflow.widgets.genome_tracks_view import (_collapse_overlapping_ins,
+                                                       _ins_tick_width)
+
+    # same row, centres 2 px apart — 1.5 + 2.0 px ticks would touch / merge
+    ip = np.array([100, 101, 500], dtype=np.int64)
+    il = np.array([30, 80, 40], dtype=np.int64)
+    iy = np.array([10.0, 10.0, 10.0])
+    ix = np.array([50.0, 52.0, 200.0])
+    widths = np.array([_ins_tick_width(n) for n in il], dtype=np.float64)
+    ip2, il2, iy2, ix2, w2 = _collapse_overlapping_ins(ip, il, iy, ix, widths)
+    assert list(il2) == [80, 40] and list(ip2) == [101, 500]
+    assert list(ix2) == [52.0, 200.0]
+    assert list(w2) == [_ins_tick_width(80), _ins_tick_width(40)]
+    # farther apart: both kept
+    ix = np.array([50.0, 80.0, 200.0])
+    ip2, il2, *_rest = _collapse_overlapping_ins(ip, il, iy, ix, widths)
+    assert sorted(il2.tolist()) == [30, 40, 80]
 
 
 def test_read_labels_are_drawn_over_the_tiles_at_screen_size(qapp, genome, tmp_path):
