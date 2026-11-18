@@ -611,8 +611,48 @@ def _base_colors() -> dict[str, tuple[QColor, QColor]]:
 _FALLBACK = (QColor("#dddddd"), QColor("#000000"))
 
 
+def _no_raise(handler):
+    """A Qt event handler that reports an error instead of raising it: PySide 6.12
+    crashed the whole app (a segmentation fault) passing a handler's exception on."""
+    import functools
+
+    @functools.wraps(handler)
+    def run(self, event):
+        try:
+            return handler(self, event)
+        except Exception:          # noqa: BLE001 - shown, never lost
+            import traceback
+
+            traceback.print_exc()
+            return None
+
+    return run
+
+
+# A view's sideways scroll position is in pixels, in a 32-bit QScrollBar: a whole
+# sequence drawn wider than this overflowed it (OverflowError inside the double-click
+# zoom to the bases of a 231 Mb chromosome, and PySide crashed the app reporting it).
+SCROLL_PX_MAX = 2**31 - 1 - 65_536
+
+
 class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
     INFO_H = 48          # details of the selected sequence, foot of the name column
+
+    def _get_ppb(self) -> float:
+        return self._ppb
+
+    def _set_ppb(self, value: float) -> None:
+        # zoom never makes the sequence wider than the scroll bar can hold: on a very
+        # long chromosome the closest zoom stops there (letters still show up to about
+        # 350 Mb sequences)
+        m = getattr(self, "model", None)
+        n = getattr(m, "length", 0) if m is not None else 0
+        value = float(value)
+        if n and value * n > SCROLL_PX_MAX:
+            value = SCROLL_PX_MAX / n
+        self._ppb = value
+
+    ppb = property(_get_ppb, _set_ppb)        # pixels per base (zoom)
     readClicked = Signal(int)
     readDoubleClicked = Signal(int)
     viewChanged = Signal()       # zoom or scroll (the overview strip follows)
@@ -1170,7 +1210,9 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             v.setPageStep(max(1, self.viewport().height()))
             v.setSingleStep(max(1, self.read_h()))
             return
-        content = int(m.length * self.ppb) + 20
+        if m.length * self.ppb > SCROLL_PX_MAX:
+            self.ppb = self.ppb           # a longer sequence came in at this zoom: cap it
+        content = min(int(m.length * self.ppb) + 20, SCROLL_PX_MAX)
         h = self.horizontalScrollBar()
         h.setRange(0, max(0, content - self._data_w()))
         h.setPageStep(self._data_w())
@@ -1187,6 +1229,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         else:
             v.setSingleStep(self.read_h())
 
+    @_no_raise
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
         m = self.model
@@ -1394,6 +1437,17 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             self.viewport().update()
             self.viewChanged.emit()
             return
+        # Zooming in and out again: the scroll position is whole pixels, so the anchor
+        # read back from it moved by up to a pixel per step, and a pixel zoomed out is
+        # many bases: the view crept sideways (the selection drifted to the right).
+        # While nothing else moved the view, the same anchor (base and x) is reused.
+        h = self.horizontalScrollBar()
+        keep = getattr(self, "_zoom_keep", None)
+        if (keep is not None and keep[0] == self.model.ref_id and keep[3] == h.value()
+                and keep[4] == self.ppb and abs(keep[1] - bp) * self.ppb <= 1.5
+                and abs(keep[2] - anchor_x) <= 1.5):
+            bp, anchor_x = keep[1], keep[2]
+        self._zoom_keep = None
         was_letters = self.letters()
         if getattr(self.model, "browser", False) and hasattr(self, "begin_zoom_preview"):
             self.begin_zoom_preview()
@@ -1403,7 +1457,10 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         if not was_letters and self.wrap_active():
             self._wrap_scroll_to(int(bp))          # just reached the bases: blocks start
         else:
-            self._scroll_to(int(bp * self.ppb - (anchor_x - self.label_w)))
+            want = int(round(bp * self.ppb - (anchor_x - self.label_w)))
+            self._scroll_to(want)
+            if h.value() == want:                  # not stopped by the sequence's end
+                self._zoom_keep = (self.model.ref_id, bp, anchor_x, want, self.ppb)
         # Crossing from coverage into reads: start the BAM workers now. Waiting
         # for the settled paint left the window frozen until every tile was in.
         kick = getattr(self, "_kick_bam_reads", None)
@@ -1530,6 +1587,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             return True
         return False
 
+    @_no_raise
     def wheelEvent(self, event) -> None:  # noqa: N802
         """Mouse wheel: zoom around the mouse (Option/Alt: along the sequence). A trackpad
         scrolls as usual (two fingers up/down and sideways) and zooms with a pinch.
@@ -1630,18 +1688,21 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
                      + [fm.horizontalAdvance("Coverage (max 10,000)") + 16, LABEL_W_MIN])
         self.set_label_width(widest, notify=True)
 
+    @_no_raise
     def keyPressEvent(self, event) -> None:  # noqa: N802
         if self.tracks_key_press(event):
             event.accept()
             return
         super().keyPressEvent(event)
 
+    @_no_raise
     def keyReleaseEvent(self, event) -> None:  # noqa: N802
         if self.tracks_key_release(event):
             event.accept()
             return
         super().keyReleaseEvent(event)
 
+    @_no_raise
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         if self.tracks_mouse_release(event):
             event.accept()
@@ -1865,6 +1926,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             return False
         return got[0] <= y < got[0] + got[1]
 
+    @_no_raise
     def contextMenuEvent(self, event) -> None:  # noqa: N802
         m = self.model
         if m is not None and m.browser and self._in_ruler(QPointF(event.pos())):
@@ -1905,6 +1967,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         self.readContextMenu.emit(i, event.globalPos())
         event.accept()
 
+    @_no_raise
     def mousePressEvent(self, event) -> None:  # noqa: N802
         pos = event.position()
         # Name-column track select wins over the label-edge grip: a click near the
@@ -1942,6 +2005,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             self.readClicked.emit(i)
         super().mousePressEvent(event)
 
+    @_no_raise
     def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
         if self._on_edge(event.position().x()):
             self.fit_label_width()
@@ -2016,6 +2080,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         self.viewport().update()
         self.viewChanged.emit()
 
+    @_no_raise
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
         x = event.position().x()
         pos = event.position()

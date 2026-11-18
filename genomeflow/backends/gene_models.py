@@ -315,24 +315,21 @@ def gene_lines(g: Gene) -> list[str]:
 # --------------------------------------------------------------------------
 
 
-@dataclass
 class _Rec:
-    line: int
-    cols: list[str]
-    attrs: dict[str, str]
+    """One GFF line. Type, span and parents are worked out once: a genome GFF has
+    about a million lines, and each is looked at many times while genes are built."""
 
-    @property
-    def kind(self) -> str:
-        return self.cols[2].lower()
+    __slots__ = ("line", "cols", "attrs", "kind", "span", "parents")
 
-    @property
-    def span(self) -> tuple[int, int]:
-        return int(self.cols[3]) - 1, int(self.cols[4])
-
-    @property
-    def parents(self) -> list[str]:
-        p = self.attrs.get("Parent", "")
-        return [x for x in p.split(",") if x]
+    def __init__(self, line: int, cols: list[str], attrs: dict[str, str],
+                 span: tuple[int, int] | None = None) -> None:
+        self.line = line
+        self.cols = cols
+        self.attrs = attrs
+        self.kind = cols[2].lower()
+        self.span = span if span is not None else (int(cols[3]) - 1, int(cols[4]))
+        p = attrs.get("Parent")
+        self.parents = [x for x in p.split(",") if x] if p else []
 
 
 def _records(text: str):
@@ -364,10 +361,10 @@ def _parse_columns(ln: str, attrs_of) -> _Rec | None:
     if len(cols) < 9:
         return None
     try:
-        int(cols[3]), int(cols[4])
+        span = int(cols[3]) - 1, int(cols[4])
     except ValueError:
         return None
-    return _Rec(-1, cols, attrs_of(cols[8]))
+    return _Rec(-1, cols, attrs_of(cols[8]), span)
 
 
 def _fill_transcript(t: Transcript, children: list[_Rec]) -> None:
@@ -389,10 +386,17 @@ def _strand(value: str) -> str:
     return value if value in ("+", "-") else "."
 
 
-def _read_gff3(lines: list[str], doc: "GeneDocument") -> None:
+def _read_gff3(lines: list[str], doc: "GeneDocument", progress=None,
+               index: dict | None = None) -> None:
+    """``progress(status, frac)`` (0..1, in about 1% steps): the lines are read, then
+    the genes are put together. ``index`` gets each gene's raw lines and the slots as
+    line numbers (what ``GeneDocument`` caches)."""
     recs: list[_Rec] = []
+    every = max(1, len(lines) // 100)
     for i, ln in enumerate(lines):
-        if not ln.strip() or ln.startswith("#"):
+        if progress is not None and not i % every:
+            progress("Reading…", 0.7 * i / len(lines))
+        if not ln or ln[0] == "#":
             continue
         r = _parse_columns(ln, _gff_attrs)
         if r is not None:
@@ -440,7 +444,10 @@ def _read_gff3(lines: list[str], doc: "GeneDocument") -> None:
         doc.tx_gene[tid] = g.id
 
     made: dict[str, int] = {}      # gene -> its first line
-    for key, r in by_id.items():
+    every = max(1, len(by_id) // 50)
+    for n, (key, r) in enumerate(by_id.items()):
+        if progress is not None and not n % every:
+            progress("Building gene models…", 0.7 + 0.3 * n / len(by_id))
         seqid, ident = key
         parent = next((by_id[(seqid, p)] for p in r.parents if (seqid, p) in by_id), None)
         if parent is not None:
@@ -482,17 +489,24 @@ def _read_gff3(lines: list[str], doc: "GeneDocument") -> None:
         doc.genes[g.id] = g
         made[g.id] = r.line
 
-    keep: dict[str, list[str]] = {}
+    keep: dict[str, list[int]] = {}
     for i in sorted(owner):
-        keep.setdefault(owner[i], []).append(lines[i])
+        keep.setdefault(owner[i], []).append(i)
     first = {line: gid for gid, line in made.items()}
     for gid in doc.genes:
-        doc.genes[gid].raw = None if gid in shared else keep.get(gid)
+        got = None if gid in shared else keep.get(gid)
+        doc.genes[gid].raw = None if got is None else [lines[i] for i in got]
+    slots: list = []
     for i, ln in enumerate(lines):
         if i in first:
-            doc.slots.append(_Slot(first[i]))
+            slots.append(_Slot(first[i]))
         elif i not in owner or owner[i] not in doc.genes:
-            doc.slots.append(ln)
+            slots.append(i)
+    doc.slots.extend(lines[s] if isinstance(s, int) else s for s in slots)
+    if index is not None:
+        index["raw"] = {gid: keep.get(gid) for gid, g in doc.genes.items()
+                        if g.raw is not None}
+        index["slots"] = slots
 
 
 def _read_gtf(lines: list[str], doc: "GeneDocument") -> None:
@@ -578,7 +592,11 @@ class Edit:
 class GeneDocument:
     """The genes of one annotation file, their edits, and the way back."""
 
-    def __init__(self, path: Path, *, journal: bool = True) -> None:
+    def __init__(self, path: Path, *, journal: bool = True, progress=None,
+                 cache: bool = False) -> None:
+        """``progress(status, frac)`` (0..1) while a big file is read; it may raise
+        to stop. ``cache``: keep the parsed genes of a big GFF3 for the next time it
+        is opened unchanged (``parse_cache``)."""
         self.path = Path(path)
         self.genes: dict[str, Gene] = {}
         self.tx_gene: dict[str, str] = {}
@@ -593,19 +611,68 @@ class GeneDocument:
         self.on_seq: dict[str, dict[str, None]] = {}       # sequence -> its genes
         self._new_serial = 0
         self.journal = self.path.with_name(self.path.name + JOURNAL_SUFFIX) if journal else None
+        say = progress or (lambda status, frac: None)
+        say("Reading…", 0.0)
         data = self._read_bytes()
         self.digest = hashlib.sha1(data).hexdigest()
         lines, self.tail = _records(data.decode("utf-8", errors="replace"))
+        del data
         if _is_gtf(self.path, lines):
+            say("Reading…", 0.05)
             _read_gtf(lines, self)
-        else:
-            _read_gff3(lines, self)
+        elif not (cache and self._from_cache(lines, say)):
+            from genomeflow.backends import parse_cache
+
+            file_stamp = parse_cache.stamp(self.path) if cache else None
+            index: dict | None = {} if file_stamp is not None else None
+            _read_gff3(lines, self, progress=lambda st, f: say(st, 0.05 + 0.75 * f),
+                       index=index)
+            if index is not None and self.genes:
+                self._to_cache(index, file_stamp, len(lines))
         if not self.genes:
             raise gt.TrackError(f"No gene models found in {self.path.name}.")
         for gid, g in self.genes.items():
             self.on_seq.setdefault(g.seqid, {})[gid] = None
         if self.journal is not None:
+            say("Restoring edits…", 0.82)
             self._restore()
+
+    _CACHE_KIND = "gene-document"
+
+    def _from_cache(self, lines: list[str], say) -> bool:
+        """Genes, slots and warnings of this unchanged file as parsed before."""
+        from genomeflow.backends import parse_cache
+
+        say("Reading saved index…", 0.05)
+        got = parse_cache.load(self.path, self._CACHE_KIND)
+        if not isinstance(got, dict) or got.get("lines") != len(lines):
+            return False
+        say("Reading saved index…", 0.6)
+        raw = got["raw"]
+        for g in got["genes"]:
+            idx = raw.get(g.id)
+            g.raw = None if idx is None else [lines[i] for i in idx]
+            self.genes[g.id] = g
+            for t in g.transcripts:
+                self.tx_gene[t.id] = g.id
+        self.slots.extend(lines[s] if isinstance(s, int) else s for s in got["slots"])
+        self.warnings.extend(got["warnings"])
+        return True
+
+    def _to_cache(self, index: dict, file_stamp, n_lines: int) -> None:
+        from genomeflow.backends import parse_cache
+
+        # written on a worker thread while the track is shown. Edits work on deep
+        # copies (``_edit``), so these genes and transcripts do not change meanwhile;
+        # the raw lines are kept as line numbers (the file has the text).
+        genes = [copy.copy(g) for g in self.genes.values()]
+        for g in genes:
+            g.raw = None
+        parse_cache.save_in_background(
+            self.path, self._CACHE_KIND,
+            {"lines": n_lines, "genes": genes, "raw": index["raw"],
+             "slots": index["slots"], "warnings": list(self.warnings)},
+            file_stamp)
 
     def _read_bytes(self) -> bytes:
         if self.path.name.lower().endswith(".gz"):
@@ -2345,10 +2412,21 @@ class GeneEditTrack(gt.Track):
     format = "annotation"
     editable = True
 
-    def __init__(self, path: Path, name: str | None = None) -> None:
+    def __init__(self, path: Path, name: str | None = None, *,
+                 progress=None, cancel=None) -> None:
+        """``progress(status, frac)`` reports 0..1; ``cancel()`` returning True stops
+        with ``TrackError("Cancelled.")``."""
         stem = Path(path).name.removesuffix(CURATED_SUFFIX)
         super().__init__(path, name or f"{stem} {TRACK_SUFFIX}")
-        self.doc = GeneDocument(self.path)
+
+        def say(status: str, frac: float) -> None:
+            if cancel is not None and cancel():
+                raise gt.TrackError("Cancelled.")
+            if progress is not None:
+                progress(status, frac)
+
+        self.doc = GeneDocument(self.path, progress=lambda st, f: say(st, 0.85 * f),
+                                cache=True)
         self.warnings = list(self.doc.warnings)
         self.settings["editable"] = True
         self.selected: list[str] = []
@@ -2361,7 +2439,11 @@ class GeneEditTrack(gt.Track):
         self.previews: dict[str, list] = {}
         self.preview_current: int | None = None      # framed (under the mouse)
         self.preview_on: set = set()                  # ticked: normal colours
-        for seqid in self.doc.seqids():
+        seqids = self.doc.seqids()
+        every = max(1, len(seqids) // 30)
+        for n, seqid in enumerate(seqids):
+            if not n % every:
+                say("Indexing…", 0.85 + 0.15 * n / len(seqids))
             self._rebuild(seqid)
 
     def feature_types(self) -> list[str]:

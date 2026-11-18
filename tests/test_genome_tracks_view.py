@@ -4549,3 +4549,61 @@ def test_extract_insertion_sequences_of_one_track_in_the_selected_region(
     act = next(x for x in menu.actions() if x.text() == "Extract insertion sequences…")
     assert not act.isEnabled()
     panel.close()
+
+
+def test_zooming_in_and_out_keeps_the_selection_in_place(qapp, tmp_path):
+    """Zoom out and back in many times: the selected region stays where it was on
+    screen (the whole-pixel scroll position used to make the view creep sideways)."""
+    fa = tmp_path / "big.fa"
+    seq = "ACGT" * 1_250_000
+    fa.write_text(">chr1\n" + "\n".join(seq[i:i + 100] for i in range(0, len(seq), 100)) + "\n")
+    session = gt.session_path_for(fa)
+    gt.write_session(session, fa, [])
+    panel = cv.ContigViewPanel(session)
+    panel.resize(1300, 600)
+    panel.show()
+    qapp.processEvents()
+    c = panel.canvas
+    c.show_range(2_496_394, 2_500_970)
+    c.set_region_selection(2_500_813, 2_500_880)
+    mid = (2_500_813 + 2_500_880) / 2
+    x0 = c.x_of(mid)
+    for _ in range(6):
+        for _k in range(7):
+            c.zoom(0.66)
+        for _k in range(7):
+            c.zoom(1.5)
+    qapp.processEvents()
+    assert abs(c.x_of(mid) - x0) <= 2
+    c.set_region_selection(None)                  # the pointer's base stays put too
+    x = c.label_w + 300.0
+    bp = c.bp_at(x)
+    for _ in range(6):
+        for _k in range(7):
+            c.zoom(0.66, x)
+        for _k in range(7):
+            c.zoom(1.5, x)
+    assert abs(c.x_of(bp) - x) <= 2
+    panel.close()
+
+
+def test_zoom_to_bases_on_a_very_long_chromosome_keeps_the_scroll_bar_in_range(
+        qapp, genome, monkeypatch):
+    """On a 231 Mb chromosome the bases at 12 px each are wider than a scroll bar can
+    hold (2^31 px): the double-click zoom to the bases raised OverflowError and PySide
+    crashed the app. The closest zoom now stops where the sequence still fits."""
+    session = gt.session_path_for(genome)
+    gt.write_session(session, genome, [])
+    panel = cv.ContigViewPanel(session)
+    panel.resize(1300, 600)
+    c = panel.canvas
+    monkeypatch.setattr(c.model, "length", 231_497_844, raising=False)
+    c.show_base(200_000_000, zoom_to_letters=True)
+    h = c.horizontalScrollBar()
+    assert c.ppb * c.model.length <= cv.SCROLL_PX_MAX and c.ppb >= cv.LETTER_PPB
+    assert h.maximum() <= 2**31 - 1
+    assert abs(c.bp_at(c.label_w + c._data_w() / 2) - 200_000_000) <= 2
+    c.zoom(4.0)                                    # stays at the cap, no error
+    assert c.ppb * c.model.length <= cv.SCROLL_PX_MAX
+    monkeypatch.undo()
+    panel.close()

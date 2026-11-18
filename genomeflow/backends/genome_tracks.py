@@ -723,7 +723,7 @@ class AnnotationTrack(Track):
     def __init__(self, path: Path, name: str | None = None, *,
                  progress=None, cancel=None) -> None:
         super().__init__(path, name)
-        from genomeflow.backends.gff_features import parse_annotation
+        from genomeflow.backends import parse_cache
 
         def _check() -> None:
             if cancel is not None and cancel():
@@ -737,6 +737,31 @@ class AnnotationTrack(Track):
 
         p = self.path
         _check()
+        # a big file parsed before (unchanged since): its items, without parsing again
+        if progress is not None:
+            progress("Reading saved index…", 0.0)
+        shown = parse_cache.load(p, "annotation-track")
+        if shown is None:
+            file_stamp = parse_cache.stamp(p)
+            shown = self._parse(p, progress, on_read, cancel, _check)
+            # written while the track is already shown; the lists are not changed later
+            parse_cache.save_in_background(p, "annotation-track",
+                                           {c: list(v) for c, v in shown.items()},
+                                           file_stamp)
+        _check()
+        if progress is not None:
+            progress("Indexing…", 0.96)
+        self._chroms = {c: ChromIndex(v) for c, v in shown.items()}
+        self._gene_rows: dict = {}
+        self._gene_base: dict[str, int] = {}
+        if progress is not None:
+            progress("Done", 1.0)
+
+    @staticmethod
+    def _parse(p: Path, progress, on_read, cancel, _check) -> dict[str, list[TrackItem]]:
+        """Items to show per sequence, read from the file."""
+        from genomeflow.backends.gff_features import parse_annotation
+
         if p.name.lower().endswith(".gz") and not p.name.lower().endswith(".vcf.gz"):
             feats = _parse_gz_annotation(p, progress=on_read, cancel=cancel)
         else:
@@ -750,20 +775,14 @@ class AnnotationTrack(Track):
         if not feats:
             raise TrackError(f"No features found in {p.name}.")
         if progress is not None:
-            progress("Building gene models…", 0.88)
+            progress("Building gene models…", 0.86)
         by_chrom: dict[str, list[TrackItem]] = {}
         for chrom, item in fold_gene_models(feats):
             by_chrom.setdefault(chrom, []).append(item)
+        del feats
         _check()
-        if progress is not None:
-            progress("Indexing…", 0.94)
         # Same idea as the editing track: gene models (+ TEs etc.), not NCBI clutter
-        self._chroms = {c: ChromIndex(_annotation_items_for_display(v))
-                        for c, v in by_chrom.items()}
-        self._gene_rows: dict = {}
-        self._gene_base: dict[str, int] = {}
-        if progress is not None:
-            progress("Done", 1.0)
+        return {c: _annotation_items_for_display(v) for c, v in by_chrom.items()}
 
     def feature_types(self) -> list[str]:
         seen: dict[str, None] = {}
@@ -4657,7 +4676,7 @@ def open_track(path: Path, *, reference_names: Iterable[str] = (),
     if kind == "annotation" and (settings or {}).get("editable"):
         from genomeflow.backends.gene_models import GeneEditTrack
 
-        track = GeneEditTrack(path)
+        track = GeneEditTrack(path, progress=progress, cancel=cancel)
         if progress is not None:
             progress("Done", 1.0)
     elif kind == "annotation":
