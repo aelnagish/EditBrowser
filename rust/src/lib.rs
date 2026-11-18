@@ -5,10 +5,12 @@ mod bam;
 mod bgzf;
 mod index;
 mod pack;
+mod paint;
 
 use std::sync::{Arc, Mutex};
 
-use numpy::{IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1};
+use numpy::{IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1,
+            PyReadwriteArray1};
 use pyo3::exceptions::{PyKeyError, PyOSError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyList, PyString, PyTuple};
@@ -380,10 +382,45 @@ fn block_arrays<'py>(py: Python<'py>, records: Vec<PyRef<'py, Record>>)
     (bs.into_pyarray(py), be.into_pyarray(py))
 }
 
+/// Fill rectangles into a layer (premultiplied ARGB32 pixels as uint32, ``stride``
+/// pixels per row, top left at device pixel ``ox``, ``oy``) as Qt's aliased painter
+/// would on a device whose drawable part is ``clip`` (left, top, right, bottom,
+/// inclusive) under the transform ``sx``, ``sy``, ``dx``, ``dy``; see paint.rs.
+/// Colours are unpremultiplied 0xAARRGGBB, one per rectangle.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn fill_rects(py: Python<'_>, mut buf: PyReadwriteArray1<u32>, width: usize, height: usize,
+              stride: usize, ox: i64, oy: i64, clip: (i64, i64, i64, i64),
+              sx: f64, sy: f64, dx: f64, dy: f64,
+              x: PyReadonlyArray1<f64>, y: PyReadonlyArray1<f64>,
+              w: PyReadonlyArray1<f64>, h: PyReadonlyArray1<f64>,
+              color: PyReadonlyArray1<u32>) -> PyResult<()> {
+    let b = buf.as_slice_mut()?;
+    if stride < width || b.len() < stride * height {
+        return Err(PyValueError::new_err("image buffer smaller than its size"));
+    }
+    let (x, y, w, h, c) = (x.as_slice()?, y.as_slice()?, w.as_slice()?, h.as_slice()?,
+                           color.as_slice()?);
+    py.detach(|| paint::fill_rects(b, width, height, stride, ox, oy, clip, sx, sy, dx, dy,
+                                   x, y, w, h, c));
+    Ok(())
+}
+
+/// Which insertion marks to keep (sorted by row, then x); see paint.rs.
+#[pyfunction]
+#[pyo3(signature = (x, y, lengths, widths, pad = 1.0))]
+fn collapse_ins<'py>(py: Python<'py>, x: PyReadonlyArray1<f64>, y: PyReadonlyArray1<f64>,
+                     lengths: PyReadonlyArray1<i64>, widths: PyReadonlyArray1<f64>, pad: f64)
+                     -> PyResult<Bound<'py, PyArray1<bool>>> {
+    let keep = paint::collapse_ins(x.as_slice()?, y.as_slice()?, lengths.as_slice()?,
+                                   widths.as_slice()?, pad);
+    Ok(keep.into_pyarray(py))
+}
+
 #[pymodule]
 fn genomeflow_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
-    m.add("API", 1)?;
+    m.add("API", 2)?;
     m.add_class::<BamFile>()?;
     m.add_class::<Record>()?;
     m.add_function(wrap_pyfunction!(pack_rows, m)?)?;
@@ -391,5 +428,7 @@ fn genomeflow_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(pack_left, m)?)?;
     m.add_function(wrap_pyfunction!(mismatches, m)?)?;
     m.add_function(wrap_pyfunction!(block_arrays, m)?)?;
+    m.add_function(wrap_pyfunction!(fill_rects, m)?)?;
+    m.add_function(wrap_pyfunction!(collapse_ins, m)?)?;
     Ok(())
 }

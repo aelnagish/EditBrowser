@@ -982,3 +982,66 @@ def test_reads_are_limited_by_their_number_not_the_width(tmp_path, monkeypatch):
     monkeypatch.setattr(t, "_density_near", lambda s, e: None)       # not known yet
     assert t.reads_visible(0, gt.READS_UNKNOWN_DEPTH_SPAN)
     assert not t.reads_visible(0, gt.READS_UNKNOWN_DEPTH_SPAN + 1)
+
+
+def test_bam_rows_stay_put_when_tiles_come_in_at_the_edges():
+    """Scrolling a wide view of long reads: once the rows fill the view, tiles added
+    at either edge never move a read already drawn, and only the base pairs the new
+    reads reach count as changed (the rest of the picture is kept)."""
+    import random
+    T = 1000
+    rnd = random.Random(3)
+
+    def tile(t):
+        out = []
+        for _ in range(30):
+            s = t * T + rnd.randrange(T)
+            out.append(_item(s, s + rnd.randrange(200, 2500)))
+        out.sort(key=lambda it: it.start)
+        return out
+
+    r = gt._BamRegion("chr1", 1, T)
+    for t in range(5, 9):
+        r.add_right(t, tile(t))
+    r.settled = True
+    rows = {id(it): row for it, row in r.query(0, 20 * T)}
+    v_mid = r.version_for(6 * T, 7 * T)
+    r.add_right(9, tile(9))
+    r.add_left(4, tile(4))
+    after = {id(it): row for it, row in r.query(0, 20 * T)}
+    assert all(after[k] == v for k, v in rows.items())
+    # no two reads in one row overlap
+    by_row: dict = {}
+    for it, row in r.query(0, 20 * T):
+        by_row.setdefault(row, []).append((it.start, it.end))
+    for spans in by_row.values():
+        spans.sort()
+        assert all(a[1] <= b[0] for a, b in zip(spans, spans[1:]))
+    # between what the new tiles' reads reach (tile 4's end by 7.5 kb, tile 9's start
+    # at 9 kb): unchanged, so the drawn picture there is kept
+    assert r.version_for(7600, 8900) == v_mid
+    assert r.version_for(9 * T, 10 * T) > v_mid
+    assert r.version_for(5 * T, 6 * T) > v_mid
+    r.drop_left(6)
+    assert all(row == rows.get(id(it), row) for it, row in r.query(0, 20 * T))
+
+
+def test_decoded_reads_of_all_bam_tracks_share_one_memory_budget():
+    """Each BAM track kept up to 800,000 decoded reads (six deep tracks: gigabytes).
+    Now every track's cache shares one budget: the tile used longest ago, in any
+    track, goes first, and the newest tile is always kept."""
+    pool = gt._ReadMemory(budget=10 * gt._reads_bytes(list(range(100))))   # ten tiles
+    a = gt._WindowCache(size=100, pool=pool)
+    b = gt._WindowCache(size=100, pool=pool)
+    tile = lambda: [_item(i, i) for i in range(100)]   # noqa: E731 - no aligned bases
+    for k in range(6):
+        a.put(("a", k), (tile(), False))
+    a.get(("a", 0))                                    # used again: kept longer
+    for k in range(6):
+        b.put(("b", k), (tile(), False))
+    assert pool.total <= pool.budget
+    assert a.get(("a", 0)) is not None and a.get(("a", 1)) is None
+    assert b.get(("b", 5)) is not None
+    a.clear()
+    b.clear()
+    assert pool.total == 0

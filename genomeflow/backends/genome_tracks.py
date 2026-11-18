@@ -95,7 +95,7 @@ def _load_rust():
         import genomeflow_rs as rs
     except Exception:  # noqa: BLE001 - not built, or built for another Python
         return None
-    return rs if getattr(rs, "API", None) == 1 else None
+    return rs if getattr(rs, "API", 0) >= 1 else None
 
 
 _RS = _load_rust()
@@ -1751,17 +1751,84 @@ def _strand_from_pysam(aln) -> int:
     return 2
 
 
+def _reads_bytes(items, starts=None, ends=None) -> int:
+    """About how much memory a list of reads takes: ~700 bytes each (the read, its
+    record and what is worked out from it) plus ~2 bytes per aligned base (bases and
+    qualities: long reads are mostly that)."""
+    n = len(items) if items is not None else 0
+    if not n:
+        return 0
+    if starts is None:
+        cols = getattr(items, "cols", None)
+        if cols is not None and len(cols[0]) == n:
+            starts, ends = cols[0], cols[1]
+    if starts is not None and len(starts) == n:
+        return 700 * n + 2 * int(np.subtract(ends, starts).sum())
+    return 1500 * n
+
+
+class _ReadMemory:
+    """One budget for the decoded reads of every BAM track together: past it, the
+    tile used longest ago (in any track) is let go. Six deep tracks each keeping up
+    to 800,000 reads took 8 GB."""
+
+    def __init__(self, budget: int) -> None:
+        import threading
+        import weakref
+
+        self.budget = budget
+        self.total = 0
+        self.clock = 0
+        self.lock = threading.RLock()
+        self.caches = weakref.WeakSet()
+
+    def tick(self) -> int:
+        self.clock += 1
+        return self.clock
+
+    def shrink(self, keep) -> None:
+        """Drop least recently used tiles until under budget (never ``keep``)."""
+        while self.total > self.budget:
+            best = None
+            for cache in list(self.caches):
+                for key in cache._data:
+                    if cache is keep[0] and key == keep[1]:
+                        continue
+                    tk = cache._ticks.get(key, 0)
+                    if best is None or tk < best[0]:
+                        best = (tk, cache, key)
+                    break                 # the first is the oldest of that cache
+            if best is None:
+                return
+            best[1]._drop(best[2])
+
+
+READ_CACHE_BYTES = 800_000_000      # decoded reads kept, all BAM tracks together
+_READ_MEMORY = _ReadMemory(READ_CACHE_BYTES)
+
+
 class _WindowCache:
     """Least recently used entries, at most ``size`` of them and, when ``max_reads``
     is set, at most that many reads in all (an entry is ``(reads, ...)``): many
     shallow tiles fit for a wide view, while deep tiles (each up to BAM_FETCH_LIMIT
-    reads) still cannot fill the memory."""
+    reads) still cannot fill the memory. With ``pool`` (a ``_ReadMemory``), every
+    cache sharing it also stays under its byte budget together."""
 
-    def __init__(self, size: int = 6, max_reads: int | None = None) -> None:
+    def __init__(self, size: int = 6, max_reads: int | None = None,
+                 pool: _ReadMemory | None = None) -> None:
+        import threading
+
         self._data: OrderedDict = OrderedDict()
         self.size = size
         self.max_reads = max_reads
         self._reads = 0
+        self.pool = pool
+        self._ticks: dict = {}
+        self._bytes: dict = {}
+        self._lock = pool.lock if pool is not None else threading.RLock()
+        if pool is not None:
+            with self._lock:
+                pool.caches.add(self)
 
     @staticmethod
     def _weight(value) -> int:
@@ -1771,23 +1838,57 @@ class _WindowCache:
             return 0
 
     def get(self, key):
-        if key in self._data:
-            self._data.move_to_end(key)
-            return self._data[key]
-        return None
+        with self._lock:
+            if key in self._data:
+                self._data.move_to_end(key)
+                if self.pool is not None:
+                    self._ticks[key] = self.pool.tick()
+                return self._data[key]
+            return None
+
+    def _drop(self, key) -> None:
+        gone = self._data.pop(key, None)
+        if gone is None:
+            return
+        self._reads -= self._weight(gone)
+        self._ticks.pop(key, None)
+        b = self._bytes.pop(key, 0)
+        if self.pool is not None:
+            self.pool.total -= b
+
+    def clear(self) -> None:
+        with self._lock:
+            for key in list(self._data):
+                self._drop(key)
 
     def put(self, key, value) -> None:
-        old = self._data.get(key)
-        if old is not None:
-            self._reads -= self._weight(old)
-        self._data[key] = value
-        self._reads += self._weight(value)
-        self._data.move_to_end(key)
-        while len(self._data) > 1 and (
-                len(self._data) > self.size
-                or (self.max_reads is not None and self._reads > self.max_reads)):
-            _k, gone = self._data.popitem(last=False)
-            self._reads -= self._weight(gone)
+        with self._lock:
+            if key in self._data:
+                self._drop(key)
+            self._data[key] = value
+            self._reads += self._weight(value)
+            if self.pool is not None:
+                try:
+                    b = _reads_bytes(value[0])
+                except (TypeError, IndexError, KeyError):
+                    b = 0
+                self._bytes[key] = b
+                self._ticks[key] = self.pool.tick()
+                self.pool.total += b
+            while len(self._data) > 1 and (
+                    len(self._data) > self.size
+                    or (self.max_reads is not None and self._reads > self.max_reads)):
+                self._drop(next(iter(self._data)))
+            if self.pool is not None:
+                self.pool.shrink((self, key))
+
+    def __del__(self) -> None:
+        pool = getattr(self, "pool", None)
+        if pool is not None:
+            try:
+                pool.total -= sum(self._bytes.values())
+            except Exception:  # noqa: BLE001, S110 - shutting down
+                pass
 
 
 def _pack_right(starts, ends, last_end: list[int], first_start: list[int],
@@ -1887,7 +1988,14 @@ class _BamRegion:
     start, rows filled left-to-right) over every loaded tile together, so long
     ONT reads that begin left of the view sit on top like in IGV."""
 
-    MAX_TILES = 32
+    MAX_TILES = 32       # at least; wider read windows hold more (see max_tiles)
+
+    @staticmethod
+    def max_tiles(tile: int) -> int:
+        """Tiles one region may hold: three read windows and a little (the view, the
+        rows laid out a view ahead of a scroll, and room behind), so a sideways scroll
+        at the widest setting is not past it after a single view."""
+        return max(_BamRegion.MAX_TILES, 3 * (-(-BAM_READ_WINDOW // tile)) + 6)
 
     def __init__(self, key: str, serial: int, tile: int, group_fn=None,
                  pairs: bool = False) -> None:
@@ -1905,6 +2013,38 @@ class _BamRegion:
         self.last_end: list[int] = []
         self.first_start: list[int] = []
         self.max_len = 0
+        # tiles dropped from one side (a long scroll): rows are then added to as they
+        # are (no IGV repack, which would move every read already drawn)
+        self.trimmed = False
+        # the rows have filled the place on screen once: from then on tiles coming in
+        # at the edges are packed onto the rows as they are (an IGV repack of every
+        # tile moved the reads already drawn, so they jumped about after a scroll)
+        self.settled = False
+        # Rows of reads already placed never move when a tile is packed onto the
+        # rows as they are: only the base pairs it reaches are drawn again. ``base``
+        # is the pack of every tile (an IGV repack); ``edits`` the spans changed since.
+        self.base = 0
+        self.edits: list[tuple[int, int, int]] = []
+
+    def _edited(self, lo_bp: int, hi_bp: int) -> None:
+        self.pack_id += 1
+        if len(self.edits) >= 256:         # a very long scroll: draw everything again
+            self.base, self.edits = self.pack_id, []
+        else:
+            self.edits.append((self.pack_id, int(lo_bp), int(hi_bp)))
+
+    def version_for(self, start: int, end: int) -> int:
+        """The last change of the rows over [start, end)."""
+        v = self.base
+        for i, lo, hi in self.edits:
+            if lo < end and hi > start and i > v:
+                v = i
+        return v
+
+    def _new_reads_span(self, t: int, ix) -> tuple[int, int]:
+        lo = t * self.tile
+        hi = int(ix.ends.max()) if len(ix) else lo + self.tile
+        return lo, max(hi, lo + self.tile)
 
     def _chunk(self, items: list[TrackItem]) -> ChromIndex:
         ix = ChromIndex(items)
@@ -1914,7 +2054,51 @@ class _BamRegion:
             ix._blk, ix._depth = pre
         if len(ix):
             self.max_len = max(self.max_len, int((ix.ends - ix.starts).max()))
+        ix._mem = _reads_bytes(ix.items, ix.starts, ix.ends)
         return ix
+
+    def mem(self) -> int:
+        """About how much memory the reads of the rows take (see ``_reads_bytes``)."""
+        return sum(getattr(ix, "_mem", 0) for ix in list(self.chunks.values()))
+
+    def can_trim(self) -> bool:
+        return not self.pairs and self.group_fn is None
+
+    def _row_bounds(self) -> None:
+        """Each row's first start and last end from the reads still held."""
+        n = len(self.last_end)
+        le = [-(10 ** 18)] * n
+        fs = [10 ** 18] * n
+        for ix in list(self.chunks.values()):
+            if not len(ix):
+                continue
+            lanes = np.asarray(ix._lanes, dtype=np.int64)
+            for r_, s_, e_ in zip(lanes.tolist(), ix.starts.tolist(), ix.ends.tolist()):
+                if s_ < fs[r_]:
+                    fs[r_] = s_
+                if e_ > le[r_]:
+                    le[r_] = e_
+        self.last_end, self.first_start = le, fs
+
+    def drop_left(self, new_lo: int) -> None:
+        """Forget the tiles left of ``new_lo``; every other read keeps its row."""
+        if new_lo <= self.lo:
+            return
+        self.chunks = {t: ix for t, ix in self.chunks.items() if t >= new_lo}
+        self._edited(self.lo * self.tile, new_lo * self.tile + self.max_len)
+        self.lo = new_lo
+        self.trimmed = True
+        self._row_bounds()
+
+    def drop_right(self, new_hi: int) -> None:
+        """Forget the tiles from ``new_hi`` on; every other read keeps its row."""
+        if new_hi >= self.hi:
+            return
+        self.chunks = {t: ix for t, ix in self.chunks.items() if t < new_hi}
+        self._edited(new_hi * self.tile, self.hi * self.tile + self.max_len)
+        self.hi = new_hi
+        self.trimmed = True
+        self._row_bounds()
 
     def add_right(self, t: int, items: list[TrackItem]) -> None:
         ix = self._chunk(items)
@@ -1922,6 +2106,10 @@ class _BamRegion:
             self.lo = t
         self.chunks[t] = ix
         self.hi = t + 1
+        if (self.trimmed or self.settled) and self.can_trim():
+            ix._lanes = _pack_right(ix.starts, ix.ends, self.last_end, self.first_start)
+            self._edited(*self._new_reads_span(t, ix))
+            return
         if self.pairs:
             ix._lanes = _pack_right_pairs(ix.items, ix.starts, ix.ends, self.last_end,
                                           self.first_start, self.placed, self.key)
@@ -1933,6 +2121,10 @@ class _BamRegion:
         ix = self._chunk(items)
         self.chunks[t] = ix
         self.lo = t
+        if (self.trimmed or self.settled) and self.can_trim():
+            ix._lanes = _pack_left(ix.starts, ix.ends, self.last_end, self.first_start)
+            self._edited(*self._new_reads_span(t, ix))
+            return
         if self.pairs:
             ix._lanes = _pack_left_pairs(ix.items, ix.starts, ix.ends, self.last_end,
                                          self.first_start, self.placed, self.key)
@@ -1943,6 +2135,7 @@ class _BamRegion:
     def _repack_all(self) -> None:
         """IGV pack over every loaded tile (and each group, when grouping)."""
         self.pack_id += 1
+        self.base, self.edits = self.pack_id, []
         self.last_end = []
         self.first_start = []
         self.groups = {}
@@ -2042,9 +2235,12 @@ class _BamRegion:
                                                   self.hi * self.tile >= length)
 
     def _chunks_for(self, start: int, end: int):
+        chunks = self.chunks             # one dict: a trim swaps it, never edits it
         first = max(self.lo, (start - self.max_len) // self.tile)
         for t in range(first, min(self.hi, end // self.tile + 1)):
-            yield self.chunks[t]
+            ix = chunks.get(t)
+            if ix is not None:
+                yield ix
 
     def query(self, start: int, end: int) -> list[tuple[TrackItem, int]]:
         out = []
@@ -2477,6 +2673,8 @@ class IndexedBamTrack(Track):
 
     format = "bam"
     read_window = BAM_READ_WINDOW     # set for every BAM by ``set_read_limits``
+    LEAD_ROWS_MAX = 500_000           # rows laid out ahead of a scroll at most (bp)
+    REGION_BYTES = 250_000_000        # reads in one track's rows, about, before trimming
     TILE = 25_000               # smaller tiles: the first reads of a new place come sooner
     PAINT_WAIT = 0.015          # while drawing, wait at most this long for a tile (s)
     SAMPLE_BP = 50              # deep tiles keep at most a few reads starting per 50 bp
@@ -2542,7 +2740,7 @@ class IndexedBamTrack(Track):
         # deep tiles are capped by reads (16 full tiles, as before) so memory does
         # not grow
         self._cache = _WindowCache(size=3 * BAM_READ_WINDOW_MAX // self.TILE + 8,
-                                   max_reads=16 * BAM_FETCH_LIMIT)
+                                   max_reads=16 * BAM_FETCH_LIMIT, pool=_READ_MEMORY)
         self._region = None          # (name, start, end, ChromIndex, serial)
         self._view_req = None        # (chromosome, start, end) the view last asked for
         self._region_serial = 0
@@ -2966,21 +3164,30 @@ class IndexedBamTrack(Track):
         want_lo, want_hi = max(0, start), min(length, end)
         T = self.TILE
         self._want = (key, want_lo // T, max(want_lo, want_hi - 1) // T)
-        # scrolling: the rows reach a tile past the view's edge, so the columns about
-        # to come in are drawn before they do (the view waits for them, not blanks)
+        # scrolling (set by the view): the rows reach a whole view past the edge it
+        # moves toward (laid out in the background, a tile per frame), so the columns
+        # about to come in are drawn before they do; the reads of two views further
+        # on are read from the file meanwhile. ``span`` may be one picture tile: the
+        # view's own width sets how far.
+        view_span = span
+        if vr is not None and vr[0] == key and vr[2] > vr[1]:
+            view_span = max(span, vr[2] - vr[1])
+        lead_rows = max(T, min(view_span, self.LEAD_ROWS_MAX))
         if self.read_lead > 0:
-            want_hi = min(length, want_hi + T)
+            want_hi = min(length, want_hi + lead_rows)
         elif self.read_lead < 0:
-            want_lo = max(0, want_lo - T)
+            want_lo = max(0, want_lo - lead_rows)
         lo_x, hi_x = span // 2, span // 2
-        # scrolling sideways (set by the view): a whole view further on that side
         if self.read_lead > 0:
-            hi_x += span
+            hi_x += lead_rows + 2 * view_span
         elif self.read_lead < 0:
-            lo_x += span
+            lo_x += lead_rows + 2 * view_span
         ahead = range(max(0, (start - lo_x) // T), min(length, end + hi_x) // T + 1)
         deadline = self._deadline if self._nonblocking else None
         r = self._region
+        if (r is not None and r.key == key and not r.settled and vr is not None
+                and vr[0] == key and r.covers(vr[1], min(vr[2], length), length)):
+            r.settled = True
         if r is not None and r.key == key and r.covers(want_lo, want_hi, length):
             for t in (*ahead, r.lo - 1, r.hi):
                 self._prefetch(key, t)
@@ -3005,8 +3212,39 @@ class IndexedBamTrack(Track):
         # takes ~30 ms): the view keeps its picture and is told when they are in.
         # Pairs and groups keep their own placement state, so they stay inline.
         bg = drawing and not self.pairs and self._group_fn is None
-        if (r is None or r.key != key or want_hi // T < r.lo - 1 or want_lo // T > r.hi
-                or r.hi - r.lo >= _BamRegion.MAX_TILES):
+        cap = _BamRegion.max_tiles(T)
+        vr = self._view_req
+        mine = r is not None and r.key == key
+        # The rows still reach the place on screen (or its edge): a request a few
+        # tiles away is the view having moved on. Grow the rows toward it, tile by
+        # tile, rather than starting them over there (that blanked the reads and
+        # rebuilt them, again and again while the tiles of a wide view came in).
+        near_view = (mine and vr is not None and vr[0] == key
+                     and not (vr[2] // T < r.lo - 1 or vr[1] // T > r.hi))
+        apart = mine and (want_hi // T < r.lo - 1 or want_lo // T > r.hi)
+        # too many tiles, or (deep reads) too much memory: six deep tracks each with
+        # 30 tiles of 30,000 reads took gigabytes
+        big = mine and (r.hi - r.lo >= cap or r.mem() > self.REGION_BYTES)
+        if (big and r.can_trim() and (not apart or near_view)):
+            # A long scroll: drop the far side instead of starting the rows again
+            # (that blanked the reads and filled them back tile by tile: the flash
+            # after scrolling a wide view of long reads). Rows on screen stay put.
+            keep = -(-r.max_len // T) + 2      # the long reads reaching into the view
+            k_lo, k_hi = want_lo, want_hi
+            if near_view:                      # never drop what is on screen
+                k_lo, k_hi = min(k_lo, vr[1]), max(k_hi, vr[2])
+            if k_lo // T > r.lo + keep:
+                r.drop_left(min(k_lo // T - keep, r.hi - 1))
+            if (r.hi - r.lo >= cap or r.mem() > self.REGION_BYTES) \
+                    and k_hi // T + 2 < r.hi:
+                r.drop_right(max(k_hi // T + 2, r.lo + 1))
+        if (vr is not None and vr[0] == key and (not mine or apart)
+                and (want_hi < vr[1] - T or want_lo > vr[2] + T)):
+            # A tile beside the view (drawn ahead in the background) is not where the
+            # view is: it must not start the rows over there (only the view may). That threw the view's
+            # rows away again and again (reads flashed for seconds after a scroll).
+            return r if r is not None and r.key == key else None
+        if (not mine or (apart and not near_view) or r.hi - r.lo >= cap):
             first = want_lo // T
             # a new place: the tiles of the view first, queued reads elsewhere dropped
             self._cancel_far(key, {(key, t) for t in ahead})
@@ -3231,7 +3469,7 @@ class IndexedBamTrack(Track):
         # tracks (and the left of the view) showed coverage with no reads until
         # the bake budget caught up.
         # pack_id changes when IGV-repack reshuffles rows (new tiles loaded)
-        ver = (r.serial, r.pack_id)
+        ver = (r.serial, r.version_for(start, end))
         return (*ver, tuple(sorted(r.groups))) if self.grouped else ver
 
     def _grouping_changed(self) -> None:

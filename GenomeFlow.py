@@ -14,7 +14,8 @@ ROOT = Path(__file__).resolve().parent
 _HANDED_OVER = "GENOMEFLOW_LAUNCHED"
 _BUNDLED = "GENOMEFLOW_BUNDLED"           # set inside the app bundle: do not start it again
 _LIBS = "import numpy, PySide6.QtWidgets"
-_PROBE = _LIBS + ", genomeflow_rs"
+_RUST_API = 2                            # rust/src/lib.rs "API": built again when older
+_PROBE = _LIBS + f", genomeflow_rs; assert genomeflow_rs.API >= {_RUST_API}"
 _RUST_HELP = ("GenomeFlow needs its Rust helpers and could not build them. Install Rust "
               "from https://rustup.rs, then run rust/build.sh in "
               f"{ROOT} and start GenomeFlow again.")
@@ -29,7 +30,8 @@ def _build_rust(command: list[str]) -> None:
     build = ROOT / "rust" / "build.sh"
     if os.name == "nt" or not build.exists():
         raise SystemExit(_RUST_HELP)
-    print("Building GenomeFlow's Rust helpers (first run only, a few minutes)…", flush=True)
+    print("Building GenomeFlow's Rust helpers (first run or after an update, a few "
+          "minutes)…", flush=True)
     # [arch -arm64] bash build.sh <python>: the build runs as the venv's Python does
     if subprocess.call([*command[:-1], "/bin/bash", str(build), command[-1]]) \
             or not _works(command):
@@ -104,9 +106,13 @@ def _start_as_mac_app() -> None:
 
 if __name__ == "__main__":
     try:
-        import genomeflow_rs  # noqa: F401
+        import genomeflow_rs
         import numpy  # noqa: F401
         import PySide6.QtWidgets  # noqa: F401
+
+        if getattr(genomeflow_rs, "API", 0) < _RUST_API:
+            # built from an older rust/: the .venv's copy is built again below
+            raise ImportError("genomeflow_rs is out of date", name="genomeflow_rs")
     except ImportError as exc:
         if os.environ.get(_HANDED_OVER):
             if exc.name == "genomeflow_rs":

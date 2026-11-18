@@ -448,3 +448,72 @@ def test_without_the_helpers_bams_cannot_open(data, monkeypatch, capsys):
         gt.pack_rows(np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64))
     assert cli.main([]) == 1
     assert "genomeflow_rs" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("dpr", [1.0, 2.0])
+def test_compiled_bar_filling_gives_the_same_pixels_as_qt(qapp, dpr):
+    """Read bars, mismatches and insertion ticks are filled by genomeflow_rs: pixel
+    for pixel what QPainter.drawRects gives (rounding at half pixels, see-through
+    colours, edges past the image), so pictures look exactly as before."""
+    import random
+
+    import numpy as np
+    from PySide6.QtCore import QRectF, Qt
+    from PySide6.QtGui import QColor, QImage, QPainter
+
+    from genomeflow.widgets.genome_tracks_view import _fill_rects_fast
+
+    rnd = random.Random(7)
+    np.random.seed(7)
+    pal = [QColor(200, 30, 30), QColor(30, 30, 200, 90), QColor(10, 200, 10, 200)]
+    for trial in range(60):
+        n = 300
+        x = np.random.uniform(-40, 140, n)
+        if trial % 2:
+            x = np.round(x * 4) / 4              # edges exactly on half pixels
+        y = np.round(np.random.uniform(-20, 80, n) * 2) / 2
+        w = np.where(np.random.rand(n) < .5, np.random.uniform(0, 3, n),
+                     np.random.uniform(0, 40, n))
+        h = np.random.uniform(0.3, 9, n)
+        ci = np.sort(np.random.randint(0, 3, n))
+        tx = rnd.choice([rnd.uniform(-30, 30), 34.0, 3.25])
+        out = []
+        for compiled in (False, True):
+            img = QImage(int(100 * dpr), int(60 * dpr), QImage.Format.Format_ARGB32_Premultiplied)
+            img.setDevicePixelRatio(dpr)
+            img.fill(0)
+            p = QPainter(img)
+            p.translate(tx, 0)
+            p.setPen(Qt.PenStyle.NoPen)
+            if compiled:
+                colors = np.asarray([pal[k].rgba() for k in ci], dtype=np.uint32)
+                assert _fill_rects_fast(p, x, y, w, h, colors)
+            else:
+                for k in range(3):
+                    sel = ci == k
+                    p.setBrush(pal[k])
+                    p.drawRects([QRectF(*r) for r in zip(x[sel], y[sel], w[sel], h[sel])])
+            p.end()
+            a = np.frombuffer(img.constBits(), np.uint32)
+            out.append(a.copy())
+        assert (out[0] == out[1]).all(), trial
+
+
+def test_insertion_marks_merge_the_same_compiled_or_not(monkeypatch):
+    import numpy as np
+
+    from genomeflow.widgets import genome_tracks_view as v
+
+    rng = np.random.default_rng(3)
+    n = 400
+    ip = rng.integers(0, 5000, n)
+    il = rng.integers(1, 4000, n)
+    iy = rng.integers(0, 6, n).astype(np.float64) * 10
+    ix = ip * 0.3
+    widths = v._ins_tick_widths(il)
+    assert list(widths) == [v._ins_tick_width(float(k)) for k in il]
+    fast = v._collapse_overlapping_ins(ip, il, iy, ix, widths)
+    monkeypatch.setattr(gt, "_RS", type("NoRust", (), {})())
+    slow = v._collapse_overlapping_ins(ip, il, iy, ix, widths)
+    for a, b in zip(fast, slow):
+        assert list(a) == list(b)

@@ -202,9 +202,9 @@ def _gap_plan(it, gap_over):
     pixel wide or more (see _paint_alignment_rows). ``gap_over`` None: none
     highlighted. Scrolling redraws the same reads in tile after tile."""
     got = getattr(it, "_gp", None)
-    if got is not None and got[0] == gap_over:
-        return got[1], got[2]
     parts = it.ref_blocks
+    if got is not None and got[0] == gap_over and got[4] is parts:
+        return got[1], got[2]
     if len(parts) < 2:
         plan = (parts, None)
     else:
@@ -234,8 +234,72 @@ def _gap_plan(it, gap_over):
         gaps = (np.asarray(gs, dtype=np.int64), np.asarray(ge, dtype=np.int64),
                 np.asarray(gk, dtype=np.int8)) if gs else None
         plan = (bars, gaps)
-    _keep_on(it, "_gp", (gap_over, plan[0], plan[1]))
+    _keep_on(it, "_gp", (gap_over, plan[0], plan[1], None, parts))
     return plan
+
+
+def _bar_arrays(it, gap_over):
+    """A read's bars (see _gap_plan) as arrays (starts, ends) plus its gap arrays,
+    kept on the read: a tile draws every bar of its reads in one go."""
+    got = getattr(it, "_gp", None)
+    parts = it.ref_blocks
+    if got is not None and got[0] == gap_over and got[3] is not None and (
+            got[4] is parts or (len(parts) == 1 and got[4] == parts)):
+        return got[3], got[2]
+    if len(parts) > 1:
+        bars, gaps = _gap_plan(it, gap_over)
+    else:
+        bars, gaps = parts, None
+    if bars:
+        arr = np.asarray(bars, dtype=np.int64)[:, :2]
+        bs, be = np.ascontiguousarray(arr[:, 0]), np.ascontiguousarray(arr[:, 1])
+    else:
+        bs = be = np.zeros(0, dtype=np.int64)
+    _keep_on(it, "_gp", (gap_over, bars, gaps, (bs, be), parts))
+    return (bs, be), gaps
+
+
+def _fill_rects_fast(p, x, y, w, h, colors) -> bool:
+    """Fill rectangles (float arrays in the painter's coordinates; ``colors`` 0xAARRGGBB
+    per rectangle, in drawing order) with the compiled filler into a layer that is then
+    put on the image in one call. Pixel for pixel what ``drawRects`` with no pen and
+    no antialiasing gives. False when it cannot be used here (the caller draws them)."""
+    fill = getattr(gt._RS, "fill_rects", None)
+    if fill is None or not len(x):
+        return False
+    from PySide6.QtGui import QImage, QPixmap
+
+    dev = p.device()
+    if not isinstance(dev, (QImage, QPixmap)) or p.hasClipping() or p.renderHints() & \
+            QPainter.RenderHint.Antialiasing:
+        return False
+    T = p.deviceTransform()
+    if T.m12() or T.m21() or T.isRotating() or T.m11() <= 0 or T.m22() <= 0:
+        return False
+    sx, sy, dx, dy = T.m11(), T.m22(), T.dx(), T.dy()
+    W, H = dev.width(), dev.height()
+    # only the part the rectangles reach (rounded out to whole device pixels)
+    x0 = max(0, int(np.floor((x.min()) * sx + dx)))
+    y0 = max(0, int(np.floor((y.min()) * sy + dy)))
+    x1 = min(W, int(np.ceil((x + w).max() * sx + dx)) + 1)
+    y1 = min(H, int(np.ceil((y + h).max() * sy + dy)) + 1)
+    if x1 <= x0 or y1 <= y0:
+        return True
+    lay = QImage(x1 - x0, y1 - y0, QImage.Format.Format_ARGB32_Premultiplied)
+    lay.fill(0)
+    buf = np.frombuffer(lay.bits(), np.uint32)
+    fill(buf, x1 - x0, y1 - y0, lay.bytesPerLine() // 4, x0, y0, (0, 0, W - 1, H - 1),
+         sx, sy, dx, dy,
+         np.ascontiguousarray(x, dtype=np.float64), np.ascontiguousarray(y, dtype=np.float64),
+         np.ascontiguousarray(w, dtype=np.float64), np.ascontiguousarray(h, dtype=np.float64),
+         np.ascontiguousarray(colors, dtype=np.uint32))
+    dpr = dev.devicePixelRatio() or 1.0
+    lay.setDevicePixelRatio(dpr)
+    p.save()
+    p.resetTransform()
+    p.drawImage(QPointF(x0 / dpr, y0 / dpr), lay)
+    p.restore()
+    return True
 
 
 def _mismatch_arrays(it, ref: str, by_quality: bool):
@@ -280,6 +344,18 @@ def _ins_tick_width(n: float) -> float:
     return float(INS_TICK_MAX)
 
 
+_TICK_BOUNDS = np.asarray([hi for hi, _w in INS_TICK_CLASSES if hi is not None], dtype=np.float64)
+_TICK_WIDTHS = np.asarray([w for _hi, w in INS_TICK_CLASSES]
+                          + ([] if INS_TICK_CLASSES[-1][0] is None else [INS_TICK_MAX]),
+                          dtype=np.float64)
+
+
+def _ins_tick_widths(lengths) -> np.ndarray:
+    """``_ins_tick_width`` of every length at once."""
+    n = np.maximum(np.asarray(lengths, dtype=np.float64), 0.0)
+    return _TICK_WIDTHS[np.searchsorted(_TICK_BOUNDS, n, side="right")]
+
+
 def _collapse_overlapping_ins(ip, il, iy, ix, widths, pad: float = 1.0):
     """On each read row, when insertion marks would touch or overlap on screen, keep
     only the longer insertion (its position and width). Two small neighbours must
@@ -289,6 +365,13 @@ def _collapse_overlapping_ins(ip, il, iy, ix, widths, pad: float = 1.0):
         return ip, il, iy, ix, widths
     order = np.lexsort((ix, iy))
     ip, il, iy, ix, widths = (a[order] for a in (ip, il, iy, ix, widths))
+    fast = getattr(gt._RS, "collapse_ins", None)
+    if fast is not None:
+        keep = fast(np.ascontiguousarray(ix, dtype=np.float64),
+                    np.ascontiguousarray(iy, dtype=np.float64),
+                    np.ascontiguousarray(il, dtype=np.int64),
+                    np.ascontiguousarray(widths, dtype=np.float64), float(pad))
+        return ip[keep], il[keep], iy[keep], ix[keep], widths[keep]
     keep = np.ones(n, dtype=bool)
     max_w = float(np.max(widths)) if n else 0.0
     for i in range(n):
@@ -2140,7 +2223,7 @@ class GenomeTracksMixin:
     # worker (QImage → swap into the cache) so mapping can appear mid-scroll without
     # hitching the gesture. Idle prerender fills neighbouring tiles ahead of the pan.
     TILE_PX = 512
-    TILE_CACHE_BYTES = 768_000_000   # keep more pan/revisit + nearby-zoom tiles in RAM
+    TILE_CACHE_BYTES = 512_000_000   # drawn tiles kept for pan/revisit + nearby zooms
     PREFETCH_TILES = 3               # idle / mid-pan: bake this many tiles past each edge
     TILES_PER_FRAME = 4              # full-quality tiles rasterized per paint (UI thread)
     MAX_BAKE_INFLIGHT = 16           # background QImage bakes in flight
@@ -4765,7 +4848,13 @@ class GenomeTracksMixin:
         ppb = self.ppb
         x_base = self.x_of(0)
         fills: dict = {}
-        rects: dict = {}      # style -> bars, drawn with one call per colour
+        key_ix: dict = {}     # style -> its number (bars are drawn colour by colour)
+        bar_s: list = []      # per read: bar starts, ends (bases), y, style, strand,
+        bar_e: list = []      # pointed end
+        read_y: list = []
+        read_k: list = []
+        read_rev: list = []
+        read_pt: list = []
         polys: dict = {}      # style -> read ends drawn pointed (strand)
         tips: dict = {}       # (point length, height, reverse) -> triangle at 0, 0
         clip_marks: list = []
@@ -4817,16 +4906,16 @@ class GenomeTracksMixin:
             faint = (shade_sec and it.secondary) or (
                 shade and it.mapq is not None and it.mapq == 0)
             key = (color_of(it), faint)
-            if key not in fills:
+            ki = key_ix.get(key)
+            if ki is None:
                 fill = QColor(key[0])
                 edge = _edge_color(fill)
                 if faint:
                     fill.setAlpha(_SECONDARY_ALPHA)
                     edge.setAlpha(_SECONDARY_ALPHA)
                 fills[key] = (fill, QPen(edge, 1))
-                rects[key] = []
                 polys[key] = []
-            parts = it.ref_blocks
+                ki = key_ix[key] = len(key_ix)
             if pairs:
                 span = gt._pair_span(it, chrom)
                 if span is not None:
@@ -4835,40 +4924,19 @@ class GenomeTracksMixin:
                     x1 = x_base + (max(span[1], it.start)) * ppb
                     if x1 > x0:
                         mate_lines.append(QLineF(x0, y + body / 2, x1, y + body / 2))
-            if len(parts) > 1:
-                # one line per gap (a line from first to last block showed through
-                # faded MAPQ 0 / secondary bars as a line over the read); the plan
-                # is kept on the read, the pixels are worked out per tile below
-                parts, gaps = _gap_plan(it, gap_over)
-                if gaps is not None:
-                    gap_arrays.append(gaps)
-                    gap_ys.append(y)
-            rc = rects[key]
-            pointed = not squished and not collapsed and ppb * (it.end - it.start) > 10
-            end_i = (0 if rev else len(parts) - 1) if pointed else -1
-            for i, (s_, e_, _q) in enumerate(parts):
-                bx0 = x_base + s_ * ppb
-                bw = max(1.0, (e_ - s_) * ppb)
-                if i == end_i and bw > 3:
-                    # pointed end shows the strand, filled and inside the read's span:
-                    # the bar as a rectangle (drawn with the others in one call) and
-                    # the point as a small triangle, all in one path per colour
-                    d = min(max(3.0, body * 0.5), bw * 0.5)
-                    tk = (d, body, rev)
-                    tri = tips.get(tk)
-                    if tri is None:
-                        mid_ = body / 2
-                        tri = tips[tk] = QPolygonF(
-                            [QPointF(d, 0), QPointF(0, mid_), QPointF(d, body)] if rev else
-                            [QPointF(0, 0), QPointF(d, mid_), QPointF(0, body)])
-                    if rev:
-                        rc.append((bx0 + d, y, bw - d, body))
-                        polys[key].append(tri.translated(bx0, y))
-                    else:
-                        rc.append((bx0, y, bw - d, body))
-                        polys[key].append(tri.translated(bx0 + bw - d, y))
-                else:
-                    rc.append((bx0, y, bw, body))
+            # the read's bars (short deletions joined in; one line per gap, see
+            # _gap_plan), kept on the read as arrays: every bar of the tile is placed
+            # at once below (long reads hold hundreds)
+            (bs_, be_), gaps = _bar_arrays(it, gap_over)
+            if gaps is not None:
+                gap_arrays.append(gaps)
+                gap_ys.append(y)
+            bar_s.append(bs_)
+            bar_e.append(be_)
+            read_y.append(y)
+            read_k.append(ki)
+            read_rev.append(rev)
+            read_pt.append(not squished and not collapsed and ppb * (it.end - it.start) > 10)
             if clip_min:
                 left, right = style.clips(it)
                 if left >= clip_min:
@@ -4877,6 +4945,43 @@ class GenomeTracksMixin:
                 if right >= clip_min:
                     x = x_base + it.end * ppb
                     clip_marks.append(QLineF(x, y - 0.5, x, y + body + 0.5))
+        # every bar of the tile at once: x and width in pixels, the pointed end (the
+        # strand) cut off the end bar and drawn as a small triangle
+        bx = by = bwd = bk = None
+        if bar_s:
+            nb = np.fromiter((len(v) for v in bar_s), dtype=np.int64, count=len(bar_s))
+            bS = np.concatenate(bar_s)
+            bE = np.concatenate(bar_e)
+            by = np.repeat(np.asarray(read_y, dtype=np.float64), nb)
+            bk = np.repeat(np.asarray(read_k, dtype=np.int64), nb)
+            bx = x_base + bS * ppb
+            bwd = np.maximum(1.0, (bE - bS) * ppb)
+            pt = np.asarray(read_pt, dtype=bool) & (nb > 0)
+            if pt.any():
+                rv = np.asarray(read_rev, dtype=bool)
+                first = np.cumsum(nb) - nb
+                endi = np.where(rv, first, first + nb - 1)[pt]
+                ok = bwd[endi] > 3
+                endi, erev = endi[ok], rv[pt][ok]
+                d = np.minimum(max(3.0, body * 0.5), bwd[endi] * 0.5)
+                ex0, ew0 = bx[endi], bwd[endi]
+                bx[endi] = np.where(erev, ex0 + d, ex0)
+                bwd[endi] = ew0 - d
+                keys = list(fills)
+                for kk, dd, r_, x0_, w0_, y_ in zip(bk[endi].tolist(), d.tolist(),
+                                                    erev.tolist(), ex0.tolist(),
+                                                    ew0.tolist(), by[endi].tolist()):
+                    tk = (dd, body, r_)
+                    tri = tips.get(tk)
+                    if tri is None:
+                        mid_ = body / 2
+                        tri = tips[tk] = QPolygonF(
+                            [QPointF(dd, 0), QPointF(0, mid_), QPointF(dd, body)] if r_ else
+                            [QPointF(0, 0), QPointF(dd, mid_), QPointF(0, body)])
+                    polys[keys[kk]].append(tri.translated(x0_ if r_ else x0_ + w0_ - dd, y_))
+            # colour by colour (the order the styles first came up), reads in order
+            order = np.argsort(bk, kind="stable")
+            bx, by, bwd, bk = bx[order], by[order], bwd[order], bk[order]
         if gap_arrays:
             # every gap of the tile at once (vectorised): pixels, then lines by kind
             gs = np.concatenate([g[0] for g in gap_arrays])
@@ -4938,27 +5043,45 @@ class GenomeTracksMixin:
         from genomeflow.ui import gpu_rects
 
         on_gpu = False
-        if gpu_rects.wanted(len(intron_rects) + sum(len(v) for v in rects.values())):
+        n_bars = 0 if bx is None else len(bx)
+        styles = list(fills.values())
+        if gpu_rects.wanted(len(intron_rects) + n_bars):
             bar_batch: list[tuple] = []
             if intron_rects:
                 ir, ig, ib, ia = (_INTRON_FILL.redF(), _INTRON_FILL.greenF(),
                                   _INTRON_FILL.blueF(), _INTRON_FILL.alphaF())
                 bar_batch.extend((x, y, w, h, ir, ig, ib, ia) for x, y, w, h in intron_rects)
-            for key, (fill, _pen) in fills.items():
-                if rects[key]:
-                    cr, cg, cb, ca = fill.redF(), fill.greenF(), fill.blueF(), fill.alphaF()
-                    bar_batch.extend((x, y, w, h, cr, cg, cb, ca)
-                                     for x, y, w, h in rects[key])
+            if n_bars:
+                rgba = [(f.redF(), f.greenF(), f.blueF(), f.alphaF()) for f, _pen in styles]
+                bar_batch.extend((x, y, w, body, *rgba[k]) for x, y, w, k in
+                                 zip(bx.tolist(), by.tolist(), bwd.tolist(), bk.tolist()))
             on_gpu = gpu_rects.paint_colored_rects(p, bar_batch)
+        if not on_gpu and (n_bars or intron_rects):
+            # compiled: tens of thousands of bars filled straight into the pixels
+            ni = len(intron_rects)
+            if ni:
+                ia_ = np.asarray(intron_rects, dtype=np.float64).reshape(ni, 4)
+                fx = np.concatenate([ia_[:, 0], bx]) if n_bars else ia_[:, 0]
+                fy = np.concatenate([ia_[:, 1], by]) if n_bars else ia_[:, 1]
+                fw = np.concatenate([ia_[:, 2], bwd]) if n_bars else ia_[:, 2]
+                fh = np.concatenate([ia_[:, 3], np.full(n_bars, float(body))])
+            else:
+                fx, fy, fw, fh = bx, by, bwd, np.full(n_bars, float(body))
+            argb = np.asarray([f.rgba() for f, _pen in styles] or [0], dtype=np.uint32)
+            fc = np.concatenate([np.full(ni, _INTRON_FILL.rgba(), dtype=np.uint32),
+                                 argb[bk] if n_bars else np.zeros(0, dtype=np.uint32)])
+            on_gpu = _fill_rects_fast(p, fx, fy, fw, fh, fc)
         if not on_gpu:
             if intron_rects:
                 p.setBrush(_INTRON_FILL)
                 p.drawRects([QRectF(*r) for r in intron_rects])
-            for key, (fill, _pen) in fills.items():
-                if not rects[key]:
-                    continue
-                p.setBrush(fill)
-                p.drawRects([QRectF(x, y, w, h) for x, y, w, h in rects[key]])
+            if n_bars:
+                cuts = np.flatnonzero(np.diff(bk)) + 1
+                for lo_, hi_ in zip([0, *cuts.tolist()], [*cuts.tolist(), n_bars]):
+                    p.setBrush(styles[int(bk[lo_])][0])
+                    p.drawRects([QRectF(x, y, w, body) for x, y, w in
+                                 zip(bx[lo_:hi_].tolist(), by[lo_:hi_].tolist(),
+                                     bwd[lo_:hi_].tolist())])
         for key, (fill, _pen) in fills.items():
             if polys[key]:
                 p.setBrush(fill)
@@ -5043,23 +5166,33 @@ class GenomeTracksMixin:
             from genomeflow.ui import gpu_rects
 
             gpu = gpu_rects.wanted(len(group))
-            mis_batch: list[tuple] = []
-            styled: list[tuple] = []
-            for k, s0, s1 in zip(keys.tolist(), starts.tolist(), ends):
+            colors: list[QColor] = []
+            for k in keys.tolist():
                 c_, st_ = divmod(k, 9)
                 base = _MARK_BASES[c_] if c_ < 5 else "?"
                 c = QColor(self._colors.get(base, (QColor("#888888"), None))[0])
                 if st_ < 8:
                     c.setAlphaF(st_ / 8)
-                xx, yy = xs[s0:s1].tolist(), ys[s0:s1].tolist()
-                styled.append((c, xx, yy))
-                if gpu:
+                colors.append(c)
+            done = False
+            if gpu:
+                mis_batch: list[tuple] = []
+                for c, s0, s1 in zip(colors, starts.tolist(), ends):
                     cr, cg, cb, ca = c.redF(), c.greenF(), c.blueF(), c.alphaF()
-                    mis_batch.extend((x, y, w, body, cr, cg, cb, ca) for x, y in zip(xx, yy))
-            if not (gpu and gpu_rects.paint_colored_rects(p, mis_batch)):
-                for c, xx, yy in styled:
+                    mis_batch.extend((x, y, w, body, cr, cg, cb, ca) for x, y in
+                                     zip(xs[s0:s1].tolist(), ys[s0:s1].tolist()))
+                done = gpu_rects.paint_colored_rects(p, mis_batch)
+            if not done:
+                n_ = len(xs)
+                argb = np.repeat(np.asarray([c.rgba() for c in colors], dtype=np.uint32),
+                                 np.diff([*starts.tolist(), n_]))
+                done = _fill_rects_fast(p, xs, ys, np.full(n_, w), np.full(n_, float(body)),
+                                        argb)
+            if not done:
+                for c, s0, s1 in zip(colors, starts.tolist(), ends):
                     p.setBrush(c)
-                    p.drawRects([QRectF(x, y, w, body) for x, y in zip(xx, yy)])
+                    p.drawRects([QRectF(x, y, w, body) for x, y in
+                                 zip(xs[s0:s1].tolist(), ys[s0:s1].tolist())])
             p.setBrush(Qt.BrushStyle.NoBrush)
             if letters:
                 for k, s0, s1 in zip(keys.tolist(), starts.tolist(), ends):
@@ -5084,8 +5217,7 @@ class GenomeTracksMixin:
         sink = getattr(self, "_label_sink", None)
         # Tick width by length class; neighbours that would merge on screen collapse
         # to the longer insertion so two small ticks never look like one fat bar.
-        widths = np.fromiter((_ins_tick_width(float(n)) for n in il.tolist()),
-                             dtype=np.float64, count=len(il))
+        widths = _ins_tick_widths(il)
         ip, il, iy, ix, widths = _collapse_overlapping_ins(ip, il, iy, ix, widths)
         if len(ip) == 0:
             return
@@ -5094,6 +5226,21 @@ class GenomeTracksMixin:
             return [QRectF(x - w_ / 2, y + inset, w_, body - 2 * inset)
                     for x, y, w_ in zip(ix[mask].tolist(), iy[mask].tolist(),
                                         widths[mask].tolist())]
+
+        def _draw_ticks(parts) -> None:
+            """(mask, inset) groups of ticks, in order, in the insertion colour."""
+            parts = [(m_, i_) for m_, i_ in parts if m_.any()]
+            if not parts:
+                return
+            fx = np.concatenate([ix[m_] - widths[m_] / 2 for m_, _i in parts])
+            fy = np.concatenate([iy[m_] + i_ for m_, i_ in parts])
+            fw = np.concatenate([widths[m_] for m_, _i in parts])
+            fh = np.concatenate([np.full(int(m_.sum()), body - 2 * i_) for m_, i_ in parts])
+            if _fill_rects_fast(p, fx, fy, fw, fh,
+                                np.full(len(fx), _INS.rgba(), dtype=np.uint32)):
+                return
+            for m_, i_ in parts:
+                p.drawRects(_tick_rects(m_, inset=i_))
 
         if sink is not None:
             # a tile: always the purple tick; length boxes only when zoomed in enough
@@ -5109,10 +5256,7 @@ class GenomeTracksMixin:
                 if ppb >= MISMATCH_MIN_PPB and body >= 7 else np.zeros(len(ip), dtype=bool)
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(_INS)
-            if (~boxed).any():
-                p.drawRects(_tick_rects(~boxed))
-            if boxed.any():
-                p.drawRects(_tick_rects(boxed, inset=2.0))
+            _draw_ticks([(~boxed, 0.0), (boxed, 2.0)])
             p.setBrush(Qt.BrushStyle.NoBrush)
             return
         # live (non-tile) paint: numbers only at closer zoom; otherwise a length-scaled tick
@@ -5122,8 +5266,7 @@ class GenomeTracksMixin:
         line = ~boxed
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(_INS)
-        if line.any():
-            p.drawRects(_tick_rects(line))
+        _draw_ticks([(line, 0.0)])
         if boxed.any():
             # number boxes are wider than ticks — collapse again so two nearby labels
             # do not fuse into one oversized purple block
