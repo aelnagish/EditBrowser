@@ -3499,6 +3499,20 @@ class IndexedBamTrack(Track):
         ver = (r.serial, r.version_for(start, end))
         return (*ver, tuple(sorted(r.groups))) if self.grouped else ver
 
+    def layout_base(self, ref_id: str, start: int, end: int):
+        """The rows' version for a whole view: changes only when every read may move
+        (an IGV repack, a new region). Reads packed onto the rows as they are (a
+        scroll reaching new tiles) change just the tiles they reach, which
+        ``layout_version`` over one tile tells; keying the whole view on that made
+        every tile in view redraw each time a tile came in at the edge."""
+        if not self.reads_visible(start, end):
+            return 0
+        r = self._region
+        if r is None or r.key != self.resolve(ref_id):
+            return 0
+        ver = (r.serial, r.base)
+        return (*ver, tuple(sorted(r.groups))) if self.grouped else ver
+
     def _grouping_changed(self) -> None:
         self._region = None              # rows are packed again (groups, pairs, filter)
 

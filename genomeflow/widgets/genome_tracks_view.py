@@ -814,6 +814,8 @@ class GenomeTracksMixin:
             self._tile_cache.clear()
         if getattr(self, "_tile_labels", None):
             self._tile_labels.clear()
+        if getattr(self, "_tile_vers", None):
+            self._tile_vers.clear()
         if getattr(self, "_wide_map_cache", None):
             self._wide_map_cache.clear()
         # Vertical layout changed: old strips must not be stretched to a new height
@@ -2118,11 +2120,14 @@ class GenomeTracksMixin:
                 # every scroll is a full wipe + coverage LOD and the track goes white)
                 cut = self.MORE_H if self._hidden_rows(t) else 0
                 self._blit_rects.append((top, body_h - cut))
+            # the depth scale is only drawn in an embedded coverage strip: without one
+            # it stays out of the tile key (a scroll changing the view's peak redrew
+            # every read tile, and the stretched stand-in made the reads jump)
             self._paint_body(p, t, top, body_h, *span,
                              extra_key=(self._tile_peak,
                                         t.settings.get("coverage_scale",
                                                        DEFAULT_COVERAGE_SCALE),
-                                        cov_band))
+                                        cov_band) if cov_band else None)
             self._paint_read_labels(p, t, top, body_h)
             if cov_band:
                 self._paint_coverage_peak_label(p, t, top, raw_peak, cov_h=ALN_COV_H)
@@ -2496,7 +2501,7 @@ class GenomeTracksMixin:
         base_key = (id(t), m.ref_id, self.ppb, self._mode(t), self._shown_rows(t), tile_h,
                     repr(sorted(self.ann_style().items())),
                     layout_key,
-                    t.layout_version(m.ref_id, bp0, bp1 + 1), dpr,
+                    self._view_layout_version(t, bp0, bp1 + 1), dpr,
                     hash(tuple(sorted(colors.items()))), epoch,
                     extra_key, edit_key)
         if t.kind != gt.KIND_ANNOTATION:
@@ -2583,6 +2588,13 @@ class GenomeTracksMixin:
                 continue                     # shifted on screen, not drawn again
             key = (*base_key, k)
             pm = cache.get(key)
+            if pm is not None and mapping and not self._tile_fresh(key, t):
+                # reads came in over this tile (a scroll reached new tiles): keep its
+                # picture, the rows of the reads in it did not move; a worker adds them
+                a = max(0, int(k * tw / self.ppb) - 1)
+                b = min(m.length, int((k + 1) * tw / self.ppb) + 2)
+                self._enqueue_tile_bake(
+                    key, t, a, b, x, top, tile_h, tw, dpr, peak, epoch, p.font())
             if pm is None:
                 a = max(0, int(k * tw / self.ppb) - 1)
                 b = min(m.length, int((k + 1) * tw / self.ppb) + 2)
@@ -2637,8 +2649,10 @@ class GenomeTracksMixin:
                     self._tiles_deferred = True
                     near = getattr(t, "loaded_near", None)
                     if near is not None and near(m.ref_id, a, b) and track_builds < 1:
+                        ver = self._tile_rows_version(t, a, b)
                         pm = self._bake_tile_pixmap(
                             t, a, b, x, top, tile_h, tw, dpr, peak, p.font(), key)
+                        self._keep_tile_version(key, ver)
                         builds += 1
                         track_builds += 1
                         self._tile_builds = builds
@@ -2651,8 +2665,10 @@ class GenomeTracksMixin:
                     else:
                         continue
                 else:
+                    ver = self._tile_rows_version(t, a, b)
                     pm = self._bake_tile_pixmap(
                         t, a, b, x, top, tile_h, tw, dpr, peak, p.font(), key)
+                    self._keep_tile_version(key, ver)
                     builds += 1
                     track_builds += 1
                     self._tile_builds = builds
@@ -2752,7 +2768,8 @@ class GenomeTracksMixin:
         from PySide6.QtCore import QObject, Signal
 
         class _BakeBridge(QObject):
-            ready = Signal(object, object, int, object)   # key, QImage, epoch, labels
+            # key, QImage, epoch, labels, rows version
+            ready = Signal(object, object, int, object, object)
 
         bridge = _BakeBridge(self)
         bridge.ready.connect(self._on_tile_baked)
@@ -2796,6 +2813,7 @@ class GenomeTracksMixin:
             labels = getattr(self, "_tile_labels", None)
             if labels:
                 labels.pop(victim, None)
+            getattr(self, "_tile_vers", {}).pop(victim, None)
 
     def _preserve_nearby_zoom_tiles(self) -> None:
         """Keep tiles within ~2.5× of the current zoom hotter in the LRU."""
@@ -2848,7 +2866,7 @@ class GenomeTracksMixin:
             return
         for k in range(k0, k1 + 1):
             key = (*base_key, k)
-            if key in cache:
+            if key in cache and self._tile_fresh(key, t):
                 continue
             x = self.label_w + k * tw - hval
             a = max(0, int(k * tw / self.ppb) - 1)
@@ -2866,7 +2884,7 @@ class GenomeTracksMixin:
         if key in pending or len(pending) >= self.MAX_BAKE_INFLIGHT:
             return
         cache = getattr(self, "_tile_cache", None)
-        if cache is not None and key in cache:
+        if cache is not None and key in cache and self._tile_fresh(key, t):
             return
         mapping = t.kind != gt.KIND_ANNOTATION
         if mapping and self.model is not None \
@@ -2899,6 +2917,7 @@ class GenomeTracksMixin:
                 return
             img.setDevicePixelRatio(dpr)
             img.fill(Qt.GlobalColor.transparent)
+            ver = self._tile_rows_version(t, a, b)    # before drawing: rows may grow
             # no lock: the drawing fields are per thread (see _per_thread), so the
             # window never waits for a worker's tile and two workers bake together
             if epoch != getattr(self, "_tiles_epoch", 0):
@@ -2916,7 +2935,7 @@ class GenomeTracksMixin:
             finally:
                 tp.end()
             if bridge is not None:
-                bridge.ready.emit(key, img, epoch, _pack_label_sink(sink))
+                bridge.ready.emit(key, img, epoch, _pack_label_sink(sink), ver)
                 delivered = True
         except Exception:
             pass
@@ -2928,7 +2947,7 @@ class GenomeTracksMixin:
                 if pending is not None:
                     pending.discard(key)
 
-    def _on_tile_baked(self, key, image, epoch: int, labels=None) -> None:
+    def _on_tile_baked(self, key, image, epoch: int, labels=None, ver=None) -> None:
         pending = getattr(self, "_tile_bake_pending", None)
         if pending is not None:
             pending.discard(key)
@@ -2943,15 +2962,59 @@ class GenomeTracksMixin:
         cache = getattr(self, "_tile_cache", None)
         if cache is None:
             cache = self._tile_cache = OrderedDict()
-        if key in cache:
+        if key in cache and not self._newer_rows(ver, getattr(self, "_tile_vers", {}).get(key)):
             return
         pm = QPixmap.fromImage(image)
         if pm.isNull():
             return
         cache[key] = pm
+        cache.move_to_end(key)
+        self._keep_tile_version(key, ver)
         self._keep_tile_labels(key, labels)
         self._trim_tile_cache(cache)
         self.viewport().update()
+
+    # A read tile's own rows version. The tile key holds the whole view's version,
+    # which changes only when every read may move (``layout_base``); reads packed
+    # in at the edge of a scroll change only the tiles they reach. Such a tile keeps
+    # its picture on screen (no read in it moved) until a worker draws it again.
+
+    def _view_layout_version(self, t, start: int, end: int):
+        base = getattr(t, "layout_base", None)
+        if base is None:
+            return t.layout_version(self.model.ref_id, start, end)
+        return base(self.model.ref_id, start, end)
+
+    def _tile_rows_version(self, t, a: int, b: int):
+        if getattr(t, "layout_base", None) is None or self.model is None:
+            return None
+        return t.layout_version(self.model.ref_id, a, b)
+
+    def _tile_fresh(self, key, t) -> bool:
+        if getattr(t, "layout_base", None) is None or self.model is None:
+            return True
+        tw = self.TILE_PX
+        k = key[-1]
+        a = max(0, int(k * tw / self.ppb) - 1)
+        b = min(self.model.length, int((k + 1) * tw / self.ppb) + 2)
+        return getattr(self, "_tile_vers", {}).get(key) == t.layout_version(self.model.ref_id, a, b)
+
+    @staticmethod
+    def _newer_rows(ver, old) -> bool:
+        if ver is None or old is None:
+            return ver is not None
+        try:
+            return ver > old
+        except TypeError:
+            return ver != old
+
+    def _keep_tile_version(self, key, ver) -> None:
+        if "_tile_vers" not in self.__dict__:
+            self._tile_vers = {}
+        if ver is None:
+            self._tile_vers.pop(key, None)
+        else:
+            self._tile_vers[key] = ver
 
     def _keep_tile_labels(self, key, labels) -> None:
         store = getattr(self, "_tile_labels", None)
