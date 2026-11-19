@@ -838,3 +838,18 @@ def test_assemble_keeps_strong_junctions_outside_the_deepest_pileup():
     for a, b in ((1000, 1200), (1400, 1600)):
         cov[a - 900:b - 900] = 5
     assert gm.assemble_isoforms(g, junctions, cov, 900) == []
+
+
+def test_an_intron_most_reads_splice_elsewhere_is_not_supported():
+    from genomebrowser.backends import gene_models as gm
+
+    t = gm.Transcript("t", strand="-", exons=[(100, 200), (252, 400)])
+    # 16 reads splice 3 bases to the left, 2 at the model's own ends
+    sup = {(197, 252): 16, (200, 252): 2}
+    assert gm.intron_supported(sup, 200, 252) == 0
+    texts = [i.text for i in gm.check_transcript(t, None, sup)]
+    assert any("weak read support" in x and "198–252" in x for x in texts)
+    ev = gm.review(t, [], sup, set())
+    assert ev.supported == 0 and ev.suggestions[0].start == 197
+    # a minor junction beside a strong exact one: still supported
+    assert gm.intron_supported({(200, 252): 16, (197, 252): 2}, 200, 252) == 16

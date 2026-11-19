@@ -4139,6 +4139,8 @@ class GenomeTracksMixin:
     def _paint_gene_checks(self, p, t, top, bp0, bp1, rh, max_rows, body_h) -> None:
         """Non-canonical splice ticks and RNA intron support (green / red dashed).
         Drawn into tiles so navigation only copies them."""
+        from genomebrowser.backends import gene_models as gm
+
         fetch = self._reference_bases()
         marks = bp1 - bp0 <= GENE_MARKS_SPAN
         has_reads = marks and self.read_introns(bp0, bp1) is not None
@@ -4181,7 +4183,8 @@ class GenomeTracksMixin:
             mid = y + 1 + body_h / 2
             for s, e in tr.introns():
                 x0, x1 = self.x_of(s), self.x_of(e)
-                n = support.get((s, e), 0)
+                # green only when the reads splice here, not mostly a few bases off
+                n = gm.intron_supported(support, s, e)
                 if n:
                     p.setPen(QPen(GENE_MATCH, 2.5))
                     p.drawLine(QPointF(x0, mid), QPointF(x1, mid))
@@ -6629,11 +6632,13 @@ class GenomeTracksMixin:
         p.save()
         p.setClipping(False)
         neutral = QColor(128, 128, 128, 140)
+        # the two edges of the intron picked in the Curate panel: twice as wide
+        focus = getattr(self, "focus_edges", None) or ()
         for e, ok in verdicts.items():
             if not span[0] <= e <= span[1]:
                 continue
-            p.setPen(QPen(neutral if ok is None else good if ok else bad, 1,
-                          Qt.PenStyle.DashLine))
+            p.setPen(QPen(neutral if ok is None else good if ok else bad,
+                          2 if e in focus else 1, Qt.PenStyle.DashLine))
             x = self.x_of(e)
             if x >= self.label_w:
                 p.drawLine(QPointF(x, 0), QPointF(x, h))

@@ -458,7 +458,7 @@ def test_information_editor(browser, monkeypatch):
     assert g.attrs["symbol"] == "gA" and tr.tag == "Approved" and tr.attrs["Note"] == "checked"
 
 
-def test_gene_list_and_approve_and_next(qapp, browser):
+def test_gene_list_and_approve_toggle(qapp, browser):
     g = browser.genes
     panel = g.panel
     lst = panel.list
@@ -471,8 +471,17 @@ def test_gene_list_and_approve_and_next(qapp, browser):
     assert t.selected == ["t2"]
     lst.search.setText("")
     t.select("t1")
-    g.approve_and_next()
-    assert t.doc.find("t1")[1].tag == "Approved" and t.selected == ["t2"]
+    g.refresh()
+    panel.approve.click()                       # approved, and it stays on t1
+    assert t.doc.find("t1")[1].tag == "Approved" and t.selected == ["t1"]
+    assert panel.approve.isChecked() and panel.approve.text() == "Approved"
+    panel.approve.click()                       # a second click takes it back
+    assert t.doc.find("t1")[1].tag == "" and not panel.approve.isChecked()
+    panel.approve.click()
+    panel.skip.click()                          # › moves on, ‹ comes back
+    assert t.selected == ["t2"]
+    panel.back.click()
+    assert t.selected == ["t1"]
     panel.set_queue("open")                     # not approved: only t2 is left
     assert [r[5] for r in lst.model.rows] == ["t2"]
     t.doc.set_tag("t2", "Needs review")
@@ -1865,6 +1874,86 @@ def test_isoform_suggestion_click_previews_double_click_adds(qapp, browser, tmp_
     [cand] = t.previews["g1"]
     assert cand.exons == [(1000, 1200), (1400, 1450), (1550, 1600)]
     assert cand.cds                      # drawn with its coding part, like the dialog's
+    assert iso[0].data(gene_editor._SHOWN)            # its row is tinted
+    p._preview_fix(iso[0])                            # clicked again: hidden
+    assert not t.previews and not iso[0].data(gene_editor._SHOWN)
+    p._preview_fix(iso[0])
+    t.select("t2")                                    # another model: hidden too
+    browser.genes.refresh()
+    assert not t.previews
+    t.select("t1")
+    browser.genes.refresh()
+    iso = [p.fixes.item(i) for i in range(p.fixes.count())
+           if p.fixes.item(i).data(Qt.ItemDataRole.UserRole + 1).kind != "move"]
     p._apply_fix(iso[0])
     assert not t.previews
     assert len(t.doc.genes["g1"].transcripts) == 2
+
+
+def test_short_issue_for_reads_splicing_elsewhere():
+    from genomebrowser.widgets.gene_editor import short_issue
+
+    assert short_issue("Intron 201–252 has weak read support: 2 reads, while 16 "
+                       "splice 198–252") == "Intron: reads splice elsewhere"
+
+
+def test_edits_save_by_themselves(qapp, browser):
+    g = browser.genes
+    t = _track(browser)
+    t.select("t1")
+    g.set_tag("Needs review")
+    assert t.doc.unsaved
+    g._autosave_now()
+    assert not t.doc.unsaved and "Needs review" in t.path.read_text()
+    assert g.panel.unsaved.isHidden()            # saved silently
+
+
+def test_a_row_hover_card_goes_when_the_mouse_leaves_the_row(qapp):
+    from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+    from PySide6.QtGui import QHelpEvent, QMouseEvent
+    from PySide6.QtWidgets import QListWidget
+    from genomebrowser.widgets.track_item_popup import install_tooltip_cards
+
+    cards = install_tooltip_cards(qapp)
+    lst = QListWidget()
+    for k in range(3):
+        lst.addItem(f"row {k}")
+        lst.item(k).setToolTip(f"tip {k}")
+    lst.resize(200, 200)
+    lst.show()
+    vp = lst.viewport()
+    r0 = lst.visualItemRect(lst.item(0))
+    ev = QHelpEvent(QEvent.Type.ToolTip, r0.center(), vp.mapToGlobal(r0.center()))
+    cards.eventFilter(vp, ev)
+    assert cards._tip is not None and cards._tip.isVisible()
+    first = cards._tip
+    r1 = lst.visualItemRect(lst.item(1))
+    cards.eventFilter(vp, QHelpEvent(QEvent.Type.ToolTip, r1.center(),
+                                     vp.mapToGlobal(r1.center())))
+    assert not first.isVisible()                 # one card at a time
+    move = QMouseEvent(QEvent.Type.MouseMove, QPointF(r1.center().x(), 190),
+                       QPointF(vp.mapToGlobal(QPoint(r1.center().x(), 190))),
+                       Qt.MouseButton.NoButton, Qt.MouseButton.NoButton,
+                       Qt.KeyboardModifier.NoModifier)
+    cards.eventFilter(vp, move)
+    assert cards._tip is None                    # off the row: gone at once
+    lst.close()
+
+
+def test_clicking_an_intron_warning_widens_its_edge_lines(qapp, browser):
+    g = browser.genes
+    t = _track(browser)
+    t.select("t1")
+    g.refresh()
+    _g, tr = t.doc.find("t1")
+    s, e = tr.introns()[0]
+    from PySide6.QtWidgets import QListWidgetItem
+
+    item = QListWidgetItem("Intron 1: no reads")
+    item.setData(Qt.ItemDataRole.UserRole, s)
+    g.panel._go_to_issue(item)
+    assert g.canvas.focus_edges == {s, e}
+    browser.grab()                                # drawn with the wide lines
+    t.select("t2")
+    g.refresh()
+    assert not g.canvas.focus_edges

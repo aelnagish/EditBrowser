@@ -1812,6 +1812,34 @@ def splice_sites(t: Transcript, fetch, *, allowed=None) -> list[SpliceSite]:
     return out
 
 
+INTRON_MINOR_SHARE = 0.2     # an intron is supported when its reads are at least
+                             # this share of the strongest junction overlapping it
+
+
+def intron_rival(support: dict, s: int, e: int) -> tuple[tuple[int, int] | None, int]:
+    """The strongest read junction other than [s, e) that overlaps it, and its reads
+    ((None, 0) when there is none)."""
+    best, most = None, 0
+    for (a, b), n in support.items():
+        if a < e and b > s and (a, b) != (s, e) and n > most:
+            best, most = (a, b), n
+    return best, most
+
+
+def intron_supported(support: dict | None, s: int, e: int) -> int:
+    """Reads that support the intron [s, e): those splicing exactly there, but 0 when
+    most reads over it splice elsewhere (a junction overlapping it has more than
+    1 / INTRON_MINOR_SHARE times as many), as when the reads' intron starts a few
+    bases away and a handful of reads splice at the model's own ends."""
+    if not support:
+        return 0
+    n = support.get((s, e), 0)
+    if not n:
+        return 0
+    _k, most = intron_rival(support, s, e)
+    return n if n >= INTRON_MINOR_SHARE * most else 0
+
+
 def check_transcript(t: Transcript, fetch, support: dict | None = None, *,
                      allowed=None) -> list[Issue]:
     """What looks wrong with a gene model. ``fetch`` may be None: no sequence checks.
@@ -1832,7 +1860,15 @@ def check_transcript(t: Transcript, fetch, support: dict | None = None, *,
                                  f"{site.donor}…{site.acceptor}, not {label}", site.start))
     if support is not None:
         for s, e in t.introns():
-            if not support.get((s, e), 0):
+            if intron_supported(support, s, e):
+                continue
+            n = support.get((s, e), 0)
+            rival, most = intron_rival(support, s, e) if n else (None, 0)
+            if rival is not None:
+                a, b = rival
+                out.append(Issue(f"Intron {s + 1:,}–{e:,} has weak read support: "
+                                 f"{n:,} reads, while {most:,} splice {a + 1:,}–{b:,}", s))
+            else:
                 out.append(Issue(f"Intron {s + 1:,}–{e:,} has no read support", s))
     if fetch is None:
         return out
@@ -1910,7 +1946,7 @@ def review(t: Transcript, others: list[Transcript], junctions: dict | None,
     sugg: list[Suggestion] = []
     supported = 0
     for k, (s, e) in enumerate(introns):
-        if junctions.get((s, e), 0):
+        if intron_supported(junctions, s, e):
             supported += 1
             continue
         left, right = t.exons[k], t.exons[k + 1]

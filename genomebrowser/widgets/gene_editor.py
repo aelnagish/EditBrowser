@@ -14,6 +14,7 @@ from PySide6.QtCore import (
     QAbstractListModel,
     QEvent,
     QItemSelectionModel,
+    QPersistentModelIndex,
     QModelIndex,
     QObject,
     QPoint,
@@ -217,6 +218,12 @@ def _dot_icon(color: str, size: int = 8) -> QIcon:
     return QIcon(pm)
 
 
+def _keys(text: str) -> str:
+    """A shortcut as the system writes it: "Alt+A" is ⌥A and "Ctrl+S" ⌘S on macOS,
+    unchanged elsewhere (the same text menus show)."""
+    return QKeySequence(text).toString(QKeySequence.SequenceFormat.NativeText)
+
+
 def _check_icon(color: str, size: int = 14) -> QIcon:
     """A small tick for the Approve button (the button itself stays grey)."""
     pm = QPixmap(size * 2, size * 2)
@@ -252,6 +259,9 @@ def short_issue(text: str, t=None) -> str:
     m = re.match(r"Intron ([\d,]+)–[\d,]+ is (\w+)…(\w+), not", text)
     if m:
         return f"Intron{intron_no(m.group(1))}: {m.group(2)}-{m.group(3)}"
+    m = re.match(r"Intron ([\d,]+)–[\d,]+ has weak read support", text)
+    if m:
+        return f"Intron{intron_no(m.group(1))}: reads splice elsewhere"
     m = re.match(r"Intron ([\d,]+)–[\d,]+ has no read support", text)
     if m:
         return f"Intron{intron_no(m.group(1))}: no reads"
@@ -278,6 +288,7 @@ def _fit_list(w: QListWidget, most: int = 110) -> None:
 
 
 _DOT = Qt.ItemDataRole.UserRole + 2         # a warning row's dot colour
+_SHOWN = Qt.ItemDataRole.UserRole + 3       # a suggestion whose grey preview is shown
 
 
 class _DotRowDelegate(QStyledItemDelegate):
@@ -307,7 +318,11 @@ class _DotRowDelegate(QStyledItemDelegate):
         p.save()
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         r = option.rect
-        if option.state & QStyle.StateFlag.State_MouseOver:
+        if index.data(_SHOWN):
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(61, 123, 224, 46))       # its preview is on the track
+            p.drawRoundedRect(QRectF(r), 5, 5)
+        elif option.state & QStyle.StateFlag.State_MouseOver:
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(option.palette.alternateBase())
             p.drawRoundedRect(QRectF(r), 5, 5)
@@ -587,7 +602,8 @@ class GeneList(QWidget):
         box.addWidget(self.view)
         self.empty = rs.note("", self)
         box.addWidget(self.empty)
-        self._outer = None            # the rail page's scroll area (found when shown)
+        box.addStretch(1)       # room given beyond the rows stays under them, the
+        self._outer = None      # search and count rows never move            # the rail page's scroll area (found when shown)
         mode = str(QSettings().value(_QUEUE_KEY, "check") or "check")
         self._mode = mode if mode in SHOW_NOUN else "check"
         self._actions[self._mode].setChecked(True)
@@ -720,7 +736,13 @@ class GeneList(QWidget):
         idx = self.model.index(k)
         if not sel.isSelected(idx):
             sel.setCurrentIndex(idx, QItemSelectionModel.SelectionFlag.ClearAndSelect)
-            self.view.scrollTo(idx, QAbstractItemView.ScrollHint.EnsureVisible)
+            # the picked gene in the middle of the list (again once the list has
+            # its height: the gene part above may just have come or grown)
+            centre = QAbstractItemView.ScrollHint.PositionAtCenter
+            self.view.scrollTo(idx, centre)
+            QTimer.singleShot(0, lambda i=QPersistentModelIndex(idx):
+                              i.isValid() and self.view.scrollTo(
+                                  self.model.index(i.row()), centre))
 
     def set_count(self, text: str) -> None:
         if self.search.text().strip():
@@ -765,38 +787,75 @@ class GeneList(QWidget):
             if w is not None:
                 self._outer = w
                 w.viewport().installEventFilter(self)
+                if w.widget() is not None:
+                    # any part of the page laid out again (the gene part above
+                    # grew or shrank after the list was fitted): fit again
+                    w.widget().installEventFilter(self)
         return self._outer
 
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
-        if event.type() == QEvent.Type.Resize and self._outer is not None and \
+        kind = event.type()
+        if kind == QEvent.Type.Resize and self._outer is not None and \
                 obj is self._outer.viewport():
-            QTimer.singleShot(0, self.fit_height)
-        elif event.type() == QEvent.Type.Move and obj is self.view:
+            self._fit_later()
+        elif kind == QEvent.Type.LayoutRequest and self._outer is not None and \
+                obj is self._outer.widget():
+            self._fit_later()
+        elif kind == QEvent.Type.Move and obj is self.view:
             # what is above it came, went or changed height
-            QTimer.singleShot(0, self.fit_height)
+            self._fit_later()
         return False
+
+    def moveEvent(self, e) -> None:  # noqa: N802
+        super().moveEvent(e)
+        self._fit_later()          # the gene part above came, went or changed height
 
     def showEvent(self, e) -> None:  # noqa: N802
         super().showEvent(e)
-        QTimer.singleShot(0, self.fit_height)
+        self._fit_later()
+
+    _fit_queued = False
+
+    def _fit_later(self) -> None:
+        """fit_height once the page's pending layouts are done (one call for many)."""
+        if not self._fit_queued:
+            self._fit_queued = True
+            QTimer.singleShot(0, self._fit_now)
+
+    def _fit_now(self) -> None:
+        self._fit_queued = False
+        self.fit_height()
 
     MIN_H = 200
 
     def fit_height(self) -> None:
-        """The list takes the rest of the page's height (what is under it, such as
-        the Team section, stays reachable by scrolling the page)."""
+        """The list takes the rest of the page's height: it ends where the page's
+        visible content would otherwise end, measured on the page as laid out (the
+        lowest shown widget, a stretch counts for nothing), so no blank band is
+        left under it and the page does not scroll."""
         area = self._scroll_area()
         if area is None or area.widget() is None or not self.view.isVisible():
             return
         body = area.widget()
-        if body.layout() is not None:
-            body.layout().activate()          # positions after a part came or went
+        lay = body.layout()
+        if lay is not None:
+            lay.activate()                    # positions after a part came or went
         top = self.view.mapTo(body, QPoint(0, 0)).y()
-        below = max(0, body.height() - top - self.view.height())
-        # what is below the list inside the body: only the bottom margin and the
-        # sections after this one (counted by their own height, not the list's)
-        room = area.viewport().height() - top - min(below, 60) - 4
-        h = max(self.MIN_H, room)
+        end = top + self.view.height()
+        win = body.window()
+        for w in body.findChildren(QWidget):
+            if not w.isVisible() or w.height() <= 0 or self.view.isAncestorOf(w) or \
+                    w is self.view or w.isAncestorOf(self.view):
+                continue
+            if w.isWindow() or w.window() is not win:
+                continue                      # a dialog, menu or hover card of the page
+            if any(c.isVisible() for c in w.findChildren(QWidget)):
+                continue                      # a container: its leaves count
+            y = w.mapTo(body, QPoint(0, 0)).y()
+            if y >= top:
+                end = max(end, y + w.height())
+        margin = lay.contentsMargins().bottom() if lay is not None else 0
+        h = max(self.MIN_H, self.view.height() + area.viewport().height() - margin - end)
         if abs(h - self.view.height()) > 1:
             self.view.setFixedHeight(h)
 
@@ -872,9 +931,14 @@ class GenePanel(QWidget):
         self.unsaved.setCursor(Qt.CursorShape.PointingHandCursor)
         self.unsaved.setStyleSheet(
             f"QToolButton {{ color: {rs.ACCENT}; border: none; padding: 0px 2px; }}")
-        self.unsaved.clicked.connect(lambda: editor.save_all(tell=True))
-        self.hints.bind(self.unsaved, "Save the curated GFF3 (Ctrl+S)")
+        self.unsaved.setStyleSheet(
+            "QToolButton { color: palette(mid); border: none; padding: 0px 2px; }")
+        self.unsaved.setText("Saved")
+        self.hints.bind(self.unsaved, "Saved by itself")
         self.unsaved.hide()
+        self._saved_timer = QTimer(self)
+        self._saved_timer.setSingleShot(True)
+        self._saved_timer.timeout.connect(self.unsaved.hide)
         # splice rules: ticked in the Genes menu > Splice rules
         s = QSettings()
         self.accept_gc = QAction("Accept GC–AG", self)
@@ -920,7 +984,8 @@ class GenePanel(QWidget):
         rs.flat_list(self.issues)
         self.issues.setItemDelegate(_DotRowDelegate(self.issues))
         self.issues.itemClicked.connect(self._go_to_issue)
-        self.hints.bind(self.issues, "What fails the checks. Click one to go there")
+        # each row has its own hover card (the full message): no second card for
+        # the list as a whole, which showed on top of it (qian)
         warn = QVBoxLayout()
         warn.setSpacing(0)                 # the two lists read as one: even gaps
         warn.addWidget(self.issues)
@@ -932,8 +997,6 @@ class GenePanel(QWidget):
         self.fixes = QListWidget(card)
         rs.flat_list(self.fixes)
         self.fixes.setItemDelegate(_DotRowDelegate(self.fixes))
-        self.hints.bind(self.fixes, "Suggested by the reads",
-                        "Click to see it grey on the track, double-click to add it")
         self.fixes.itemClicked.connect(self._preview_fix)
         self.fixes.itemDoubleClicked.connect(self._apply_fix)
         self._fix_preview = None          # (track, transcript id) of a grey preview
@@ -943,23 +1006,34 @@ class GenePanel(QWidget):
         decide.setSpacing(6)
         self.approve = rs.button("Approve", card)
         self.approve.setIcon(_check_icon(rs.GREEN))
-        self.hints.bind(self.approve, "Status Approved, then the next gene of the list "
-                        "below (Alt+A)")
-        self.approve.clicked.connect(lambda: editor.approve_and_next())
+        self.approve.setCheckable(True)
+        # approved: a light green fill, "Approved"; a second click takes it back
+        self.approve.setStyleSheet(
+            "QPushButton#railButton:checked { background: rgba(46,160,67,0.16);"
+            " border-color: rgba(46,160,67,0.55); }")
+        self.hints.bind(self.approve, f"Status Approved ({_keys('Alt+A')})",
+                        "Click again to take the approval back")
+        self.approve.clicked.connect(lambda: editor.toggle_approve())
         self.review = rs.button("Later", card)
         self.hints.bind(self.review, "Status Needs review")
         self.review.clicked.connect(lambda: editor.set_tag("Needs review"))
-        self.skip = rs.icon_button("›", card)
-        f = QFont(self.skip.font())
-        f.setPointSizeF((f.pointSizeF() or 12.0) + 3)
-        self.skip.setFont(f)
-        self.hints.bind(self.skip, "Next gene of the list below, no change",
-                        "Alt+J: next of all genes · Alt+K: next to fix")
+        # ‹ ›: round arrows as the browser's own Back / Forward
+        self.back = self._round_arrow(-1, card)
+        self.hints.bind(self.back, "Previous gene of the list below")
+        self.back.clicked.connect(lambda: editor.step_queue(-1))
+        self.skip = self._round_arrow(1, card)
+        self.hints.bind(self.skip, "Next gene of the list below",
+                        f"{_keys('Alt+J')}: next of all genes · "
+                        f"{_keys('Alt+K')}: next to fix")
         self.skip.clicked.connect(lambda: editor.step_queue(1))
-        decide.addWidget(self.approve, 1)
-        decide.addWidget(self.review, 1)
+        # Approve carries a tick and may read "Approved": it gets the wider share
+        decide.addWidget(self.approve, 3)
+        decide.addWidget(self.review, 2)
+        decide.addSpacing(2)
+        decide.addWidget(self.back)
         decide.addWidget(self.skip)
-        box.addLayout(decide)
+        box.insertLayout(0, decide)       # Approve / Later / ‹ › above the name
+        box.insertSpacing(1, 4)
         outer.addWidget(card)
         self.card = card
         self.hints.bind(self.title, "")
@@ -1084,14 +1158,19 @@ class GenePanel(QWidget):
     def _preview_fix(self, item: QListWidgetItem) -> None:
         """One click on a suggestion from the reads: go there and, for a new isoform,
         draw it grey under the gene (a double click adds it)."""
-        self._go_to_issue(item)
         fix = item.data(Qt.ItemDataRole.UserRole + 1)
         track = self.editor.track()
         got = track.primary() if track is not None else None
         if fix is None or got is None or fix.kind == "move":
+            self._go_to_issue(item)
             self._clear_fix_preview()
             return
         g, t = got
+        key = (track, t.id, (fix.start, fix.end))
+        if self._fix_preview == key:            # clicked again: hide it
+            self._clear_fix_preview()
+            return
+        self._go_to_issue(item)
         exons = gm.clip_to(t.exons, t.start, fix.start) + gm.clip_to(t.exons, fix.end, t.end)
         fetch = self.editor._fetch()
         orf = gm.best_orf(exons, t.strand, fetch) if fetch is not None else None
@@ -1099,12 +1178,23 @@ class GenePanel(QWidget):
                                    (fix.start, fix.end),
                                    cds=list(orf[1]) if orf and orf[0] == t.strand else [])
         self.editor.canvas.set_isoform_preview(track, g.id, [cand])
-        self._fix_preview = (track, t.id)
+        self._fix_preview = key
+        self._mark_shown_fix()
 
     def _clear_fix_preview(self) -> None:
         if self._fix_preview is not None:
             self._fix_preview = None
             self.editor.canvas.set_isoform_preview(None)
+            self._mark_shown_fix()
+
+    def _mark_shown_fix(self) -> None:
+        """The suggestion whose grey model is on the track gets a tinted row."""
+        span = self._fix_preview[2] if self._fix_preview is not None else None
+        for i in range(self.fixes.count()):
+            it = self.fixes.item(i)
+            fix = it.data(Qt.ItemDataRole.UserRole + 1)
+            it.setData(_SHOWN, bool(span and fix is not None
+                                    and (fix.start, fix.end) == span))
 
     def _apply_fix(self, item: QListWidgetItem) -> None:
         self._clear_fix_preview()
@@ -1125,6 +1215,11 @@ class GenePanel(QWidget):
     # ---- the selected gene ---------------------------------------------------------
 
     def show_state(self, track, fetch, support) -> None:
+        got = track.primary() if track is not None else None
+        tid = got[1].id if got is not None else None
+        if tid != getattr(self, "_focus_tid", None):
+            self._focus_tid = tid
+            self._focus_intron(None)             # another gene: no picked intron
         if self._fix_preview is not None:
             got = track.primary() if track is not None else None
             if track is not self._fix_preview[0] or got is None \
@@ -1146,15 +1241,19 @@ class GenePanel(QWidget):
             item.setData(Qt.ItemDataRole.UserRole, k)
             self.history.addItem(item)
 
+    def show_saved(self) -> None:
+        """A grey "Saved" in the header for two seconds after an autosave."""
+        self.unsaved.show()
+        self._saved_timer.start(2000)
+
     def _fill(self, track, fetch, support) -> None:
         got = track.primary() if track is not None else None
-        n = track.doc.unsaved if track is not None else 0
-        self.unsaved.setText(f"{n} unsaved" if n else "")
-        self.unsaved.setVisible(bool(n))
+        # edits save by themselves (GeneEditor._schedule_autosave): the header
+        # only says "Saved" for a moment after each write
         if track is not None:
-            self.hints.set_lines(self.unsaved, "Save (Ctrl+S)",
-                                 f"{n} change{'' if n == 1 else 's'} not in "
-                                 f"{track.path.name} yet")
+            self.hints.set_lines(self.unsaved, "Saved by itself",
+                                 f"Every edit is written to {track.path.name} "
+                                 "a moment after you make it")
         self.issues.clear()
         self.exons.setRowCount(0)
         self.history.clear()
@@ -1165,7 +1264,7 @@ class GenePanel(QWidget):
         gsel = track.doc.genes.get(track.genes_sel[0]) \
             if got is None and track is not None and track.genes_sel else None
         show = got is not None
-        for w in (self.exons, self.approve, self.review, self.skip):
+        for w in (self.exons, self.approve, self.review, self.back, self.skip):
             w.setVisible(show)
         # nothing selected: no gene part at all, the list has the room
         self.card.setVisible(got is not None or gsel is not None)
@@ -1200,6 +1299,9 @@ class GenePanel(QWidget):
         g, t = got
         if t.tag:
             rs.set_chip(self.state_chip, t.tag, _tag_color(t.tag))
+        approved = t.tag == "Approved"
+        self.approve.setChecked(approved)
+        self.approve.setText("Approved" if approved else "Approve")
         cds = sum(e - s for s, e in t.cds)
         k = len(t.exons)
         size = f"{k} exon{'' if k == 1 else 's'} · " + (
@@ -1225,8 +1327,11 @@ class GenePanel(QWidget):
             item.setData(_DOT, rs.ACCENT)
             item.setData(Qt.ItemDataRole.UserRole, fix.start)
             item.setData(Qt.ItemDataRole.UserRole + 1, fix)
+            item.setToolTip(f"{fix.text}\nClick to see it grey on the track, "
+                            "double-click to add it")
             self.fixes.addItem(item)
         self.fixes.setVisible(bool(ev.suggestions))
+        self._mark_shown_fix()
         want = allowed_canonical_sites()
         found = gm.check_transcript(t, fetch, support, allowed=want)
         self.issues.setVisible(bool(found))
@@ -1236,13 +1341,12 @@ class GenePanel(QWidget):
             item = QListWidgetItem(_dot_icon(_KIND_COLOR[issue_kind(issue.text)]),
                                    short_issue(issue.text, t))
             item.setData(_DOT, _KIND_COLOR[issue_kind(issue.text)])
-            item.setToolTip(issue.text)
+            item.setToolTip(f"{issue.text}\nClick to go there")
             item.setData(Qt.ItemDataRole.UserRole, issue.pos)
             self.issues.addItem(item)
         # track name is red on any failing check; mirror that in the panel title
-        mark = "" if found else f" <span style='color:{rs.GREEN}'>✓</span>"
-        self.title.setText((f"<b style='color:{rs.RED}'>{t.name}</b>" if found
-                            else f"<b>{t.name}</b>") + mark)
+        self.title.setText(f"<b style='color:{rs.RED}'>{t.name}</b>" if found
+                           else f"<b>{t.name}</b>")
         sites = ({(x.start, x.end): x for x in gm.splice_sites(t, fetch, allowed=want)}
                  if fetch else {})
         parts = t.parts()
@@ -1270,12 +1374,36 @@ class GenePanel(QWidget):
                 if c == 3 and bad:
                     item.setForeground(red)
                 self.exons.setItem(r, c, item)
-        _fit_list(self.issues, 150)
-        _fit_list(self.fixes)
+        self._fit_warnings()
         # wrapped rows know their height once laid out at the rail's width
-        QTimer.singleShot(0, lambda: (_fit_list(self.issues, 150), _fit_list(self.fixes)))
+        QTimer.singleShot(0, self._fit_warnings)
         if track.exon is not None:
             self.exons.selectRow(self._row_of(t, track.exon))
+
+    def _round_arrow(self, direction: int, parent):
+        """A round ‹ or › button drawn like the browser's Back / Forward."""
+        from genomebrowser.widgets.genome_navigator import _ArrowButton
+
+        b = _ArrowButton(direction, parent)
+        b.setObjectName("cardRound")
+        b.setCursor(Qt.CursorShape.PointingHandCursor)
+        b.setFixedSize(24, 24)
+        line = "#3a3f47" if self.palette().color(
+            self.palette().ColorRole.Base).lightness() < 128 else "#d5d9e0"
+        b.setStyleSheet(
+            f"QToolButton#cardRound {{ border: 1px solid {line}; border-radius: 12px;"
+            " background: palette(base); }"
+            "QToolButton#cardRound:hover { border-color: #3d7be0; }"
+            "QToolButton#cardRound:pressed { background: palette(midlight); }")
+        return b
+
+    def _fit_warnings(self) -> None:
+        """The warnings and the suggestions take up to half the page's height
+        together before they scroll (qian)."""
+        area = self.list._scroll_area()
+        half = max(150, (area.viewport().height() if area is not None else 600) // 2)
+        _fit_list(self.fixes, half)
+        _fit_list(self.issues, max(60, half - self.fixes.height()))
 
     @staticmethod
     def _row_of(t, index: int) -> int:
@@ -1298,8 +1426,25 @@ class GenePanel(QWidget):
 
     def _go_to_issue(self, item: QListWidgetItem) -> None:
         pos = item.data(Qt.ItemDataRole.UserRole)
+        self._focus_intron(pos)
         if pos is not None:
             self.editor.canvas.show_base(int(pos))
+
+    def _focus_intron(self, pos) -> None:
+        """An intron's warning clicked: its two edge lines on the track drawn twice
+        as wide (any other warning, or another gene, clears it)."""
+        canvas = self.editor.canvas
+        edges: set = set()
+        track = self.editor.track()
+        got = track.primary() if track is not None else None
+        if pos is not None and got is not None:
+            for s, e in got[1].introns():
+                if s == int(pos):
+                    edges = {s, e}
+                    break
+        if edges != (getattr(canvas, "focus_edges", None) or set()):
+            canvas.focus_edges = edges
+            canvas.update()
 
     def _exon_typed(self, row: int, col: int) -> None:
         if self._filling or col > 1:
@@ -1602,12 +1747,16 @@ class GeneEditor(QObject):
         p = self.panel
         ignored = QSizePolicy.Policy.Ignored
         for w in (p, p.card, p.list, p.list.view, p.list.search, p.issues, p.fixes,
-                  p.title, p.sub, p.who, p.evidence):
+                  p.sub, p.who, p.evidence):
             w.setSizePolicy(ignored, w.sizePolicy().verticalPolicy())
             w.setMinimumWidth(0)
+        p.title.setMinimumWidth(1)      # a long name wraps, never widens the rail
         for b in (p.approve, p.review):
             b.setMinimumWidth(0)
             b.setSizePolicy(ignored, b.sizePolicy().verticalPolicy())
+        # Approve never cuts its text ("Approved" with the tick): Later gives way
+        fm = p.approve.fontMetrics()
+        p.approve.setMinimumWidth(fm.horizontalAdvance("Approved") + 14 + 34)
         p.unsaved.setFont(section.head.font())
         p.unsaved.setFixedHeight(section.HEAD_H)
         section.right.addWidget(p.unsaved)
@@ -1670,6 +1819,29 @@ class GeneEditor(QObject):
         self.review.schedule()
         self.update_position()
         self.update_progress()
+        self._schedule_autosave()
+
+    AUTOSAVE_MS = 1500
+
+    def _schedule_autosave(self) -> None:
+        """Edits are written to the curated GFF3 by themselves, once editing pauses
+        for a moment (one write for a burst of edits, never while dragging)."""
+        if not any(x.doc.unsaved for x in self.tracks()):
+            return
+        timer = getattr(self, "_autosave", None)
+        if timer is None:
+            timer = self._autosave = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._autosave_now)
+        timer.start(self.AUTOSAVE_MS)
+
+    def _autosave_now(self) -> None:
+        if getattr(self.canvas, "_gene_drag", None) is not None:
+            self._autosave.start(self.AUTOSAVE_MS)      # still dragging an edge
+            return
+        if not any(x.doc.unsaved for x in self.tracks()):
+            return
+        self.save_all()                 # silently (qian: no "Saved" text)
 
     def run(self, change, track=None):
         """Do an edit; a refused one is explained and changes nothing."""
@@ -2084,18 +2256,15 @@ class GeneEditor(QObject):
         self.run(lambda: t.doc.set_exon(
             tr.id, t.exon, s, e, "Match exon to evidence", fetch=fetch), t)
 
-    def approve_and_next(self) -> None:
-        """The quick review loop: mark Approved, move on to the next transcript."""
+    def toggle_approve(self) -> None:
+        """Approve the selected transcript; on an approved one, take it back. It stays
+        on the gene (‹ › move on)."""
         got = self._selected()
         if got is None:
             return
         t, _g, tr = got
-        self.run(lambda: t.doc.set_tag(tr.id, "Approved"), t)
-        mode = self.panel.mode()
-        if mode == "all":
-            self.jump_transcript(1)
-        else:
-            self.step_queue(1, mode)
+        tag = "" if tr.tag == "Approved" else "Approved"
+        self.run(lambda: t.doc.set_tag(tr.id, tag), t)
 
     def restore_original(self, gene_id: str) -> None:
         t = self.track()
@@ -2767,7 +2936,7 @@ class GeneEditor(QObject):
         act("rename", "Rename transcript…", self.rename_transcript, "Alt+R")
         act("rename_gene", "Rename gene…", self.rename_gene)
         act("attrs", "Information editor…", self.edit_attributes, "Alt+E")
-        act("approve", "Approve and next", self.approve_and_next, "Alt+A")
+        act("approve", "Approve", self.toggle_approve, "Alt+A")
         act("edge_next", "Next exon edge", lambda: self.jump_edge(1), "]")
         act("edge_prev", "Previous exon edge", lambda: self.jump_edge(-1), "[")
         act("tx_next", "Next transcript", lambda: self.jump_transcript(1), "}")

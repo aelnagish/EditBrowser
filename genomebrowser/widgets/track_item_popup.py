@@ -482,7 +482,9 @@ class HoverCard(QFrame):
         self.adjustSize()
 
     def show_at(self, global_pos: QPoint) -> None:
-        """Place near ``global_pos``, clipped to the parent (viewport) if any."""
+        """Place near ``global_pos``, clipped to the parent (viewport) if any. One
+        card at a time: the one showing before is hidden first."""
+        _one_card(self)
         self.adjustSize()
         parent = self.parentWidget()
         # Tool windows are positioned on the screen, even when owned by the browser.
@@ -503,6 +505,19 @@ class HoverCard(QFrame):
     def paintEvent(self, event) -> None:  # noqa: N802
         fill, edge = self._card
         _paint_rounded_card(self, fill, edge)
+
+
+_SHOWN_CARD: list = []        # the hover card on screen, if any
+
+
+def _one_card(card) -> None:
+    """Hide the hover card shown before ``card`` (two never overlap)."""
+    from shiboken6 import isValid
+
+    for old in _SHOWN_CARD:
+        if old is not card and isValid(old) and old.isVisible():
+            old.hide()
+    _SHOWN_CARD[:] = [card]
 
 
 class HoverTipBinder(QObject):
@@ -648,6 +663,23 @@ def _tooltip_text_at(obj, event) -> str | None:
     return None
 
 
+def _tip_area(obj, pos):
+    """The part of ``obj`` a tooltip belongs to: the row of a list or tree, the tab
+    of a tab bar, else the whole widget (the card goes once the mouse leaves it)."""
+    from PySide6.QtWidgets import QAbstractItemView, QTabBar
+
+    if isinstance(obj, QTabBar):
+        i = obj.tabAt(pos)
+        return obj.tabRect(i) if i >= 0 else obj.rect()
+    view = obj.parentWidget()
+    if isinstance(view, QAbstractItemView) and obj is view.viewport():
+        index = view.indexAt(pos)
+        if index.isValid():
+            obj.setMouseTracking(True)      # to see the mouse leave the row
+            return view.visualRect(index)
+    return obj.rect()
+
+
 def tooltip_lines(text: str) -> list[str]:
     """Tooltip text (plain or rich) as the lines of a hover card."""
     import re
@@ -670,9 +702,10 @@ class ToolTipCards(QObject):
         super().__init__(parent)
         self._tip: HoverCard | None = None
         self._for: QWidget | None = None
+        self._area = None                   # the row / tab / widget it is about
 
     def hide(self) -> None:
-        tip, self._tip, self._for = self._tip, None, None
+        tip, self._tip, self._for, self._area = self._tip, None, None, None
         if tip is not None:
             tip.hide()
             tip.close()
@@ -698,9 +731,16 @@ class ToolTipCards(QObject):
                 return False
             if text:
                 self.show_text(obj, event.globalPos(), text)
+                if self._for is obj:
+                    self._area = _tip_area(obj, event.pos())
             else:
                 self.hide()
             return True
+        if self._tip is not None and obj is self._for and self._area is not None and \
+                et in (QEvent.Type.MouseMove, QEvent.Type.HoverMove) and \
+                not self._area.contains(event.position().toPoint()):
+            self.hide()                     # off its row: gone at once (qian)
+            return False
         if self._tip is not None and (
                 (et == QEvent.Type.Leave and obj is self._for)
                 or et in (QEvent.Type.MouseButtonPress, QEvent.Type.Wheel,
