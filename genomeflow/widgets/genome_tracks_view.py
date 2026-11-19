@@ -5059,12 +5059,12 @@ class GenomeTracksMixin:
             x0 = x_base + gs * ppb
             x1 = x_base + ge * ppb
             ym = gy + body / 2
+            # collapsed: every gap a full-height blue block
             if collapsed:
                 sel = (gk == 0) | (gk == 1)
                 intron_rects.extend(zip(x0[sel].tolist(), gy[sel].tolist(),
                                         (x1 - x0)[sel].tolist(), [body] * int(sel.sum())))
-            line_kinds = ((2, faint_lines),) if collapsed else \
-                ((1, intron_lines), (2, faint_lines))
+            line_kinds = ((2, faint_lines),)
             for kind, out in line_kinds:
                 sel = gk == kind
                 out.extend(QLineF(u, v, w_, v) for u, w_, v in
@@ -5076,7 +5076,9 @@ class GenomeTracksMixin:
                                   zip(ox0, ox1, oy))
                 open_lines.extend(QLineF(u, v + body / 2, w_, v + body / 2) for u, w_, v in
                                   zip(ox0, ox1, oy))
-            sel = gk == 0
+            # expanded / squished: a highlighted gap, deletion or splice alike, is a
+            # dark line with its length (qian: short-read splices like long-read gaps)
+            sel = (gk == 0) | (gk == 1)
             if collapsed:
                 sel = np.zeros(len(gk), dtype=bool)     # blocks (above), no lines
             del_lines.extend(QLineF(u, v, w_, v) for u, w_, v in

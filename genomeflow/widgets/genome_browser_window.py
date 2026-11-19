@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QSplitter,
+    QTabBar,
     QTabWidget,
     QToolButton,
     QVBoxLayout,
@@ -318,12 +319,167 @@ class _GenomeTab:
         return self.panel is None
 
 
+class _GenomeTabBar(QTabBar):
+    """Genome tabs with a small grey × on every tab (the same on every tab, never the
+    platform's red one) and a + just after the last tab, both on the tabs' centre line
+    (as a corner widget the + sat above the tabs at the window's far right)."""
+
+    PLUS_W, PLUS_H = 22, 20
+    MIN_TAB_W = 90          # narrowest a tab gets before the bar scrolls
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.plus = QToolButton(self)
+        self.plus.setObjectName("GenomeTabPlus")
+        self.plus.setText("+")
+        self.plus.setFixedSize(self.PLUS_W, self.PLUS_H)
+        self.plus.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.plus.setToolTip("Open another genome in a new tab")
+        self._restyle()
+
+    def _room(self) -> int:
+        """Width the tabs may take: the side's width less the + after them."""
+        host = self.parentWidget()
+        w = host.width() if host is not None else self.width()
+        return max(0, w - self.PLUS_W - 14)
+
+    def tabSizeHint(self, index: int):  # noqa: N802
+        """Many tabs share the width (names shortened in the middle) so the + always
+        fits after the last one; before, the tabs ran under the + and the scroll arrows."""
+        hint = super().tabSizeHint(index)
+        n = self.count()
+        if n < 2:
+            return hint
+        natural = [super(_GenomeTabBar, self).tabSizeHint(i).width() for i in range(n)]
+        room = self._room()
+        if sum(natural) <= room:
+            return hint
+        # widest tabs give way first: one cap for all, small tabs keep their size
+        cap = room // n
+        small = [w_ for w_ in natural if w_ <= cap]
+        rest = n - len(small)
+        if rest:
+            cap = max(cap, (room - sum(small)) // rest)
+        hint.setWidth(max(self.MIN_TAB_W, min(hint.width(), cap)))
+        return hint
+
+    def eventFilter(self, obj, event):  # noqa: N802
+        from PySide6.QtCore import QEvent
+
+        if obj is self.parentWidget() and event.type() == QEvent.Type.Resize:
+            self.setIconSize(self.iconSize())    # lay the tabs out again for the width
+        return super().eventFilter(obj, event)
+
+    def _watch_host(self) -> None:
+        host = self.parentWidget()
+        if host is not None and getattr(self, "_host", None) is not host:
+            self._host = host
+            host.installEventFilter(self)
+
+    # the bar keeps room for the + after the tabs
+    def sizeHint(self):  # noqa: N802
+        hint = super().sizeHint()
+        hint.setWidth(hint.width() + self.PLUS_W + 10)
+        return hint
+
+    def minimumSizeHint(self):  # noqa: N802
+        hint = super().minimumSizeHint()
+        hint.setWidth(hint.width() + self.PLUS_W + 10)
+        return hint
+
+    def tabInserted(self, index: int) -> None:  # noqa: N802
+        self._watch_host()
+        super().tabInserted(index)
+        btn = QToolButton(self)
+        btn.setObjectName("GenomeTabClose")
+        btn.setText("×")
+        btn.setFixedSize(16, 16)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setToolTip("Close this genome")
+        btn.setStyleSheet(self._close_qss())
+        btn.clicked.connect(lambda _c=False, b=btn: self._close_clicked(b))
+        self.setTabButton(index, QTabBar.ButtonPosition.RightSide, btn)
+        self._place_plus()
+
+    def tabRemoved(self, index: int) -> None:  # noqa: N802
+        super().tabRemoved(index)
+        self._place_plus()
+
+    def tabLayoutChange(self) -> None:  # noqa: N802
+        super().tabLayoutChange()
+        self._place_plus()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._place_plus()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        self._watch_host()
+        super().showEvent(event)
+        self._place_plus()
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        from PySide6.QtCore import QEvent
+
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.PaletteChange, QEvent.Type.ApplicationPaletteChange):
+            self._restyle()
+
+    def _close_clicked(self, btn) -> None:
+        for i in range(self.count()):
+            if self.tabButton(i, QTabBar.ButtonPosition.RightSide) is btn:
+                self.tabCloseRequested.emit(i)
+                return
+
+    def _place_plus(self) -> None:
+        """Just after the last tab, centred on the tab row (inside the bar)."""
+        h = self.PLUS_H
+        if self.count():
+            r = self.tabRect(self.count() - 1)
+            x, cy = r.right() + 6, r.center().y()
+            if x + self.PLUS_W > self.width():
+                # still more tabs than fit (the bar scrolls): the + stays at the right
+                # end of the row rather than past it
+                cy = self.tabRect(0).center().y()
+        else:
+            x, cy = 4, (self.height() - 1) // 2
+        x = max(0, min(x, self.width() - self.PLUS_W - 2))
+        self.plus.move(x, cy - (h - 1) // 2)
+        self.plus.raise_()
+
+    @staticmethod
+    def _close_qss() -> str:
+        pal = QApplication.palette()
+        win = pal.color(pal.ColorRole.Window)
+        dark = win.lightness() < 128
+        grey = "#9aa0a6" if dark else "#8a9099"
+        hover_bg = win.lighter(150).name() if dark else win.darker(112).name()
+        return (f"QToolButton#GenomeTabClose {{ border: none; border-radius: 8px;"
+                f" background: transparent; color: {grey}; font-size: 13px;"
+                f" padding: 0px 0px 1px 0px; }}"
+                f"QToolButton#GenomeTabClose:hover {{ background: {hover_bg};"
+                f" color: palette(button-text); }}")
+
+    def _restyle(self) -> None:
+        from genomeflow.widgets.genome_navigator import rail_button_qss
+
+        self.plus.setStyleSheet(
+            rail_button_qss("GenomeTabPlus")
+            + " QToolButton#GenomeTabPlus { padding: 0px 0px 1px 0px; font-size: 14px; }")
+        qss = self._close_qss()
+        for i in range(self.count()):
+            b = self.tabButton(i, QTabBar.ButtonPosition.RightSide)
+            if b is not None and b.objectName() == "GenomeTabClose":
+                b.setStyleSheet(qss)
+
+
 class _GenomeTabsPane(QTabWidget):
     """One side's genome tabs; tells the window when tabs come and go (the tab bar
     shows only with more than one genome)."""
 
     def __init__(self, on_count_changed, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self.setTabBar(_GenomeTabBar(self))
         self._on_count_changed = on_count_changed
 
     def tabInserted(self, index: int) -> None:  # noqa: N802
@@ -418,7 +574,7 @@ class GenomeBrowserWindow(QMainWindow):
         pane = _GenomeTabsPane(self._update_tab_bars, self.splitter)
         pane.setObjectName("GenomeTabs")
         pane.setDocumentMode(True)
-        pane.setTabsClosable(True)
+        pane.setTabsClosable(False)     # the bar puts its own grey × on each tab
         pane.setMovable(True)
         pane.setElideMode(Qt.TextElideMode.ElideMiddle)
         pane.tabCloseRequested.connect(lambda i, p=pane: self.close_tab(i, p))
@@ -427,12 +583,7 @@ class GenomeBrowserWindow(QMainWindow):
         bar = pane.tabBar()
         bar.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         bar.customContextMenuRequested.connect(lambda pos, p=pane: self._tab_menu(p, pos))
-        new_tab = QToolButton(pane)
-        new_tab.setText("+")
-        new_tab.setAutoRaise(True)
-        new_tab.setToolTip("Open another genome in a new tab")
-        new_tab.clicked.connect(lambda _c=False, p=pane: self._new_tab_in(p))
-        pane.setCornerWidget(new_tab, Qt.Corner.TopRightCorner)
+        bar.plus.clicked.connect(lambda _c=False, p=pane: self._new_tab_in(p))
         self.splitter.addWidget(pane)
         self._panes.append(pane)
         self._even_sides()
@@ -448,9 +599,14 @@ class GenomeBrowserWindow(QMainWindow):
         show = len(panes) > 1 or sum(p.count() for p in panes) > 1
         for p in panes:
             p.tabBar().setVisible(show)
-            corner = p.cornerWidget(Qt.Corner.TopRightCorner)
-            if corner is not None:
-                corner.setVisible(show)
+            plus = self._new_tab_button(p)
+            if plus is not None:
+                plus.setVisible(show)
+
+    @staticmethod
+    def _new_tab_button(pane: QTabWidget) -> QToolButton | None:
+        """The + after the side's last tab."""
+        return getattr(pane.tabBar(), "plus", None)
 
     def _even_sides(self) -> None:
         n = len(self._panes)

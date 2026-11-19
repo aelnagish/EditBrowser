@@ -128,6 +128,35 @@ def test_new_tab_plus_lines_up_with_the_tab_row(qapp, manager, genomes):
     assert plus.geometry().right() <= bar.width()
 
 
+def test_many_tabs_keep_the_plus_after_the_last_tab(qapp, manager, genomes, tmp_path):
+    """With more genomes than fit, the tabs used to run under the + and the scroll
+    arrows. Tabs now share the width (names shortened) and the + stays after the last."""
+    a, _b, _c = genomes
+    manager.open_path(a)
+    win = manager.windows[0]
+    for i in range(9):
+        win.genomeRequested.emit(_fasta(tmp_path, f"Genome_with_a_long_name_{i}.fa"))
+    win.resize(900, 600)
+    win.show()
+    qapp.processEvents()
+    pane = win.tab_widget
+    bar = pane.tabBar()
+    plus = win._new_tab_button(pane)
+    assert bar.count() == 10 and not plus.isHidden()
+    bar._place_plus()
+    qapp.processEvents()
+    last = bar.tabRect(bar.count() - 1)
+    assert last.right() < plus.geometry().left()
+    assert plus.geometry().right() <= bar.width()
+    assert abs(last.center().y() - plus.geometry().center().y()) <= 1
+    # a wider window gives the names their room back
+    win.resize(2600, 600)
+    qapp.processEvents()
+    bar._place_plus()
+    assert bar.tabRect(0).width() > last.width()
+    assert bar.tabRect(bar.count() - 1).right() < plus.geometry().left()
+
+
 def test_sessions_rail_opens_in_place_in_a_new_tab_or_to_the_side(qapp, manager, genomes):
     a, b, c = genomes
     manager.open_path(a)

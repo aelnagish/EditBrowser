@@ -7246,6 +7246,17 @@ class ContigViewPanel(QWidget):
             menu.addAction(f"Copy reverse complement of the {what}",
                            lambda: QApplication.clipboard().setText(
                                f">{where}(-)\n{reverse_complement(ref[a:b])}\n"))
+        fasta = self._reference_fasta()
+        if fasta is not None:
+            # the genome's FASTA in the file browser, like a track's File section
+            from genomeflow.ui.platform import reveal_in_file_manager
+            import platform as _platform
+
+            menu.addSeparator()
+            reveal = ("Reveal in Finder" if _platform.system() == "Darwin"
+                      else "Show in Explorer" if _platform.system() == "Windows"
+                      else "Show in File Manager")
+            menu.addAction(reveal, lambda p=Path(fasta): reveal_in_file_manager(p))
         if bp >= 0:
             menu.addSeparator()
             act = menu.addAction(f"Position {bp + 1:,}")

@@ -3036,6 +3036,32 @@ def test_show_reverse_complement_from_the_menu(qapp, genome, monkeypatch):
         assert c.seq_revcomp is want and ("revcomp" in c._track_y()) is want
     panel.close()
 
+def test_sequence_menu_reveals_the_genome_fasta(qapp, genome, monkeypatch):
+    """Right-click on the sequence row: Reveal in Finder shows the genome's FASTA."""
+    from PySide6.QtWidgets import QMenu
+
+    from genomeflow.ui import platform as gf_platform
+
+    shown, revealed = [], []
+
+    class _Menu(QMenu):
+        def exec(self, *a):                    # noqa: A003 (Qt name)
+            shown.append(self)
+
+    monkeypatch.setattr(cv, "QMenu", _Menu)
+    monkeypatch.setattr(gf_platform, "reveal_in_file_manager", revealed.append)
+    _session, panel = _browser(qapp, genome)
+    c = panel.canvas
+    c.show_range(110, 140)
+    panel._sequence_menu(120, c.mapToGlobal(c.rect().center()))
+    act = next(a for a in shown[-1].actions()
+               if a.text() in ("Reveal in Finder", "Show in Explorer", "Show in File Manager"))
+    act.trigger()
+    assert revealed and revealed[0] == panel._reference_fasta()
+    assert revealed[0].suffix in (".fa", ".fasta", ".fna", ".gz") or revealed[0].is_file()
+    panel.close()
+
+
 def test_hover_line_on_the_sequence_rows(qapp, genome):
     from PySide6.QtCore import QEvent, QPointF, Qt
     from PySide6.QtGui import QMouseEvent
@@ -4233,7 +4259,7 @@ def test_track_menu_can_hide_mismatches_and_insertions(qapp, genome, tmp_path):
 
 
 def test_gap_lines_are_drawn_only_in_the_gaps(qapp, genome, tmp_path):
-    """Gaps: a read's deletions (dark line) and splices (thin blue line) are drawn per
+    """Gaps: a read's deletions and splices (a dark line each) are drawn per
     gap, never across its blocks (that showed through faded MAPQ 0 bars as a line
     over the read); the track menu Highlight gap turns them off."""
     import unittest.mock as um
@@ -4263,9 +4289,18 @@ def test_gap_lines_are_drawn_only_in_the_gaps(qapp, genome, tmp_path):
                     (round(ln.x1()), round(ln.x2())) for ln in ls)
             return orig(self, ls, *a)
 
+        fill = gtv._fill_rects_fast
+
+        def blocks_of(p_, fx, fy, fw, fh, fc):
+            sel = fc == gtv._INTRON_FILL.rgba()
+            got.setdefault("splice blocks", []).extend(
+                (round(a), round(a + b)) for a, b in zip(fx[sel], fw[sel]))
+            return fill(p_, fx, fy, fw, fh, fc)
+
         it._nst = frozenset({150})                   # 150-170 is a splice (N)
         with um.patch.object(type(it), "ref_blocks", blocks), \
                 um.patch.object(c, "_placed", lambda *a, **k: [(it, 0)]), \
+                um.patch.object(gtv, "_fill_rects_fast", blocks_of), \
                 um.patch.object(QPainter, "drawLines", grab):
             c._paint_alignment_rows(p, t, 0, 100, 220)
         p.end()
@@ -4274,18 +4309,19 @@ def test_gap_lines_are_drawn_only_in_the_gaps(qapp, genome, tmp_path):
 
     x = lambda bp: round(c.x_of(bp))  # noqa: E731
     got = lines_by_colour()
-    assert got[gtv._DEL_LINE.name()] == [(x(120), x(140))]
-    assert got[gtv._INTRON_LINE.name()] == [(x(150), x(170))]
+    assert got[gtv._DEL_LINE.name()] == [(x(120), x(140)), (x(150), x(170))]
+    assert not got.get("splice blocks")
+    assert gtv._INTRON_LINE.name() not in got
     c.gap_over = 30                                  # both gaps (20 bp) are short now
     try:
         got = lines_by_colour()
-        assert gtv._DEL_LINE.name() not in got and gtv._INTRON_LINE.name() not in got
+        assert gtv._DEL_LINE.name() not in got and not got.get("splice blocks")
         # both stay open (never filled with the read's colour), joined by a light line
         assert sorted(got[gtv._GAP_FAINT.name()]) == [(x(120), x(140)), (x(150), x(170))]
         c.gap_over = 5
         t.settings["show_gaps"] = False              # track menu: nothing highlighted
         got = lines_by_colour()
-        assert gtv._DEL_LINE.name() not in got and gtv._INTRON_LINE.name() not in got
+        assert gtv._DEL_LINE.name() not in got and not got.get("splice blocks")
         assert len(got[gtv._GAP_FAINT.name()]) == 2
     finally:
         t.settings.pop("show_gaps", None)
@@ -4341,13 +4377,23 @@ def test_paf_cs_gaps_highlight_like_bam_without_mismatches(qapp, genome, tmp_pat
                 (round(ln.x1()), round(ln.x2())) for ln in ls)
         return orig(self, ls, *a)
 
+    fill = gtv._fill_rects_fast
+
+    def blocks_of(p_, fx, fy, fw, fh, fc):
+        sel = fc == gtv._INTRON_FILL.rgba()
+        got.setdefault("splice blocks", []).extend(
+            (round(a), round(a + b)) for a, b in zip(fx[sel], fw[sel]))
+        return fill(p_, fx, fy, fw, fh, fc)
+
     with um.patch.object(c, "_placed", lambda *a, **k: [(it, 0)]), \
+            um.patch.object(gtv, "_fill_rects_fast", blocks_of), \
             um.patch.object(QPainter, "drawLines", grab):
         c._paint_alignment_rows(p, t, 0, 90, 260)
     p.end()
     x = lambda bp: round(c.x_of(bp))  # noqa: E731
-    assert got[gtv._DEL_LINE.name()] == [(x(110), x(130))]
-    assert got[gtv._INTRON_LINE.name()] == [(x(140), x(240))]
+    # a deletion and a splice: both a dark line
+    assert got[gtv._DEL_LINE.name()] == [(x(110), x(130)), (x(140), x(240))]
+    assert not got.get("splice blocks")
     panel.close()
 
 

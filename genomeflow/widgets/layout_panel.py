@@ -60,7 +60,7 @@ DISPLAY_HELP = (
     "<br><b>Insertions</b>: only insertions longer than this size are marked (purple). "
     "On/off is on the track menu."
     "<br><b>Gaps</b>: deletions and splice junctions longer than this size are "
-    "highlighted (dark line / blue splice). Shorter ones stay open. On/off is on the "
+    "highlighted (a dark line with the length). Shorter ones stay open. On/off is on the "
     "track menu."
     "<br><b>Coverage</b>: Log or Linear for the coverage tracks (the bigWig Show "
     "coverage adds) and BAM coverage. Log keeps low depth visible next to high "
@@ -270,8 +270,8 @@ class LayoutPanel(QWidget):
         self.gap_over.setValue(INDEL_OVER_DEFAULT)
         threshold_row(
             "Gaps", self.gap_over,
-            "Deletions and splice junctions longer than this are highlighted: a "
-            "deletion as a dark line with its length, a splice as a thin blue line. "
+            "Deletions and splice junctions longer than this are highlighted as a "
+            "dark line with their length. "
             "On/off is on the track menu.")
         _hover, form_h = self._group(box, "Hover")
         self.hover_info = QCheckBox("Show details on hover", self)
