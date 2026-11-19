@@ -75,3 +75,30 @@ def bring_app_to_front() -> bool:
     is_active = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)(
         ("objc_msgSend", objc))
     return bool(is_active(app, objc.sel_registerName(b"isActive")))
+
+
+def set_title_text_hidden(widget, hidden: bool) -> bool:
+    """macOS: hide (or show again) the window title text, so tabs drawn up in the
+    title bar are not written over. Elsewhere it does nothing."""
+    got = _cocoa()
+    if got is None:
+        return False
+    import ctypes
+
+    objc, _app = got
+    sel = objc.sel_registerName
+    try:
+        view = int(widget.winId())
+    except (RuntimeError, TypeError, ValueError):
+        return False
+    if not view:
+        return False
+    send0 = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(
+        ("objc_msgSend", objc))
+    window = send0(view, sel(b"window"))
+    if not window:
+        return False
+    set_long = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long)(
+        ("objc_msgSend", objc))
+    set_long(window, sel(b"setTitleVisibility:"), 1 if hidden else 0)   # NSWindowTitleHidden
+    return True

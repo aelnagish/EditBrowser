@@ -329,6 +329,8 @@ class _GenomeTabBar(QTabBar):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self.lead = 0               # room kept before the first tab (window buttons)
+        self._shifting = False
         self.plus = QToolButton(self)
         self.plus.setObjectName("GenomeTabPlus")
         self.plus.setText("+")
@@ -341,7 +343,7 @@ class _GenomeTabBar(QTabBar):
         """Width the tabs may take: the side's width less the + after them."""
         host = self.parentWidget()
         w = host.width() if host is not None else self.width()
-        return max(0, w - self.PLUS_W - 14)
+        return max(0, w - self.lead - self.PLUS_W - 14)
 
     def tabSizeHint(self, index: int):  # noqa: N802
         """Many tabs share the width (names shortened in the middle) so the + always
@@ -409,8 +411,44 @@ class _GenomeTabBar(QTabBar):
         super().tabLayoutChange()
         self._place_plus()
 
+    def set_lead(self, lead: int) -> None:
+        """Keep ``lead`` px free before the first tab (the window buttons, with the tabs
+        in the title bar). The tab widget puts its bar at the left edge on every layout
+        (the macOS style ignores a left corner widget), so the bar moves itself."""
+        if lead == self.lead:
+            return
+        old, self.lead = self.lead, lead
+        g = self.geometry()
+        g.setLeft(g.left() - old)
+        self._apply_lead(g)
+        self.setIconSize(self.iconSize())          # lay the tabs out for the new width
+
+    def _apply_lead(self, g=None) -> None:
+        if self._shifting:
+            return
+        g = self.geometry() if g is None else g
+        host = self.parentWidget()
+        if host is None:
+            return
+        want = max(g.left(), self.lead)
+        right = min(g.right(), host.width() - 1)
+        if want == self.x() and right == self.geometry().right():
+            return
+        self._shifting = True
+        try:
+            self.setGeometry(want, g.top(), max(1, right - want + 1), g.height())
+        finally:
+            self._shifting = False
+
+    def moveEvent(self, event) -> None:  # noqa: N802
+        super().moveEvent(event)
+        if self.lead and self.x() < self.lead:
+            self._apply_lead()
+
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
+        if self.lead and self.x() < self.lead:
+            self._apply_lead()
         self._place_plus()
 
     def showEvent(self, event) -> None:  # noqa: N802
@@ -513,6 +551,7 @@ class GenomeBrowserWindow(QMainWindow):
         self._active = 0                           # the side the menus act on
         self._closing = False
         self._linking = False
+        self._title_tabs = False                   # tabs drawn up in the title bar (macOS)
 
         # the genome drop-down (the breadcrumb chip of every tab, and File)
         self.genome_menu = QMenu(self)
@@ -594,6 +633,8 @@ class GenomeBrowserWindow(QMainWindow):
         # the bar's own ×: QTabWidget passes tabCloseRequested on only when it is
         # tabsClosable itself, which it is not (so the × did nothing)
         bar.tabCloseRequested.connect(lambda i, p=pane: self.close_tab(i, p))
+        bar.installEventFilter(self)      # the empty bar moves the window (title bar tabs)
+        pane.installEventFilter(self)     # and the strip under the window buttons
         self.splitter.addWidget(pane)
         self._panes.append(pane)
         self._even_sides()
@@ -612,6 +653,89 @@ class GenomeBrowserWindow(QMainWindow):
             plus = self._new_tab_button(p)
             if plus is not None:
                 plus.setVisible(show)
+        if panes:
+            self._apply_title_tabs(show)
+
+    # ------------------------------------------------------ tabs in the title bar
+
+    TRAFFIC_LIGHTS_W = 78      # room left of the first tab for the close / min / zoom buttons
+
+    @staticmethod
+    def _title_tabs_supported() -> bool:
+        import platform
+
+        return platform.system() == "Darwin"
+
+    def _apply_title_tabs(self, on: bool) -> None:
+        """macOS, with more than one genome (or two sides): the tabs go up into the
+        title bar, right after the window buttons (as in Safari); the window title is
+        hidden and the empty part of the tab row moves the window. With one genome the
+        window has its normal title bar. Full screen changes nothing (no flash of tabs
+        under the window buttons on the way out)."""
+        if not self._title_tabs_supported():
+            return
+        handle = self.windowHandle()
+        if handle is None:              # not shown yet: showEvent applies it
+            return
+        # full screen keeps it as it is (window buttons' room included): switching on
+        # the way out of full screen came a moment late, the tabs showing under them
+        on = bool(on)
+        if on != self._title_tabs:
+            self._title_tabs = on
+            # the content may go under the title bar (not kept below it)
+            self.setAttribute(Qt.WidgetAttribute.WA_ContentsMarginsRespectsSafeArea, not on)
+            import warnings
+
+            with warnings.catch_warnings():     # shares its value with a deprecated name
+                warnings.simplefilter("ignore", DeprecationWarning)
+                handle.setFlag(Qt.WindowType.ExpandedClientAreaHint, on)
+            handle.setFlag(Qt.WindowType.NoTitleBarBackgroundHint, on)
+            from genomeflow.ui.platform import set_title_text_hidden
+
+            set_title_text_hidden(self, on)
+        self._place_title_lead()
+
+    def _place_title_lead(self) -> None:
+        """Room for the window buttons before the first tab of the left side only."""
+        for k, pane in enumerate(self._panes):
+            bar = pane.tabBar()
+            if isinstance(bar, _GenomeTabBar):
+                bar.set_lead(self.TRAFFIC_LIGHTS_W if self._title_tabs and k == 0 else 0)
+
+    def _is_drag_area(self, obj, pos) -> bool:
+        if obj in self._panes:
+            # the free strip left of the first tab, under the window buttons
+            bar = obj.tabBar()
+            return bar.isVisible() and pos.y() <= bar.geometry().bottom()
+        if isinstance(obj, _GenomeTabBar):
+            if obj.tabAt(pos) >= 0 or obj.plus.geometry().contains(pos):
+                return False
+            return True
+        return False
+
+    def eventFilter(self, obj, event):  # noqa: N802
+        from PySide6.QtCore import QEvent
+
+        if self._title_tabs and event.type() in (
+                QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick):
+            if (event.button() == Qt.MouseButton.LeftButton
+                    and self._is_drag_area(obj, event.position().toPoint())):
+                if event.type() == QEvent.Type.MouseButtonDblClick:
+                    # as a title bar: a double click zooms the window (or back)
+                    self.showNormal() if self.isMaximized() else self.showMaximized()
+                else:
+                    handle = self.windowHandle()
+                    if handle is not None:
+                        handle.startSystemMove()
+                return True
+        return super().eventFilter(obj, event)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        # before the first paint (the native window exists by now), so the tabs never
+        # show for a moment under the window buttons
+        if self._panes:
+            self._update_tab_bars()
+        super().showEvent(event)
 
     @staticmethod
     def _new_tab_button(pane: QTabWidget) -> QToolButton | None:

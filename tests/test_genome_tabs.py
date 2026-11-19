@@ -7,6 +7,8 @@ import json
 from pathlib import Path
 
 import pytest
+from PySide6.QtCore import QPoint, Qt
+from PySide6.QtTest import QTest
 
 from genomeflow.backends import genome_tracks as gt
 
@@ -182,6 +184,60 @@ def test_closing_a_tab_of_a_split_window_goes_back_to_one_side(qapp, manager, ge
     side = next(x for x in rail.session_menu(_session(b)).actions()
                 if x.text() == "Open to split window")
     assert side.isEnabled()
+
+
+def test_tabs_go_up_into_the_title_bar_with_more_than_one_genome(qapp, manager, genomes,
+                                                                 monkeypatch):
+    """macOS: one genome keeps the normal title bar; two genomes (or two sides) put the
+    tabs in the title bar after the window buttons, and the empty tab row moves the
+    window. Elsewhere nothing changes."""
+    from genomeflow.widgets.genome_browser_window import GenomeBrowserWindow
+
+    a, b, _c = genomes
+    manager.open_path(a)
+    win = manager.windows[0]
+    win.show()
+    qapp.processEvents()
+    win._update_tab_bars()
+    assert not win._title_tabs                         # not macOS here: no-op
+    monkeypatch.setattr(GenomeBrowserWindow, "_title_tabs_supported",
+                        staticmethod(lambda: True))
+    win._update_tab_bars()
+    assert not win._title_tabs                         # one genome: normal title bar
+    win.genomeRequested.emit(b)
+    qapp.processEvents()
+    assert win._title_tabs
+    assert win.windowHandle().flags() & Qt.WindowType.ExpandedClientAreaHint
+    bar = win._panes[0].tabBar()
+    lead = GenomeBrowserWindow.TRAFFIC_LIGHTS_W
+    assert bar.x() == lead                             # clear of the window buttons
+    assert bar.geometry().right() <= win._panes[0].width() - 1
+    win.resize(win.width() - 40, win.height())         # a new layout keeps the room
+    qapp.processEvents()
+    assert bar.x() == lead
+    moved = []
+    monkeypatch.setattr(type(win.windowHandle()), "startSystemMove",
+                        lambda self: moved.append(1) or True)
+    empty = QPoint(bar.width() - 3, bar.height() // 2)
+    assert bar.tabAt(empty) < 0
+    QTest.mousePress(bar, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, empty)
+    assert moved == [1]
+    tab0 = bar.tabRect(0).center()
+    QTest.mousePress(bar, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, tab0)
+    assert moved == [1]                                # a tab is not a drag area
+    QTest.mousePress(win._panes[0], Qt.MouseButton.LeftButton,
+                     Qt.KeyboardModifier.NoModifier, QPoint(20, bar.height() // 2))
+    assert moved == [1, 1]                             # under the window buttons
+    win.showFullScreen()                               # in and out of full screen: the
+    qapp.processEvents()                               # room stays (no late flash)
+    assert win._title_tabs and bar.x() == lead
+    win.showNormal()
+    qapp.processEvents()
+    assert win._title_tabs and bar.x() == lead
+    win.close_tab(1, win._panes[0])
+    qapp.processEvents()
+    assert not win._title_tabs and bar.lead == 0
+    assert not win.windowHandle().flags() & Qt.WindowType.ExpandedClientAreaHint
 
 
 def test_sessions_rail_opens_in_place_in_a_new_tab_or_to_the_side(qapp, manager, genomes):
