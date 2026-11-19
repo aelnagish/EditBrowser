@@ -3557,9 +3557,10 @@ class ContigOverview(QWidget):
         p.setPen(pal.color(pal.ColorRole.PlaceholderText))
         size = m.length
         text = f"{size / 1e6:,.2f} Mb" if size >= 1e6 else f"{size:,} bp"
-        p.drawText(QRectF(6, 0, self.canvas.label_w - 10, h),
-                   Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                   f"{m.ref_id} · {text}")
+        if not getattr(self.canvas, "labels_folded", False):    # folded: no clipped "ch"
+            p.drawText(QRectF(6, 0, self.canvas.label_w - 10, h),
+                       Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                       f"{m.ref_id} · {text}")
         x0, sc = self._x0(), self._scale()
         full = m.length * sc
         p.fillRect(QRectF(x0, h / 2 - 4, full, 8), QColor("#c9d1da"))

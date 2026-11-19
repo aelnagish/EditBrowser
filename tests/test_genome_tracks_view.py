@@ -3067,6 +3067,7 @@ def test_name_column_folds_to_a_strip_and_back(qapp, genome):
     the width it had."""
     _session, panel = _browser(qapp, genome)
     c = panel.canvas
+    c.fold_labels(False, notify=True)       # as left by an earlier run (saved setting)
     c.show_range(110, 140)
     qapp.processEvents()
     c.set_label_width(180)
@@ -3075,6 +3076,13 @@ def test_name_column_folds_to_a_strip_and_back(qapp, genome):
     btn.click()
     assert c.labels_folded and c.label_w == c.FOLDED_W and btn.text() == "›"
     assert not c._on_edge(c.label_w)
+    panel.resize(900, 500)
+    panel.show()
+    qapp.processEvents()
+    img = panel.overview.grab().toImage()          # no clipped "ch…" of the name above
+    bg = img.pixelColor(2, 2).lightness()
+    assert all(abs(img.pixelColor(x, y).lightness() - bg) < 30
+               for x in range(c.FOLDED_W) for y in range(img.height()))
     btn.click()
     assert not c.labels_folded and c.label_w == 180
     panel.close()
@@ -3088,12 +3096,13 @@ def test_narrow_side_folds_the_top_bar_from_the_right(qapp, genome):
     panel.show()
     qapp.processEvents()
     wide = [w.isVisible() for w in (panel._mark_btn, panel._nav_fit_btn, panel._zoom_out_btn)]
-    panel.resize(560, 500)
+    panel.resize(460, 500)
     for _ in range(10):
         qapp.processEvents()
+    panel._nav_fold.fold()         # settled sizes (a full run can leave a resize pending)
     assert wide == [True, True, True]
     assert not panel._mark_btn.isVisible() and not panel._nav_fit_btn.isVisible()
-    assert panel.minimumSizeHint().width() < 560
+    assert panel.minimumSizeHint().width() < 460
     bar = panel._nav_bar
     assert bar.layout().minimumSize().width() <= bar.width()
     panel.close()
@@ -4494,8 +4503,14 @@ def test_repeat_track_shows_its_types_colours_under_its_name(qapp, genome, tmp_p
 
     rows = V()._repeat_legend(t)
     names = [n for _c, n in rows]
-    assert set(names) == {"LTR", "Ty3_gypsy", "Helitron", "Other"} and names[-1] == "Other"
-    assert dict((n, c) for c, n in rows)["Helitron"] == _type_color("helitron", {}).name()
+    # RepeatViewer's categories and colours: retrotransposons, DNA transposons, others
+    assert names == ["LTR · Ty3_gypsy", "Helitron", "Other"]
+    from genomeflow.backends.te_classes import TE_CATEGORY_COLORS
+
+    assert [c for c, _n in rows][:2] == [TE_CATEGORY_COLORS["LTR"],
+                                          TE_CATEGORY_COLORS["Helitron"]]
+    assert _type_color("Ty3_gypsy/OTA/Athila", {}).name() == TE_CATEGORY_COLORS["LTR"]
+    assert _type_color("TIR/PIF_Harbinger", {}).name() == TE_CATEGORY_COLORS["DNA"]
 
 
 def test_ins_tick_width_uses_length_classes():

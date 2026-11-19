@@ -459,6 +459,13 @@ _TYPE_COLORS = {
 
 
 def _feature_color(feature_type: str) -> str:
+    # transposable elements (RepeatMasker classes, LTR / TIR features…): RepeatViewer's
+    # colours, so a repeat looks the same in both apps
+    from genomeflow.backends.te_classes import te_color
+
+    te = te_color(feature_type)
+    if te is not None:
+        return te
     key = feature_type.lower().replace(" ", "_")
     if key in _TYPE_COLORS:
         return _TYPE_COLORS[key]

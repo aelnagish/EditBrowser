@@ -5447,26 +5447,33 @@ class GenomeTracksMixin:
         self._paint_legend_rows(p, rows, y, y_end, font, mid)
 
     def _repeat_legend(self, t) -> list[tuple[str, str]]:
-        """A RepeatMasker track's colour key: one row per colour used in the file, named
-        by the repeat types drawn in it (most hits first); types without a colour of
-        their own share one grey "Other" row."""
+        """A RepeatMasker track's colour key, as RepeatViewer groups and colours TEs: one
+        row per TE category in the file (retrotransposons, then DNA transposons, then
+        the rest), with the repeat types drawn in it ("LTR · Ty3_gypsy, Ty1_copia");
+        types of no known category share one grey "Other" row at the end."""
+        from genomeflow.backends.te_classes import te_category, te_rank
+
         counts = getattr(t, "kind_counts", None) or {}
         custom = getattr(self, "type_colors", {}) or {}
-        groups: dict[str, list] = {}
-        grey = _type_color("", {}).name()
+        groups: dict[tuple, list] = {}
         for kind, n in sorted(counts.items(), key=lambda kv: -kv[1]):
             c = _type_color(kind, custom).name()
-            parts = kind.split("/")
+            cat = te_category(kind)
+            parts = [x for x in kind.split("/") if x]
             # Class_I/LINE, Class_II/Subclass_2/Helitron: the class alone says little
-            name = parts[-1] if parts[0].lower() in (
-                "class_i", "class_ii", "repeat", "unknown") else parts[0]
-            g = groups.setdefault(c, [0, []])
+            name = parts[-1] if parts and parts[0].lower() in (
+                "class_i", "class_ii", "repeat", "unknown") else (parts[0] if parts else kind)
+            g = groups.setdefault((te_rank(cat), cat or "Other", c), [0, []])
             g[0] += n
-            if name not in g[1]:
+            if name not in g[1] and name.lower() != (cat or "").lower():
                 g[1].append(name)
         rows = []
-        for c, (_n, names) in sorted(groups.items(), key=lambda kv: (kv[0] == grey, -kv[1][0])):
-            rows.append((c, "Other" if c == grey and len(groups) > 1 else ", ".join(names)))
+        for (_rank, cat, c), (_n, names) in sorted(
+                groups.items(), key=lambda kv: (kv[0][0], -kv[1][0])):
+            if cat == "Other":
+                rows.append((c, "Other"))
+            else:
+                rows.append((c, cat + (" · " + ", ".join(names) if names else "")))
         return rows
 
     def _paint_legend_rows(self, p: QPainter, rows, y: float, y_end: float,
