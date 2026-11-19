@@ -1776,6 +1776,16 @@ def spliced_to_genome(t: Transcript, a: int, b: int) -> list[tuple[int, int]]:
 # --------------------------------------------------------------------------
 
 
+MINOR_SITES = frozenset({("GC", "AG"), ("AT", "AC")})   # U2 GC–AG and U12 AT–AC:
+                                                         # rare but real splice sites
+
+
+def is_minor_site(donor: str, acceptor: str) -> bool:
+    """GC–AG or AT–AC: a known minor splice site, a milder warning than any other
+    non-canonical pair."""
+    return (donor.upper(), acceptor.upper()) in MINOR_SITES
+
+
 @dataclass
 class SpliceSite:
     start: int                # the intron [start, end)
@@ -1954,7 +1964,10 @@ def review(t: Transcript, others: list[Transcript], junctions: dict | None,
                 if a < e and b > s and left[0] < a and b < right[1] and n >= MIN_SUGGEST_READS]
         if near:
             n, a, b = max(near)
-            sugg.append(Suggestion("move", f"Intron {k + 1}: reads say {a + 1:,}–{b:,} "
+            # numbered 5' to 3' like the warnings above it ("Intron 2: …")
+            no = len(introns) - k if t.strand == "-" else k + 1
+            sugg.append(Suggestion("move", f"Improve intron {no}: reads splice "
+                                   f"{a + 1:,}–{b:,} "
                                    f"({n:,} reads)", a, b, k, n))
     used = {i for x in [t, *others] for i in x.introns()}
     used |= {(x.start, x.end) for x in sugg}          # already offered as a move
@@ -2507,10 +2520,16 @@ class GeneEditTrack(gt.Track):
             items += [self._item(g, t) for t in sorted(g.transcripts, key=_name_order)]
             for k, c in enumerate(self.previews.get(g.id, ())):
                 exons = merge_intervals(c.exons)
+                # its introns that the transcript it is based on does not have:
+                # highlighted on the grey model, so the difference is seen at once
+                base = next((x for x in g.transcripts if x.id == c.based_on), None)
+                have = set(base.introns()) if base is not None else set()
+                new = [(a[1], b[0]) for a, b in zip(exons, exons[1:])
+                       if (a[1], b[0]) not in have]
                 items.append(gt.TrackItem(
                     exons[0][0], exons[-1][1], c.strand, f"{k + 1}. {c.kind} ({c.reads:,})",
                     "predicted", info={"ID": f"prediction {k + 1}", "Parent": g.id,
-                                       "_preview": k},
+                                       "_preview": k, "_new_introns": new},
                     blocks=[(s, e, 0) for s, e in exons], thick=list(c.cds)))
             # earlier versions of the gene (Show history models), under all of that
             items += self.__dict__.get("history_models", {}).get(g.id, ())

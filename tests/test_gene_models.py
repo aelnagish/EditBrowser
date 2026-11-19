@@ -853,3 +853,4 @@ def test_an_intron_most_reads_splice_elsewhere_is_not_supported():
     assert ev.supported == 0 and ev.suggestions[0].start == 197
     # a minor junction beside a strong exact one: still supported
     assert gm.intron_supported({(200, 252): 16, (197, 252): 2}, 200, 252) == 16
+    assert ev.suggestions[0].text.startswith("Improve intron 1: reads splice 198–252")

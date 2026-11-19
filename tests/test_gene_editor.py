@@ -1847,7 +1847,7 @@ def test_stepping_crosses_to_the_next_sequence(qapp, tmp_path):
 def test_short_issue_texts():
     t = gm.Transcript("t", "+", exons=[(0, 100), (200, 300), (400, 500)])
     s = gene_editor.short_issue
-    assert s("Intron 301–400 is GC…AG, not GT…AG / AT…AC", t) == "Intron 2: GC-AG"
+    assert s("Intron 301–400 is GC…AG, not GT…AG / AT…AC", t) == "Intron 2: GC-AG (minor)"
     assert s("Intron 101–200 has no read support", t) == "Intron 1: no reads"
     assert s("Starts with TCA, not ATG") == "Start codon: TCA"
     assert s("Stop codon inside the CDS (codon 5)") == "Early stop: codon 5"
@@ -1875,6 +1875,10 @@ def test_isoform_suggestion_click_previews_double_click_adds(qapp, browser, tmp_
     assert cand.exons == [(1000, 1200), (1400, 1450), (1550, 1600)]
     assert cand.cds                      # drawn with its coding part, like the dialog's
     assert iso[0].data(gene_editor._SHOWN)            # its row is tinted
+    grey = [it for it, _r in t.fetch("chr1", 1000, 1700) if "_preview" in it.info]
+    assert grey[0].info["_new_introns"] == [(1450, 1550)]   # the new intron, marked
+    assert grey[0].name.endswith("(4)")                     # with its reads
+    browser.grab()
     p._preview_fix(iso[0])                            # clicked again: hidden
     assert not t.previews and not iso[0].data(gene_editor._SHOWN)
     p._preview_fix(iso[0])
@@ -1957,3 +1961,37 @@ def test_clicking_an_intron_warning_widens_its_edge_lines(qapp, browser):
     t.select("t2")
     g.refresh()
     assert not g.canvas.focus_edges
+
+
+def test_minor_splice_sites_are_orange_not_red():
+    from genomebrowser.widgets.gene_editor import _KIND_COLOR, short_issue
+    from genomebrowser.widgets.gene_review import issue_kind
+
+    gc = "Intron 101–200 is GC…AG, not GT…AG"
+    at = "Intron 101–200 is AT…AC, not GT…AG"
+    other = "Intron 101–200 is AA…AG, not GT…AG"
+    assert issue_kind(gc) == issue_kind(at) == "minor"
+    assert issue_kind(other) == "splice"
+    assert _KIND_COLOR["minor"] != _KIND_COLOR["splice"]
+    assert short_issue(gc) == "Intron: GC-AG (minor)"
+    assert short_issue(other) == "Intron: AA-AG"
+
+
+def test_an_approved_gene_with_warnings_shows_approved_in_the_list(qapp, browser):
+    g = browser.genes
+    t = _track(browser)
+    t.doc.delete_exon("t1", 0)              # something to flag would be enough;
+    t.sync()                                # any flagged transcript will do
+    g.review.schedule()
+    g.review.finish_now()
+    flagged = [f.tid for fs in g.review.flags.values() for f in fs]
+    assert flagged
+    tid = flagged[0]
+    t.doc.set_tag(tid, "Approved")
+    t.sync()
+    g.review.schedule()
+    g.review.finish_now()
+    for mode in ("all", "check"):
+        g.panel.set_queue(mode)
+        rows = [r for r in g.panel.list.model.rows if r[5] == tid]
+        assert rows and rows[0][2] == "Approved", (mode, rows)

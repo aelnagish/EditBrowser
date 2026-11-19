@@ -3624,6 +3624,21 @@ class GenomeTracksMixin:
                 self._draw_feature(p, it, x0, x1, y, body_h, color, squished,
                                    ticks=bool(st["arrows"]), x_of=x_of,
                                    editable=editable or geneish)
+            if shapes and it.info.get("_new_introns"):
+                # the grey model's introns the current model lacks: a blue band with
+                # end ticks, so where the isoform differs is plain to see (qian)
+                hi = QColor("#2f6fe0")
+                mid = y + 1 + body_h / 2
+                for s0, e0 in it.info["_new_introns"]:
+                    a, b = x_of(s0), x_of(e0)
+                    if b < cx0 or a > cx1:
+                        continue
+                    p.fillRect(QRectF(a, y - 1, max(1.0, b - a), body_h + 4),
+                               QColor(47, 111, 224, 45))
+                    p.setPen(QPen(hi, 3))
+                    p.drawLine(QPointF(a, mid), QPointF(b, mid))
+                    p.fillRect(QRectF(a - 1, y - 1, 2, body_h + 4), hi)
+                    p.fillRect(QRectF(b - 1, y - 1, 2, body_h + 4), hi)
             if editable and it.info.get("_preview") is not None \
                     and it.info["_preview"] == getattr(t, "preview_current", None) \
                     and not shapes:
@@ -4151,6 +4166,7 @@ class GenomeTracksMixin:
         font.setPointSize(8)
         p.setFont(font)
         bad = QColor("#d6452f")
+        minor = QColor("#e8740c")
         support_by = {}
         for it, row in shown:
             if row >= max_rows or "_tid" not in it.info:
@@ -4162,16 +4178,18 @@ class GenomeTracksMixin:
             for site in sites:
                 if site.canonical:
                     continue
+                # GC-AG / AT-AC (minor splice sites) orange, other pairs red (qian)
+                tick = minor if gm.is_minor_site(site.donor, site.acceptor) else bad
                 for bp in (site.start, site.end):
                     x = self.x_of(bp)
-                    p.fillRect(QRectF(x - 1, y, 2, body_h + 2), bad)
+                    p.fillRect(QRectF(x - 1, y, 2, body_h + 2), tick)
                 # the bases found there, in bold beside each red tick, on the
                 # intron side: written after the intron lines below, on a small
                 # patch, so the green / red line does not run through them (qian)
                 bold = QFont(p.font())
                 bold.setBold(True)
                 fm_b = QFontMetrics(bold)
-                bases.extend((r0, r1, text, fm_b) for r0, r1, text
+                bases.extend((r0, r1, text, fm_b, tick) for r0, r1, text
                              in self._splice_base_spans(site, tr.strand, fm_b, body_h))
             if not has_reads:
                 self._draw_splice_bases(p, bases, y, body_h)
@@ -4201,14 +4219,14 @@ class GenomeTracksMixin:
             return
         p.save()
         back = QColor(self.palette().base().color())
-        for r0, r1, text, fm in bases:
+        for r0, r1, text, fm, *col in bases:
             f = QFont(p.font())
             f.setBold(True)
             p.setFont(f)
             th = float(fm.height())
             r = QRectF(r0, y + 1 + (body_h - th) / 2, r1 - r0, th)
             p.fillRect(r.adjusted(-1, 1, 1, -1), back)
-            p.setPen(QColor("#d6452f"))
+            p.setPen(col[0] if col else QColor("#d6452f"))
             p.drawText(r, Qt.AlignmentFlag.AlignCenter, text)
         p.restore()
 

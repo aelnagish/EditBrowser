@@ -27,9 +27,16 @@ KINDS = (("All problems", ""), ("Splice sites", "splice"), ("Read support", "rea
 
 
 def issue_kind(text: str) -> str:
+    """"reads", "minor" (a GC–AG / AT–AC splice site), "splice" (any other
+    non-canonical site) or "cds"."""
+    import re
+
     if "read support" in text:
         return "reads"
     if text.startswith("Intron"):
+        m = re.search(r" is (\w+)…(\w+), not", text)
+        if m and gm.is_minor_site(m.group(1), m.group(2)):
+            return "minor"
         return "splice"
     return "cds"
 

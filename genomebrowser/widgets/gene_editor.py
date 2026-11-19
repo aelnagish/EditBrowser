@@ -203,7 +203,8 @@ def _tag_color(tag: str) -> str:
             "TBD": rs.VIOLET}.get(tag, "#6b7480")
 
 
-_KIND_COLOR = {"splice": rs.RED, "reads": rs.VIOLET, "cds": rs.AMBER}
+_MINOR = "#e8740c"          # GC–AG / AT–AC: minor splice sites, orange (not red)
+_KIND_COLOR = {"splice": rs.RED, "minor": _MINOR, "reads": rs.VIOLET, "cds": rs.AMBER}
 
 
 def _dot_icon(color: str, size: int = 8) -> QIcon:
@@ -258,7 +259,8 @@ def short_issue(text: str, t=None) -> str:
 
     m = re.match(r"Intron ([\d,]+)–[\d,]+ is (\w+)…(\w+), not", text)
     if m:
-        return f"Intron{intron_no(m.group(1))}: {m.group(2)}-{m.group(3)}"
+        minor = " (minor)" if gm.is_minor_site(m.group(2), m.group(3)) else ""
+        return f"Intron{intron_no(m.group(1))}: {m.group(2)}-{m.group(3)}{minor}"
     m = re.match(r"Intron ([\d,]+)–[\d,]+ has weak read support", text)
     if m:
         return f"Intron{intron_no(m.group(1))}: reads splice elsewhere"
@@ -655,10 +657,14 @@ class GeneList(QWidget):
                 g, tr = got
                 if not hit(g, tr, " ".join(i.text for i in f.issues)):
                     continue
-                kind = next((x for x in ("splice", "reads", "cds") if x in f.kinds), "cds")
+                kind = next((x for x in ("splice", "minor", "reads", "cds")
+                             if x in f.kinds), "cds")
                 kind = issue_kind(f.issues[0].text) if f.issues else kind
-                rows.append((f.name, f"{f.seqid}:{f.start + 1:,}", _short_first(f, tr),
-                             _KIND_COLOR.get(kind, rs.AMBER), "", f.tid,
+                done = tr.tag in ("Approved", "Finished")
+                rows.append((f.name, f"{f.seqid}:{f.start + 1:,}",
+                             tr.tag if done else _short_first(f, tr),
+                             _tag_color(tr.tag) if done else _KIND_COLOR.get(kind, rs.AMBER),
+                             _tag_color(tr.tag) if done else "", f.tid,
                              [f.name, f"{f.seqid}:{f.start + 1:,}"]
                              + [i.text for i in f.issues]))
             return rows
@@ -674,7 +680,8 @@ class GeneList(QWidget):
                 flag = next((f for f in flagged.get(g.id, ()) if f.tid == tr.id), None)
                 name = tr.name if tr.name != tr.id or tr.name != g.id else g.name
                 where = f"{g.seqid}:{tr.start + 1:,}"
-                if flag is not None:
+                if flag is not None and tr.tag not in ("Approved", "Finished"):
+                    # approved stays approved in the list, warnings or not (qian)
                     from genomebrowser.widgets.gene_review import issue_kind
 
                     kind = issue_kind(flag.issues[0].text) if flag.issues else "cds"
@@ -1123,6 +1130,7 @@ class GenePanel(QWidget):
         pairs = gm.format_splice_pairs(allowed_canonical_sites()).replace("…", "-")
         self.legend.setText(
             f"<span style='color:#d6452f'>▌</span> splice site not {pairs}"
+            f"<br><span style='color:{_MINOR}'>▌</span> minor splice site (GC-AG, AT-AC)"
             "<br><span style='color:#d6452f'>─</span> intron that no read spans"
             " (shown when reads are loaded)"
             f"<br><span style='color:#1e9e5a'>▌</span> right splice edge ({pairs})"
@@ -1134,14 +1142,17 @@ class GenePanel(QWidget):
             "<br><span style='color:#d6452f'>name</span> turns red when any of these"
             " (or CDS start/stop/frame) fails"
             "<br><br>In the list: <span style='color:#d6452f'>●</span> splice site,"
+            f" <span style='color:{_MINOR}'>●</span> minor splice site,"
             " <span style='color:#7a5bd3'>●</span> read support,"
             " <span style='color:#c77700'>●</span> CDS, start, stop")
         if hasattr(self, "list"):
             self.hints.bind(
                 self.list.key, "Colour key",
-                "List dots: red = splice site, violet = read support, amber = CDS, "
+                "List dots: red = splice site, orange = minor splice site (GC-AG, "
+                "AT-AC), violet = read support, amber = CDS, "
                 "start, stop; grey = not reviewed",
-                f"Track: red tick = splice site not {pairs} (its bases beside it); "
+                f"Track: red tick = splice site not {pairs}, orange = GC-AG / AT-AC "
+                "(its bases beside it); "
                 f"green tick = right splice edge",
                 "Track: green intron line = reads splice there; red dashed = no read "
                 "spans it (with reads loaded)",
@@ -1174,7 +1185,7 @@ class GenePanel(QWidget):
         exons = gm.clip_to(t.exons, t.start, fix.start) + gm.clip_to(t.exons, fix.end, t.end)
         fetch = self.editor._fetch()
         orf = gm.best_orf(exons, t.strand, fetch) if fetch is not None else None
-        cand = gm.IsoformCandidate("read-based", fix.text, exons, 0, t.id, t.strand,
+        cand = gm.IsoformCandidate("read-based", fix.text, exons, fix.reads, t.id, t.strand,
                                    (fix.start, fix.end),
                                    cds=list(orf[1]) if orf and orf[0] == t.strand else [])
         self.editor.canvas.set_isoform_preview(track, g.id, [cand])
