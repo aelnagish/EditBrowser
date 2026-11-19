@@ -24,6 +24,7 @@ from pathlib import Path
 import numpy as np
 from PySide6.QtCore import (
     QAbstractTableModel,
+    QObject,
     QEvent,
     QModelIndex,
     QPoint,
@@ -657,6 +658,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
     readDoubleClicked = Signal(int)
     viewChanged = Signal()       # zoom or scroll (the overview strip follows)
     labelWidthChanged = Signal(int)   # the name column was resized by the user
+    labelsFoldedChanged = Signal(bool)   # the name column was hidden / shown (‹ ›)
     readContextMenu = Signal(int, object)  # sequence index (-1: none), global QPoint
     trackContextMenu = Signal(int, object)  # extra track index, global QPoint
     sequenceContextMenu = Signal(int, object)  # bp clicked on the reference rows, global QPoint
@@ -694,6 +696,11 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         self.model: ContigModel | None = None
         self.label_w = LABEL_W          # name column width; drag its edge to change
         self._edge_drag = False
+        # genome browser: ‹ in the name column's top cell hides the column to a thin
+        # strip; › there brings it back (at the width it had)
+        self.labels_folded = False
+        self._label_w_open = LABEL_W
+        self._fold_btn = None
         self.ppb = 1.0
         self.highlight = self.HIGHLIGHT_DIFF
         self.hl_show = self.SHOW_DISAGREE
@@ -766,6 +773,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             self._relayout()
             self._frame_pending = True
             self._frame_if_ready()
+        self._place_fold_button()
         self.viewport().update()
 
     def _frame_if_ready(self) -> None:
@@ -1241,6 +1249,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             self.fit()
         else:
             self._update_scrollbars()
+        self._place_fold_button()
         self._frame_if_ready()
 
     def showEvent(self, event) -> None:  # noqa: N802
@@ -1659,19 +1668,94 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
                 return i
         return -1
 
+    FOLDED_W = 16       # the name column hidden: a strip with › to bring it back
+
+    def _fold_button(self):
+        btn = self._fold_btn
+        if btn is None:
+            from PySide6.QtWidgets import QToolButton
+
+            btn = self._fold_btn = QToolButton(self.viewport())
+            btn.setObjectName("LabelFold")
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setAutoRaise(True)
+            btn.setFixedSize(14, 18)
+            btn.clicked.connect(lambda: self.fold_labels(not self.labels_folded,
+                                                         notify=True))
+            self._style_fold_button()
+        return btn
+
+    def _style_fold_button(self) -> None:
+        btn = self._fold_btn
+        if btn is None:
+            return
+        pal = self.palette()
+        win = pal.color(pal.ColorRole.Window)
+        dark = win.lightness() < 128
+        grey = "#9aa0a6" if dark else "#8a9099"
+        hover = win.lighter(150).name() if dark else win.darker(110).name()
+        btn.setStyleSheet(
+            f"QToolButton#LabelFold {{ border: none; border-radius: 4px; background:"
+            f" transparent; color: {grey}; font-size: 14px; padding: 0px 0px 2px 0px; }}"
+            f"QToolButton#LabelFold:hover {{ background: {hover};"
+            f" color: palette(button-text); }}")
+
+    def _place_fold_button(self) -> None:
+        m = self.model
+        show = m is not None and bool(getattr(m, "browser", False)) \
+            and self._wrap_origin is None
+        if not show and self._fold_btn is None:
+            return
+        btn = self._fold_button()
+        btn.setVisible(show)
+        if not show:
+            return
+        btn.setText("›" if self.labels_folded else "‹")
+        btn.setToolTip("Show the track names" if self.labels_folded
+                       else "Hide the track names (more room for the tracks)")
+        x = 1 if self.labels_folded else int(self.label_w) - btn.width() - 3
+        btn.move(x, max(0, (RULER_H - btn.height()) // 2))
+        btn.raise_()
+
+    def fold_labels(self, on: bool, *, notify: bool = False) -> None:
+        """Hide the name column to a thin strip (on) or bring it back."""
+        on = bool(on)
+        if on == self.labels_folded:
+            self._place_fold_button()
+            return
+        if on:
+            self._label_w_open = self.label_w
+            self.labels_folded = True
+            self.label_w = self.FOLDED_W
+        else:
+            self.labels_folded = False
+            self.label_w = max(LABEL_W_MIN, int(self._label_w_open or LABEL_W))
+        self._update_scrollbars()
+        self._place_fold_button()
+        self.viewport().update()
+        self.viewChanged.emit()
+        if notify:
+            self.labelsFoldedChanged.emit(on)
+
     EDGE_GRIP = 4      # px either side of the name column's edge that grab it
 
     def _on_edge(self, x: float) -> bool:
+        if self.labels_folded:                # folded: › opens it, no edge to drag
+            return False
         return abs(x - self.label_w) <= self.EDGE_GRIP
 
     def set_label_width(self, width: int, *, notify: bool = False) -> None:
         """Name column width, kept between LABEL_W_MIN and half the view."""
+        if self.labels_folded:               # the width it opens to again
+            self._label_w_open = max(LABEL_W_MIN, int(width))
+            return
         hi = max(LABEL_W_MIN, int(self.viewport().width() * 0.5)) if self.isVisible() else 600
         width = int(min(hi, max(LABEL_W_MIN, width)))
         if width == self.label_w:
             return
         self.label_w = width
         self._update_scrollbars()
+        self._place_fold_button()
         self.viewport().update()
         self.viewChanged.emit()
         if notify:
@@ -2676,6 +2760,9 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         p.setPen(QPen(mid, 1))
         p.drawLine(self.label_w - 1, 0, self.label_w - 1, h)
         p.drawLine(0, header - 2, w, header - 2)
+        if self.labels_folded:               # a thin strip: the › button only
+            p.setClipping(False)
+            return
         p.setPen(fg)
         # from the view's font, not whatever the tracks above left on the painter
         # (the sequence letters are monospaced)
@@ -2692,7 +2779,10 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         elif m.browser and self.visible_span() is not None:
             # the browser: the width of the region in view (the length is in the strip)
             a, b = self.visible_span()
-            label(0, f"{max(0, min(b, m.length) - a):,} bp in view", RULER_H)
+            # room left for the ‹ that hides the column
+            p.drawText(QRectF(6, 0, self.label_w - 26, RULER_H),
+                       Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                       f"{max(0, min(b, m.length) - a):,} bp in view")
         else:
             label(0, f"{m.length:,} bp", RULER_H)
         label(ys["features"], "Annotations" if m.features else
@@ -3670,6 +3760,78 @@ def _table(parent: QWidget) -> QTableView:
 _SETTINGS = "contig_view"
 
 
+class _NavFolder(QObject):
+    """Folds the genome browser's top bar to the room it has: hides the zoom group's
+    items from the right, then shortens the genome chip."""
+
+    GENOME_MIN_W = 80
+    CHROM_MIN_W = 64
+
+    def __init__(self, panel, bar: QWidget) -> None:
+        super().__init__(bar)
+        self.panel = panel
+        self.bar = bar
+        self._busy = False
+        bar.installEventFilter(self)
+
+    def eventFilter(self, obj, event):  # noqa: N802
+        from PySide6.QtCore import QEvent
+
+        if obj is self.bar and event.type() in (QEvent.Type.Resize, QEvent.Type.Show):
+            self.fold()
+        return False
+
+    def _items(self) -> list:
+        p = self.panel
+        return [getattr(p, n, None) for n in ("_mark_btn", "_nav_fit_btn", "_select_btn",
+                                               "_zoom_slider", "_zoom_in_btn",
+                                               "_zoom_out_btn")]
+
+    def _need(self) -> int:
+        # nested rows cache their size: refresh them before the bar's
+        for w in (getattr(self.panel, "_nav_zoom", None), getattr(self.panel, "_crumbs", None)):
+            if w is not None and w.layout() is not None:
+                w.layout().invalidate()
+                w.updateGeometry()
+        lay = self.bar.layout()
+        lay.invalidate()
+        return lay.minimumSize().width()
+
+    def fold(self) -> None:
+        p = self.panel
+        crumbs = getattr(p, "_crumbs", None)
+        if self._busy or crumbs is None or not getattr(p, "_nav_mode", False):
+            return
+        self._busy = True
+        try:
+            items = [w for w in self._items() if w is not None]
+            for w in items:
+                w.setVisible(True)
+            crumbs.set_genome_width(crumbs.GENOME_W)
+            crumbs.set_chrom_width(crumbs.CHROM_W)
+            for w in (crumbs.back, crumbs.forward):
+                w.setVisible(True)
+            room = self.bar.width()
+            for w in items:                       # right to left
+                if self._need() <= room:
+                    break
+                w.setVisible(False)
+            over = self._need() - room
+            if over > 0 and crumbs.genome.isVisible():
+                crumbs.set_genome_width(max(self.GENOME_MIN_W, crumbs.GENOME_W - over))
+                over = self._need() - room
+            if over > 0:
+                crumbs.set_chrom_width(max(self.CHROM_MIN_W, crumbs.CHROM_W - over))
+                over = self._need() - room
+            for w in (crumbs.forward, crumbs.back):   # then ‹ ›
+                if over <= 0:
+                    break
+                w.setVisible(False)
+                over = self._need() - room
+        finally:
+            self._busy = False
+
+
 def _settings():
     from PySide6.QtCore import QSettings
 
@@ -3820,6 +3982,9 @@ class ContigViewPanel(QWidget):
             saved_w = LABEL_W
         self.canvas.label_w = max(LABEL_W_MIN, min(600, saved_w))
         self.canvas.labelWidthChanged.connect(lambda w: _write("label_width", int(w)))
+        self.canvas.labelsFoldedChanged.connect(lambda on: _write("labels_folded", bool(on)))
+        if _read_bool("labels_folded", False):
+            self.canvas.fold_labels(True)
         self._title = QLabel(self)
         self._title.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
 
@@ -3916,6 +4081,14 @@ class ContigViewPanel(QWidget):
         self._nav_zoom = self._make_nav_zoom(bar)
         self._nav_zoom.hide()
         bl.addWidget(self._nav_zoom)
+        # a narrow side (small screen, split window): the bar's items go from the right
+        # (Mark, Fit, Select, slider, + −), then the genome chip gets shorter; the bar
+        # itself never sets the window's minimum width (that cut the right side off)
+        from PySide6.QtWidgets import QSizePolicy as _SP
+
+        bar.setSizePolicy(_SP.Policy.Ignored, bar.sizePolicy().verticalPolicy())
+        self._nav_bar = bar
+        self._nav_fold = _NavFolder(self, bar)
         # toolbar items the genome browser does without (its window menu bar has
         # Tracks and the files; the ruler double-click zooms to bases)
         self._old_zoom = (zoom_out, zoom_in, fit, bases)
@@ -4533,6 +4706,7 @@ class ContigViewPanel(QWidget):
             from PySide6.QtCore import QTimer
 
             QTimer.singleShot(0, self._sync_nav_control_heights)
+            QTimer.singleShot(0, self._nav_fold.fold)
         # the panel icon shows / hides the navigator rail in the browser
         self._side_btn.blockSignals(True)
         self._side_btn.setChecked(_read_bool("rail_panel", True) if browser

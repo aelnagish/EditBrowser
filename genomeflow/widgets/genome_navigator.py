@@ -2357,12 +2357,26 @@ class BreadcrumbBar(QWidget):
         self._genome_name = name
         if menu is not None:
             self.genome.setMenu(menu)
-        self._fit(self.genome, name, self.GENOME_W)
+        self._fit(self.genome, name, self.genome.width() or self.GENOME_W)
         self._hints.set_lines(
             self.genome,
             f"Genome: {name}",
             "Click to open another one, or one used before")
         self.genome.setVisible(bool(name))
+
+    def set_genome_width(self, width: int) -> None:
+        """A narrow side: the genome chip shorter (its name shortened in the middle)."""
+        width = int(width)
+        if width != self.genome.width():
+            self.genome.setFixedWidth(width)
+            self._fit(self.genome, self._genome_name, width)
+
+    def set_chrom_width(self, width: int) -> None:
+        """A narrow side: the sequence chip shorter (its name shortened in the middle)."""
+        width = int(width)
+        if width != self.chrom.width():
+            self.chrom.setFixedWidth(width)
+            self._fit(self.chrom, self._chrom_name or "—", width)
 
     def _open_picker(self) -> None:
         self.picker = ChromPicker(self._chroms, self._chrom_name, self)
@@ -2391,7 +2405,7 @@ class BreadcrumbBar(QWidget):
 
     def set_where(self, chrom: str, a: int, b: int, gene: str) -> None:
         self._chrom_name = chrom
-        self._fit(self.chrom, chrom or "—", self.CHROM_W)
+        self._fit(self.chrom, chrom or "—", self.chrom.width() or self.CHROM_W)
         if chrom:
             self._hints.set_lines(self.chrom, chrom, "Click to pick another sequence")
         else:

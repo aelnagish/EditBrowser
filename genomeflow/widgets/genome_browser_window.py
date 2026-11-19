@@ -325,7 +325,7 @@ class _GenomeTabBar(QTabBar):
     (as a corner widget the + sat above the tabs at the window's far right)."""
 
     PLUS_W, PLUS_H = 22, 20
-    MIN_TAB_W = 90          # narrowest a tab gets before the bar scrolls
+    MIN_TAB_W = 64          # narrowest a tab gets before the bar scrolls
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -461,11 +461,19 @@ class _GenomeTabBar(QTabBar):
                 f" color: palette(button-text); }}")
 
     def _restyle(self) -> None:
-        from genomeflow.widgets.genome_navigator import rail_button_qss
-
+        # a plain + (no fill, no edge); the light rounded button shows on hover (qian)
+        pal = QApplication.palette()
+        win = pal.color(pal.ColorRole.Window)
+        dark = win.lightness() < 128
+        hover_bg = win.lighter(150).name() if dark else win.darker(110).name()
+        edge = win.lighter(180).name() if dark else win.darker(125).name()
         self.plus.setStyleSheet(
-            rail_button_qss("GenomeTabPlus")
-            + " QToolButton#GenomeTabPlus { padding: 0px 0px 1px 0px; font-size: 14px; }")
+            "QToolButton#GenomeTabPlus { border: 1px solid transparent; border-radius: 5px;"
+            " background: transparent; color: palette(button-text); font-size: 16px;"
+            " padding: 0px 0px 2px 0px; }"
+            f"QToolButton#GenomeTabPlus:hover {{ background: {hover_bg};"
+            f" border-color: {edge}; }}"
+            f"QToolButton#GenomeTabPlus:pressed {{ background: {edge}; }}")
         qss = self._close_qss()
         for i in range(self.count()):
             b = self.tabButton(i, QTabBar.ButtonPosition.RightSide)
@@ -577,13 +585,15 @@ class GenomeBrowserWindow(QMainWindow):
         pane.setTabsClosable(False)     # the bar puts its own grey × on each tab
         pane.setMovable(True)
         pane.setElideMode(Qt.TextElideMode.ElideMiddle)
-        pane.tabCloseRequested.connect(lambda i, p=pane: self.close_tab(i, p))
         pane.currentChanged.connect(lambda _i, p=pane: self._on_tab_changed(p))
         pane.tabBarClicked.connect(lambda _i, p=pane: self._set_active(p))
         bar = pane.tabBar()
         bar.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         bar.customContextMenuRequested.connect(lambda pos, p=pane: self._tab_menu(p, pos))
         bar.plus.clicked.connect(lambda _c=False, p=pane: self._new_tab_in(p))
+        # the bar's own ×: QTabWidget passes tabCloseRequested on only when it is
+        # tabsClosable itself, which it is not (so the × did nothing)
+        bar.tabCloseRequested.connect(lambda i, p=pane: self.close_tab(i, p))
         self.splitter.addWidget(pane)
         self._panes.append(pane)
         self._even_sides()
@@ -853,6 +863,7 @@ class GenomeBrowserWindow(QMainWindow):
         if len(self._tabs) <= 1:
             self.close()
             return
+        was_split = self.split
         self._drop_panel(tab)
         pane.removeTab(pane.indexOf(tab.holder))
         self._tabs.pop(id(tab.holder), None)
@@ -860,12 +871,20 @@ class GenomeBrowserWindow(QMainWindow):
         tab.holder.deleteLater()
         if pane.count() == 0:
             self._remove_pane(pane)
+        elif was_split and not getattr(self, "_closing_many", False):
+            # split: closing a tab on either side goes back to one side (qian); the
+            # side's other tabs join the other side
+            self.unsplit()
 
     def _close_others(self, keep: _GenomeTab) -> None:
-        for t in list(self.genome_tabs()):
-            if t is not keep:
-                pane, i = self._tab_place(t)
-                self.close_tab(i, pane)
+        self._closing_many = True
+        try:
+            for t in list(self.genome_tabs()):
+                if t is not keep:
+                    pane, i = self._tab_place(t)
+                    self.close_tab(i, pane)
+        finally:
+            self._closing_many = False
 
     def _tab_menu(self, pane: QTabWidget, pos) -> None:
         bar = pane.tabBar()
@@ -881,6 +900,7 @@ class GenomeBrowserWindow(QMainWindow):
         if self.split:
             side = "left" if self._panes.index(pane) == 1 else "right"
             menu.addAction(f"Move to the {side} side", lambda: self.move_to_other_side(tab))
+            menu.addAction("Back to one side", self.unsplit)
         else:
             act = menu.addAction("Move to a new side (split)",
                                  lambda: self.move_to_other_side(tab))

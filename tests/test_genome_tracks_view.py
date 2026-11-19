@@ -1866,7 +1866,7 @@ def test_sessions_list_current_on_top_filter_rename_remove(qapp, genome, tmp_pat
     sp.filter.clear()
     menu = sp.session_menu(paths[2], more=True)
     assert [a.text() for a in menu.actions() if a.text()] == [
-        "Open", "Open in new tab", "Open to the side", menu.actions()[4].text(),
+        "Open", "Open in new tab", "Open to split window", menu.actions()[4].text(),
         "Copy file path", "Rename…", "Remove from list"]
     next(a for a in menu.actions() if a.text() == "Copy file path").trigger()
     from PySide6.QtWidgets import QApplication
@@ -3059,6 +3059,43 @@ def test_sequence_menu_reveals_the_genome_fasta(qapp, genome, monkeypatch):
     act.trigger()
     assert revealed and revealed[0] == panel._reference_fasta()
     assert revealed[0].suffix in (".fa", ".fasta", ".fna", ".gz") or revealed[0].is_file()
+    panel.close()
+
+
+def test_name_column_folds_to_a_strip_and_back(qapp, genome):
+    """‹ in the name column's top cell hides it to a thin strip; › brings it back at
+    the width it had."""
+    _session, panel = _browser(qapp, genome)
+    c = panel.canvas
+    c.show_range(110, 140)
+    qapp.processEvents()
+    c.set_label_width(180)
+    btn = c._fold_btn
+    assert btn is not None and not btn.isHidden() and btn.text() == "‹"
+    btn.click()
+    assert c.labels_folded and c.label_w == c.FOLDED_W and btn.text() == "›"
+    assert not c._on_edge(c.label_w)
+    btn.click()
+    assert not c.labels_folded and c.label_w == 180
+    panel.close()
+
+
+def test_narrow_side_folds_the_top_bar_from_the_right(qapp, genome):
+    """A narrow side (split window, small screen): Mark, Fit, Select… go from the
+    right instead of the bar setting the window's minimum width."""
+    _session, panel = _browser(qapp, genome)
+    panel.resize(1400, 500)
+    panel.show()
+    qapp.processEvents()
+    wide = [w.isVisible() for w in (panel._mark_btn, panel._nav_fit_btn, panel._zoom_out_btn)]
+    panel.resize(560, 500)
+    for _ in range(10):
+        qapp.processEvents()
+    assert wide == [True, True, True]
+    assert not panel._mark_btn.isVisible() and not panel._nav_fit_btn.isVisible()
+    assert panel.minimumSizeHint().width() < 560
+    bar = panel._nav_bar
+    assert bar.layout().minimumSize().width() <= bar.width()
     panel.close()
 
 

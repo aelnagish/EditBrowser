@@ -157,6 +157,33 @@ def test_many_tabs_keep_the_plus_after_the_last_tab(qapp, manager, genomes, tmp_
     assert bar.tabRect(bar.count() - 1).right() < plus.geometry().left()
 
 
+def test_closing_a_tab_of_a_split_window_goes_back_to_one_side(qapp, manager, genomes):
+    """Split: × on a tab of either side closes it and the window is one side again
+    (the side's other tabs join the other side). Open to split window is grey then."""
+    a, b, c = genomes
+    manager.open_path(a)
+    win = manager.windows[0]
+    for f in (b, c):
+        win.genomeRequested.emit(f)
+    win.show()
+    qapp.processEvents()
+    assert win.move_to_other_side() and win.split          # [a, b] | [c]
+    rail = win.panel.sessions_panel
+    gt.write_session(_session(b), b, [])
+    side = next(x for x in rail.session_menu(_session(b)).actions()
+                if x.text() == "Open to split window")
+    assert not side.isEnabled()
+    from PySide6.QtWidgets import QTabBar
+
+    left = win._panes[0]
+    i = left.indexOf(win._tab(0, left).holder)                     # a, left keeps b
+    left.tabBar().tabButton(i, QTabBar.ButtonPosition.RightSide).click()   # its ×
+    assert not win.split and sorted(_names(win)) == ["Ccart_v1.fa", "Cpall_v1.fa"]
+    side = next(x for x in rail.session_menu(_session(b)).actions()
+                if x.text() == "Open to split window")
+    assert side.isEnabled()
+
+
 def test_sessions_rail_opens_in_place_in_a_new_tab_or_to_the_side(qapp, manager, genomes):
     a, b, c = genomes
     manager.open_path(a)
@@ -170,7 +197,7 @@ def test_sessions_rail_opens_in_place_in_a_new_tab_or_to_the_side(qapp, manager,
     # a click (Open) takes the place of the genome in front
     win.panel.sessions_panel.loadRequested.emit(_session(c))
     assert _names(win) == ["Csat_v2.fa", "Cpall_v1.fa"] and win.reference == c
-    # Open to the side: the window splits, the genome opens on the right
+    # Open to split window: the window splits, the genome opens on the right
     win.panel.sessions_panel.openInRequested.emit(_session(b), "side")
     assert win.split
     assert _names(win, win._panes[0]) == ["Csat_v2.fa", "Cpall_v1.fa"]
@@ -187,7 +214,7 @@ def test_the_session_menu_offers_the_three_places(qapp, manager, genomes):
     rail = win.panel.sessions_panel
     menu = rail.session_menu(_session(b))
     assert [x.text() for x in menu.actions()] == [
-        "Open", "Open in new tab", "Open to the side"]
+        "Open", "Open in new tab", "Open to split window"]
     menu.actions()[1].trigger()
     assert _names(win) == ["Csat_v2.fa", "Ccart_v1.fa"]
 

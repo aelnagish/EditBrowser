@@ -356,7 +356,11 @@ class SessionsPanel(QWidget):
         menu = QMenu(self)
         menu.addAction("Open", lambda: self.openInRequested.emit(path, "replace"))
         menu.addAction("Open in new tab", lambda: self.openInRequested.emit(path, "tab"))
-        menu.addAction("Open to the side", lambda: self.openInRequested.emit(path, "side"))
+        side = menu.addAction("Open to split window",
+                              lambda: self.openInRequested.emit(path, "side"))
+        # already split: grey (a third side is not made; use the other side's rail)
+        win = self.window()
+        side.setEnabled(not bool(getattr(win, "split", False)))
         if more:
             menu.addSeparator()
             import platform as _platform
