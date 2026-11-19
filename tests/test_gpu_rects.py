@@ -3,7 +3,7 @@
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QPainter, QPixmap
 
-from genomeflow.ui import gpu_rects
+from genomebrowser.ui import gpu_rects
 
 
 def test_offscreen_paint_falls_back_to_the_caller(qapp):

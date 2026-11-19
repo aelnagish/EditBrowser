@@ -1,5 +1,5 @@
-"""The Team menu on genome_vcs, end to end: bob starts a team project in GenomeFlow and
-shares it in a folder; alice joins from that folder in GenomeFlow; both edit; bob gets
+"""The Team menu on genome_vcs, end to end: bob starts a team project in GenomeBrowser and
+shares it in a folder; alice joins from that folder in GenomeBrowser; both edit; bob gets
 her work, settles the conflict, and shares the result."""
 
 from __future__ import annotations
@@ -18,8 +18,8 @@ GFF = "".join(
 
 
 def _panel(qapp, folder, gff):
-    from genomeflow.backends import genome_tracks as gt
-    from genomeflow.widgets import contig_view as cv
+    from genomebrowser.backends import genome_tracks as gt
+    from genomebrowser.widgets import contig_view as cv
 
     folder.mkdir(exist_ok=True)
     (folder / "g.fa").write_text(">c\n" + "ACGT" * 1000 + "\n")
@@ -32,7 +32,7 @@ def _panel(qapp, folder, gff):
     panel = cv.ContigViewPanel(session)
     panel.resize(900, 500)
     panel.show()
-    panel._rail.show_page("curate")        # the Gene editor and Team page in front
+    panel._rail.show_page("team")          # the Team page in front
     return panel
 
 
@@ -43,8 +43,8 @@ def _wait(qapp, panel, n):
         qapp.processEvents()
 
 
-def test_two_curators_in_genomeflow(qapp, tmp_path, monkeypatch):
-    from genomeflow.widgets import team_ui
+def test_two_curators_in_genomebrowser(qapp, tmp_path, monkeypatch):
+    from genomebrowser.widgets import team_ui
 
     said = []
     monkeypatch.setattr(team_ui.QInputDialog, "getInt", lambda *a, **k: (BLOCK[0], True))
@@ -82,7 +82,7 @@ def test_two_curators_in_genomeflow(qapp, tmp_path, monkeypatch):
     shared = next(shared_dir.glob("*.gvcs"))
     assert str(shared) in said[-1]
 
-    # alice: joins in her own GenomeFlow, with no annotation open
+    # alice: joins in her own GenomeBrowser, with no annotation open
     alice = _panel(qapp, tmp_path / "alice", "")
     _wait(qapp, alice, 0)
     files += [str(shared)]
@@ -155,7 +155,7 @@ def test_two_curators_in_genomeflow(qapp, tmp_path, monkeypatch):
 def test_sync_with_team_and_the_panel(qapp, tmp_path, monkeypatch):
     """Sync does save point + get everyone's work + share in one go; the panel shows
     who has new work and what is waiting."""
-    from genomeflow.widgets import team_ui
+    from genomebrowser.widgets import team_ui
 
     said = []
     monkeypatch.setattr(team_ui.QInputDialog, "getInt", lambda *a, **k: (BLOCK[0], True))
@@ -270,7 +270,7 @@ def test_sync_with_team_and_the_panel(qapp, tmp_path, monkeypatch):
     out = tmp_path / "alice_version.gff3"
     monkeypatch.setattr(team_ui.QFileDialog, "getSaveFileName", lambda *a, **k: (str(out), ""))
     assert g.team.export_version("curator/Alice", "Alice")
-    from genomeflow.backends import gene_models as gm
+    from genomebrowser.backends import gene_models as gm
 
     assert gm.GeneDocument(out, journal=False).find("t2")[1].exons == [(999, 1450)]
     first = g.team.repo(t).log()[-1]
@@ -282,7 +282,7 @@ def test_sync_with_team_and_the_panel(qapp, tmp_path, monkeypatch):
 
 def test_join_refuses_a_copy_inside_the_shared_folder(qapp, tmp_path, monkeypatch):
     from genome_vcs import Repository
-    from genomeflow.widgets import team_ui
+    from genomebrowser.widgets import team_ui
 
     said = []
     monkeypatch.setattr(team_ui.QInputDialog, "getInt", lambda *a, **k: (BLOCK[0], True))
@@ -335,7 +335,7 @@ def test_a_lost_shared_copy_is_made_again_with_everyones_work(tmp_path):
 
 def test_a_name_already_in_the_team_is_refused(qapp, tmp_path, monkeypatch):
     from genome_vcs import Repository
-    from genomeflow.widgets import team_ui
+    from genomebrowser.widgets import team_ui
 
     said, texts = [], ["bob", "Alice"]
     monkeypatch.setattr(team_ui.QMessageBox, "warning", lambda *a: said.append(a[2]))
@@ -363,7 +363,7 @@ def test_the_same_curator_on_a_second_computer(qapp, tmp_path, monkeypatch):
     """Bob joins again from another computer under his own name: that copy carries on
     with his branch and the work he shared from the first one."""
     from genome_vcs import Repository
-    from genomeflow.widgets import team_ui
+    from genomebrowser.widgets import team_ui
 
     said, texts = [], ["Bob"]
     monkeypatch.setattr(team_ui.QMessageBox, "warning", lambda *a: said.append(a[2]))
@@ -486,7 +486,7 @@ def test_names_roles_and_the_hover_line(qapp, tmp_path, monkeypatch):
     """The maker of a team is its manager and adds the names; a curator sees the list
     but cannot change it; a second computer under the same name is noticed at Sync;
     hovering a gene says what happened to it."""
-    from genomeflow.widgets import team_ui
+    from genomebrowser.widgets import team_ui
 
     said = []
     monkeypatch.setattr(team_ui.QInputDialog, "getInt", lambda *a, **k: (BLOCK[0], True))
@@ -564,7 +564,7 @@ def test_blocks_who_works_where(qapp, tmp_path, monkeypatch):
     """The manager sets the block size; curators take blocks themselves; everyone sees
     who holds what on the Blocks track; a change in someone else's block needs a note;
     the block's holder's version is the one shown when two versions meet."""
-    from genomeflow.widgets import team_ui
+    from genomebrowser.widgets import team_ui
 
     said = []
     monkeypatch.setattr(team_ui.QMessageBox, "information", lambda *a: said.append(a[2]))
@@ -662,8 +662,8 @@ def test_blocks_who_works_where(qapp, tmp_path, monkeypatch):
 def test_a_manager_confirms_and_returns(qapp, tmp_path, monkeypatch):
     """Curators check genes; the manager confirms them or returns one with a note; the
     progress bar has both levels; the confirmed version is the official export."""
-    from genomeflow.backends import gene_models as gm
-    from genomeflow.widgets import team_ui
+    from genomebrowser.backends import gene_models as gm
+    from genomebrowser.widgets import team_ui
 
     said = []
     monkeypatch.setattr(team_ui.QMessageBox, "information", lambda *a: said.append(a[2]))
@@ -766,7 +766,7 @@ def test_a_manager_confirms_and_returns(qapp, tmp_path, monkeypatch):
 def test_history_models_on_the_track(qapp, tmp_path, monkeypatch):
     """Right-click a gene > Show history models: its earlier versions under it, grey,
     named by date and curator; one of them can be restored."""
-    from genomeflow.widgets import team_ui
+    from genomebrowser.widgets import team_ui
 
     said = []
     monkeypatch.setattr(team_ui.QMessageBox, "information", lambda *a: said.append(a[2]))

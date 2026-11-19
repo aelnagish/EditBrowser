@@ -3,7 +3,7 @@
 A git-like engine whose unit is the gene, not the line: immutable commits (annotation
 snapshots), branches, feature-level diffs, a semantic three-way merge (gene, then
 transcript), per-gene conflict resolution, history and revert, kept in one SQLite file.
-It knows nothing about Qt or GenomeFlow, so other programs (RepeatViewer) can use it.
+It knows nothing about Qt or GenomeBrowser, so other programs (RepeatViewer) can use it.
 See SPEC.md.
 """
 

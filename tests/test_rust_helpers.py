@@ -1,4 +1,4 @@
-"""The compiled helpers (``rust/``, module ``genomeflow_rs``), which GenomeFlow needs,
+"""The compiled helpers (``rust/``, module ``genomebrowser_rs``), which GenomeBrowser needs,
 against pysam and plain reference code: every result must be the same."""
 
 from __future__ import annotations
@@ -10,11 +10,11 @@ import random
 import numpy as np
 import pytest
 
-from genomeflow.backends import alignment_style as style
-from genomeflow.backends import genome_tracks as gt
+from genomebrowser.backends import alignment_style as style
+from genomebrowser.backends import genome_tracks as gt
 
 pysam = pytest.importorskip("pysam")
-import genomeflow_rs as rs  # GenomeFlow does not run without it
+import genomebrowser_rs as rs  # GenomeBrowser does not run without it
 
 L = 60_000
 RL = 100
@@ -437,7 +437,7 @@ def test_a_bam_is_never_read_with_pysam(data):
 
 
 def test_without_the_helpers_bams_cannot_open(data, monkeypatch, capsys):
-    from genomeflow import cli
+    from genomebrowser import cli
 
     _d, _ref, bam = data
     monkeypatch.setattr(gt, "_RS", None)
@@ -447,12 +447,12 @@ def test_without_the_helpers_bams_cannot_open(data, monkeypatch, capsys):
     with pytest.raises(gt.TrackError, match="rust/build.sh"):
         gt.pack_rows(np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64))
     assert cli.main([]) == 1
-    assert "genomeflow_rs" in capsys.readouterr().err
+    assert "genomebrowser_rs" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("dpr", [1.0, 2.0])
 def test_compiled_bar_filling_gives_the_same_pixels_as_qt(qapp, dpr):
-    """Read bars, mismatches and insertion ticks are filled by genomeflow_rs: pixel
+    """Read bars, mismatches and insertion ticks are filled by genomebrowser_rs: pixel
     for pixel what QPainter.drawRects gives (rounding at half pixels, see-through
     colours, edges past the image), so pictures look exactly as before."""
     import random
@@ -461,7 +461,7 @@ def test_compiled_bar_filling_gives_the_same_pixels_as_qt(qapp, dpr):
     from PySide6.QtCore import QRectF, Qt
     from PySide6.QtGui import QColor, QImage, QPainter
 
-    from genomeflow.widgets.genome_tracks_view import _fill_rects_fast
+    from genomebrowser.widgets.genome_tracks_view import _fill_rects_fast
 
     rnd = random.Random(7)
     np.random.seed(7)
@@ -502,7 +502,7 @@ def test_compiled_bar_filling_gives_the_same_pixels_as_qt(qapp, dpr):
 def test_insertion_marks_merge_the_same_compiled_or_not(monkeypatch):
     import numpy as np
 
-    from genomeflow.widgets import genome_tracks_view as v
+    from genomebrowser.widgets import genome_tracks_view as v
 
     rng = np.random.default_rng(3)
     n = 400

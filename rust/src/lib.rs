@@ -1,4 +1,4 @@
-//! genomeflow_rs: compiled hot paths of GenomeFlow. The Python code keeps its
+//! genomebrowser_rs: compiled hot paths of GenomeBrowser. The Python code keeps its
 //! own implementation of everything here and uses this module when it is built.
 
 mod bam;
@@ -22,7 +22,7 @@ fn io_err(e: std::io::Error) -> PyErr {
 }
 
 /// Run file work without the GIL. A panic (a damaged file the checks did not catch)
-/// comes back as an ordinary OSError, so GenomeFlow reads the file with pysam instead.
+/// comes back as an ordinary OSError, so GenomeBrowser reads the file with pysam instead.
 fn off_gil<T: Send>(py: Python<'_>, reader: &Mutex<bam::Reader>,
                     f: impl FnOnce(&mut bam::Reader) -> std::io::Result<T> + Send)
                     -> PyResult<T> {
@@ -36,8 +36,8 @@ fn off_gil<T: Send>(py: Python<'_>, reader: &Mutex<bam::Reader>,
     }).map_err(io_err)
 }
 
-/// One BAM record with the part of pysam's ``AlignedSegment`` that GenomeFlow reads.
-#[pyclass(frozen, module = "genomeflow_rs")]
+/// One BAM record with the part of pysam's ``AlignedSegment`` that GenomeBrowser reads.
+#[pyclass(frozen, module = "genomebrowser_rs")]
 pub struct Record {
     data: Box<[u8]>,
     header: Arc<Header>,
@@ -195,7 +195,7 @@ impl Record {
 }
 
 /// An indexed BAM file. One handle is used by one thread at a time.
-#[pyclass(module = "genomeflow_rs")]
+#[pyclass(module = "genomebrowser_rs")]
 pub struct BamFile {
     inner: Mutex<bam::Reader>,
     header: Arc<Header>,
@@ -418,7 +418,7 @@ fn collapse_ins<'py>(py: Python<'py>, x: PyReadonlyArray1<f64>, y: PyReadonlyArr
 }
 
 #[pymodule]
-fn genomeflow_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
+fn genomebrowser_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("API", 2)?;
     m.add_class::<BamFile>()?;

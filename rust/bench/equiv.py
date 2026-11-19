@@ -6,7 +6,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 if __name__ == "__main__" and len(sys.argv) == 2:
     outs = []
     for flag in ("0", "1"):
-        env = dict(os.environ, GENOMEFLOW_RUST=flag)
+        env = dict(os.environ, GENOMEBROWSER_RUST=flag)
         subprocess.run([sys.executable, __file__, sys.argv[1], os.path.join(tempfile.gettempdir(), f"gf_equiv{flag}.pkl")], env=env, check=True)
         outs.append(pickle.load(open(os.path.join(tempfile.gettempdir(), f"gf_equiv{flag}.pkl"), "rb")))
     a, b = outs
@@ -16,7 +16,7 @@ if __name__ == "__main__" and len(sys.argv) == 2:
     sys.exit(1 if bad else 0)
 def main():
     import numpy as np
-    from genomeflow.backends import genome_tracks as gt, alignment_style as style
+    from genomebrowser.backends import genome_tracks as gt, alignment_style as style
     bam = Path(sys.argv[1])
     print("rust active:", gt.rust_active())
     ref = "".join(l.strip() for l in open(bam.parent / "g.fa") if not l.startswith(">"))

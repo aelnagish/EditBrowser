@@ -1,4 +1,4 @@
-"""Shared pytest fixtures for GenomeFlow tests."""
+"""Shared pytest fixtures for GenomeBrowser tests."""
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ def _rail_starts_on_browse():
     front is remembered between runs of the app)."""
     from PySide6.QtCore import QSettings
 
-    from genomeflow.widgets.genome_navigator import RAIL_FOLDED_KEY, RAIL_PAGE_KEY
+    from genomebrowser.widgets.genome_navigator import RAIL_FOLDED_KEY, RAIL_PAGE_KEY
 
     for key in (RAIL_PAGE_KEY, RAIL_FOLDED_KEY):
         QSettings().remove(key)

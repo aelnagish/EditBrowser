@@ -5,7 +5,7 @@ from PySide6.QtWidgets import QLabel, QMessageBox
 
 
 def test_long_message_splits_into_headline_and_normal_text(qapp):
-    from genomeflow.ui.message_boxes import install_message_box_style, split_message
+    from genomebrowser.ui.message_boxes import install_message_box_style, split_message
 
     assert split_message("One line") == ("One line", "")
     assert split_message("Question?\n\nWhy.\n\nMore.") == ("Question?", "Why.\n\nMore.")
@@ -28,7 +28,7 @@ def test_long_message_splits_into_headline_and_normal_text(qapp):
 
     box = QMessageBox()
     box.setText("Sort and index it before opening?")
-    box.setInformativeText("GenomeFlow needs a sorted BAM.")
+    box.setInformativeText("GenomeBrowser needs a sorted BAM.")
     QTimer.singleShot(200, lambda: (look(), None))
     seen.clear()
     box.exec()

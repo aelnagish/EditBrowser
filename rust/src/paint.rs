@@ -1,7 +1,7 @@
 //! Filling many rectangles into a 32-bit premultiplied ARGB image, the way Qt's raster
 //! engine does it for an aliased painter with no pen (the same rounding steps as
 //! QRasterizer::rasterizeLine), colours premultiplied and blended source-over with Qt's
-//! own integer arithmetic. GenomeFlow draws read bars, mismatches and insertion ticks with
+//! own integer arithmetic. GenomeBrowser draws read bars, mismatches and insertion ticks with
 //! this (tens of thousands per tile), then puts the layer on the tile in one call.
 
 /// Qt's qPremultiply.
@@ -211,7 +211,7 @@ pub fn fill_rects(buf: &mut [u32], width: usize, height: usize, stride: usize,
 
 /// Insertion marks sorted by row (``y``) then ``x``: which to keep so that two marks
 /// that would touch on screen (within ``pad`` px) show as the longer one alone.
-/// Same walk as GenomeFlow's Python ``_collapse_overlapping_ins``.
+/// Same walk as GenomeBrowser's Python ``_collapse_overlapping_ins``.
 pub fn collapse_ins(x: &[f64], y: &[f64], len: &[i64], w: &[f64], pad: f64) -> Vec<bool> {
     let n = x.len().min(y.len()).min(len.len()).min(w.len());
     let mut keep = vec![true; n];

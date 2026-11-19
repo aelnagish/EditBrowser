@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from genomeflow.backends import genome_tracks as gt
+from genomebrowser.backends import genome_tracks as gt
 
 
 def _item(s, e, **kw):
@@ -823,7 +823,7 @@ def test_bam_junctions_of_a_window_match_a_fresh_count(tmp_path):
 def test_quiet_gc_leaves_full_collections_to_idle_moments():
     import gc
 
-    from genomeflow.ui import gc_tuning
+    from genomebrowser.ui import gc_tuning
 
     old = gc.get_threshold()
     try:
@@ -864,7 +864,7 @@ def test_coverage_bigwig_matches_the_reads_and_opens_as_a_track(tmp_path):
 
 
 def test_coverage_bigwig_written_without_pybigwig_is_the_same(tmp_path, monkeypatch):
-    from genomeflow.backends import bigwig_io
+    from genomebrowser.backends import bigwig_io
 
     bam = _spliced_bam(tmp_path)
     gt.build_bam_coverage(bam, bin_size=100)
@@ -896,7 +896,7 @@ def test_old_rvcov_cache_is_still_read(tmp_path):
 def test_bigwig_io_reads_files_from_pybigwig(tmp_path):
     """The built-in reader gives the same maxima as the stored values."""
     pbw = pytest.importorskip("pyBigWig")
-    from genomeflow.backends.bigwig_io import open_bigwig
+    from genomebrowser.backends.bigwig_io import open_bigwig
 
     p = tmp_path / "x.bw"
     w = pbw.open(str(p), "w")
@@ -947,7 +947,7 @@ def test_read_track_without_coverage_or_junctions_still_loads(tmp_path):
 
 
 def test_bigwig_track_reads_without_pybigwig_and_keeps_negative_values(tmp_path):
-    from genomeflow.backends.bigwig_io import write_bigwig
+    from genomebrowser.backends.bigwig_io import write_bigwig
 
     p = tmp_path / "x_rv.bw"
     write_bigwig(p, [("chr1", 1000)], {"chr1": np.array([0, 2, -3, 0] * 25, dtype=np.float32)}, 10)
