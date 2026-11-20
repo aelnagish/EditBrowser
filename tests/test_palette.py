@@ -50,13 +50,20 @@ def test_mark_kind_follows_the_sketch():
     assert palette.mark_kind("Approved", False) == "approved"
     assert palette.mark_kind("Approved", True) == "approved_problem"
     assert palette.mark_kind("", True) == "problem"
-    assert palette.mark_kind("", True, minor_only=True) == "minor"
-    assert palette.mark_kind("Needs review", False) == "review"
+    assert palette.mark_kind("", True, minor_only=True) == "problem"   # ✕ too (qian)
+    assert palette.mark_kind("Needs review", False) == "none"          # grey dot
     assert palette.mark_kind("", False) == "none"
+    assert palette.mark_kind("", False, isoforms=True) == "isoform"
+    assert palette.mark_kind("", True, isoforms=True) == "problem"
+    assert palette.mark_kind("", False, star=True) == "star"
+    assert palette.mark_kind("", True, star=True) == "problem"
+    assert palette.mark_kind("Approved", False, isoforms=True, star=True) == "approved"
+    assert palette.mark_kind("Approved", True, star=True) == "approved_problem"
+    assert palette.mark_kind("Approved", False, star=True) == "approved"
 
 
 @pytest.mark.parametrize("kind", ["approved", "problem", "approved_problem", "review",
-                                  "isoform", "minor"])
+                                  "isoform", "minor", "star"])
 def test_every_mark_draws_in_its_colour(qapp, kind):
     img = QImage(40, 20, QImage.Format.Format_ARGB32)
     img.fill(QColor("white"))

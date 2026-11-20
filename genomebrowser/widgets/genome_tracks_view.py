@@ -101,7 +101,7 @@ _SEL_EDGE = QColor("#1f5fbf")
 DEFAULT_CLIP_MIN = 20     # mark soft clips of at least this many bases
 GENE_FORWARD = QColor("#d9a21b")    # a curated track: strands in two colours
 GENE_REVERSE = QColor("#3f7fbf")
-GENE_SELECTED = QColor("#d7191c")
+GENE_SELECTED = QColor("#000000")   # neutral black frame: red means "problem" (qian)
 GENE_EDGE_GRAB = 12       # px either side of an exon edge that drag it
 GENE_MARKS_SPAN = 2_000_000     # wider views: splice sites are not checked
 # While the camera moves over a chromosome-scale view, missing tiles use IGV
@@ -2081,15 +2081,73 @@ class GenomeTracksMixin:
 
         def go():
             self._tile_redraw_queued = False
+            self._swap_resorted_rows()
             # new reads: what was worked out from the reads (introns, depth steps) is old
             self._reads_epoch = getattr(self, "_reads_epoch", 0) + 1
             self._tracks_changed_light()
             # reads that came in beside the rows (read ahead, or the tiles of a
             # place just opened) are packed IGV-style once they stop coming
-            if not self._view_busy():
+            import time as _time
+
+            moving = self._view_busy() or (
+                _time.monotonic() - getattr(self, "_hscroll_at", -1e9) < 0.3)
+            if not moving:
                 self._repack_when_still()
+            elif (self.REPACK_WHILE_MOVING and _time.monotonic()
+                  - getattr(self, "_moving_repack_at", -1e9) >= self.REPACK_MOVING_GAP_S):
+                # at most a couple of times a second: each one redraws the whole view
+                self._moving_repack_at = _time.monotonic()
+                # qian: the order is IGV's while scrolling too: new reads came in
+                # beside the view, so sort the rows from its edge now (they move
+                # here, as new reads arrive, not on every frame)
+                self._repack_now(moving=True)
 
         QTimer.singleShot(15, go)
+
+    def _swap_resorted_rows(self) -> None:
+        """The reads were sorted again (``repack_rows``): every read in view may have
+        moved. Draw all the tiles in view with the new rows now, before the frame, so
+        the picture changes at once. Drawn tile by tile, the old rows stayed beside the
+        new ones for a few frames (the flash)."""
+        try:
+            cache = getattr(self, "_tile_cache", None)
+            keys = getattr(self, "_col_keys", {})
+            geom = getattr(self, "_swap_geom", {})
+            m = self.model
+            if cache is None or m is None:
+                return
+            tw = self.TILE_PX
+            hval = self.horizontalScrollBar().value()
+            k0 = max(0, int(hval // tw))
+            k1 = int((hval + self._data_w()) // tw)
+            for t in list(self.tracks):
+                if getattr(t, "repack_rows", None) is None:
+                    continue
+                old, g = keys.get(id(t)), geom.get(id(t))
+                if old is None or g is None:
+                    continue
+                top, tile_h, dpr, peak, font, bp0, bp1 = g
+                ver = self._view_layout_version(t, bp0, bp1 + 1)
+                if ver == old[8]:
+                    continue
+                new = (*old[:8], ver, *old[9:])
+                for k in range(k0, k1 + 1):
+                    key = (*new, k)
+                    if key in cache:
+                        continue
+                    a = max(0, int(k * tw / self.ppb) - 1)
+                    b = min(m.length, int((k + 1) * tw / self.ppb) + 2)
+                    x = self.label_w + k * tw - hval
+                    rows_ver = self._tile_rows_version(t, a, b)
+                    pm = self._bake_tile_pixmap(t, a, b, x, top, tile_h, tw, dpr, peak,
+                                                font, key)
+                    self._keep_tile_version(key, rows_ver)
+                    cache[key] = pm
+                self._trim_tile_cache(cache)
+                keys[id(t)] = new
+            self.viewport().update()             # all of it: no shifted old pixels
+        except Exception:  # noqa: BLE001, S110 - a Qt handler must never raise
+            pass
 
     def _tracks_changed_light(self) -> None:
         """Rows may have grown with the new reads: lay out and draw again."""
@@ -2522,6 +2580,9 @@ class GenomeTracksMixin:
             # the tile keys of this read track (a sideways scroll waits for them)
             self._col_keys = getattr(self, "_col_keys", {})
             self._col_keys[id(t)] = base_key
+            # what a re-sort needs to draw the whole view anew at once
+            self._swap_geom = getattr(self, "_swap_geom", {})
+            self._swap_geom[id(t)] = (top, tile_h, dpr, peak, p.font(), bp0, bp1)
         self._blit_geom = getattr(self, "_blit_geom", {})
         self._blit_geom[id(t)] = (m.ref_id, self.ppb, tile_h, dpr)
         clip = p.clipBoundingRect() if p.hasClipping() else None
@@ -2997,7 +3058,13 @@ class GenomeTracksMixin:
         base = getattr(t, "layout_base", None)
         if base is None:
             return t.layout_version(self.model.ref_id, start, end)
-        return base(self.model.ref_id, start, end)
+        v = base(self.model.ref_id, start, end)
+        if v != getattr(self, "_dbg_layout_v", None):        # TEMPORARY debug log
+            self._dbg_layout_v = v
+            from genomebrowser.backends.genome_tracks import _repack_debug
+
+            _repack_debug(f"paint uses rows version {v}")
+        return v
 
     def _tile_rows_version(self, t, a: int, b: int):
         if getattr(t, "layout_base", None) is None or self.model is None:
@@ -3198,6 +3265,7 @@ class GenomeTracksMixin:
         self._zoom_live = False
         self._view_live = False
         self.viewport().update()
+        self._repack_when_still()          # a zoom brings new reads in at the sides
 
     def begin_view_interaction(self) -> None:
         """Pan / scroll in progress: keep the frame light (LOD / stretch), refine
@@ -3217,7 +3285,9 @@ class GenomeTracksMixin:
         self.viewport().update()
         self._repack_when_still()
 
-    REPACK_REST_MS = 450
+    REPACK_REST_MS = 150         # still this long after a scroll: sorted (qian: sooner)
+    REPACK_WHILE_MOVING = True
+    REPACK_MOVING_GAP_S = 0.5
 
     def _repack_when_still(self) -> None:
         """Once the view has rested a moment, read tracks pack their rows again in
@@ -3232,13 +3302,19 @@ class GenomeTracksMixin:
             timer.timeout.connect(self._repack_now)
         timer.start(self.REPACK_REST_MS)
 
-    def _repack_now(self) -> None:
+    def _repack_now(self, moving: bool = False) -> None:
         try:
             from PySide6.QtWidgets import QApplication
+            from genomebrowser.backends.genome_tracks import _repack_debug
 
-            if self._view_busy():
-                return                   # moving again: its own end asks once more
-            if QApplication.mouseButtons() != Qt.MouseButton.NoButton:
+            _repack_debug(f"_repack_now busy={self._view_busy()} "
+                          f"buttons={QApplication.mouseButtons() != Qt.MouseButton.NoButton}"
+                          f" span={self.visible_span() if self.model is not None else None}")
+
+            if self._view_busy() and not moving:
+                self._repack_when_still()          # still moving: ask again later
+                return
+            if not moving and QApplication.mouseButtons() != Qt.MouseButton.NoButton:
                 self._repack_when_still()          # a drag held still: wait for it
                 return
             span = self.visible_span() if self.model is not None else None
@@ -3250,8 +3326,13 @@ class GenomeTracksMixin:
                     fn()
                 else:
                     fn(self.model.ref_id, int(span[0]), int(span[1]))
-        except Exception:  # noqa: BLE001 - a Qt handler must never raise
-            pass
+        except Exception as e:  # noqa: BLE001 - a Qt handler must never raise
+            try:
+                from genomebrowser.backends.genome_tracks import _repack_debug
+
+                _repack_debug(f"_repack_now error {e!r}")
+            except Exception:  # noqa: BLE001, S110
+                pass
 
     def _queue_tile_refine(self) -> None:
         """Next event-loop turn: continue rasterizing deferred tiles."""
@@ -3826,10 +3907,17 @@ class GenomeTracksMixin:
         if got is None:
             from genomebrowser.backends import gene_models as gm
 
+            from genomebrowser.widgets.gene_review import issue_kind
+
             if len(cache) > 20_000:
                 cache.clear()
-            got = cache[key] = bool(gm.check_transcript(
-                tr, self._reference_bases(), support, allowed=want))
+            found = gm.check_transcript(tr, self._reference_bases(), support, allowed=want)
+            got = cache[key] = bool(found)
+            # the kinds, for the mark before the name (□ GC-AG / AT-AC, ✕ the rest)
+            kinds = t.__dict__.setdefault("_flag_kinds", {})
+            if len(kinds) > 20_000:
+                kinds.clear()
+            kinds[tid] = frozenset(issue_kind(i.text) for i in found)
         return got
 
     def _reference_bases(self):
@@ -4263,25 +4351,31 @@ class GenomeTracksMixin:
                     p.setPen(QPen(GENE_MATCH, 2.5))
                     p.drawLine(QPointF(x0, mid), QPointF(x1, mid))
                     continue
-                # red dashed intron line is enough; no ★ (same meaning)
+                # red dashed intron line is enough; no □ (same meaning)
                 p.setPen(QPen(bad, 2, Qt.PenStyle.DashLine))
                 p.drawLine(QPointF(x0, mid), QPointF(x1, mid))
             self._draw_splice_bases(p, bases, y, body_h)
 
     def _paint_name_mark(self, p, t, it, flagged: bool, rect, text_w: float) -> None:
-        """The curation mark left of a gene name on the editing track: ○ approved,
-        ✕ a check fails, red ✕ in a green ○ approved although one fails, □ needs
-        review (genomebrowser.ui.palette.draw_mark; qian's sketch 2026-11-19)."""
+        """The curation mark left of a gene name on the editing track, as in the
+        Curate list (genomebrowser.ui.palette.mark_kind / draw_mark; qian 2026-11-20).
+        The plain grey dot is left out here."""
         from genomebrowser.ui import palette
 
         tid = it.info.get("_tid")
         tag = ""
+        isoforms = False
         if tid is not None:
             got = t.doc.find(tid) if tid in getattr(t.doc, "tx_gene", {}) else None
             tag = getattr(got[1], "tag", "") if got else ""
+            isoforms = bool(got) and len(getattr(got[0], "transcripts", ())) > 1
         elif "_gid" in it.info:
             return
-        kind = palette.mark_kind(tag, bool(flagged))
+        kinds = set(t.__dict__.get("_flag_kinds", {}).get(tid, ())) if flagged else set()
+        if flagged and not kinds:
+            kinds = {"splice"}
+        kind = palette.mark_kind(tag, bool(kinds - {"minor"}), isoforms=isoforms,
+                                 star="minor" in kinds)
         if kind == "none":
             return
         size = max(6.0, min(10.0, rect.height() - 3))
@@ -5348,7 +5442,7 @@ class GenomeTracksMixin:
                 if near else []
             ok = [ln for ln in clip_marks if any(abs(ln.x1() - x) <= 1.5 for x in xs)]
             other = [ln for ln in clip_marks if ln not in ok] if ok else clip_marks
-            width = 2 if ppb >= 0.5 else 1.5
+            width = 1.0          # a thin cap (was 2 / 1.5 px: too heavy, qian)
             if other:
                 p.setPen(QPen(_CLIP, width))
                 p.drawLines(other)

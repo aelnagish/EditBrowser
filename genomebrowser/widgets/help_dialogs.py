@@ -959,16 +959,22 @@ class ColourSchemeWindow(HelpWindow):
 
         # curation symbols ------------------------------------------------------
         sec = self.add_section("Curation symbols", "Curate list and gene names")
-        marks = [
-            ("approved", "Approved", "The gene was checked and approved."),
-            ("problem", "A check fails",
-             "Splice site, read support, CDS, start, stop or UTR."),
-            ("approved_problem", "Approved although a check fails",
-             "A red ✕ inside the green ○."),
-            ("review", "Needs review", "Marked Needs review or TBD."),
-            ("minor", "Alternative splice site", "GC-AG or AT-AC: worth a look."),
-            ("isoform", "Another isoform", "The reads suggest another isoform."),
-            ("none", "Not reviewed", "No status yet."),
+        marks = [   # qian 2026-11-20: every mark turns into the green ○ once approved
+            ("isoform", "Has isoforms",
+             "The gene has other transcripts. Becomes a green ○ when approved."),
+            ("problem", "No read support or splice site not right",
+             "An intron no read spans, a splice site that is neither GT-AG nor GC-AG / "
+             "AT-AC, or a CDS / start / stop problem. Becomes a green ○ when approved."),
+            ("star", "Alternative splice site or UTR not right",
+             "A GC-AG or AT-AC splice site, or the UTR not right. Becomes a green ○ "
+             "when approved."),
+            ("none", "The rest",
+             "Every other transcript: not reviewed, needs review or TBD. Becomes a "
+             "green ○ when approved."),
+            ("approved", "Approved", "The transcript was checked and approved."),
+            ("approved_problem", "Approved, but a check still fails",
+             "A red ✕ in the green ○: the automatic check fails, also when an edit "
+             "after the approval made it fail."),
         ]
         for kind, title, what in marks:
             self._row(sec, S("mark", [], mark=kind, scheme=name), title, what, None)

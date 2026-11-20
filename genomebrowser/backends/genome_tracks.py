@@ -313,6 +313,21 @@ def _max_per_point(values: np.ndarray, n: int) -> np.ndarray:
     return out
 
 
+def _repack_debug(msg: str) -> None:
+    """TEMPORARY (qian, 2026-11-20): log the read re-sort to claude_work to find why it
+    does not show after a scroll on the Mac. Remove when found."""
+    try:
+        import time
+        from pathlib import Path
+
+        d = Path.home() / "Documents" / "TE_Trimmer" / "claude_work"
+        if d.is_dir():
+            with open(d / "repack_debug.log", "a") as f:
+                f.write(f"{time.strftime('%H:%M:%S')}.{int(time.time() * 1000) % 1000:03d} {msg}\n")
+    except Exception:  # noqa: BLE001, S110 - debugging only
+        pass
+
+
 def pack_rows(starts: np.ndarray, ends: np.ndarray, gap: int = 2) -> tuple[list[int], int]:
     """IGV-style rows: at each start take the longest read, fill left-to-right."""
     return require_rust().pack_rows(_i64(starts), _i64(ends), gap)
@@ -333,15 +348,17 @@ def _pair_span(it, chrom: str | None):
 
 
 def pack_pairs(items, starts: np.ndarray, ends: np.ndarray, chrom: str | None = None,
-               gap: int = 2) -> tuple[list[int], int]:
+               gap: int = 2, placed: dict | None = None) -> tuple[list[int], int]:
     """Like ``pack_rows`` (items sorted by start), with the two reads of a pair in one
-    row and the row kept free between them."""
+    row and the row kept free between them. ``placed`` (pair key -> row) is filled
+    with the rows kept for mates still to come."""
     import heapq
 
     rows: list[int] = []
     free: list[tuple[int, int]] = []
     spare: list[int] = []
-    placed: dict = {}
+    if placed is None:
+        placed = {}
     count = 0
     for it, s_, e_ in zip(items, starts.tolist(), ends.tolist()):
         span = _pair_span(it, chrom)
@@ -2029,6 +2046,9 @@ class _BamRegion:
         # in at an edge may sit in new rows at the bottom. ``repack`` once the view
         # rests puts them back in IGV order.
         self.in_place = False
+        # the left edge of the place shown when the rows were last packed (IGV packs
+        # from the edge of what it shows); None: packed from the first tile
+        self.origin: int | None = None
 
     def _edited(self, lo_bp: int, hi_bp: int) -> None:
         self.pack_id += 1
@@ -2119,6 +2139,7 @@ class _BamRegion:
             ix._lanes = _pack_right_pairs(ix.items, ix.starts, ix.ends, self.last_end,
                                           self.first_start, self.placed, self.key)
             self._pack_groups(ix, _pack_right_pairs)
+            self.in_place = True
         else:
             self._repack_all()
 
@@ -2135,12 +2156,19 @@ class _BamRegion:
             ix._lanes = _pack_left_pairs(ix.items, ix.starts, ix.ends, self.last_end,
                                          self.first_start, self.placed, self.key)
             self._pack_groups(ix, _pack_left_pairs)
+            self.in_place = True
         else:
             self._repack_all()
 
-    def _repack_all(self) -> None:
-        """IGV pack over every loaded tile (and each group, when grouping)."""
+    def _repack_all(self, origin: int | None = None) -> None:
+        """IGV pack over every loaded tile (and each group, when grouping).
+
+        ``origin``: the left edge of the place shown. IGV packs the reads of what it
+        shows, a read starting left of it counting as starting at the edge (so the
+        reads running in from the left take the top rows, longest first); reads that
+        end before the edge are then fitted onto the rows from the left."""
         self.in_place = False
+        self.origin = origin if self.group_fn is None else None
         self.pack_id += 1
         self.base, self.edits = self.pack_id, []
         self.last_end = []
@@ -2153,16 +2181,40 @@ class _BamRegion:
         if self.group_fn is None:
             starts = np.concatenate([ix.starts for ix in tiles])
             ends = np.concatenate([ix.ends for ix in tiles])
-            rows, _n = pack_rows(starts, ends)
-            if rows:
-                n_rows = max(rows) + 1
+            if self.pairs:
+                # "view as pairs": the mates share a row (laid out in start order)
+                items = [it for ix in tiles for it in ix.items]
+                self.placed = {}
+                pack = lambda idx, st: pack_pairs(  # noqa: E731
+                    [items[i] for i in idx.tolist()], st, ends[idx], self.key,
+                    placed=self.placed)[0]
+            else:
+                pack = lambda idx, st: pack_rows(st, ends[idx])[0]  # noqa: E731
+            if origin is None:
+                first = np.arange(len(starts))
+                rows = list(pack(first, starts))
+                rest = None
+            else:
+                first = np.nonzero(ends > origin)[0]
+                rest = np.nonzero(ends <= origin)[0]
+                rows = [0] * len(starts)
+                got = pack(first, np.maximum(starts[first], origin))
+                for i, r_ in zip(first.tolist(), got):
+                    rows[i] = r_
+            if len(first):
+                n_rows = max(rows[i] for i in first.tolist()) + 1
                 self.last_end = [-(10 ** 18)] * n_rows
                 self.first_start = [10 ** 18] * n_rows
-                for s, e, r in zip(starts.tolist(), ends.tolist(), rows):
+                for i in first.tolist():
+                    s, e, r = int(starts[i]), int(ends[i]), rows[i]
                     if s < self.first_start[r]:
                         self.first_start[r] = s
                     if e > self.last_end[r]:
                         self.last_end[r] = e
+            if rest is not None and len(rest):
+                got = _pack_left(starts[rest], ends[rest], self.last_end, self.first_start)
+                for i, r_ in zip(rest.tolist(), got):
+                    rows[i] = int(r_)
             off = 0
             for ix in tiles:
                 n = len(ix)
@@ -3359,12 +3411,30 @@ class IndexedBamTrack(Track):
         a row at the bottom, under all the short ones. Done in the layout worker; the
         view keeps its picture until the new rows are in. True when one was started."""
         r = self._region
-        if r is None or not r.in_place or not r.can_trim():
+        if r is None or r.group_fn is not None:
+            _repack_debug(f"repack_rows skipped: region={r is not None} "
+                          f"grouped={r is not None and r.group_fn is not None}")
             return False
-        if (ref_id is not None and start is not None and end is not None
-                and self.resolve(ref_id) == r.key
-                and r.version_for(int(start), int(end)) == r.base):
-            return False         # nothing packed in place reaches the view: keep it
+        view = (ref_id is not None and start is not None and end is not None
+                and self.resolve(ref_id) == r.key)
+        if view:
+            # reads packed in place reach the view, or the rows were never packed
+            # from the edge of a view (a place just opened): IGV's rows for it
+            # or the view has moved since: packed from its own left edge, the rows
+            # at rest are the same as on jumping there (IGV's)
+            moved = r.origin is None or abs(r.origin - max(0, int(start))) > max(
+                1, (int(end) - int(start)) // 200)
+            stale = ((r.in_place and r.version_for(int(start), int(end)) != r.base)
+                     or moved)
+        else:
+            stale = r.in_place
+        _repack_debug(f"repack_rows view={view} {start}-{end} origin={r.origin} "
+                      f"in_place={r.in_place} base={r.base} stale={stale} pairs={r.pairs} "
+                      f"region={r.lo * r.tile}-{r.hi * r.tile} busy_layout="
+                      f"{self._layout_busy is not None and not self._layout_busy.done()}")
+        if not stale:
+            return False
+        origin = max(0, int(start)) if view else None
         busy = self._layout_busy
         if busy is not None and not busy.done():
             return False
@@ -3376,9 +3446,12 @@ class IndexedBamTrack(Track):
 
         def job():
             with self._region_lock:
-                if self._region is not r or not r.in_place:
+                if self._region is not r:
+                    _repack_debug("job: region changed, dropped")
                     return
-                r._repack_all()
+                r._repack_all(origin)
+                _repack_debug(f"job: repacked origin={origin} base={r.base} "
+                              f"rows={len(r.last_end)}")
             self._tell_view()
 
         self._layout_busy = self._layout_pool.submit(job)

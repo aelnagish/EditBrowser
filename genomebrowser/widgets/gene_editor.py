@@ -207,9 +207,17 @@ def _tag_color(tag: str) -> str:
 
 
 def _issue_mark(kind: str) -> str:
-    """A list row's mark for a failing check: □ for an alternative splice site,
-    ✕ for the rest (genomebrowser.ui.palette.MARKS)."""
-    return "mark:minor" if kind == "minor" else "mark:problem"
+    """A row's mark for a failing check: □ for an alternative (GC-AG / AT-AC) splice
+    site, a red ✕ for the rest (qian 2026-11-20; genomebrowser.ui.palette.MARKS)."""
+    return "mark:star" if kind == "minor" else "mark:problem"
+
+
+def _flag_marks(flag) -> tuple[bool, bool]:
+    """(✕ problem, □ star) of a Flag: GC-AG / AT-AC sites are □, the rest ✕."""
+    if flag is None:
+        return False, False
+    kinds = set(getattr(flag, "kinds", ()) or ())
+    return bool(kinds - {"minor"}), "minor" in kinds
 
 
 def _paint_dot_or_mark(p, value, x: float, y: float, size: float, ink) -> float:
@@ -670,8 +678,6 @@ class GeneList(QWidget):
             return any(q in gm.unescape(v).lower() for v in tr.attrs.values())
 
         if mode == "check":
-            from genomebrowser.widgets.gene_review import issue_kind
-
             for f in review.ordered():
                 got = t.doc.find(f.tid) if f.tid in t.doc.tx_gene else None
                 if got is None:
@@ -679,14 +685,16 @@ class GeneList(QWidget):
                 g, tr = got
                 if not hit(g, tr, " ".join(i.text for i in f.issues)):
                     continue
-                kind = next((x for x in ("splice", "minor", "reads", "cds")
-                             if x in f.kinds), "cds")
-                kind = issue_kind(f.issues[0].text) if f.issues else kind
-                done = tr.tag in ("Approved", "Finished")
+                from genomebrowser.ui import palette
+
+                # the second line is the status, never the error (qian 2026-11-20);
+                # the problems are in the tooltip and the selected gene's panel
+                bad, star = _flag_marks(f)
+                mk = palette.mark_kind(tr.tag, bad, isoforms=len(g.transcripts) > 1,
+                                       star=star)
                 rows.append((f.name, f"{f.seqid}:{f.start + 1:,}",
-                             tr.tag if done else _short_first(f, tr),
-                             "mark:approved_problem" if done else _issue_mark(kind),
-                             _tag_color(tr.tag) if done else "", f.tid,
+                             tr.tag or "Not reviewed", "mark:" + mk,
+                             _tag_color(tr.tag) if tr.tag else "", f.tid,
                              [f.name, f"{f.seqid}:{f.start + 1:,}"]
                              + [i.text for i in f.issues]))
             return rows
@@ -702,24 +710,17 @@ class GeneList(QWidget):
                 flag = next((f for f in flagged.get(g.id, ()) if f.tid == tr.id), None)
                 name = tr.name if tr.name != tr.id or tr.name != g.id else g.name
                 where = f"{g.seqid}:{tr.start + 1:,}"
-                if flag is not None and tr.tag not in ("Approved", "Finished"):
-                    # approved stays approved in the list, warnings or not (qian)
-                    from genomebrowser.widgets.gene_review import issue_kind
+                from genomebrowser.ui import palette
 
-                    kind = issue_kind(flag.issues[0].text) if flag.issues else "cds"
-                    dot = _issue_mark(kind)
-                    note = _short_first(flag, tr)
-                    note_c = ""
-                    tip = [name, where] + [i.text for i in flag.issues] + \
-                          ([f"Status: {tr.tag}"] if tr.tag else [])
-                else:
-                    from genomebrowser.ui import palette
-
-                    mk = palette.mark_kind(tr.tag, flag is not None)
-                    dot = "mark:" + mk if mk != "none" else muted
-                    note = tr.tag or "Not reviewed"
-                    note_c = _tag_color(tr.tag) if tr.tag else ""
-                    tip = [name, where, note]
+                # the mark says it all; the second line is the status (qian 2026-11-20)
+                bad, star = _flag_marks(flag)
+                mk = palette.mark_kind(tr.tag, bad, isoforms=len(g.transcripts) > 1,
+                                       star=star)
+                dot = "mark:" + mk if mk != "none" else muted
+                note = tr.tag or "Not reviewed"
+                note_c = _tag_color(tr.tag) if tr.tag else ""
+                tip = [name, where, note] + ([i.text for i in flag.issues]
+                                             if flag is not None else [])
                 rows.append((name, where, note, dot, note_c, tr.id, tip))
         return rows
 
@@ -1179,10 +1180,12 @@ class GenePanel(QWidget):
         self.legend.setText(
             "The state is the shape; the colour only adds the verdict."
             f"<br><span style='color:{green}'>○</span> approved"
-            f" · <span style='color:{red}'>✕</span> a check fails (splice site,"
-            " read support, CDS / start / stop / UTR)"
+            f" · <span style='color:{red}'>✕</span> no read support or a splice site"
+            " not canonical" f" · <span style='color:{minor}'>□</span> alternative splice"
+            " site (GC-AG / AT-AC) or UTR not right"
             f" · <span style='color:{red}'>⊗</span> approved although a check fails"
-            " · □ needs review or an alternative splice site · △ reads suggest another isoform"
+            " · △ the gene has other isoforms · grey dot: the rest"
+            " (each turns into a green ○ once approved)"
             f"<br><br>Track: <span style='color:{red}'>▌</span> splice site not {pairs}"
             f" · <span style='color:{minor}'>▌</span> alternative splice site (GC-AG, AT-AC)"
             f"<br><span style='color:{red}'>- - -</span> dashed intron: no read spans it"
@@ -1195,9 +1198,10 @@ class GenePanel(QWidget):
         if hasattr(self, "list"):
             self.hints.bind(
                 self.list.key, "Colour key",
-                "List marks: ○ approved, ✕ a check fails, ⊗ approved although one "
-                "fails, □ needs review or an alternative splice site (GC-AG, AT-AC), "
-                "△ reads suggest another isoform, grey dot = not reviewed",
+                "List marks: ○ approved, ✕ no read support or a splice site not "
+                "canonical, □ alternative splice site (GC-AG, AT-AC) or UTR not right, "
+                "⊗ approved although a check still fails, "
+                "△ the gene has other isoforms, grey dot = the rest",
                 f"Track: red tick = splice site not {pairs}, violet = alternative site GC-AG / AT-AC "
                 "(its bases beside it); "
                 f"green tick = right splice edge",
@@ -1408,9 +1412,11 @@ class GenePanel(QWidget):
         mark = {"approved": f"<span style='color:{palette.get('approved')}'>○</span> ",
                 "approved_problem": f"<span style='color:{palette.get('problem')}'>⊗</span> ",
                 "problem": f"<span style='color:{palette.get('problem')}'>✕</span> ",
-                "review": "□ "}.get(palette.mark_kind(t.tag, bool(found)), "")
-        if ev.suggestions:
-            mark += "△ "
+                "star": f"<span style='color:{palette.get('minor')}'>□</span> ",
+                "isoform": "△ "}.get(palette.mark_kind(
+                    t.tag, any(issue_kind(i.text) != "minor" for i in found),
+                    isoforms=len(g.transcripts) > 1,
+                    star=any(issue_kind(i.text) == "minor" for i in found)), "")
         self.title.setText(f"{mark}<b style='color:{palette.get('problem')}'>{t.name}</b>"
                            if found else f"{mark}<b>{t.name}</b>")
         sites = ({(x.start, x.end): x for x in gm.splice_sites(t, fetch, allowed=want)}

@@ -1626,7 +1626,6 @@ def test_after_a_scroll_the_reads_rest_in_igv_rows(qapp, tmp_path):
     as they are, long reads at the bottom), then at rest the rows are IGV's pack."""
     import random
 
-    import numpy as np
     pysam = pytest.importorskip("pysam")
     L = 400_000
     rnd = random.Random(1)
@@ -1646,6 +1645,14 @@ def test_after_a_scroll_the_reads_rest_in_igv_rows(qapp, tmp_path):
     panel.resize(1200, 800)
     c = panel.canvas
 
+    def until(cond, sec=6.0):
+        end = time.time() + sec
+        while time.time() < end:
+            if cond():
+                return True
+            spin(0.1)
+        return cond()
+
     def spin(sec):
         end = time.time() + sec
         while time.time() < end:
@@ -1653,12 +1660,21 @@ def test_after_a_scroll_the_reads_rest_in_igv_rows(qapp, tmp_path):
             c.viewport().repaint()
 
     def igv_rows():
+        """The rows are IGV's pack from the left edge of the view."""
         r = next(x for x in c.tracks if x.kind == gt.KIND_ALIGNMENT)._region
+        span = c.visible_span()
+        if r.in_place or r.origin is None or abs(r.origin - span[0]) > 2:
+            return False
+        import copy
+
         tiles = [r.chunks[k] for k in range(r.lo, r.hi) if k in r.chunks]
-        st = np.concatenate([ix.starts for ix in tiles])
-        en = np.concatenate([ix.ends for ix in tiles])
         have = [lane for ix in tiles for lane in ix._lanes]
-        return have == list(gt.pack_rows(st, en)[0])
+        fresh = gt._BamRegion(r.key, 0, r.tile, None, r.pairs)      # not touching r
+        fresh.chunks = {k: copy.copy(ix) for k, ix in r.chunks.items()}
+        fresh.lo, fresh.hi = r.lo, r.hi
+        fresh._repack_all(r.origin)
+        mine = [fresh.chunks[k] for k in range(r.lo, r.hi) if k in fresh.chunks]
+        return have == [lane for ix in mine for lane in ix._lanes]
 
     c.show_range(250_000, 290_000)
     spin(2.5)
@@ -1667,10 +1683,28 @@ def test_after_a_scroll_the_reads_rest_in_igv_rows(qapp, tmp_path):
         c.begin_view_interaction()
         h.setValue(h.value() - 60)
         spin(0.03)
-    spin(0.1)
-    assert not igv_rows()               # while moving: rows as they were
-    spin(2.0)
-    assert igv_rows()                   # at rest: IGV's rows
+    assert until(igv_rows)              # at rest: IGV's rows
+    # while moving, new reads arriving beside the view sort the rows from its edge
+    # at once (qian: the order is right during the scroll too)
+    r = next(x for x in c.tracks if x.kind == gt.KIND_ALIGNMENT)._region
+    base = r.base
+    moved = False
+    for _ in range(200):
+        h.setValue(h.value() - 30)
+        spin(0.02)
+        cur = next(x for x in c.tracks if x.kind == gt.KIND_ALIGNMENT)._region
+        if cur is not r or r.base != base:
+            moved = True
+            break
+    assert moved
+    assert until(igv_rows)
+    # a trackpad swipe sideways (no "moving" mark, reads already loaded): sorted
+    # again once it stops, too
+    for _ in range(5):
+        h.setValue(h.value() - 40)
+        spin(0.03)
+    spin(0.6)
+    assert until(igv_rows)
     panel.close()
 
 

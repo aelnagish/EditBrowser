@@ -1103,14 +1103,63 @@ def test_long_reads_scrolled_in_from_the_left_go_back_on_top_once_at_rest():
         assert all(a[1] <= b[0] for a, b in zip(spans, spans[1:]))
     # nothing packed in place since: nothing to do
     assert not gt.IndexedBamTrack.repack_rows(tr)
+    # with a view: packed from its left edge, as IGV does (once)
+    tr.resolve = lambda ref: ref
+    assert gt.IndexedBamTrack.repack_rows(tr, "chr1", 4000, 5800)
+    tr._layout_busy.result(timeout=10)
+    assert r.origin == 4000
+    assert not gt.IndexedBamTrack.repack_rows(tr, "chr1", 4000, 5800)
     # packed in place, but nowhere near the view: the rows on screen are kept
     r.add_right(6, [_item(6000, 6100)])
     assert r.in_place
-    tr.resolve = lambda ref: ref
     assert not gt.IndexedBamTrack.repack_rows(tr, "chr1", 4000, 5800)
     assert gt.IndexedBamTrack.repack_rows(tr, "chr1", 5800, 6500)
     tr._layout_busy.result(timeout=10)
+    # scrolled (no new reads): at rest packed from the new edge, as on a jump there
+    assert gt.IndexedBamTrack.repack_rows(tr, "chr1", 5200, 5900)
+    tr._layout_busy.result(timeout=10)
+    assert r.origin == 5200
     tr._layout_pool.shutdown()
+
+
+def test_view_as_pairs_rows_are_sorted_again_too():
+    """With "view as pairs" on (long reads have no mates) the rows were never sorted
+    again after a scroll: long reads stayed at the bottom."""
+    T = 1000
+    r = gt._BamRegion("chr1", 1, T, pairs=True)
+    r.add_right(5, [_item(5000 + 30 * i, 5400 + 30 * i) for i in range(20)])
+    r.settled = True
+    long_read = _item(4100, 5900)
+    r.add_left(4, [long_read, _item(4000, 4050)])
+    assert r.in_place
+    r._repack_all(origin=4000)
+    rows = {id(it): row for it, row in r.query(0, 10 * T)}
+    assert rows[id(long_read)] <= 1 and r.origin == 4000
+
+
+def test_rows_are_packed_from_the_left_edge_of_the_view_like_igv():
+    """IGV packs the reads of what it shows: a read starting left of the edge counts
+    as starting there, so the reads running in from the left take the top rows
+    (longest first) and the rest follow; reads ending before the edge keep rows of
+    their own that no read overlaps."""
+    T = 1000
+    r = gt._BamRegion("chr1", 1, T)
+    short_before = _item(4000, 4900)          # ends before the edge (5000)
+    early = [_item(4100 + 10 * i, 4950 + 10 * i) for i in range(8)]   # cross the edge
+    long_in = _item(4500, 9000)               # runs far in from the left
+    inside = [_item(5100 + 50 * i, 5600 + 50 * i) for i in range(10)]
+    r.add_right(4, [short_before, *early, long_in])
+    r.add_right(5, inside)
+    r._repack_all(origin=5000)
+    rows = {id(it): row for it, row in r.query(0, 20 * T)}
+    assert rows[id(long_in)] == 0             # longest of those at the edge: on top
+    assert sorted(rows[id(it)] for it in early) == list(range(1, 9))
+    by_row: dict = {}
+    for it, row in r.query(0, 20 * T):
+        by_row.setdefault(row, []).append((it.start, it.end))
+    for spans in by_row.values():
+        spans.sort()
+        assert all(a[1] <= b[0] for a, b in zip(spans, spans[1:]))
 
 
 def test_decoded_reads_of_all_bam_tracks_share_one_memory_budget():

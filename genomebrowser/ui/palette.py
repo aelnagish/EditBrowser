@@ -38,7 +38,7 @@ _PALETTES: dict[str, dict] = {
                                      # close to the orange insertion)
         "junctions": ("#d9a21b", "#3f7fbf", "#8a6aa8"),     # +, −, unknown
         "gene_fwd": "#d9a21b", "gene_rev": "#3f7fbf",
-        "selected": "#d7191c",
+        "selected": "#000000",       # black dashed frame in both schemes (qian)
         "minor": "#5b2a86",          # alternative splice sites (GC-AG / AT-AC): deep violet,
                                      # far from the red "wrong site" for every vision
         "evidence": "#c77700",       # an edge dragged onto annotation only
@@ -162,7 +162,8 @@ MARKS = {
     "approved_problem": "ox",        # red ✕ inside a green ○
     "review": "s",                   # □ needs review (and TBD)
     "minor": "s",                    # □ an alternative (GC-AG / AT-AC) splice site
-    "isoform": "t",                  # △ reads suggest another isoform
+    "isoform": "t",                  # △ the gene has other isoforms (transcripts)
+    "star": "s",                     # □ violet: an alternative splice site or UTR (qian)
     "none": ".",                     # not reviewed: a small grey dot
 }
 
@@ -175,9 +176,11 @@ def mark_color(shape: str, kind: str, ink: QColor | None = None) -> QColor:
         return QColor(pal["problem"])
     if shape == ".":
         return QColor("#9aa3ad")
+    if shape == "*":
+        return QColor(pal["minor"])      # violet, as the alternative-site tick (qian)
     if kind == "isoform":
         return QColor(pal["isoform"])
-    if kind == "minor":
+    if kind in ("minor", "star"):
         return QColor(pal["minor"])
     if _current == CLASSIC and kind == "review":
         return QColor(pal["review"])
@@ -235,19 +238,41 @@ def _shape(p: QPainter, s: str, cx: float, cy: float, r: float, color: QColor,
     elif s == "t":
         p.drawPolygon([QPointF(cx, cy - k), QPointF(cx + k * 0.95, cy + k * 0.75),
                        QPointF(cx - k * 0.95, cy + k * 0.75)])
+    elif s == "*":
+        import math
+
+        pts = []
+        for i in range(10):             # a five-pointed star, point up
+            rr = k * 1.05 if i % 2 == 0 else k * 0.45
+            a = math.radians(-90 + 36 * i)
+            pts.append(QPointF(cx + rr * math.cos(a), cy + rr * math.sin(a) + k * 0.08))
+        p.drawPolygon(pts)
     else:
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(color)
         p.drawEllipse(QPointF(cx, cy), r * 0.45, r * 0.45)
 
 
-def mark_kind(tag: str, problem: bool, minor_only: bool = False) -> str:
-    """The mark of a transcript: its status tag and whether a check fails."""
+def mark_kind(tag: str, problem: bool, minor_only: bool = False, *,
+              isoforms: bool = False, star: bool = False) -> str:
+    """The mark of a transcript (qian 2026-11-20), from its status and its checks:
+
+    * approved: green ○, with the red ✕ inside (⊗) while an automatic check still
+      fails, also when an edit after the approval made it fail;
+    * red ✕ (``problem``): no read support, a splice site that is neither GT-AG nor
+      GC-AG / AT-AC, or a CDS / start / stop problem;
+    * violet □ (``star``): only an alternative splice site (GC-AG / AT-AC) or the UTR not
+      right (✕ wins when both);
+    * △ (``isoforms``): the gene has other isoforms;
+    * grey dot: every other transcript (Needs review / TBD too).
+    ``minor_only`` is kept for old callers and changes nothing."""
     done = tag in ("Approved", "Finished")
     if done:
         return "approved_problem" if problem else "approved"
     if problem:
-        return "minor" if minor_only else "problem"
-    if tag in ("Needs review", "TBD"):
-        return "review"
+        return "problem"
+    if star:
+        return "star"
+    if isoforms:
+        return "isoform"
     return "none"
