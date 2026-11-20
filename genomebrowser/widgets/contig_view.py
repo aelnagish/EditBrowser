@@ -75,6 +75,7 @@ READ_H = 12
 READ_H_LETTERS = 16
 LETTER_PPB = 6.0
 MAX_PPB = 18.0
+H_UNIT_LIMIT = 1 << 30   # widest a horizontal scrollbar range may get (< 2**31)
 ONE_PER_ROW_LIMIT = 200
 
 STATUS_COLORS = {
@@ -1222,10 +1223,29 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             self.ppb = self.ppb           # a longer sequence came in at this zoom: cap it
         content = min(int(m.length * self.ppb) + 20, SCROLL_PX_MAX)
         h = self.horizontalScrollBar()
-        h.setRange(0, max(0, content - self._data_w()))
-        h.setPageStep(self._data_w())
+        # QScrollBar holds a 32-bit int: a long contig at base zoom is billions of
+        # pixels wide, so one scrollbar step then stands for several pixels
+        unit = max(1, -(-content // H_UNIT_LIMIT))
+        old_unit = getattr(self, "_hunit", 1)
+        px = h.value() * old_unit
+        hi = max(0, content - self._data_w()) // unit
+        if unit != old_unit:
+            # same pixel offset in the new units, without a scroll event in between
+            self._hunit = unit
+            blocked = h.blockSignals(True)
+            try:
+                h.setRange(0, hi)
+                h.setValue(min(hi, int(round(px / unit))))
+            finally:
+                h.blockSignals(blocked)
+            self._hscroll_last = h.value() * unit
+            self.viewport().update()
+            self.viewChanged.emit()
+        else:
+            h.setRange(0, hi)
+        h.setPageStep(max(1, self._data_w() // unit))
         # one wheel / arrow step moves a twentieth of the view, whatever the zoom
-        h.setSingleStep(max(1, self._data_w() // 20))
+        h.setSingleStep(max(1, self._data_w() // 20 // unit))
         reads_h = self._lane_count * self.read_h() + 10 + self.INFO_H
         v = self.verticalScrollBar()
         v.setRange(0, max(0, reads_h - (self.viewport().height() - self.header_h())))
@@ -1270,7 +1290,17 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
     def _hval(self) -> float:
         """The scroll position drawing uses: a tile worker's own (see _hval_pin)."""
         pin = getattr(self, "_hval_pin", None)
-        return self.horizontalScrollBar().value() if pin is None else pin
+        return self._hpx() if pin is None else pin
+
+    def _hpx(self) -> int:
+        """Horizontal scroll position in pixels (the scrollbar counts in _hunit px)."""
+        return self.horizontalScrollBar().value() * getattr(self, "_hunit", 1)
+
+    def _set_hpx(self, px: float) -> None:
+        """Scroll sideways to ``px`` pixels (clamped to the scrollbar's range)."""
+        h = self.horizontalScrollBar()
+        v = int(px / getattr(self, "_hunit", 1))
+        h.setValue(max(h.minimum(), min(h.maximum(), v)))
 
     def bp_at(self, x: float) -> int:
         if self._wrap_origin is not None:
@@ -1322,7 +1352,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         i = int(getattr(self, "_view_hist_i", len(hist)))
         if i < len(hist):
             del hist[i:]                 # new navigation clears the forward branch
-        here = (m.ref_id, float(self.ppb), int(self.horizontalScrollBar().value()))
+        here = (m.ref_id, float(self.ppb), int(self._hpx()))
         if hist and hist[-1] == here:
             self._view_hist_i = len(hist)
             return
@@ -1351,7 +1381,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             ref, ppb, hval = hist[i]
             if ref != m.ref_id:
                 continue
-            if abs(ppb - self.ppb) < 1e-12 and hval == self.horizontalScrollBar().value():
+            if abs(ppb - self.ppb) < 1e-12 and hval == self._hpx():
                 continue                   # that is the view on screen now
             self._view_hist_i = i
             self._restoring_view = True
@@ -1375,7 +1405,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         """Set the horizontal scroll without treating it as a user camera move."""
         self._scroll_guard = getattr(self, "_scroll_guard", 0) + 1
         try:
-            self.horizontalScrollBar().setValue(int(value))
+            self._set_hpx(value)
         finally:
             self._scroll_guard -= 1
 
@@ -1423,7 +1453,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         if self.wrap_active():
             bp = float(self.bp_at(anchor_x))
         else:
-            bp = (anchor_x - self.label_w + self.horizontalScrollBar().value()) / self.ppb
+            bp = (anchor_x - self.label_w + self._hpx()) / self.ppb
         return bp, anchor_x
 
     def zoom(self, factor: float, anchor_x: float | None = None) -> None:
@@ -1514,10 +1544,9 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             return
         span = (r.end - r.start) * self.ppb
         if span > self._data_w():
-            self.horizontalScrollBar().setValue(int(r.start * self.ppb) - 10)
+            self._set_hpx(int(r.start * self.ppb) - 10)
         else:
-            self.horizontalScrollBar().setValue(int((r.start + r.end) / 2 * self.ppb
-                                                    - self._data_w() / 2))
+            self._set_hpx(int((r.start + r.end) / 2 * self.ppb - self._data_w() / 2))
         v = self.verticalScrollBar()
         y = r.lane * self.read_h()
         visible = self.viewport().height() - self.header_h()
@@ -1633,8 +1662,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
                 return
         if not trackpad and mods & Qt.KeyboardModifier.AltModifier:
             # one notch moves a tenth of the view, so zoomed out it covers more bases
-            h = self.horizontalScrollBar()
-            h.setValue(h.value() - int(step / 120.0 * max(10, self._data_w() / 10)))
+            self._set_hpx(self._hpx() - int(step / 120.0 * max(10, self._data_w() / 10)))
             event.accept()
             return
         super().wheelEvent(event)
@@ -2168,7 +2196,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         m = self.model
         if m is None:
             return
-        bp = max(0.0, min(m.length - 1.0, (x - self.label_w + self.horizontalScrollBar().value())
+        bp = max(0.0, min(m.length - 1.0, (x - self.label_w + self._hpx())
                           / self.ppb)) if not self.wrap_active() else float(self.bp_at(x))
         half = self._data_w() / (self.ppb * factor) / 2
         self.show_range(int(bp - half), int(bp + half))
@@ -2431,16 +2459,15 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             self._hold_since = now          # waits counted from the last step forward
         self._schedule_hold_retry()
         if allowed == old:
-            sb = self.horizontalScrollBar()
             self._holding = True
             try:
-                sb.setValue(old)
+                self._set_hpx(old)
             finally:
                 self._holding = False
             return True
         self._holding = True
         try:
-            self.horizontalScrollBar().setValue(allowed)
+            self._set_hpx(allowed)
         finally:
             self._holding = False
         return True
@@ -2457,13 +2484,12 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             tgt = getattr(self, "_scroll_target", None)
             if tgt is None:
                 return
-            sb = self.horizontalScrollBar()
-            if sb.value() == tgt:
+            if abs(self._hpx() - tgt) < getattr(self, "_hunit", 1):
                 self._scroll_target = None
                 self._hold_since = None
                 return
             self._scroll_target = None
-            sb.setValue(int(tgt))          # held again if reads are still not there
+            self._set_hpx(tgt)             # held again if reads are still not there
             if getattr(self, "_scroll_target", None) is not None:
                 self._schedule_hold_retry()
 
@@ -2486,6 +2512,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         rest = getattr(self, "_repack_when_still", None)
         if rest is not None:
             rest()
+        value = value * getattr(self, "_hunit", 1)   # scrollbar units -> pixels
         if self._hold_for_reads(value):
             return
         self._hide_track_hover()
