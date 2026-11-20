@@ -6,12 +6,12 @@ carries (flags, mate, tags). No Qt; tested in ``tests/test_alignment_style.py``.
 
 Colour modes
 ------------
-* ``strand``: forward blue, reverse rose (the default).
-* ``mapq``: amber (MAPQ 0) to blue (60).
-* ``identity``: red (80 % or lower) to green (100 %), for PAF / BLAST.
-* ``insert``: pairs at the expected distance stay grey; farther apart red,
-  closer blue, mate on another sequence a colour per sequence, mate unmapped
-  amber; wrong orientation (outward, or both on one strand) teal / green.
+* ``strand``: forward light gold, reverse light blue (the default; fixed).
+* ``mapq``: a gradient from pale (MAPQ 0) to light blue (60).
+* ``identity``: a gradient from light salmon (80 % or lower) to grey (100 %).
+* ``insert``: pairs at the expected distance stay grey; farther apart rose,
+  closer sky blue, mate on another sequence a colour per sequence, mate unmapped
+  sand; wrong orientation: outward sage, both on one strand olive.
 * ``first_strand``: strand of the first read of the pair (stranded RNA-seq).
 * ``read_group`` / ``sample`` / ``library``: a colour per value (from @RG).
 * ``tag``: a colour per value of any tag (``HP``, ``CB``…).
@@ -45,17 +45,27 @@ COLOR_MODES = [
     (COLOR_NONE, "No colour"),
 ]
 
-FWD = "#b9cfe8"
-REV = "#e8c3cf"
+# Read fills are fixed (qian 2026-11-20: not tied to the gene colours picked in
+# Display, IGV-style rules) and the same in both colour schemes. All are light, so the
+# marks drawn on reads (mismatch bases, insertions, deletion lines) stand out in every
+# mode, for colour-blind viewers too (checked under deuteranopia, protanopia and
+# tritanopia; see genomebrowser/ui/palette.py).
+FWD = "#f1dca8"      # forward: light gold (the + gene colour's family)
+REV = "#b6cee7"      # reverse: light blue (the − gene colour's family)
 NEUTRAL = "#c9c9c9"
-LARGER = "#e06a5c"        # mates farther apart than expected
-SMALLER = "#5c8fe0"       # closer than expected
-MATE_UNMAPPED = "#e0b43a"
-OUTWARD = "#3fa89a"       # RL: reads point away from each other
-SAME_STRAND = "#6aae4f"   # LL / RR
-# soft, distinct colours for categories (read groups, samples, tag values…)
-CATEGORY = ["#7aa6d6", "#f0a35e", "#7cc08a", "#e5807a", "#9fd3cd", "#e9cf6b",
-            "#c59ac2", "#f4b3bd", "#b59a86", "#aab4bf", "#8fc1e8", "#d4a5e0"]
+# pairs (IGV's rules, light colours: these five stay apart for colour-blind viewers)
+LARGER = "#cf9dbb"        # mates farther apart than expected: light rose
+SMALLER = "#95d5f4"       # closer than expected: light sky blue
+MATE_UNMAPPED = "#d8cd8b"  # light sand
+OUTWARD = "#a2c59d"       # RL: reads point away from each other: light sage
+SAME_STRAND = "#b6ad6c"   # LL / RR: light olive
+# light colours for categories (read groups, samples, tag values…); more than five
+# values cannot all be told apart by colour alone: the hover card names each one
+CATEGORY = ["#95d5f4", "#cf9dbb", "#a2c59d", "#d8cd8b", "#b6ad6c", "#a6d0f9",
+            "#fa9ed9", "#8ddcb4"]
+# gradients: one direction of lightness, so the order reads without hue
+MAPQ_LOW, MAPQ_HIGH = (245, 236, 200), (169, 191, 224)        # MAPQ 0 pale → 60 blue
+IDENTITY_LOW, IDENTITY_HIGH = (242, 184, 160), (200, 200, 200)  # ≤ 80 % salmon → 100 % grey
 
 FLAG_PAIRED = 0x1
 FLAG_PROPER = 0x2
@@ -293,12 +303,12 @@ def read_color(it, mode: str, *, chrom: str = "", tag_name: str = "",
         mq = getattr(it, "mapq", None)
         if mq is None or mq < 0:
             return NEUTRAL
-        return _mix((224, 180, 58), (99, 146, 214), mq / 60.0)
+        return _mix(MAPQ_LOW, MAPQ_HIGH, mq / 60.0)
     if mode == COLOR_IDENTITY:
         score = getattr(it, "score", None)
         if score is None:
             return NEUTRAL
-        return _mix((208, 87, 74), (95, 174, 102), (score - 0.8) / 0.2)
+        return _mix(IDENTITY_LOW, IDENTITY_HIGH, (score - 0.8) / 0.2)
     if mode == COLOR_INSERT:
         f = flag(it)
         if f is None or not f & FLAG_PAIRED:
@@ -349,11 +359,13 @@ def legend(mode: str, *, tag_name: str = "") -> list[tuple[str, str]]:
                 (OUTWARD, "outward (RL)"), (SAME_STRAND, "same strand (LL/RR)"),
                 (MATE_UNMAPPED, "mate unmapped"), ("", "mate elsewhere: a colour per sequence")]
     if mode == COLOR_MAPQ:
-        return [(_mix((224, 180, 58), (99, 146, 214), 0), "MAPQ 0"),
-                (_mix((224, 180, 58), (99, 146, 214), 1), "MAPQ 60")]
+        return [(_mix(MAPQ_LOW, MAPQ_HIGH, 0), "MAPQ 0"),
+                (_mix(MAPQ_LOW, MAPQ_HIGH, 0.5), "MAPQ 30"),
+                (_mix(MAPQ_LOW, MAPQ_HIGH, 1), "MAPQ 60")]
     if mode == COLOR_IDENTITY:
-        return [(_mix((208, 87, 74), (95, 174, 102), 0), "≤ 80 %"),
-                (_mix((208, 87, 74), (95, 174, 102), 1), "100 %")]
+        return [(_mix(IDENTITY_LOW, IDENTITY_HIGH, 0), "≤ 80 %"),
+                (_mix(IDENTITY_LOW, IDENTITY_HIGH, 0.5), "90 %"),
+                (_mix(IDENTITY_LOW, IDENTITY_HIGH, 1), "100 %")]
     if mode in (COLOR_STRAND, COLOR_FIRST_STRAND):
         return [(FWD, "forward"), (REV, "reverse")]
     return []

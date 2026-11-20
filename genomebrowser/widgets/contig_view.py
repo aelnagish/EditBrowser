@@ -2617,7 +2617,12 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             self._paint_drag_overlay(p)
         finally:
             self._pinned_pass = False
-        # frozen tracks: paint each in viewport space at its sticky y
+        # frozen tracks: each painted as it is when not frozen, only held at its sticky
+        # y (qian: "just frozen on the top, don't change others")
+        pal = self.palette()
+        fg = pal.color(pal.ColorRole.Text)
+        mid = pal.color(pal.ColorRole.Mid)
+        lw = int(self.label_w)
         for i, top, h, vy in self.stuck_frozen_tracks():
             p.setClipRect(QRect(0, vy, w, h))
             p.fillRect(QRect(0, vy, w, h), bg)
@@ -2625,13 +2630,29 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             p.translate(0, vy - top)
             self._frozen_pin_i = i
             try:
+                # the track in the data area only (it ran over the name column)
+                p.setClipRect(QRectF(lw, top, w - lw, h))
                 self._paint_extra_tracks(p, bp0, bp1, w)
-                fg = self.palette().color(self.palette().ColorRole.Text)
-                self._paint_extra_labels(p, fg, fg)   # notes and keys in the text colour
+                # the name column as for every track: its colour, edge and labels
+                p.setClipRect(QRectF(0, top, w, h))
+                p.fillRect(QRectF(0, top, lw, h), pal.color(pal.ColorRole.Window))
+                p.setPen(QPen(mid, 1))
+                p.drawLine(QPointF(lw - 1, top), QPointF(lw - 1, top + h))
+                if not self.labels_folded:
+                    label_font = QFont(p.font())
+                    label_font.setPointSize(9)
+                    p.setFont(label_font)
+                    self._paint_extra_labels(p, fg, fg)   # notes and keys in the text colour
                 self._paint_menu_track(p)
             finally:
                 self._frozen_pin_i = None
             p.restore()
+        stuck = self.stuck_frozen_tracks()
+        if stuck:
+            # the lines through every track (position, intron edges, mark, region)
+            # run on through the frozen rows as well
+            p.setClipRect(QRect(lw, base, w - lw, pin - base))
+            self._paint_lines_through(p, base, pin)
         p.setClipping(False)
         # a rule under the pinned rows, so scrolled tracks clearly pass beneath it
         p.setPen(QPen(self._track_rule_color(), 1))
@@ -4356,6 +4377,7 @@ class ContigViewPanel(QWidget):
         self.canvas.coverage_scale_default = cov_scale
         self.layout_panel.set_coverage_scale(cov_scale)
         self.layout_panel.coverageScaleChanged.connect(self._set_coverage_scale)
+        self.layout_panel.colorSchemeChanged.connect(self._set_color_scheme)
         self.genes.attach(self._rail.add_section("Gene editor"))
         from genomebrowser.widgets.sessions_panel import SessionsPanel
 
@@ -7200,6 +7222,40 @@ class ContigViewPanel(QWidget):
                 t.settings["coverage_scale"] = scale
         self.canvas._tracks_changed()
         self._remember_tracks()
+
+    def _set_color_scheme(self, name: str) -> None:
+        """Display > Colours: switch every open view to the scheme (saved for the next
+        start). Strand colours stay; bookmarks keep their slot in the list."""
+        from genomebrowser.ui import palette
+
+        old = palette.apply(name, save=True)
+        new = palette.current()
+        for panel in [w for w in QApplication.allWidgets() if isinstance(w, ContigViewPanel)]:
+            panel._color_scheme_applied(old, new)
+
+    def _color_scheme_applied(self, old: str, new: str) -> None:
+        from genomebrowser.ui import palette
+
+        if hasattr(self, "layout_panel"):
+            self.layout_panel.set_color_scheme(new)
+        moved = False
+        for b in getattr(self, "_bookmarks", None) or []:
+            c = palette.map_bookmark_color(b.color, old, new)
+            if c != b.color:
+                b.color, moved = c, True
+        if moved:
+            self._nav_bookmarks_changed()
+        self.canvas._colors = _base_colors()
+        self.canvas._tracks_changed()
+        self.canvas.viewport().update()
+        genes = getattr(self, "genes", None)
+        if genes is not None:
+            try:
+                genes.panel._update_legend()
+                genes.panel.list.fill(force=True)
+                genes.refresh()
+            except Exception:  # noqa: BLE001 - a panel not built yet: next refresh
+                pass
 
     def _set_ann_style(self, style: dict) -> None:
         self.canvas.set_ann_style(style)

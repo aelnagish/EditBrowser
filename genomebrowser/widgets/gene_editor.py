@@ -199,8 +199,32 @@ class InfoDialog(QDialog):
 
 
 def _tag_color(tag: str) -> str:
-    return {"Approved": rs.GREEN, "Finished": rs.GREEN, "Needs review": rs.AMBER,
-            "TBD": rs.VIOLET}.get(tag, "#6b7480")
+    from genomebrowser.ui import palette
+
+    return {"Approved": rs.GREEN, "Finished": rs.GREEN,
+            "Needs review": palette.get("review"),
+            "TBD": palette.get("tbd")}.get(tag, "#6b7480")
+
+
+def _issue_mark(kind: str) -> str:
+    """A list row's mark for a failing check: □ for a minor splice site (check it),
+    ✕ for the rest (genomebrowser.ui.palette.MARKS)."""
+    return "mark:minor" if kind == "minor" else "mark:problem"
+
+
+def _paint_dot_or_mark(p, value, x: float, y: float, size: float, ink) -> float:
+    """``value`` is a colour (a dot) or ``mark:<kind>`` (a curation shape). Returns
+    the width drawn."""
+    if isinstance(value, str) and value.startswith("mark:"):
+        from genomebrowser.ui import palette
+
+        return palette.draw_mark(p, value[5:], x, y, size, ink=ink)
+    if value:
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(value))
+        d = size * 0.8
+        p.drawEllipse(QRectF(x + (size - d) / 2, y + (size - d) / 2, d, d))
+    return size
 
 
 _MINOR = "#e8740c"          # GC–AG / AT–AC: minor splice sites, orange (not red)
@@ -332,9 +356,8 @@ class _DotRowDelegate(QStyledItemDelegate):
         top = r.top() + self.PAD
         color = index.data(_DOT)
         if color:
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(color))
-            p.drawEllipse(QRectF(r.left() + 6, top + (fm.height() - 8) / 2, 8, 8))
+            _paint_dot_or_mark(p, color, r.left() + 5, top + (fm.height() - 10) / 2, 10,
+                               option.palette.text().color())
         p.setFont(self.view.font())
         p.setPen(option.palette.text().color())
         p.drawText(QRectF(r.left() + self.TEXT_X, top, self._room(), r.height()),
@@ -488,10 +511,9 @@ class _GeneRowDelegate(QStyledItemDelegate):
         fm, fs = QFontMetrics(name), QFontMetrics(small)
         x = rect.left() + 6
         y = rect.top() + self.PAD
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(dot))
-        p.drawEllipse(QRectF(x, y + (fm.height() - 7) / 2, 7, 7))
-        x += 13
+        w = _paint_dot_or_mark(p, dot, x - 1, y + (fm.height() - 10) / 2, 10,
+                               option.palette.text().color())
+        x += max(13, w + 5)
         right = rect.right() - 6
         text_c = option.palette.text().color()
         muted = QColor(rs.muted(self.view))
@@ -663,7 +685,7 @@ class GeneList(QWidget):
                 done = tr.tag in ("Approved", "Finished")
                 rows.append((f.name, f"{f.seqid}:{f.start + 1:,}",
                              tr.tag if done else _short_first(f, tr),
-                             _tag_color(tr.tag) if done else _KIND_COLOR.get(kind, rs.AMBER),
+                             "mark:approved_problem" if done else _issue_mark(kind),
                              _tag_color(tr.tag) if done else "", f.tid,
                              [f.name, f"{f.seqid}:{f.start + 1:,}"]
                              + [i.text for i in f.issues]))
@@ -685,13 +707,16 @@ class GeneList(QWidget):
                     from genomebrowser.widgets.gene_review import issue_kind
 
                     kind = issue_kind(flag.issues[0].text) if flag.issues else "cds"
-                    dot = _KIND_COLOR.get(kind, rs.AMBER)
+                    dot = _issue_mark(kind)
                     note = _short_first(flag, tr)
                     note_c = ""
                     tip = [name, where] + [i.text for i in flag.issues] + \
                           ([f"Status: {tr.tag}"] if tr.tag else [])
                 else:
-                    dot = _tag_color(tr.tag) if tr.tag else muted
+                    from genomebrowser.ui import palette
+
+                    mk = palette.mark_kind(tr.tag, flag is not None)
+                    dot = "mark:" + mk if mk != "none" else muted
                     note = tr.tag or "Not reviewed"
                     note_c = _tag_color(tr.tag) if tr.tag else ""
                     tip = [name, where, note]
@@ -1127,30 +1152,32 @@ class GenePanel(QWidget):
         self.details.activateWindow()
 
     def _update_legend(self) -> None:
+        from genomebrowser.ui import palette
+
         pairs = gm.format_splice_pairs(allowed_canonical_sites()).replace("…", "-")
+        red, green, minor = palette.get("problem"), palette.get("approved"), _MINOR
         self.legend.setText(
-            f"<span style='color:#d6452f'>▌</span> splice site not {pairs}"
-            f"<br><span style='color:{_MINOR}'>▌</span> minor splice site (GC-AG, AT-AC)"
-            "<br><span style='color:#d6452f'>─</span> intron that no read spans"
+            "The state is the shape; the colour only adds the verdict."
+            f"<br><span style='color:{green}'>○</span> approved"
+            f" · <span style='color:{red}'>✕</span> a check fails (splice site,"
+            " read support, CDS / start / stop / UTR)"
+            f" · <span style='color:{red}'>⊗</span> approved although a check fails"
+            " · □ needs review or a minor splice site · △ reads suggest another isoform"
+            f"<br><br>Track: <span style='color:{red}'>▌</span> splice site not {pairs}"
+            f" · <span style='color:{minor}'>▌</span> minor splice site (GC-AG, AT-AC)"
+            f"<br><span style='color:{red}'>- - -</span> dashed intron: no read spans it"
             " (shown when reads are loaded)"
-            f"<br><span style='color:#1e9e5a'>▌</span> right splice edge ({pairs})"
-            "<br><span style='color:#1e9e5a'>─</span> intron supported by reads"
-            " (even if the splice site is wrong)"
-            "<br><span style='color:#1e9e5a'>▌</span> drag: green with junction reads or a"
-            " sharp coverage step; <span style='color:#c77700'>amber</span> = annotation /"
-            " isoform"
-            "<br><span style='color:#d6452f'>name</span> turns red when any of these"
-            " (or CDS start/stop/frame) fails"
-            "<br><br>In the list: <span style='color:#d6452f'>●</span> splice site,"
-            f" <span style='color:{_MINOR}'>●</span> minor splice site,"
-            " <span style='color:#7a5bd3'>●</span> read support,"
-            " <span style='color:#c77700'>●</span> CDS, start, stop")
+            f"<br><span style='color:{green}'>▌</span> right splice edge ({pairs}) ·"
+            f" <span style='color:{green}'>─</span> intron supported by reads"
+            "<br>drag: ✓ junction reads or a sharp coverage step, ≈ annotation /"
+            " isoform only, ✕ nothing there"
+            "<br>the mark before a transcript name on the track is its state, as in the list")
         if hasattr(self, "list"):
             self.hints.bind(
                 self.list.key, "Colour key",
-                "List dots: red = splice site, orange = minor splice site (GC-AG, "
-                "AT-AC), violet = read support, amber = CDS, "
-                "start, stop; grey = not reviewed",
+                "List marks: ○ approved, ✕ a check fails, ⊗ approved although one "
+                "fails, □ needs review or a minor splice site (GC-AG, AT-AC), "
+                "△ reads suggest another isoform, grey dot = not reviewed",
                 f"Track: red tick = splice site not {pairs}, orange = GC-AG / AT-AC "
                 "(its bases beside it); "
                 f"green tick = right splice edge",
@@ -1335,7 +1362,7 @@ class GenePanel(QWidget):
         blue = _dot_icon(rs.ACCENT)
         for fix in ev.suggestions:
             item = QListWidgetItem(blue, fix.text)
-            item.setData(_DOT, rs.ACCENT)
+            item.setData(_DOT, "mark:isoform")
             item.setData(Qt.ItemDataRole.UserRole, fix.start)
             item.setData(Qt.ItemDataRole.UserRole + 1, fix)
             item.setToolTip(f"{fix.text}\nClick to see it grey on the track, "
@@ -1351,13 +1378,21 @@ class GenePanel(QWidget):
         for issue in found:
             item = QListWidgetItem(_dot_icon(_KIND_COLOR[issue_kind(issue.text)]),
                                    short_issue(issue.text, t))
-            item.setData(_DOT, _KIND_COLOR[issue_kind(issue.text)])
+            item.setData(_DOT, _issue_mark(issue_kind(issue.text)))
             item.setToolTip(f"{issue.text}\nClick to go there")
             item.setData(Qt.ItemDataRole.UserRole, issue.pos)
             self.issues.addItem(item)
         # track name is red on any failing check; mirror that in the panel title
-        self.title.setText(f"<b style='color:{rs.RED}'>{t.name}</b>" if found
-                           else f"<b>{t.name}</b>")
+        from genomebrowser.ui import palette
+
+        mark = {"approved": f"<span style='color:{palette.get('approved')}'>○</span> ",
+                "approved_problem": f"<span style='color:{palette.get('problem')}'>⊗</span> ",
+                "problem": f"<span style='color:{palette.get('problem')}'>✕</span> ",
+                "review": "□ "}.get(palette.mark_kind(t.tag, bool(found)), "")
+        if ev.suggestions:
+            mark += "△ "
+        self.title.setText(f"{mark}<b style='color:{palette.get('problem')}'>{t.name}</b>"
+                           if found else f"{mark}<b>{t.name}</b>")
         sites = ({(x.start, x.end): x for x in gm.splice_sites(t, fetch, allowed=want)}
                  if fetch else {})
         parts = t.parts()

@@ -51,7 +51,7 @@ JUNCTION_H = 80             # a splice junction track's default height (room for
 JUNCTION_MIN_H = 40         # Track height menu / drag floor
 JUNCTION_MAX_H = 150        # Track height menu / drag ceiling
 COVERAGE_H = 35             # standalone BAM coverage track default height
-JUNCTION_COLORS = ("#c8453a", "#3a6bc8", "#8a6aa8")    # + strand, - strand, unknown
+JUNCTION_COLORS = ("#d9a21b", "#3f7fbf", "#8a6aa8")    # + strand gold, − blue, unknown
 JUNCTION_LABEL_H = 12       # px: read-count / support-% label row
 JUNCTION_LABEL_GAP = 2      # px between stacked label layers
 DEFAULT_ALN_TRACK_H = 320   # a BAM / SAM track is at most this tall unless resized
@@ -123,6 +123,9 @@ ANN_STYLE_DEFAULT = {
 GENE_SNAP_PX = 8          # a dragged edge this near an evidence edge snaps to it
 GENE_MATCH = QColor("#1e9e5a")    # allowed splice edge / RNA-supported intron or drag
 GENE_EVIDENCE = QColor("#c77700")  # drag snapped to annotation / isoform (no reads, no step)
+GENE_PROBLEM = QColor("#d6452f")   # a failing check: wrong splice site, intron no read spans
+GENE_MINOR = QColor("#e8740c")     # GC-AG / AT-AC (minor) splice sites
+# (all of these are rebound by genomebrowser.ui.palette.apply: Display > Colours)
 PREVIEW_GREY = QColor("#a3a3a3")    # predicted isoforms, not added yet
 MATCH_SPAN = 100_000      # the green edge-match marks show in views up to this wide
 COVERAGE_EDGE_SPAN = 100_000    # coverage steps count as edges in views up to this wide
@@ -856,7 +859,13 @@ class GenomeTracksMixin:
         # a colour saved while it was still the default follows the new default
         self._ann_style = {k: v for k, v in style.items() if k in ANN_STYLE_DEFAULT
                            and v not in self.OLD_STYLE_DEFAULTS.get(k, ())}
+        # read and junction colours are fixed (alignment_style; qian 2026-11-20)
         self._tracks_changed()
+
+    def junction_colors(self) -> tuple[str, str, str]:
+        """Junction arcs on the + and − strand, and of unknown strand: fixed, as the
+        reads (genomebrowser.ui.palette sets the unknown one per scheme)."""
+        return tuple(JUNCTION_COLORS)
 
     def rows_height(self, t) -> int:
         """The most room in pixels a track's rows may take (under an alignment
@@ -1753,7 +1762,7 @@ class GenomeTracksMixin:
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         p.setBrush(Qt.BrushStyle.NoBrush)
         for a in arcs:
-            color = QColor(JUNCTION_COLORS[a["strand"]])
+            color = QColor(self.junction_colors()[a["strand"]])
             color.setAlpha(200)
             p.setPen(QPen(color, max(1.0, min(5.0, 1 + 4 * a["d"] / peak))))
             path = QPainterPath(QPointF(a["x0"], mid_y))
@@ -3674,8 +3683,10 @@ class GenomeTracksMixin:
                 # RNA intron support when reads are loaded, CDS/start/stop/…)
                 flagged = editable and self._gene_flagged(
                     t, it, support=flag_support.get(it.strand, flag_support.get(None)))
-                p.setPen(GENE_SELECTED if flagged else fg)
+                p.setPen(GENE_PROBLEM if flagged else fg)
                 p.drawText(rect, Qt.AlignmentFlag.AlignCenter, it.name)
+                if editable:
+                    self._paint_name_mark(p, t, it, flagged, rect, text_w)
             elif it.blocks:
                 label = self._gene_label(it, color, y + 1, body_h, text_w, vis0, vis1)
                 if label is None:
@@ -3699,11 +3710,14 @@ class GenomeTracksMixin:
                         x0 + (8 if it.strand == "-" else 0) + 7)
                     patch = QRectF(left, rect.top(), right - left, rect.height()) & rect
                     p.fillRect(patch, fill)
-                if editable and self._gene_flagged(
-                        t, it, support=flag_support.get(it.strand, flag_support.get(None))):
-                    pen = GENE_SELECTED
+                flagged = editable and self._gene_flagged(
+                    t, it, support=flag_support.get(it.strand, flag_support.get(None)))
+                if flagged:
+                    pen = GENE_PROBLEM
                 p.setPen(pen)
                 p.drawText(rect, Qt.AlignmentFlag.AlignCenter, it.name)
+                if editable:
+                    self._paint_name_mark(p, t, it, flagged, rect, text_w)
             elif vis1 - vis0 > text_w + 10:
                 cx = (vis0 + vis1) / 2
                 left, right = _clear_of_chevrons(cx - text_w / 2 - 4, cx + text_w / 2 + 4,
@@ -3712,7 +3726,7 @@ class GenomeTracksMixin:
                 p.fillRect(patch, color)
                 if editable and self._gene_flagged(
                         t, it, support=flag_support.get(it.strand, flag_support.get(None))):
-                    p.setPen(GENE_SELECTED)
+                    p.setPen(GENE_PROBLEM)
                 else:
                     p.setPen(QColor("#ffffff") if color.lightness() < 150
                              else QColor("#000000"))
@@ -4165,8 +4179,8 @@ class GenomeTracksMixin:
         font = QFont(p.font())
         font.setPointSize(8)
         p.setFont(font)
-        bad = QColor("#d6452f")
-        minor = QColor("#e8740c")
+        bad = QColor(GENE_PROBLEM)
+        minor = QColor(GENE_MINOR)
         support_by = {}
         for it, row in shown:
             if row >= max_rows or "_tid" not in it.info:
@@ -4212,6 +4226,33 @@ class GenomeTracksMixin:
                 p.drawLine(QPointF(x0, mid), QPointF(x1, mid))
             self._draw_splice_bases(p, bases, y, body_h)
 
+    def _paint_name_mark(self, p, t, it, flagged: bool, rect, text_w: float) -> None:
+        """The curation mark left of a gene name on the editing track: ○ approved,
+        ✕ a check fails, red ✕ in a green ○ approved although one fails, □ needs
+        review (genomebrowser.ui.palette.draw_mark; qian's sketch 2026-11-19)."""
+        from genomebrowser.ui import palette
+
+        tid = it.info.get("_tid")
+        tag = ""
+        if tid is not None:
+            got = t.doc.find(tid) if tid in getattr(t.doc, "tx_gene", {}) else None
+            tag = getattr(got[1], "tag", "") if got else ""
+        elif "_gid" in it.info:
+            return
+        kind = palette.mark_kind(tag, bool(flagged))
+        if kind == "none":
+            return
+        size = max(6.0, min(10.0, rect.height() - 3))
+        w = palette.mark_width(kind, size)
+        x = rect.center().x() - text_w / 2 - w - 3
+        if x < self.label_w + 1:
+            return
+        y = rect.center().y() - size / 2
+        p.save()
+        p.fillRect(QRectF(x - 1, y - 1, w + 2, size + 2), self.palette().base().color())
+        palette.draw_mark(p, kind, x, y, size, ink=self.palette().text().color())
+        p.restore()
+
     def _draw_splice_bases(self, p, bases: list, y: float, body_h: float) -> None:
         """The bold bases of wrong splice sites, centred on the model's height, each
         on a patch of the background so the intron line under them is cut."""
@@ -4226,7 +4267,7 @@ class GenomeTracksMixin:
             th = float(fm.height())
             r = QRectF(r0, y + 1 + (body_h - th) / 2, r1 - r0, th)
             p.fillRect(r.adjusted(-1, 1, 1, -1), back)
-            p.setPen(col[0] if col else QColor("#d6452f"))
+            p.setPen(col[0] if col else QColor(GENE_PROBLEM))
             p.drawText(r, Qt.AlignmentFlag.AlignCenter, text)
         p.restore()
 
@@ -4312,10 +4353,10 @@ class GenomeTracksMixin:
         s, e = (drag["pos"], e) if drag["side"] == "start" else (s, drag["pos"])
         x0, x1 = self.x_of(s), self.x_of(e)
         kind = self._gene_drag_kind(drag)
-        fill = {"reads": QColor(30, 158, 90, 70), "step": QColor(30, 158, 90, 70),
-                "evidence": QColor(199, 119, 0, 70), "free": QColor(214, 69, 47, 70)}[kind]
         pen = {"reads": GENE_MATCH, "step": GENE_MATCH,
-               "evidence": GENE_EVIDENCE, "free": GENE_SELECTED}[kind]
+               "evidence": GENE_EVIDENCE, "free": GENE_PROBLEM}[kind]
+        fill = QColor(pen)
+        fill.setAlpha(70)
         p.fillRect(QRectF(x0, y + 1, x1 - x0, body_h), fill)
         x = self.x_of(drag["pos"])
         p.setPen(QPen(pen, 1))
@@ -4323,6 +4364,8 @@ class GenomeTracksMixin:
         site = self._gene_edge_bases(tr, drag)
         if site:
             text += f"  {site}"
+        # the verdict as a sign too, not only a colour: ✓ reads, ≈ annotation, ✕ none
+        text = {"reads": "✓ ", "step": "✓ ", "evidence": "≈ "}.get(kind, "✕ ") + text
         if kind == "reads":
             text += f"  ⇥ {drag['reads']:,} reads"
         elif kind == "step":
@@ -6591,6 +6634,42 @@ class GenomeTracksMixin:
         p.restore()
         self._paint_ruler_tags(p, [(x, f"{bp + 1:,}", 0)])
 
+    def _paint_lines_through(self, p: QPainter, y0: float, y1: float) -> None:
+        """The vertical lines that run through every track, drawn again from ``y0``
+        to ``y1`` (viewport y): over the frozen tracks pinned at the top, which are
+        painted after the page. Hover position, selected-transcript edges, the
+        dragged-edge guide, the marked column and the ruler selection."""
+        m = self.model
+        if m is None:
+            return
+        w = self.viewport().width()
+        lw = float(self.label_w)
+        sel = self.region_sel
+        if sel is not None:
+            x0, x1 = max(self.x_of(sel[0]), lw), min(self.x_of(sel[1]), float(w))
+            if x1 >= x0:
+                p.fillRect(QRectF(x0, y0, max(1.0, x1 - x0), y1 - y0), _SEL_FILL)
+                p.setPen(QPen(_SEL_EDGE, 1))
+                p.drawLine(QPointF(x0, y0), QPointF(x0, y1))
+                p.drawLine(QPointF(x1, y0), QPointF(x1, y1))
+        mark = getattr(self, "mark_bp", None)
+        if mark is not None:
+            x = self.x_of(mark)
+            col = QRectF(x, y0, max(2.0, self.ppb), y1 - y0)
+            p.fillRect(col, QColor(31, 95, 191, 28))
+            p.setPen(QPen(_SEL_EDGE, 1))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRect(col)
+        p.save()
+        p.translate(0, y0)
+        self._paint_match_lines(p, y1 - y0)
+        self._paint_gene_guide(p, y1 - y0)
+        p.restore()
+        x = getattr(self, "_ruler_hover", None)
+        if x is not None and self._ruler_drag is None and x >= lw:
+            p.setPen(QPen(_SEL_EDGE, 1))
+            p.drawLine(QPointF(x, y0), QPointF(x, y1))
+
     def _gene_guide_x(self) -> float | None:
         d = self._gene_drag
         return None if d is None or self.model is None else self.x_of(d["pos"])
@@ -6645,7 +6724,7 @@ class GenomeTracksMixin:
         verdicts = self.edge_verdicts(*span)
         good = QColor(GENE_MATCH)
         good.setAlpha(150)
-        bad = QColor(GENE_SELECTED)
+        bad = QColor(GENE_PROBLEM)
         bad.setAlpha(170)
         p.save()
         p.setClipping(False)
@@ -6678,7 +6757,7 @@ class GenomeTracksMixin:
         elif kind == "evidence":
             p.setPen(QPen(GENE_EVIDENCE, 2))
         else:
-            p.setPen(QPen(GENE_SELECTED, 1))
+            p.setPen(QPen(GENE_PROBLEM, 1))
         p.drawLine(QPointF(x, 0), QPointF(x, h))
         p.restore()
 

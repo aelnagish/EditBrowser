@@ -39,7 +39,13 @@ READ_MARKS_DEFAULT = {"mismatches": True, "window_kb": MISMATCH_KB_DEFAULT,
                       "gaps": True, "gap_over": INDEL_OVER_DEFAULT}
 
 DISPLAY_HELP = (
-    "<b>Label</b>: where gene and feature names go: on the gene, below it, or hidden."
+    "<b>Colours</b>: Classic, or Colour-blind safe (readable with red-green and "
+    "blue-yellow colour blindness): base colours and a magenta insertion that never "
+    "look alike or like a read colour, softer TE colours; strand and read colours stay "
+    "the same (reads have fixed colours in both, as IGV). In both, "
+    "a gene's curation state is a shape: ○ approved, ✕ a check fails, ⊗ approved "
+    "although one fails, □ needs review, △ reads suggest another isoform."
+    "<br><b>Label</b>: where gene and feature names go: on the gene, below it, or hidden."
     "<br><b>Label size</b>: the size of those names."
     "<br><b>Gene height</b>: how tall a gene or feature bar is."
     "<br><b>Row spacing</b>: the gap between rows of an annotation track."
@@ -122,6 +128,7 @@ class LayoutPanel(QWidget):
     coverageScaleChanged = Signal(str)  # "log" | "linear"
     readLimitsChanged = Signal(int, int)   # widest view (kb), max reads (thousands)
     marksChanged = Signal(dict)   # Show mismatches / insertions, Mismatches kb, Min indel
+    colorSchemeChanged = Signal(str)   # genomebrowser.ui.palette scheme name
 
     def __init__(self, style: dict | None = None, parent=None) -> None:
         super().__init__(parent)
@@ -136,6 +143,20 @@ class LayoutPanel(QWidget):
         self._top_row = QHBoxLayout()
         self._top_row.setContentsMargins(0, 0, 0, 0)
         box.addLayout(self._top_row)
+        from genomebrowser.ui import palette
+
+        _colours, form_c = self._group(box, "Colours")
+        self.color_scheme = _ChevronCombo(self)
+        self.color_scheme.setObjectName("displayCombo")
+        self.color_scheme.setFixedHeight(RAIL_FIELD_H)
+        for key, text in palette.SCHEMES:
+            self.color_scheme.addItem(text, key)
+        self.color_scheme.setCurrentIndex(
+            max(0, self.color_scheme.findData(palette.current())))
+        self.color_scheme.currentIndexChanged.connect(
+            lambda _i: None if self._filling else self.colorSchemeChanged.emit(
+                str(self.color_scheme.currentData())))
+        form_c.addRow("Scheme", self.color_scheme)
         genes, form_g = self._group(box, "Genes")
         reads, form_r = self._group(box, "Reads")
         form = form_g
@@ -145,6 +166,7 @@ class LayoutPanel(QWidget):
         sf = QFont(self.label.font())
         sf.setPointSizeF(max(8.0, sf.pointSizeF() - 1.5))
         self.label.setFont(sf)
+        self.color_scheme.setFont(sf)
         for text, key in LABELS:
             self.label.addItem(text, key)
         form.addRow("Label", self.label)
@@ -160,6 +182,12 @@ class LayoutPanel(QWidget):
         from genomebrowser.widgets.track_item_popup import HoverTipBinder
 
         self._hints = HoverTipBinder(self)
+        self._hints.bind(
+            self.color_scheme,
+            "Colour-blind safe: colours that stay apart with red-green and blue-yellow "
+            "colour blindness (bases, magenta insertions, TE, Team). "
+            "Curation states are shapes in both: ○ approved, ✕ problem, □ needs "
+            "review, △ more isoforms.")
         self._hints.bind(self.forward, "Genes on the + strand")
         self._hints.bind(self.reverse, "Genes on the − strand")
         for b in (self.forward, self.reverse):
@@ -383,6 +411,15 @@ class LayoutPanel(QWidget):
             self.mismatch_window.setValue(int(m["window_kb"]))
             self.ins_over.setValue(int(m["ins_over"]))
             self.gap_over.setValue(int(m["gap_over"]))
+        finally:
+            self._filling = False
+
+    def set_color_scheme(self, name: str) -> None:
+        self._filling = True
+        try:
+            i = self.color_scheme.findData(name)
+            if i >= 0:
+                self.color_scheme.setCurrentIndex(i)
         finally:
             self._filling = False
 

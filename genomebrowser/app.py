@@ -237,6 +237,10 @@ def run_app(file: Path | None = None) -> int:
     app.setOrganizationDomain("github.com/qjiangzhao/TEtrimmer")
     adopt_genomeflow_settings(app)
     apply_theme()
+    # Display > Colours: Classic or Colour-blind safe, before anything is drawn
+    from genomebrowser.ui import palette
+
+    palette.apply(palette.saved_scheme())
     # every tooltip as the rounded info window of the track names (not the system box)
     from genomebrowser.widgets.track_item_popup import install_tooltip_cards
 

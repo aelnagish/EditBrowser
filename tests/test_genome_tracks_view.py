@@ -1554,6 +1554,43 @@ def test_freeze_at_top_sticks_under_the_ruler(qapp, genome, monkeypatch):
     assert c.stuck_frozen_tracks(v_hit) == []
 
 
+def test_a_frozen_track_looks_as_it_does_unfrozen(qapp, genome):
+    """Frozen at the top, a track keeps the name column (its features do not run over
+    it) and the lines through every track (the position line) run through it too."""
+    _session, panel = _browser(qapp, genome)
+    c = panel.canvas
+    panel._set_track_height(0, 320)
+    panel._set_track_height(1, 320)
+    panel.resize(1000, 500)
+    panel.show()
+    qapp.processEvents()
+    c.show_range(0, 400)
+    qapp.processEvents()
+    top1, h1 = c._extra_spans[1]
+    base = c._ruler_pin_h()
+    panel._set_track_setting(1, "frozen", True)
+    c.verticalScrollBar().setValue(int(top1 - base) + 40)
+    qapp.processEvents()
+    stuck = c.stuck_frozen_tracks()
+    assert stuck and stuck[0][0] == 1
+    vy, sh = stuck[0][3], stuck[0][2]
+    x = c.label_w + 150
+    c._ruler_hover = float(x)
+    c.viewport().repaint()
+    img = c.viewport().grab().toImage()
+    window = c.palette().color(c.palette().ColorRole.Window).name()
+    y = vy + sh // 2
+    assert img.pixelColor(int(c.label_w) - 3, y).name() == window   # name column kept
+    from genomebrowser.widgets.genome_tracks_view import _SEL_EDGE
+
+    assert img.pixelColor(x, y).name() == _SEL_EDGE.name()          # the line runs on
+    import os
+    if os.environ.get("SHOT"):
+        img.save(os.environ["SHOT"])
+    c._ruler_hover = None
+    panel.close()
+
+
 def test_no_position_box_on_hover_in_the_browser(qapp, genome, tmp_path, monkeypatch):
     shown = []
     monkeypatch.setattr(cv.QToolTip, "showText", lambda *a, **k: shown.append(a[1]))
@@ -1719,6 +1756,7 @@ def test_mapping_track_has_a_fixed_height_and_marks_hidden_rows(
     _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
     c = panel.canvas
     c.show_range(100, 220)
+    _wait_reads(qapp, c)                # reads arrive in the background
     c.viewport().grab()
     t = next(x for x in c.tracks if x.kind == gt.KIND_ALIGNMENT)
     i = c.tracks.index(t)
@@ -4772,3 +4810,21 @@ def test_mismatches_set_to_not_show_are_hidden_even_at_close_zoom(qapp, genome, 
 
     assert paint(100_000) > 0
     assert paint(0) == 0
+
+
+def test_read_and_junction_colours_are_fixed_whatever_the_gene_colours(qapp, genome):
+    """Display > Strand + / − colours only the genes: reads and junction arcs keep
+    their fixed colours (qian 2026-11-20, as IGV)."""
+    from genomebrowser.backends import alignment_style as style
+
+    _session, panel = _browser(qapp, genome)
+    c = panel.canvas
+    try:
+        c.set_ann_style({"forward": "#aa0000", "reverse": "#0000aa"})
+        assert (style.FWD, style.REV) == ("#f1dca8", "#b6cee7")
+        assert dict((t, col) for col, t in style.legend(style.COLOR_STRAND)) == \
+            {"forward": "#f1dca8", "reverse": "#b6cee7"}
+        assert c.junction_colors()[:2] == ("#d9a21b", "#3f7fbf")
+    finally:
+        c.set_ann_style({})
+        panel.close()
