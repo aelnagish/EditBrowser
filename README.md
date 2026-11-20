@@ -29,13 +29,14 @@ BAM file runs in compiled Rust, so it stays fast on very deep data.
 
 GenomeBrowser is derived from the **rvmap module of
 [RepeatViewer](https://github.com/qjiangzhao/RepeatViewer)**, a desktop toolkit for
-repeat and transposable element (TE) analysis by the same author.
+repeat and transposable element (TE) analysis. 
+
+**rvmap module** was developed by [Abdullah EI-nagish](https://github.com/aelnagish)
 
 ### The rvmap module in RepeatViewer
 
 RepeatViewer's *Map to Reference* tool (**Tools → Mapping**) places reads, contigs or
-repeat copies on a reference with minimap2 or HISAT2 and shows where they differ, in the
-spirit of Geneious' *Map to Reference*. It is built from three parts:
+repeat copies on a reference with minimap2 or HISAT2 and shows where they differ, It is built from three parts:
 
 | RepeatViewer part | What it does |
 | --- | --- |
@@ -51,30 +52,7 @@ threads.
 
 The contig view turned out to be a good genome browser in its own right, and it was
 growing faster than the rest of RepeatViewer. On 6 November 2026 it was split out of
-RepeatViewer into its own program, first called LocusViewer and renamed GenomeFlow the
-same day. On 19 November 2026 it was renamed again, to **GenomeBrowser**, the name of
-its GitHub repository and of the RepeatViewer tool it grew out of.
-
-The line of descent is still visible in the code:
-
-- `genomebrowser/widgets/contig_view.py` is the descendant of RepeatViewer's contig view. Its
-  `ContigView` still starts as "a Map to Reference result (`.rvmap`)", and the genome
-  browser is that view grown up: a whole genome instead of one reference, any number of
-  tracks instead of one mapping.
-- `genomebrowser/backends/rvmap.py` still reads RepeatViewer's `.rvmap` format (format tag
-  `repeatviewer-map`, version 1) unchanged; the mapping itself always runs in
-  RepeatViewer.
-- `genomebrowser/backends/genome_tracks.py` is the track backend. RepeatViewer now vendors an
-  older copy of it for its own light genome browser
-  (`repeatviewer/backends/light_browser/genome_tracks.py`), so the flow of code now goes
-  both ways.
-- Browser sessions keep RepeatViewer's `.rvgb` extension, so a session saved by either
-  program opens in the other.
-- The TE classes, colours and their order in the RepeatMasker legend
-  (`genomebrowser/backends/te_classes.py`) are copied from RepeatViewer
-  (`repeatviewer/backends/blast_genome_plot.py`), so a TE has the same colour in both.
-- `genome_vcs`, the version control engine for gene models, knows nothing about Qt or
-  GenomeBrowser, so RepeatViewer can use it too.
+RepeatViewer into its own program.
 
 ### What GenomeBrowser added
 
@@ -388,6 +366,5 @@ EGL/OpenGL libraries (e.g. `libegl1`).
 
 ## Credits
 
-GenomeBrowser is written by Jiangzhao Qian. It grew out of the rvmap (Map to Reference) module
-and contig view of [RepeatViewer](https://github.com/qjiangzhao/RepeatViewer), by the same
-author, and keeps its file formats and TE colours so the two programs work together.
+GenomeBrowser is written by Jiangzhao Qian and [Abdullah EI-nagish](https://github.com/aelnagish). It grew out of the rvmap (Map to Reference) module
+and contig view of [RepeatViewer](https://github.com/qjiangzhao/RepeatViewer).
