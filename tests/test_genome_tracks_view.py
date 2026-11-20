@@ -4945,3 +4945,35 @@ def test_read_and_junction_colours_are_fixed_whatever_the_gene_colours(qapp, gen
     finally:
         c.set_ann_style({})
         panel.close()
+
+
+def test_a_clicked_bookmark_keeps_the_curate_list_selected_background(qapp):
+    """Clicking a bookmark gives its row the light blue rounded background of the
+    Curate list; it moves to the next row clicked and survives a rebuild."""
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+
+    from genomebrowser.widgets import genome_navigator as gn
+    from genomebrowser.widgets.genome_navigator import Bookmark
+
+    r = gn.NavigatorRail()
+    r.resize(320, 600)
+    r.show()
+    r.show_page("bookmarks")
+    went = []
+    r.goRequested.connect(lambda *a: went.append(a))
+    same = dict(name="bgh01384", chrom="scaffold_6", start=3876138, end=3876139)
+    r.set_bookmarks([Bookmark(**same, color=gn.BOOKMARK_COLORS[0]),
+                     Bookmark(**same, color=gn.BOOKMARK_COLORS[1]),
+                     Bookmark(name="b", chrom="scaffold_2", start=5, end=90)])
+    qapp.processEvents()
+    rows = [r.bm_box.itemAt(k).widget() for k in range(3)]
+    assert not any(w.property("current") for w in rows)
+    QTest.mouseClick(rows[1], Qt.MouseButton.LeftButton, pos=QPoint(20, 8))
+    assert went and [bool(w.property("current")) for w in rows] == [False, True, False]
+    QTest.mouseClick(rows[2], Qt.MouseButton.LeftButton, pos=QPoint(20, 8))
+    assert [bool(w.property("current")) for w in rows] == [False, False, True]
+    r.set_bookmarks(list(r.bookmarks))          # rebuilt rows: still the same one
+    qapp.processEvents()
+    rows = [r.bm_box.itemAt(k).widget() for k in range(3)]
+    assert [bool(w.property("current")) for w in rows] == [False, False, True]

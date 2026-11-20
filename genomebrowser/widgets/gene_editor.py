@@ -692,10 +692,13 @@ class GeneList(QWidget):
                 bad, star = _flag_marks(f)
                 mk = palette.mark_kind(tr.tag, bad, isoforms=len(g.transcripts) > 1,
                                        star=star)
-                rows.append((f.name, f"{f.seqid}:{f.start + 1:,}",
+                # the transcript's name, as in All genes (qian: the transcript is
+                # enough; the filter still matches gene names and IDs)
+                name = tr.name if tr.name != tr.id or tr.name != g.id else g.name
+                rows.append((name, f"{f.seqid}:{f.start + 1:,}",
                              tr.tag or "Not reviewed", "mark:" + mk,
                              _tag_color(tr.tag) if tr.tag else "", f.tid,
-                             [f.name, f"{f.seqid}:{f.start + 1:,}"]
+                             [name, f"Gene: {g.name}", f"{f.seqid}:{f.start + 1:,}"]
                              + [i.text for i in f.issues]))
             return rows
         flagged = review.flags
@@ -719,7 +722,7 @@ class GeneList(QWidget):
                 dot = "mark:" + mk if mk != "none" else muted
                 note = tr.tag or "Not reviewed"
                 note_c = _tag_color(tr.tag) if tr.tag else ""
-                tip = [name, where, note] + ([i.text for i in flag.issues]
+                tip = [name, f"Gene: {g.name}", where, note] + ([i.text for i in flag.issues]
                                              if flag is not None else [])
                 rows.append((name, where, note, dot, note_c, tr.id, tip))
         return rows
@@ -810,7 +813,43 @@ class GeneList(QWidget):
     def _picked(self, index) -> None:
         tid = index.data(_TID)
         if tid:
+            # the clicked row stays where it is on screen, though the gene part
+            # above the list grows or shrinks with the new gene (qian)
+            rect = self.view.visualRect(index)
+            self._anchor = (tid, self.view.viewport().mapToGlobal(rect.topLeft()).y())
             self.editor.go_to_transcript(tid)
+            self._keep_anchor()
+            QTimer.singleShot(0, self._keep_anchor)
+            QTimer.singleShot(400, self._drop_anchor)
+
+    _anchor = None
+
+    def _drop_anchor(self) -> None:
+        self._anchor = None
+
+    def _keep_anchor(self) -> None:
+        """Scroll the list so the clicked row is back at its place on screen,
+        or to the top of the list when that place is no longer visible."""
+        from shiboken6 import isValid
+
+        if self._anchor is None or not isValid(self) or not isValid(self.view):
+            return
+        tid, y0 = self._anchor
+        k = self.model.row_of(tid)
+        if k < 0:
+            return
+        rect = self.view.visualRect(self.model.index(k))
+        y = self.view.viewport().mapToGlobal(rect.topLeft()).y()
+        if y != y0:
+            bar = self.view.verticalScrollBar()
+            bar.setValue(bar.value() + (y - y0))
+        # Keeping the place would hide the row (the gene info above grew over
+        # it): show it in full at the top of the list instead.
+        rect = self.view.visualRect(self.model.index(k))
+        if rect.top() < 0 or rect.bottom() > self.view.viewport().height():
+            self.view.scrollTo(self.model.index(k),
+                               QAbstractItemView.ScrollHint.PositionAtTop)
+            self._anchor = None
 
     # ---- as tall as the page allows ---------------------------------------------------
 
@@ -876,6 +915,7 @@ class GeneList(QWidget):
         self._fit_queued = False
         try:
             self.fit_height()
+            self._keep_anchor()             # after the list got its new height
         except RuntimeError:            # "Internal C++ object … already deleted"
             self._outer = None
 

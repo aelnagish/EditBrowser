@@ -507,6 +507,11 @@ class ChromosomeMap(QWidget):
         return 0
 
 
+def _bm_key(bm: Bookmark) -> tuple:
+    """What makes a bookmark the same one after the list is rebuilt."""
+    return (bm.chrom, bm.start, bm.end, bm.name, bm.color)
+
+
 class _ListRow(QFrame):
     """One row of the Bookmarks / Find lists: a dot, a title, a place and a note.
     Hover uses the same name+detail card as the Tracks list (no QToolTip)."""
@@ -590,8 +595,20 @@ class _ListRow(QFrame):
                 self.note.setContentsMargins(18, 0, 0, 0)
             lay.addWidget(self.note)
         self.setStyleSheet("QFrame#navRow { border-radius: 6px; }"
-                           "QFrame#navRow:hover { background: palette(alternate-base); }")
+                           "QFrame#navRow:hover { background: palette(alternate-base); }"
+                           # the clicked row: the Curate list's selected look
+                           "QFrame#navRow[current=\"true\"] {"
+                           " background: rgba(61,123,224,0.18); }")
         del text
+
+    def set_current(self, on: bool) -> None:
+        """Mark this row as the one clicked last (light blue rounded background)."""
+        if bool(self.property("current")) == bool(on):
+            return
+        self.setProperty("current", bool(on))
+        self.style().unpolish(self)
+        self.style().polish(self)
+        self.update()
 
     def tip_needed(self) -> bool:
         """Hover card only when the row truncates name or place (full text already shown)."""
@@ -2041,6 +2058,18 @@ class NavigatorRail(QWidget):
             rows.sort(key=_color_key)
         return rows
 
+    _bm_current = None      # (index, key) of the bookmark clicked last: row highlighted
+
+    def _bookmark_clicked(self, bm: Bookmark, row: "_ListRow", i: int) -> None:
+        from shiboken6 import isValid
+
+        self._bm_current = (i, _bm_key(bm))
+        for k in range(self.bm_box.count()):
+            w = self.bm_box.itemAt(k).widget()
+            if isinstance(w, _ListRow) and isValid(w):
+                w.set_current(w is row)
+        self.goRequested.emit(bm.chrom, bm.start, bm.end, bm.name or bm.locus())
+
     def _rebuild_bookmarks(self) -> None:
         self._hide_track_tip()
         self._clear(self.bm_box)
@@ -2054,8 +2083,8 @@ class NavigatorRail(QWidget):
                            parent=self.bm_scroll.widget(),
                            tip_lines=tip, name_first=True, show_note=False,
                            tip_delay_ms=0)
-            row.clicked.connect(lambda b=bm: self.goRequested.emit(
-                b.chrom, b.start, b.end, b.name or b.locus()))
+            row.clicked.connect(lambda b=bm, r=row, k=i: self._bookmark_clicked(b, r, k))
+            row.set_current(self._bm_current == (i, _bm_key(bm)))
             row.menuRequested.connect(lambda pos, k=i: self._bookmark_menu(k, pos))
             row.hoverText.connect(self._arm_track_tip)
             row.hoverLeft.connect(self._hide_track_tip)
