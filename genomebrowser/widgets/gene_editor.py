@@ -207,7 +207,7 @@ def _tag_color(tag: str) -> str:
 
 
 def _issue_mark(kind: str) -> str:
-    """A list row's mark for a failing check: □ for a minor splice site (check it),
+    """A list row's mark for a failing check: □ for an alternative splice site,
     ✕ for the rest (genomebrowser.ui.palette.MARKS)."""
     return "mark:minor" if kind == "minor" else "mark:problem"
 
@@ -227,8 +227,8 @@ def _paint_dot_or_mark(p, value, x: float, y: float, size: float, ink) -> float:
     return size
 
 
-_MINOR = "#e8740c"          # GC–AG / AT–AC: minor splice sites, orange (not red)
-_KIND_COLOR = {"splice": rs.RED, "minor": _MINOR, "reads": rs.VIOLET, "cds": rs.AMBER}
+_MINOR = "#5b2a86"          # GC–AG / AT–AC: alternative splice sites, violet (not red)
+_KIND_COLOR = {"splice": "#d7191c", "minor": _MINOR, "reads": "#d7191c", "cds": "#d7191c"}
 
 
 def _dot_icon(color: str, size: int = 8) -> QIcon:
@@ -283,7 +283,7 @@ def short_issue(text: str, t=None) -> str:
 
     m = re.match(r"Intron ([\d,]+)–[\d,]+ is (\w+)…(\w+), not", text)
     if m:
-        minor = " (minor)" if gm.is_minor_site(m.group(2), m.group(3)) else ""
+        minor = " (alternative)" if gm.is_minor_site(m.group(2), m.group(3)) else ""
         return f"Intron{intron_no(m.group(1))}: {m.group(2)}-{m.group(3)}{minor}"
     m = re.match(r"Intron ([\d,]+)–[\d,]+ has weak read support", text)
     if m:
@@ -772,8 +772,10 @@ class GeneList(QWidget):
             # its height: the gene part above may just have come or grown)
             centre = QAbstractItemView.ScrollHint.PositionAtCenter
             self.view.scrollTo(idx, centre)
+            from shiboken6 import isValid
+
             QTimer.singleShot(0, lambda i=QPersistentModelIndex(idx):
-                              i.isValid() and self.view.scrollTo(
+                              i.isValid() and isValid(self.view) and self.view.scrollTo(
                                   self.model.index(i.row()), centre))
 
     def set_count(self, text: str) -> None:
@@ -812,6 +814,10 @@ class GeneList(QWidget):
     # ---- as tall as the page allows ---------------------------------------------------
 
     def _scroll_area(self):
+        from shiboken6 import isValid
+
+        if self._outer is not None and not isValid(self._outer):
+            self._outer = None          # the page went (a tab or window closed)
         if self._outer is None:
             w = self.parentWidget()
             while w is not None and not isinstance(w, QScrollArea):
@@ -826,6 +832,10 @@ class GeneList(QWidget):
         return self._outer
 
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        from shiboken6 import isValid
+
+        if self._outer is not None and not isValid(self._outer):
+            self._outer = None
         kind = event.type()
         if kind == QEvent.Type.Resize and self._outer is not None and \
                 obj is self._outer.viewport():
@@ -855,8 +865,18 @@ class GeneList(QWidget):
             QTimer.singleShot(0, self._fit_now)
 
     def _fit_now(self) -> None:
+        # queued by a timer: the list, or the page around it, may be gone by now
+        # (a tab or window closed). A Qt handler must never raise (PySide 6.12
+        # can crash on it), so a deleted part just ends the fit.
+        from shiboken6 import isValid
+
+        if not isValid(self) or not isValid(self.view):
+            return
         self._fit_queued = False
-        self.fit_height()
+        try:
+            self.fit_height()
+        except RuntimeError:            # "Internal C++ object … already deleted"
+            self._outer = None
 
     MIN_H = 200
 
@@ -1162,9 +1182,9 @@ class GenePanel(QWidget):
             f" · <span style='color:{red}'>✕</span> a check fails (splice site,"
             " read support, CDS / start / stop / UTR)"
             f" · <span style='color:{red}'>⊗</span> approved although a check fails"
-            " · □ needs review or a minor splice site · △ reads suggest another isoform"
+            " · □ needs review or an alternative splice site · △ reads suggest another isoform"
             f"<br><br>Track: <span style='color:{red}'>▌</span> splice site not {pairs}"
-            f" · <span style='color:{minor}'>▌</span> minor splice site (GC-AG, AT-AC)"
+            f" · <span style='color:{minor}'>▌</span> alternative splice site (GC-AG, AT-AC)"
             f"<br><span style='color:{red}'>- - -</span> dashed intron: no read spans it"
             " (shown when reads are loaded)"
             f"<br><span style='color:{green}'>▌</span> right splice edge ({pairs}) ·"
@@ -1176,9 +1196,9 @@ class GenePanel(QWidget):
             self.hints.bind(
                 self.list.key, "Colour key",
                 "List marks: ○ approved, ✕ a check fails, ⊗ approved although one "
-                "fails, □ needs review or a minor splice site (GC-AG, AT-AC), "
+                "fails, □ needs review or an alternative splice site (GC-AG, AT-AC), "
                 "△ reads suggest another isoform, grey dot = not reviewed",
-                f"Track: red tick = splice site not {pairs}, orange = GC-AG / AT-AC "
+                f"Track: red tick = splice site not {pairs}, violet = alternative site GC-AG / AT-AC "
                 "(its bases beside it); "
                 f"green tick = right splice edge",
                 "Track: green intron line = reads splice there; red dashed = no read "
@@ -1270,7 +1290,7 @@ class GenePanel(QWidget):
             self._filling = False
         self.list.fill(force=False)
         # the gene part came, went or changed height: the list takes what is left
-        QTimer.singleShot(0, self.list.fit_height)
+        self.list._fit_later()          # guarded: the page may close before it runs
 
     def _history_rows(self, track, gene_id: str) -> None:
         for k, edit in reversed(track.doc.gene_history(gene_id)):

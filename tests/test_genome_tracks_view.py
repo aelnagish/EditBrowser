@@ -1591,6 +1591,89 @@ def test_a_frozen_track_looks_as_it_does_unfrozen(qapp, genome):
     panel.close()
 
 
+def test_reads_are_repacked_once_the_view_rests(qapp, genome, monkeypatch):
+    """After a scroll, read tracks pack their rows again in IGV order, but only once
+    the view has rested (never while it moves)."""
+    _session, panel = _browser(qapp, genome)
+    c = panel.canvas
+    calls = []
+    monkeypatch.setattr(type(c.tracks[0]), "repack_rows",
+                        lambda self, *a: calls.append(self) or True,
+                        raising=False)
+    monkeypatch.setattr(c, "REPACK_REST_MS", 30)
+    c.begin_view_interaction()
+    c._repack_now()                       # still moving: nothing
+    assert calls == []
+    c._end_view_interaction()
+    assert calls == []                    # not at once: after a short rest
+    end = time.time() + 2
+    while not calls and time.time() < end:
+        qapp.processEvents()
+    assert calls and calls[0] is c.tracks[0]
+    # reads coming in beside the rows with the view still (a place just opened, read
+    # ahead): packed again too, once they stop coming
+    calls.clear()
+    c._on_tile_ready()
+    end = time.time() + 2
+    while not calls and time.time() < end:
+        qapp.processEvents()
+    assert calls
+    panel.close()
+
+
+def test_after_a_scroll_the_reads_rest_in_igv_rows(qapp, tmp_path):
+    """A real BAM of short and long reads: scrolled left (tiles packed onto the rows
+    as they are, long reads at the bottom), then at rest the rows are IGV's pack."""
+    import random
+
+    import numpy as np
+    pysam = pytest.importorskip("pysam")
+    L = 400_000
+    rnd = random.Random(1)
+    fa = tmp_path / "g.fa"
+    seq = "".join(rnd.choice("ACGT") for _ in range(L))
+    fa.write_text(">chr1\n" + "\n".join(seq[i:i + 60] for i in range(0, L, 60)) + "\n")
+    lines = [f"@SQ\tSN:chr1\tLN:{L}"]
+    for n in range(1500):
+        ln = rnd.randrange(15000, 40000) if n % 4 == 0 else rnd.randrange(500, 3000)
+        p = rnd.randrange(0, L - ln)
+        lines.append(f"r{n}\t0\tchr1\t{p + 1}\t60\t{ln}M\t*\t0\t0\t*\t*")
+    (tmp_path / "s.sam").write_text("\n".join(lines) + "\n")
+    bam = tmp_path / "s.bam"
+    pysam.sort("-o", str(bam), str(tmp_path / "s.sam"))
+    pysam.index(str(bam))
+    _session, panel = _open_bam(qapp, fa, bam)
+    panel.resize(1200, 800)
+    c = panel.canvas
+
+    def spin(sec):
+        end = time.time() + sec
+        while time.time() < end:
+            qapp.processEvents()
+            c.viewport().repaint()
+
+    def igv_rows():
+        r = next(x for x in c.tracks if x.kind == gt.KIND_ALIGNMENT)._region
+        tiles = [r.chunks[k] for k in range(r.lo, r.hi) if k in r.chunks]
+        st = np.concatenate([ix.starts for ix in tiles])
+        en = np.concatenate([ix.ends for ix in tiles])
+        have = [lane for ix in tiles for lane in ix._lanes]
+        return have == list(gt.pack_rows(st, en)[0])
+
+    c.show_range(250_000, 290_000)
+    spin(2.5)
+    h = c.horizontalScrollBar()
+    for _ in range(20):
+        c.begin_view_interaction()
+        h.setValue(h.value() - 60)
+        spin(0.03)
+    spin(0.1)
+    assert not igv_rows()               # while moving: rows as they were
+    spin(2.0)
+    assert igv_rows()                   # at rest: IGV's rows
+    panel.close()
+
+
 def test_no_position_box_on_hover_in_the_browser(qapp, genome, tmp_path, monkeypatch):
     shown = []
     monkeypatch.setattr(cv.QToolTip, "showText", lambda *a, **k: shown.append(a[1]))

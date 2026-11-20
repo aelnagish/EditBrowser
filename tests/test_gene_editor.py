@@ -1282,7 +1282,7 @@ def test_flagged_transcript_names_are_red_below_the_model(qapp, browser, monkeyp
     monkeypatch.setattr(QPainter, "drawText", spy)
     c.viewport().repaint()
     got = dict(pens)
-    assert got.get("t2") == "#d6452f" and got.get("t1") != "#d6452f"
+    assert got.get("t2") == "#d7191c" and got.get("t1") != "#d7191c"
     c.set_ann_style({})
 
 
@@ -1535,7 +1535,7 @@ def test_edge_lines_show_without_any_reads(qapp, browser, monkeypatch):
     t.sync()
     lines = _spy_lines(c, monkeypatch)
     vertical = {x0: col for x0, x1, y0, y1, col, _s in lines if x0 == x1 and y0 != y1}
-    assert vertical.get(round(c.x_of(1380))) == "#d6452f"        # not GT..AG: red
+    assert vertical.get(round(c.x_of(1380))) == "#d7191c"        # not GT..AG: red
 
 
 def test_intron_support_is_drawn_on_the_intron(qapp, browser, tmp_path, monkeypatch):
@@ -1561,7 +1561,7 @@ def test_intron_support_is_drawn_on_the_intron(qapp, browser, tmp_path, monkeypa
                 if y0 == y1 and x0 == round(c.x_of(a)) and x1 == round(c.x_of(b))]
 
     lines = _spy_lines(c, monkeypatch)
-    assert ("#d6452f", _Qt.PenStyle.DashLine) in intron(lines, 1200, 1400)   # no read
+    assert ("#d7191c", _Qt.PenStyle.DashLine) in intron(lines, 1200, 1400)   # no read
     t.doc.set_exon_edge("t1", 1, "start", 1390)
     t.sync()
     v = c.edge_verdicts(*c.visible_span())
@@ -1584,7 +1584,7 @@ def test_without_rna_the_intron_line_is_not_coloured(qapp, browser, monkeypatch)
     intron = [(col, st) for x0, x1, y0, y1, col, st in lines
               if y0 == y1 and x0 == round(c.x_of(1200)) and x1 == round(c.x_of(1400))]
     assert ("#1e9e5a", _Qt.PenStyle.SolidLine) not in intron
-    assert ("#d6452f", _Qt.PenStyle.DashLine) not in intron
+    assert ("#d7191c", _Qt.PenStyle.DashLine) not in intron
 
 
 def test_without_reads_a_canonical_splice_site_is_a_right_edge(qapp, browser, tmp_path):
@@ -1847,7 +1847,7 @@ def test_stepping_crosses_to_the_next_sequence(qapp, tmp_path):
 def test_short_issue_texts():
     t = gm.Transcript("t", "+", exons=[(0, 100), (200, 300), (400, 500)])
     s = gene_editor.short_issue
-    assert s("Intron 301–400 is GC…AG, not GT…AG / AT…AC", t) == "Intron 2: GC-AG (minor)"
+    assert s("Intron 301–400 is GC…AG, not GT…AG / AT…AC", t) == "Intron 2: GC-AG (alternative)"
     assert s("Intron 101–200 has no read support", t) == "Intron 1: no reads"
     assert s("Starts with TCA, not ATG") == "Start codon: TCA"
     assert s("Stop codon inside the CDS (codon 5)") == "Early stop: codon 5"
@@ -1963,7 +1963,7 @@ def test_clicking_an_intron_warning_widens_its_edge_lines(qapp, browser):
     assert not g.canvas.focus_edges
 
 
-def test_minor_splice_sites_are_orange_not_red():
+def test_alternative_splice_sites_are_violet_not_red():
     from genomebrowser.widgets.gene_editor import _KIND_COLOR, short_issue
     from genomebrowser.widgets.gene_review import issue_kind
 
@@ -1973,7 +1973,7 @@ def test_minor_splice_sites_are_orange_not_red():
     assert issue_kind(gc) == issue_kind(at) == "minor"
     assert issue_kind(other) == "splice"
     assert _KIND_COLOR["minor"] != _KIND_COLOR["splice"]
-    assert short_issue(gc) == "Intron: GC-AG (minor)"
+    assert short_issue(gc) == "Intron: GC-AG (alternative)"
     assert short_issue(other) == "Intron: AA-AG"
 
 
@@ -1995,3 +1995,15 @@ def test_an_approved_gene_with_warnings_shows_approved_in_the_list(qapp, browser
         g.panel.set_queue(mode)
         rows = [r for r in g.panel.list.model.rows if r[5] == tid]
         assert rows and rows[0][2] == "Approved", (mode, rows)
+
+
+def test_a_queued_list_fit_after_the_page_is_gone_does_not_raise(qapp, browser):
+    from shiboken6 import delete
+
+    lst = browser.genes.panel.list
+    area = lst._scroll_area()
+    assert area is not None
+    lst._fit_later()                      # queued, then the page goes first
+    delete(area)
+    lst._fit_now()                        # no "already deleted" RuntimeError
+    assert lst._outer is None or lst._scroll_area() is not area

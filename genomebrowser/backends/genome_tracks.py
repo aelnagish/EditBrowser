@@ -2025,6 +2025,10 @@ class _BamRegion:
         # is the pack of every tile (an IGV repack); ``edits`` the spans changed since.
         self.base = 0
         self.edits: list[tuple[int, int, int]] = []
+        # reads were packed onto the rows as they were (a scroll): long reads coming
+        # in at an edge may sit in new rows at the bottom. ``repack`` once the view
+        # rests puts them back in IGV order.
+        self.in_place = False
 
     def _edited(self, lo_bp: int, hi_bp: int) -> None:
         self.pack_id += 1
@@ -2109,6 +2113,7 @@ class _BamRegion:
         if (self.trimmed or self.settled) and self.can_trim():
             ix._lanes = _pack_right(ix.starts, ix.ends, self.last_end, self.first_start)
             self._edited(*self._new_reads_span(t, ix))
+            self.in_place = True
             return
         if self.pairs:
             ix._lanes = _pack_right_pairs(ix.items, ix.starts, ix.ends, self.last_end,
@@ -2124,6 +2129,7 @@ class _BamRegion:
         if (self.trimmed or self.settled) and self.can_trim():
             ix._lanes = _pack_left(ix.starts, ix.ends, self.last_end, self.first_start)
             self._edited(*self._new_reads_span(t, ix))
+            self.in_place = True
             return
         if self.pairs:
             ix._lanes = _pack_left_pairs(ix.items, ix.starts, ix.ends, self.last_end,
@@ -2134,6 +2140,7 @@ class _BamRegion:
 
     def _repack_all(self) -> None:
         """IGV pack over every loaded tile (and each group, when grouping)."""
+        self.in_place = False
         self.pack_id += 1
         self.base, self.edits = self.pack_id, []
         self.last_end = []
@@ -3342,6 +3349,40 @@ class IndexedBamTrack(Track):
                 cb()
             except Exception:  # noqa: BLE001, S110 - the view may be gone
                 pass
+
+    def repack_rows(self, ref_id: str | None = None, start: int | None = None,
+                    end: int | None = None) -> bool:
+        """The view has come to rest after a scroll: pack the rows again in IGV order
+        (reads at each start, longest first, filled from the top). While scrolling,
+        tiles coming in at an edge are fitted onto the rows as they are, so no read on
+        screen moves; a long read reaching from a new tile into placed reads then got
+        a row at the bottom, under all the short ones. Done in the layout worker; the
+        view keeps its picture until the new rows are in. True when one was started."""
+        r = self._region
+        if r is None or not r.in_place or not r.can_trim():
+            return False
+        if (ref_id is not None and start is not None and end is not None
+                and self.resolve(ref_id) == r.key
+                and r.version_for(int(start), int(end)) == r.base):
+            return False         # nothing packed in place reaches the view: keep it
+        busy = self._layout_busy
+        if busy is not None and not busy.done():
+            return False
+        if self._layout_pool is None:
+            from concurrent.futures import ThreadPoolExecutor
+
+            self._layout_pool = ThreadPoolExecutor(max_workers=1,
+                                                   thread_name_prefix="bam-rows")
+
+        def job():
+            with self._region_lock:
+                if self._region is not r or not r.in_place:
+                    return
+                r._repack_all()
+            self._tell_view()
+
+        self._layout_busy = self._layout_pool.submit(job)
+        return True
 
     def _layout_later(self, side: str, r, t: int, items: list, key: str) -> None:
         """Lay out a decoded tile's rows in the layout worker, one tile at a time and

@@ -8,11 +8,13 @@ Colour modes
 ------------
 * ``strand``: forward light gold, reverse light blue (the default; fixed).
 * ``mapq``: a gradient from pale (MAPQ 0) to light blue (60).
-* ``identity``: a gradient from light salmon (80 % or lower) to grey (100 %).
+* ``identity``: the same gradient, pale (80 % or lower) to light blue (100 %).
 * ``insert``: pairs at the expected distance stay grey; farther apart rose,
   closer sky blue, mate on another sequence a colour per sequence, mate unmapped
   sand; wrong orientation: outward sage, both on one strand olive.
-* ``first_strand``: strand of the first read of the pair (stranded RNA-seq).
+* ``first_strand``: stranded RNA-seq (dUTP / TruSeq: the first read lies on the
+  opposite strand of its transcript): both mates take the colour of the transcript's
+  strand, gold for +, blue for −, so reads match the gene colour above them (qian).
 * ``read_group`` / ``sample`` / ``library``: a colour per value (from @RG).
 * ``tag``: a colour per value of any tag (``HP``, ``CB``…).
 """
@@ -35,7 +37,7 @@ COLOR_NONE = "none"
 COLOR_MODES = [
     (COLOR_STRAND, "Strand"),
     (COLOR_FIRST_STRAND, "First-of-pair strand"),
-    (COLOR_INSERT, "Insert size and pair orientation"),
+    (COLOR_INSERT, "Paired reads distance and orientation"),
     (COLOR_MAPQ, "Mapping quality"),
     (COLOR_IDENTITY, "Identity"),
     (COLOR_READ_GROUP, "Read group"),
@@ -65,7 +67,8 @@ CATEGORY = ["#95d5f4", "#cf9dbb", "#a2c59d", "#d8cd8b", "#b6ad6c", "#a6d0f9",
             "#fa9ed9", "#8ddcb4"]
 # gradients: one direction of lightness, so the order reads without hue
 MAPQ_LOW, MAPQ_HIGH = (245, 236, 200), (169, 191, 224)        # MAPQ 0 pale → 60 blue
-IDENTITY_LOW, IDENTITY_HIGH = (242, 184, 160), (200, 200, 200)  # ≤ 80 % salmon → 100 % grey
+# identity: the same ramp as MAPQ (qian 2026-11-20): ≤ 80 % pale → 100 % blue
+IDENTITY_LOW, IDENTITY_HIGH = MAPQ_LOW, MAPQ_HIGH
 
 FLAG_PAIRED = 0x1
 FLAG_PROPER = 0x2
@@ -271,6 +274,16 @@ def category_color(value) -> str:
     return CATEGORY[digest[0] % len(CATEGORY)]
 
 
+RAMP = "ramp:"
+
+
+def ramp_row(low: tuple[int, int, int], high: tuple[int, int, int],
+             ticks: tuple[str, ...]) -> tuple[str, str]:
+    """A legend row for a gradient: colour ``"ramp:#low:#high"`` and the tick labels
+    joined by ``|`` (left, middle, right under the bar)."""
+    return f"{RAMP}{_mix(low, high, 0)}:{_mix(low, high, 1)}", "|".join(ticks)
+
+
 def _mix(a: tuple[int, int, int], b: tuple[int, int, int], t: float) -> str:
     t = max(0.0, min(1.0, t))
     r, g, b_ = (round(x + (y - x) * t) for x, y in zip(a, b))
@@ -335,7 +348,8 @@ def read_color(it, mode: str, *, chrom: str = "", tag_name: str = "",
         rev = it.strand == "-"
         if f is not None and f & FLAG_PAIRED and f & FLAG_SECOND:
             rev = not rev
-        return REV if rev else FWD
+        # first read reverse = a + strand transcript (dUTP): gold, as the + gene
+        return FWD if rev else REV
     if mode in (COLOR_READ_GROUP, COLOR_SAMPLE, COLOR_LIBRARY):
         rg = tag(it, "RG")
         if rg is None:
@@ -355,18 +369,18 @@ def read_color(it, mode: str, *, chrom: str = "", tag_name: str = "",
 def legend(mode: str, *, tag_name: str = "") -> list[tuple[str, str]]:
     """(colour, meaning) rows for the track's colour mode."""
     if mode == COLOR_INSERT:
-        return [(NEUTRAL, "expected"), (LARGER, "larger insert"), (SMALLER, "smaller insert"),
+        return [(NEUTRAL, "expected distance"), (LARGER, "farther apart"), (SMALLER, "closer"),
                 (OUTWARD, "outward (RL)"), (SAME_STRAND, "same strand (LL/RR)"),
                 (MATE_UNMAPPED, "mate unmapped"), ("", "mate elsewhere: a colour per sequence")]
     if mode == COLOR_MAPQ:
-        return [(_mix(MAPQ_LOW, MAPQ_HIGH, 0), "MAPQ 0"),
-                (_mix(MAPQ_LOW, MAPQ_HIGH, 0.5), "MAPQ 30"),
-                (_mix(MAPQ_LOW, MAPQ_HIGH, 1), "MAPQ 60")]
+        # a range: one gradient bar with its ticks under it (see ramp_row)
+        return [ramp_row(MAPQ_LOW, MAPQ_HIGH, ("0", "30", "60"))]
     if mode == COLOR_IDENTITY:
-        return [(_mix(IDENTITY_LOW, IDENTITY_HIGH, 0), "≤ 80 %"),
-                (_mix(IDENTITY_LOW, IDENTITY_HIGH, 0.5), "90 %"),
-                (_mix(IDENTITY_LOW, IDENTITY_HIGH, 1), "100 %")]
-    if mode in (COLOR_STRAND, COLOR_FIRST_STRAND):
+        return [ramp_row(IDENTITY_LOW, IDENTITY_HIGH, ("≤ 80", "90", "100 %"))]
+    if mode == COLOR_FIRST_STRAND:
+        return [(FWD, "+ strand RNA (first read reverse)"),
+                (REV, "− strand RNA (first read forward)")]
+    if mode == COLOR_STRAND:
         return [(FWD, "forward"), (REV, "reverse")]
     return []
 
@@ -374,6 +388,8 @@ def legend(mode: str, *, tag_name: str = "") -> list[tuple[str, str]]:
 def mode_label(mode: str, tag_name: str = "") -> str:
     if mode == COLOR_TAG:
         return f"tag {tag_name}" if tag_name else "tag"
+    if mode == COLOR_MAPQ:
+        return "MAPQ"      # the legend says "Colour: MAPQ" (qian 2026-11-20)
     return dict(COLOR_MODES).get(mode, mode).lower()
 
 

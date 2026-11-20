@@ -1838,9 +1838,36 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         lines = list(card.get("lines") or ())
         return (tuple(rows), tuple(lines), card.get("track_name") or "", card.get("footer"))
 
+    def _hover_allowed(self, global_pos=None) -> bool:
+        """Track hover cards only while this browser window is the active one and the
+        pointer is on it, never over the Help colour window or another dialog (qian
+        2026-11-20)."""
+        win = self.window()
+        if not self._our_window_active():
+            return False
+        pt = QCursor.pos() if global_pos is None else (
+            global_pos.toPoint() if hasattr(global_pos, "toPoint") else global_pos)
+        under = QApplication.widgetAt(pt)
+        return under is not None and under.window() is win
+
+    def _our_window_active(self) -> bool:
+        """This browser window (or its own hover card, which some platforms activate)
+        is the active window."""
+        aw = QApplication.activeWindow()
+        return aw is self.window() or (aw is not None and (
+            aw is getattr(self, "_hover_card", None) or aw.objectName() == "trackHoverCard"))
+
+    def _hide_hover_on_focus_change(self, *_args) -> None:
+        """Another window took the focus (Help, a dialog, another app): drop the card."""
+        try:
+            if not self._our_window_active():
+                self._hide_track_hover()
+        except RuntimeError:   # canvas already deleted
+            pass
+
     def _request_track_hover(self, global_pos, card: dict) -> None:
         """Show tip now for reads/features; dwell first for name+path (like Tracks list)."""
-        if self._view_busy():
+        if self._view_busy() or not self._hover_allowed(global_pos):
             self._hide_track_hover()
             return
         pos = global_pos.toPoint() if hasattr(global_pos, "toPoint") else global_pos
@@ -1889,10 +1916,15 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         """Figure-1 style card inside the viewport (not a system tooltip over other apps)."""
         from genomebrowser.widgets.track_item_popup import HoverCard
 
-        # Camera moving: never pin a hover card over a shifting view
-        if self._view_busy():
+        # Camera moving: never pin a hover card over a shifting view; nor over another
+        # window (Help colours, a dialog) or while this window is not the active one
+        if self._view_busy() or not self._hover_allowed(global_pos):
             self._hide_track_hover()
             return
+        if not getattr(self, "_hover_focus_hooked", False):
+            self._hover_focus_hooked = True
+            QApplication.instance().focusWindowChanged.connect(
+                self._hide_hover_on_focus_change)
         rows = list(card.get("rows") or ())
         lines = list(card.get("lines") or ())
         key = (tuple(rows), tuple(lines), card.get("track_name") or "", card.get("footer"))

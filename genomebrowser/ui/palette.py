@@ -30,14 +30,17 @@ _COMMON = {
 _PALETTES: dict[str, dict] = {
     CLASSIC: {
         **_COMMON,
+        "problem": "#d7191c",            # a true red (qian 2026-11-20: vermilion looked orange)
         "bases": {"A": "#00C800", "C": "#7040E8", "G": "#707070", "T": "#F06090",
                   "U": "#F06090", "N": "#F0C000", "X": "#F0C000"},
         "insertion": "#f07800",
-        "clip": "#d6452f",
+        "clip": "#3a3f47",           # dark end cap, as Colour-blind safe (qian: was too
+                                     # close to the orange insertion)
         "junctions": ("#d9a21b", "#3f7fbf", "#8a6aa8"),     # +, −, unknown
         "gene_fwd": "#d9a21b", "gene_rev": "#3f7fbf",
-        "selected": "#d6452f",
-        "minor": "#e8740c",          # GC-AG / AT-AC splice sites
+        "selected": "#d7191c",
+        "minor": "#5b2a86",          # alternative splice sites (GC-AG / AT-AC): deep violet,
+                                     # far from the red "wrong site" for every vision
         "evidence": "#c77700",       # an edge dragged onto annotation only
         "review": "#c77700",         # Needs review
         "tbd": "#7a5bd3",
@@ -60,7 +63,7 @@ _PALETTES: dict[str, dict] = {
         "junctions": ("#d9a21b", "#3f7fbf", "#999999"),
         "gene_fwd": "#d9a21b", "gene_rev": "#3f7fbf",   # strand colours: as Classic
         "selected": "#000000",       # the dashed frame: black, red means "problem"
-        "minor": "#3a3f47",
+        "minor": "#5b2a86",          # as Classic
         "evidence": "#3a3f47",
         "review": "#3a3f47",
         "tbd": "#3a3f47",
@@ -137,8 +140,8 @@ def apply(name: str, save: bool = False) -> str:
     gene_editor._KIND_COLOR.update({"splice": pal["problem"], "minor": pal["minor"],
                                     "reads": pal["problem"], "cds": pal["problem"]}
                                    if name == COLORBLIND else
-                                   {"splice": "#d6452f", "minor": "#e8740c",
-                                    "reads": "#7a5bd3", "cds": "#c77700"})
+                                   {"splice": "#d7191c", "minor": "#5b2a86",
+                                    "reads": "#d7191c", "cds": "#d7191c"})
     return old
 
 
@@ -158,7 +161,7 @@ MARKS = {
     "problem": "x",                  # ✕ red: no read support, wrong splice site, …
     "approved_problem": "ox",        # red ✕ inside a green ○
     "review": "s",                   # □ needs review (and TBD)
-    "minor": "s",                    # □ a GC-AG / AT-AC site: check it
+    "minor": "s",                    # □ an alternative (GC-AG / AT-AC) splice site
     "isoform": "t",                  # △ reads suggest another isoform
     "none": ".",                     # not reviewed: a small grey dot
 }

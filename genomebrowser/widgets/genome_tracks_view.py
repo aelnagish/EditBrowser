@@ -17,6 +17,7 @@ from PySide6.QtGui import (
     QCursor,
     QFont,
     QFontMetrics,
+    QLinearGradient,
     QImage,
     QPainter,
     QPainterPath,
@@ -88,7 +89,7 @@ INS_TICK_CLASSES = (          # (upper bound exclusive, width); last bound is op
     (3000, 3.8),              # 1000–3000
     (None, 4.5),              # > 3000
 )
-_CLIP = QColor("#d6452f")
+_CLIP = QColor("#3a3f47")   # dark slate end cap: apart from the insertion I-bar and red
 _MATE_LINE = QColor("#9aa0a8")
 _INTRON_LINE = QColor(61, 123, 224, 150)    # splice (N) gaps: a thin blue line
 _DEL_LINE = QColor(34, 34, 34)              # deletion (D) gaps: a dark, thicker line
@@ -100,7 +101,7 @@ _SEL_EDGE = QColor("#1f5fbf")
 DEFAULT_CLIP_MIN = 20     # mark soft clips of at least this many bases
 GENE_FORWARD = QColor("#d9a21b")    # a curated track: strands in two colours
 GENE_REVERSE = QColor("#3f7fbf")
-GENE_SELECTED = QColor("#d6452f")
+GENE_SELECTED = QColor("#d7191c")
 GENE_EDGE_GRAB = 12       # px either side of an exon edge that drag it
 GENE_MARKS_SPAN = 2_000_000     # wider views: splice sites are not checked
 # While the camera moves over a chromosome-scale view, missing tiles use IGV
@@ -123,8 +124,8 @@ ANN_STYLE_DEFAULT = {
 GENE_SNAP_PX = 8          # a dragged edge this near an evidence edge snaps to it
 GENE_MATCH = QColor("#1e9e5a")    # allowed splice edge / RNA-supported intron or drag
 GENE_EVIDENCE = QColor("#c77700")  # drag snapped to annotation / isoform (no reads, no step)
-GENE_PROBLEM = QColor("#d6452f")   # a failing check: wrong splice site, intron no read spans
-GENE_MINOR = QColor("#e8740c")     # GC-AG / AT-AC (minor) splice sites
+GENE_PROBLEM = QColor("#d7191c")   # a failing check: wrong splice site, intron no read spans
+GENE_MINOR = QColor("#5b2a86")     # GC-AG / AT-AC: alternative splice sites (violet, not red)
 # (all of these are rebound by genomebrowser.ui.palette.apply: Display > Colours)
 PREVIEW_GREY = QColor("#a3a3a3")    # predicted isoforms, not added yet
 MATCH_SPAN = 100_000      # the green edge-match marks show in views up to this wide
@@ -2083,6 +2084,10 @@ class GenomeTracksMixin:
             # new reads: what was worked out from the reads (introns, depth steps) is old
             self._reads_epoch = getattr(self, "_reads_epoch", 0) + 1
             self._tracks_changed_light()
+            # reads that came in beside the rows (read ahead, or the tiles of a
+            # place just opened) are packed IGV-style once they stop coming
+            if not self._view_busy():
+                self._repack_when_still()
 
         QTimer.singleShot(15, go)
 
@@ -3210,6 +3215,43 @@ class GenomeTracksMixin:
     def _end_view_interaction(self) -> None:
         self._view_live = False
         self.viewport().update()
+        self._repack_when_still()
+
+    REPACK_REST_MS = 450
+
+    def _repack_when_still(self) -> None:
+        """Once the view has rested a moment, read tracks pack their rows again in
+        IGV order (see ``IndexedBamTrack.repack_rows``): reads move once, after the
+        scroll, never during it."""
+        from PySide6.QtCore import QTimer
+
+        timer = getattr(self, "_repack_timer", None)
+        if timer is None:
+            timer = self._repack_timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._repack_now)
+        timer.start(self.REPACK_REST_MS)
+
+    def _repack_now(self) -> None:
+        try:
+            from PySide6.QtWidgets import QApplication
+
+            if self._view_busy():
+                return                   # moving again: its own end asks once more
+            if QApplication.mouseButtons() != Qt.MouseButton.NoButton:
+                self._repack_when_still()          # a drag held still: wait for it
+                return
+            span = self.visible_span() if self.model is not None else None
+            for t in list(self.tracks):
+                fn = getattr(t, "repack_rows", None)
+                if fn is None:
+                    continue
+                if span is None:
+                    fn()
+                else:
+                    fn(self.model.ref_id, int(span[0]), int(span[1]))
+        except Exception:  # noqa: BLE001 - a Qt handler must never raise
+            pass
 
     def _queue_tile_refine(self) -> None:
         """Next event-loop turn: continue rasterizing deferred tiles."""
@@ -4192,7 +4234,7 @@ class GenomeTracksMixin:
             for site in sites:
                 if site.canonical:
                     continue
-                # GC-AG / AT-AC (minor splice sites) orange, other pairs red (qian)
+                # GC-AG / AT-AC (alternative splice sites) violet, other pairs red (qian)
                 tick = minor if gm.is_minor_site(site.donor, site.acceptor) else bad
                 for bp in (site.start, site.end):
                     x = self.x_of(bp)
@@ -5299,7 +5341,7 @@ class GenomeTracksMixin:
                                      letters, min_ins=ins_over + 1)
         if clip_marks:
             # clips at a canonical splice edge of the selected transcript: green, like
-            # that edge; every other clip stays red (RNA support is the intron line)
+            # that edge; every other clip stays dark slate (RNA support is the intron line)
             span = self.visible_span()
             near = span is not None and span[1] - span[0] <= MATCH_SPAN
             xs = [self.x_of(e) for e, good in self.edge_verdicts(*span).items() if good] \
@@ -5594,6 +5636,33 @@ class GenomeTracksMixin:
                 y += 4
                 continue
             x = 6.0
+            if color.startswith(style.RAMP):
+                # a range (MAPQ, identity): a gradient bar, its ticks on the line below
+                if y + 2 * line_h > y_end:
+                    break
+                lo, hi = color[len(style.RAMP):].split(":")
+                bar_w = max(40.0, min(130.0, self.label_w - x - 12))
+                grad = QLinearGradient(x, 0, x + bar_w, 0)
+                grad.setColorAt(0, QColor(lo))
+                grad.setColorAt(1, QColor(hi))
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(grad)
+                p.drawRoundedRect(QRectF(x, y + 2, bar_w, 7), 2, 2)
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.setPen(mid)
+                ticks = text.split("|")
+                aligns = (Qt.AlignmentFlag.AlignLeft, Qt.AlignmentFlag.AlignHCenter,
+                          Qt.AlignmentFlag.AlignRight)
+                for i, tick in enumerate(ticks):
+                    a = aligns[0] if i == 0 else aligns[2] if i == len(ticks) - 1 \
+                        else aligns[1]
+                    cx = x + bar_w * i / max(1, len(ticks) - 1)
+                    tw = fm.horizontalAdvance(tick) + 2
+                    left = cx if i == 0 else cx - tw if i == len(ticks) - 1 else cx - tw / 2
+                    p.drawText(QRectF(left, y + line_h, tw, line_h),
+                               a | Qt.AlignmentFlag.AlignVCenter, tick)
+                y += 2 * line_h
+                continue
             if color:
                 p.setPen(Qt.PenStyle.NoPen)
                 p.setBrush(QColor(color))

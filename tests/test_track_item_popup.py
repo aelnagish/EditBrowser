@@ -344,3 +344,34 @@ def test_every_tooltip_shows_as_the_hover_card(qapp):
     QApplication.sendEvent(b, QEvent(QEvent.Type.Leave))
     assert cards._tip is None
     w.close()
+
+
+def test_no_track_hover_card_over_another_window(qapp, tmp_path):
+    """qian 2026-11-20: a read's card must not open over the Help colour window (or any
+    other window), and closes when another window becomes the active one."""
+    from PySide6.QtWidgets import QWidget
+
+    fa = tmp_path / "g.fa"
+    fa.write_text(">chr1\n" + "ACGT" * 2500 + "\n")
+    bam = _snp_bam(tmp_path)
+    gt.build_bam_coverage(bam, bin_size=10)
+    _session, panel = _open_bam(qapp, fa, bam)
+    c = panel.canvas
+    c.show_range(100, 220)
+    c.viewport().grab()
+    top, _h = c._extra_spans[0]
+    local = QPointF(c.x_of(150), top + 4)
+    card = c.track_hover_card(local)
+    pos = c.viewport().mapToGlobal(local.toPoint())
+    c._request_track_hover(pos, card)
+    assert c._hover_card is not None
+    other = QWidget()
+    other.setGeometry(c.window().geometry())     # a window right over the browser
+    other.show()
+    other.activateWindow()
+    qapp.processEvents()
+    assert c._hover_card is None                 # closed when the other window came up
+    c._request_track_hover(pos, card)
+    assert c._hover_card is None                 # and none opens over it
+    other.close()
+    panel.close()

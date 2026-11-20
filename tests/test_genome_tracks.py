@@ -1065,6 +1065,54 @@ def test_bam_rows_stay_put_when_tiles_come_in_at_the_edges():
     assert all(row == rows.get(id(it), row) for it, row in r.query(0, 20 * T))
 
 
+def test_long_reads_scrolled_in_from_the_left_go_back_on_top_once_at_rest():
+    """Scrolling left, a long read starting in the new tile reaches into reads placed
+    already: packed onto the rows as they are it can only get a new row at the
+    bottom (under all the short ones). Repacked once the view rests, it is on top,
+    as IGV has it."""
+    T = 1000
+    r = gt._BamRegion("chr1", 1, T)
+    r.add_right(5, [_item(5000 + 30 * i, 5400 + 30 * i) for i in range(20)])
+    r.settled = True
+    long_read = _item(4100, 5900)
+    r.add_left(4, [long_read, _item(4000, 4050)])
+    rows = {id(it): row for it, row in r.query(0, 10 * T)}
+    assert r.in_place
+    assert rows[id(long_read)] == max(rows.values())         # at the bottom
+    base = r.base
+
+    class _T:                     # just what repack_rows uses of the track
+        _region, _layout_busy, _layout_pool = r, None, None
+        _region_lock = __import__("threading").RLock()
+        told = 0
+
+        def _tell_view(self):
+            self.told += 1
+
+    tr = _T()
+    assert gt.IndexedBamTrack.repack_rows(tr)
+    tr._layout_busy.result(timeout=10)
+    rows = {id(it): row for it, row in r.query(0, 10 * T)}
+    assert rows[id(long_read)] == 0 and not r.in_place and r.base != base
+    assert tr.told == 1
+    by_row: dict = {}
+    for it, row in r.query(0, 10 * T):
+        by_row.setdefault(row, []).append((it.start, it.end))
+    for spans in by_row.values():
+        spans.sort()
+        assert all(a[1] <= b[0] for a, b in zip(spans, spans[1:]))
+    # nothing packed in place since: nothing to do
+    assert not gt.IndexedBamTrack.repack_rows(tr)
+    # packed in place, but nowhere near the view: the rows on screen are kept
+    r.add_right(6, [_item(6000, 6100)])
+    assert r.in_place
+    tr.resolve = lambda ref: ref
+    assert not gt.IndexedBamTrack.repack_rows(tr, "chr1", 4000, 5800)
+    assert gt.IndexedBamTrack.repack_rows(tr, "chr1", 5800, 6500)
+    tr._layout_busy.result(timeout=10)
+    tr._layout_pool.shutdown()
+
+
 def test_decoded_reads_of_all_bam_tracks_share_one_memory_budget():
     """Each BAM track kept up to 800,000 decoded reads (six deep tracks: gigabytes).
     Now every track's cache shares one budget: the tile used longest ago, in any

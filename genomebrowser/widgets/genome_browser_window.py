@@ -620,6 +620,9 @@ class GenomeBrowserWindow(QMainWindow):
         self.view_menu = self.menuBar().addMenu("&View")
         self.view_menu.aboutToShow.connect(self._fill_view_menu)
         self._fill_view_menu()
+        # Help: every shortcut, and what each colour and symbol means (qian)
+        self.help_menu = self.menuBar().addMenu("&Help")
+        self._fill_help_menu()
 
         # unload tabs that have been out of view for a while
         self._unload_timer = QTimer(self)
@@ -1285,6 +1288,34 @@ class GenomeBrowserWindow(QMainWindow):
         act = menu.addAction(f"Unload hidden tabs now ({n})",
                              lambda: self.unload_idle_tabs(force=True))
         act.setEnabled(n > 0)
+
+    def _fill_help_menu(self) -> None:
+        menu = self.help_menu
+        menu.clear()
+        act = menu.addAction("Shortcuts", self.show_shortcuts)
+        act.setShortcut(QKeySequence("Ctrl+/"))
+        act.setMenuRole(QAction.MenuRole.NoRole)    # stays in Help on macOS
+        act = menu.addAction("Colour and symbol scheme", self.show_colour_scheme)
+        act.setMenuRole(QAction.MenuRole.NoRole)
+
+    def show_shortcuts(self):
+        from genomebrowser.widgets.help_dialogs import show_shortcuts
+
+        return show_shortcuts(self)
+
+    def show_colour_scheme(self):
+        from genomebrowser.widgets.help_dialogs import show_colour_scheme
+
+        genes = None
+        try:
+            tab = self._tab()
+            canvas = tab.panel.canvas if tab is not None and tab.panel is not None else None
+            style = canvas.ann_style() if canvas is not None else None
+            if style and style.get("forward") and style.get("reverse"):
+                genes = (style["forward"], style["reverse"])
+        except Exception:  # noqa: BLE001 - no view yet: the scheme's defaults
+            genes = None
+        return show_colour_scheme(self, genes)
 
     def _toggle_split(self, on: bool) -> None:
         if on and not self.split:
