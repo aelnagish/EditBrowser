@@ -6335,22 +6335,8 @@ class GenomeTracksMixin:
                                  or _edit_modifier(QApplication.keyboardModifiers())):
             self._resize_hover = None
             return Qt.CursorShape.SizeHorCursor
-        # Green guides: left-right arrow over BAM / empty rows, but not over a
-        # sibling isoform (that click must select the other transcript).
-        if pos.x() >= self.label_w and self._selected_exon_edge_x(pos.x()) is not None:
-            hy = self._header_y(pos)
-            hi = self.track_at_y(hy) if hy is not None else -1
-            steal = False
-            if hi >= 0 and _is_gene_edit(self.tracks[hi]) and self.model is not None:
-                ht = self.tracks[hi]
-                htop, _hh = self._extra_spans[hi]
-                hrh = self._row_h(ht)
-                hrow = int((hy - htop) // hrh) if hrh > 0 else 0
-                steal = self._row_has_other_transcript(
-                    ht, self.model.ref_id, hrow, set(ht.selected))
-            if not steal:
-                self._resize_hover = None
-                return Qt.CursorShape.SizeHorCursor
+        # Only where a press really starts the drag (gene_edge_at above): the green
+        # guides crossing BAM / other tracks keep the plain arrow (qian).
         # height latch: data side only (name column is for select / reorder)
         if pos.x() >= self.label_w and self.resize_edge_at(pos) >= 0:
             return Qt.CursorShape.SplitVCursor

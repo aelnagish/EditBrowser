@@ -550,6 +550,73 @@ def _short_first(flag, t) -> str:
     return short_issue(flag.issues[0].text, t) + (f"  (+{more})" if more > 0 else "")
 
 
+
+class _NameTitle(QLabel):
+    """The selected gene's name: the whole width, at most two lines; a name still
+    too long loses its middle ("BLGH_07…mRNA-1"); the full name is in its hover card."""
+
+    LINES = 2
+
+    def __init__(self, *a) -> None:
+        super().__init__(*a)
+        self._parts = None
+
+    def set_name(self, name: str, mark: str = "", color: str | None = None,
+                 suffix: str = "") -> None:
+        self._parts = (name, mark, color, suffix)
+        self._render()
+
+    def setText(self, text: str) -> None:  # noqa: N802
+        self._parts = None
+        super().setText(text)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        try:
+            if self._parts is not None:
+                self._render()
+        except Exception:            # Qt handlers must not raise
+            pass
+
+    def _render(self) -> None:
+        import html
+        import re
+
+        name, mark, color, suffix = self._parts
+        w = self.contentsRect().width()
+        if w < 40:
+            w = 260
+        bold = QFont(self.font())
+        bold.setBold(True)
+        fm = QFontMetrics(bold)
+        plain = QFontMetrics(self.font())
+        lead = plain.horizontalAdvance(html.unescape(re.sub("<[^>]+>", "", mark)))
+        room = self.LINES * w - lead - plain.horizontalAdvance(suffix) \
+            - 3 * fm.averageCharWidth()
+        shown = name
+        if fm.horizontalAdvance(name) > room:
+            shown = fm.elidedText(name, Qt.TextElideMode.ElideMiddle, max(40, room))
+        # a break may fall anywhere in an ID (no spaces): zero-width spaces
+        # (only when it needs a second line)
+        sep = "\u200b" if fm.horizontalAdvance(shown) + lead > w else ""
+        body = sep.join(html.escape(ch) for ch in shown)
+        style = f" style='color:{color}'" if color else ""
+        super().setText(f"{mark}<b{style}>{body}</b>{html.escape(suffix)}")
+
+
+def _ask_text(parent, title: str, label: str, text: str = "",
+              width: int = 420) -> tuple[str, bool]:
+    """QInputDialog.getText, but wide enough for a long ID (qian): at least
+    ``width`` px, wider when the text needs it."""
+    d = QInputDialog(parent)
+    d.setWindowTitle(title)
+    d.setLabelText(label)
+    d.setTextValue(text)
+    need = QFontMetrics(d.font()).horizontalAdvance(text) + 80
+    d.resize(max(width, min(need, 900)), d.sizeHint().height())
+    ok = d.exec() == QDialog.DialogCode.Accepted
+    return d.textValue(), ok
+
 class GeneList(QWidget):
     """The lower part of the Gene editor: a filter box, the count with "Show: … ▾",
     the progress bar, and the genes to fix (or another set), as tall as the page
@@ -1053,17 +1120,19 @@ class GenePanel(QWidget):
         box = QVBoxLayout(card)
         box.setContentsMargins(0, 0, 0, 0)
         box.setSpacing(3)
-        head = QHBoxLayout()
-        head.setSpacing(6)
-        self.title = QLabel("", card)
+        self.title = _NameTitle("", card)
         self.title.setWordWrap(True)
         self.title.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         tf = QFont(self.title.font())
         tf.setPointSizeF((tf.pointSizeF() or 12.0) + 1.5)
         self.title.setFont(tf)
-        head.addWidget(self.title, 1)
+        box.addWidget(self.title)       # the name has the whole width (qian)
+        # Approved / Needs review: under the name, on the left
+        head = QHBoxLayout()
+        head.setContentsMargins(0, 0, 0, 0)
         self.state_chip = rs.chip(card)
-        head.addWidget(self.state_chip, 0, Qt.AlignmentFlag.AlignTop)
+        head.addWidget(self.state_chip, 0)
+        head.addStretch(1)
         box.addLayout(head)
         self.sub = QLabel("", card)
         self.sub.setWordWrap(True)
@@ -1385,7 +1454,7 @@ class GenePanel(QWidget):
         if gsel is not None:
             self.issues.hide()
             self.fixes.hide()
-            self.title.setText(f"<b>{gsel.name}</b> (gene)")
+            self.title.set_name(gsel.name, suffix=" (gene)")
             k = len(gsel.transcripts)
             self.hints.set_lines(
                 self.title, gsel.name,
@@ -1457,8 +1526,8 @@ class GenePanel(QWidget):
                     t.tag, any(issue_kind(i.text) != "minor" for i in found),
                     isoforms=len(g.transcripts) > 1,
                     star=any(issue_kind(i.text) == "minor" for i in found)), "")
-        self.title.setText(f"{mark}<b style='color:{palette.get('problem')}'>{t.name}</b>"
-                           if found else f"{mark}<b>{t.name}</b>")
+        self.title.set_name(t.name, mark=mark,
+                            color=palette.get("problem") if found else None)
         sites = ({(x.start, x.end): x for x in gm.splice_sites(t, fetch, allowed=want)}
                  if fetch else {})
         parts = t.parts()
@@ -2297,8 +2366,7 @@ class GeneEditor(QObject):
         if got is None:
             return
         t, _g, tr = got
-        name, ok = QInputDialog.getText(self.owner, "Rename transcript", "Transcript ID:",
-                                        text=tr.id)
+        name, ok = _ask_text(self.owner, "Rename transcript", "Transcript ID:", tr.id)
         if not ok or not name.strip() or name.strip() == tr.id:
             return
 
@@ -2313,7 +2381,7 @@ class GeneEditor(QObject):
         if got is None:
             return
         t, g = got
-        name, ok = QInputDialog.getText(self.owner, "Rename gene", "Gene ID:", text=g.id)
+        name, ok = _ask_text(self.owner, "Rename gene", "Gene ID:", g.id)
         if ok and name.strip() and name.strip() != g.id:
             def change() -> None:
                 t.doc.rename_gene(g.id, name)
@@ -2431,7 +2499,7 @@ class GeneEditor(QObject):
             return
         t, _g, tr = got
         if tag is None:
-            tag, ok = QInputDialog.getText(self.owner, "Tag", "Tag:", text=tr.tag)
+            tag, ok = _ask_text(self.owner, "Tag", "Tag:", tr.tag)
             if not ok:
                 return
         self.run(lambda: t.doc.set_tag(tr.id, tag.strip()), t)

@@ -270,13 +270,13 @@ def test_rename_keeps_the_selection_and_a_refused_one_changes_nothing(browser, m
     g = browser.genes
     t = _track(browser)
     t.select("t1")
-    monkeypatch.setattr(gene_editor.QInputDialog, "getText", lambda *a, **k: ("A 1", True))
+    monkeypatch.setattr(gene_editor, "_ask_text", lambda *a, **k: ("A 1", True))
     g.rename_transcript()
     assert t.selected == ["A_1"] and "A_1" in t.doc.tx_gene
     shown = []
     monkeypatch.setattr(gene_editor.QMessageBox, "information",
                         lambda *a: shown.append(a[2]))
-    monkeypatch.setattr(gene_editor.QInputDialog, "getText", lambda *a, **k: ("t2", True))
+    monkeypatch.setattr(gene_editor, "_ask_text", lambda *a, **k: ("t2", True))
     g.rename_transcript()
     assert shown and t.selected == ["A_1"]
 
@@ -739,7 +739,8 @@ def test_exon_edge_cursor_beats_track_height_latch(qapp, browser):
 
 
 def test_exon_edge_cursor_over_lower_tracks(qapp, browser, tmp_path):
-    """Green guides cross every track: left-right cursor must work over BAM too."""
+    """Green guides cross every track, but the left-right cursor shows only where
+    the edge can be dragged: over another track it stays the plain arrow."""
     from genomebrowser.widgets.genome_tracks_view import _is_gene_edit
 
     c = browser.canvas
@@ -758,7 +759,10 @@ def test_exon_edge_cursor_over_lower_tracks(qapp, browser, tmp_path):
     pos = QPointF(c.x_of(1200), y)
     assert c.track_at_y(y) == i_low
     assert not _is_gene_edit(c.tracks[i_low])
-    assert c.tracks_hover_cursor(pos) == Qt.CursorShape.SizeHorCursor
+    assert c.tracks_hover_cursor(pos) != Qt.CursorShape.SizeHorCursor
+    c.mousePressEvent(_mouse(c, QEvent.Type.MouseButtonPress, pos))
+    assert c._gene_drag is None                     # and no drag starts there
+    c.mouseReleaseEvent(_mouse(c, QEvent.Type.MouseButtonRelease, pos))
 
 
 def test_an_edit_keeps_the_other_tracks_pictures(browser):
@@ -2007,3 +2011,42 @@ def test_a_queued_list_fit_after_the_page_is_gone_does_not_raise(qapp, browser):
     delete(area)
     lst._fit_now()                        # no "already deleted" RuntimeError
     assert lst._outer is None or lst._scroll_area() is not area
+
+
+def test_the_rename_window_is_wide_enough_for_a_long_id(qapp):
+    """Rename / Tag windows open about 420 px wide (qian), wider for a longer ID."""
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QInputDialog
+
+    widths = []
+
+    def answer():
+        for w in qapp.topLevelWidgets():
+            if isinstance(w, QInputDialog) and w.isVisible():
+                widths.append(w.width())
+                w.accept()
+
+    QTimer.singleShot(200, answer)
+    assert gene_editor._ask_text(None, "Rename transcript", "Transcript ID:",
+                                 "BLGH_07019-mRNA-1") == ("BLGH_07019-mRNA-1", True)
+    QTimer.singleShot(200, answer)
+    gene_editor._ask_text(None, "Rename transcript", "Transcript ID:", "X" * 60)
+    assert widths[0] >= 420 and widths[1] > widths[0]
+
+
+def test_a_long_name_takes_two_lines_at_most_with_the_middle_hidden(qapp):
+    """The gene info name: whole width, two lines at most, '…' in the middle."""
+    from PySide6.QtGui import QFontMetrics
+
+    w = gene_editor._NameTitle("")
+    w.setWordWrap(True)
+    w.resize(220, 40)
+    w.show()
+    w.set_name("BLGH_07019-mRNA-1" * 4, mark="✕ ", color="#d7191c")
+    qapp.processEvents()
+    assert "…" in w.text()
+    line = QFontMetrics(w.font()).lineSpacing()
+    assert w.heightForWidth(220) <= 2 * line + 6
+    w.set_name("t1")
+    assert "<b>t1</b>" in w.text()
+    w.close()
