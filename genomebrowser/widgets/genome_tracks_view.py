@@ -91,7 +91,6 @@ INS_TICK_CLASSES = (          # (upper bound exclusive, width); last bound is op
 )
 _CLIP = QColor("#3a3f47")   # dark slate end cap: apart from the insertion I-bar and red
 _MATE_LINE = QColor("#9aa0a8")
-_INTRON_LINE = QColor(61, 123, 224, 150)    # splice (N) gaps: a thin blue line
 _DEL_LINE = QColor(34, 34, 34)              # deletion (D) gaps: a dark, thicker line
 _GAP_FAINT = QColor(150, 155, 165, 150)     # a gap not highlighted: a thin light line
 _INTRON_FILL = QColor(40, 110, 215, 190)    # collapsed reads: splice gaps, deeper than any read colour
@@ -122,7 +121,8 @@ ANN_STYLE_DEFAULT = {
     "hover_info": True,       # details hover card on annotation tracks
 }
 GENE_SNAP_PX = 8          # a dragged edge this near an evidence edge snaps to it
-GENE_MATCH = QColor("#1e9e5a")    # allowed splice edge / RNA-supported intron or drag
+GENE_MATCH = QColor("#00a6a6")    # allowed splice edge / RNA-supported intron or drag:
+                                  # teal, apart from red for colour-blind viewers
 GENE_EVIDENCE = QColor("#c77700")  # drag snapped to annotation / isoform (no reads, no step)
 GENE_PROBLEM = QColor("#d7191c")   # a failing check: wrong splice site, intron no read spans
 GENE_MINOR = QColor("#5b2a86")     # GC-AG / AT-AC: alternative splice sites (violet, not red)
@@ -5176,7 +5176,6 @@ class GenomeTracksMixin:
         pairs = t.pairs and not squished and not collapsed
         chrom = t.resolve(m.ref_id)
         mate_lines: list = []
-        intron_lines: list = []
         intron_rects: list = []   # collapsed: each splice gap as a light-blue block (IGV)
         # Deep places: only the rows on screen. Fetching every alignment for allele
         # bars used to force the "N alignments: zoom in" blank above MAX_DRAWN.
@@ -5339,10 +5338,6 @@ class GenomeTracksMixin:
         if mate_lines:
             p.setPen(QPen(_MATE_LINE, 1))
             p.drawLines(mate_lines)
-        if intron_lines:
-            # whatever the reads' colour, so a splice reads as one blue band
-            p.setPen(QPen(_INTRON_LINE, 1))
-            p.drawLines(intron_lines)
         if faint_lines:
             p.setPen(QPen(_GAP_FAINT, 1))
             p.drawLines(faint_lines)
@@ -5434,7 +5429,7 @@ class GenomeTracksMixin:
             self._paint_read_details(p, t, mis_parts, ins_parts, a, b, body, font,
                                      letters, min_ins=ins_over + 1)
         if clip_marks:
-            # clips at a canonical splice edge of the selected transcript: green, like
+            # clips at a canonical splice edge of the selected transcript: teal, like
             # that edge; every other clip stays dark slate (RNA support is the intron line)
             span = self.visible_span()
             near = span is not None and span[1] - span[0] <= MATCH_SPAN

@@ -32,3 +32,26 @@ def _rail_starts_on_browse():
     for key in (RAIL_PAGE_KEY, RAIL_FOLDED_KEY):
         QSettings().remove(key)
     yield
+
+
+@pytest.fixture(autouse=True)
+def _message_boxes_never_wait(monkeypatch):
+    """A message box would wait for a click nobody makes (offscreen): the test then
+    hung with no output. Instead its text goes to stderr (pytest shows it with the
+    failure) and it answers Ok (Yes to a question). Tests that check a box patch
+    QMessageBox themselves; theirs wins."""
+    import sys
+
+    from PySide6.QtWidgets import QMessageBox
+
+    def box(kind):
+        def show(_parent, title, text, *args, **kwargs):
+            print(f"[QMessageBox.{kind}] {title}: {text}", file=sys.stderr)
+            if kind == "question":
+                return QMessageBox.StandardButton.Yes
+            return QMessageBox.StandardButton.Ok
+        return staticmethod(show)
+
+    for kind in ("warning", "critical", "information", "question"):
+        monkeypatch.setattr(QMessageBox, kind, box(kind))
+    yield

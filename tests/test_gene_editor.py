@@ -1402,7 +1402,7 @@ def test_canonical_edges_are_green_through_the_tracks(qapp, browser, tmp_path, m
     orig = QPainter.drawLine
 
     def spy(self, *a):
-        if self.pen().color().name() == "#1e9e5a":
+        if self.pen().color().name() == "#00a6a6":
             lines.append(a)
         return orig(self, *a)
 
@@ -1431,12 +1431,12 @@ def test_green_match_marks_only_when_zoomed_in(qapp, browser, tmp_path, monkeypa
     c.show_range(900, 1700)
     qapp.processEvents()
     c.viewport().repaint()
-    assert "#1e9e5a" in seen
+    assert "#00a6a6" in seen
     seen.clear()
     c.show_range(0, 6000)                       # wider than MATCH_SPAN: none
     qapp.processEvents()
     c.viewport().repaint()
-    assert "#1e9e5a" not in seen
+    assert "#00a6a6" not in seen
 
 
 def test_green_edge_marks_sit_above_the_exon_frame(qapp, browser, tmp_path, monkeypatch):
@@ -1455,7 +1455,7 @@ def test_green_edge_marks_sit_above_the_exon_frame(qapp, browser, tmp_path, monk
         order.append("frame") if self.pen().width() == 2 else None, rect(self, *a))[1])
 
     def fills(self, *a):
-        if len(a) == 2 and hasattr(a[1], "name") and a[1].name() == "#1e9e5a":
+        if len(a) == 2 and hasattr(a[1], "name") and a[1].name() == "#00a6a6":
             order.append("green")
         return fill(self, *a)
 
@@ -1533,8 +1533,8 @@ def test_edge_lines_show_without_any_reads(qapp, browser, monkeypatch):
     vertical = {x0: col for x0, x1, y0, y1, col, _s in lines if x0 == x1 and y0 != y1}
     # vertical colour is canonical only (outer ends stay grey)
     assert vertical.get(round(c.x_of(1000))) == "#808080"
-    assert vertical.get(round(c.x_of(1200))) == "#1e9e5a"
-    assert vertical.get(round(c.x_of(1400))) == "#1e9e5a"
+    assert vertical.get(round(c.x_of(1200))) == "#00a6a6"
+    assert vertical.get(round(c.x_of(1400))) == "#00a6a6"
     t.doc.set_exon_edge("t1", 1, "start", 1380)
     t.sync()
     lines = _spy_lines(c, monkeypatch)
@@ -1572,7 +1572,7 @@ def test_intron_support_is_drawn_on_the_intron(qapp, browser, tmp_path, monkeypa
     # RNA matches 1200-1390 but the site is no longer canonical → red verticals
     assert v[1200] is False and v[1390] is False
     lines = _spy_lines(c, monkeypatch)
-    assert ("#1e9e5a", _Qt.PenStyle.SolidLine) in intron(lines, 1200, 1390)  # reads
+    assert ("#00a6a6", _Qt.PenStyle.SolidLine) in intron(lines, 1200, 1390)  # reads
 
 
 def test_without_rna_the_intron_line_is_not_coloured(qapp, browser, monkeypatch):
@@ -1587,7 +1587,7 @@ def test_without_rna_the_intron_line_is_not_coloured(qapp, browser, monkeypatch)
     lines = _spy_lines(c, monkeypatch)
     intron = [(col, st) for x0, x1, y0, y1, col, st in lines
               if y0 == y1 and x0 == round(c.x_of(1200)) and x1 == round(c.x_of(1400))]
-    assert ("#1e9e5a", _Qt.PenStyle.SolidLine) not in intron
+    assert ("#00a6a6", _Qt.PenStyle.SolidLine) not in intron
     assert ("#d7191c", _Qt.PenStyle.DashLine) not in intron
 
 

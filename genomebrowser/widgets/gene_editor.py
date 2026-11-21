@@ -1299,8 +1299,9 @@ class GenePanel(QWidget):
             f" · <span style='color:{minor}'>▌</span> alternative splice site (GC-AG, AT-AC)"
             f"<br><span style='color:{red}'>- - -</span> dashed intron: no read spans it"
             " (shown when reads are loaded)"
-            f"<br><span style='color:{green}'>▌</span> right splice edge ({pairs}) ·"
-            f" <span style='color:{green}'>─</span> intron supported by reads"
+            f"<br><span style='color:{palette.get('match')}'>▌</span> right splice edge"
+            f" ({pairs}) · <span style='color:{palette.get('match')}'>─</span> intron"
+            " supported by reads"
             "<br>drag: ✓ junction reads or a sharp coverage step, ≈ annotation /"
             " isoform only, ✕ nothing there"
             "<br>the mark before a transcript name on the track is its state, as in the list")
@@ -1313,8 +1314,8 @@ class GenePanel(QWidget):
                 "△ the gene has other isoforms, grey dot = the rest",
                 f"Track: red tick = splice site not {pairs}, violet = alternative site GC-AG / AT-AC "
                 "(its bases beside it); "
-                f"green tick = right splice edge",
-                "Track: green intron line = reads splice there; red dashed = no read "
+                f"teal tick = right splice edge",
+                "Track: teal intron line = reads splice there; red dashed = no read "
                 "spans it (with reads loaded)",
                 "A transcript name turns red when any check fails",
                 compact=False)

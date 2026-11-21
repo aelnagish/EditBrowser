@@ -26,6 +26,9 @@ SCHEMES = ((CLASSIC, "Classic"), (COLORBLIND, "Colour-blind safe"))
 _COMMON = {
     "read_fwd": "#f1dca8", "read_rev": "#b6cee7",   # fixed (alignment_style.FWD / REV)
     "approved": "#1e9e5a", "problem": "#d6452f",
+    # right splice edge / intron with reads / supported drag: teal, not green, so it
+    # stays apart from the red "wrong" marks for red-green colour blindness (qian)
+    "match": "#00a6a6",
 }
 _PALETTES: dict[str, dict] = {
     CLASSIC: {
@@ -126,7 +129,7 @@ def apply(name: str, save: bool = False) -> str:
     tv.GENE_SELECTED = QColor(pal["selected"])
     tv.GENE_PROBLEM = QColor(pal["problem"])
     tv.GENE_MINOR = QColor(pal["minor"])
-    tv.GENE_MATCH = QColor(pal["approved"])
+    tv.GENE_MATCH = QColor(pal["match"])
     tv.GENE_EVIDENCE = QColor(pal["evidence"])
     tv.ANN_STYLE_DEFAULT["forward"] = pal["gene_fwd"]
     tv.ANN_STYLE_DEFAULT["reverse"] = pal["gene_rev"]

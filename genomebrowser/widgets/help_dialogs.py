@@ -979,7 +979,7 @@ class ColourSchemeWindow(HelpWindow):
         for kind, title, what in marks:
             self._row(sec, S("mark", [], mark=kind, scheme=name), title, what, None)
         sec = self.add_section("Dragging an exon edge", "Label next to the edge")
-        add(sec, "glyph", pal["approved"], "Supported",
+        add(sec, "glyph", pal["match"], "Supported",
             "Junction reads or a sharp coverage step are there.", text="✓")
         add(sec, "glyph", pal["evidence"], "Annotation only",
             "Snapped to another annotation or isoform; no reads.", text="≈")
@@ -994,12 +994,12 @@ class ColourSchemeWindow(HelpWindow):
         add(sec, "gene", pal["selected"], "Selected gene", "Dashed frame.", text="frame")
         add(sec, "gene", tv.PREVIEW_GREY, "Predicted isoform",
             "From the reads, not added yet.")
-        add(sec, "tick", pal["approved"], "Right splice edge",
+        add(sec, "tick", pal["match"], "Right splice edge",
             "The intron starts / ends with an allowed pair (GT-AG).")
         add(sec, "tick", pal["problem"], "Wrong splice site",
             "Not an allowed pair; its bases are written beside it.")
         add(sec, "tick", pal["minor"], "Alternative splice site", "GC-AG or AT-AC.")
-        add(sec, "intron", pal["approved"], "Intron supported by reads",
+        add(sec, "intron", pal["match"], "Intron supported by reads",
             "Junction reads splice exactly there.")
         add(sec, "intron", pal["problem"], "Intron without reads",
             "No read spans it (shown when reads are loaded).", dashed=True)
@@ -1039,10 +1039,8 @@ class ColourSchemeWindow(HelpWindow):
         add(sec, "base", bases["N"], "N · Unknown", "An unknown or ambiguous base.", text="N")
         ins = pal["insertion"] if not live else tv._INS.name()
         add(sec, "insertion", ins, "Insertion", "Bases in the read, not in the reference.")
-        add(sec, "line", tv._DEL_LINE, "Deletion", "Reference bases missing from the read.",
-            text="3")
-        add(sec, "line", QColor(tv._INTRON_LINE), "Splice gap",
-            "A gap a read splices over (RNA).", text="1.5")
+        add(sec, "line", tv._DEL_LINE, "Deletion or splice gap",
+            "Reference bases missing from the read, or spliced over (RNA).", text="3")
         add(sec, "clip", pal["clip"], "Soft clip", "Read bases that do not align (end cap).")
         add(sec, "coverage", tv._COV_FILL, "Coverage", "Read depth along the sequence.")
 

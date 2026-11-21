@@ -1346,7 +1346,8 @@ def test_browser_window_menu_bar_has_file_and_tracks(qapp, genome):
     win.open_session()
     _wait_tracks(qapp, win.panel, 1)
     titles = [a.text() for a in win.menuBar().actions()]
-    assert titles[:5] == ["&File", "&Tracks", "&Genes", "T&eam", "&Bookmarks"]
+    assert titles == ["&File", "&Tools", "&Tracks", "&Genes", "T&eam", "&Bookmarks",
+                      "&View", "&Help"]
     win._fill_file_menu()
     texts = [a.text() for a in win.file_menu.actions()]
     assert texts[0] == "Open genome…" and "Close window" in texts
@@ -4512,7 +4513,7 @@ def test_gap_lines_are_drawn_only_in_the_gaps(qapp, genome, tmp_path):
     got = lines_by_colour()
     assert got[gtv._DEL_LINE.name()] == [(x(120), x(140)), (x(150), x(170))]
     assert not got.get("splice blocks")
-    assert gtv._INTRON_LINE.name() not in got
+    assert "#3d7be0" not in got                      # no thin blue splice line any more
     c.gap_over = 30                                  # both gaps (20 bp) are short now
     try:
         got = lines_by_colour()
