@@ -206,6 +206,15 @@ def _tag_color(tag: str) -> str:
             "TBD": palette.get("tbd")}.get(tag, "#6b7480")
 
 
+def _shift_text(s0: int, e0: int, s1: int, e1: int) -> str:
+    """How far the reads' intron [s1, e1) is from the model's [s0, e0), in words."""
+    parts = []
+    for what, a, b in (("start", s0, s1), ("end", e0, e1)):
+        if a != b:
+            parts.append(f"{what} {abs(b - a):,} bp {'later' if b > a else 'earlier'}")
+    return ("the reads' intron has its " + " and ".join(parts)) if parts else "the same"
+
+
 def _issue_mark(kind: str) -> str:
     """A row's mark for a failing check: □ for an alternative (GC-AG / AT-AC) splice
     site, a red ✕ for the rest (qian 2026-11-20; genomebrowser.ui.palette.MARKS)."""
@@ -1146,6 +1155,8 @@ class GenePanel(QWidget):
         rs.flat_list(self.issues)
         self.issues.setItemDelegate(_DotRowDelegate(self.issues))
         self.issues.itemClicked.connect(self._go_to_issue)
+        # double click on an intron's warning: take the "Improve intron" fix (qian)
+        self.issues.itemDoubleClicked.connect(self._fix_issue)
         # each row has its own hover card (the full message): no second card for
         # the list as a whole, which showed on top of it (qian)
         warn = QVBoxLayout()
@@ -1496,11 +1507,20 @@ class GenePanel(QWidget):
         blue = _dot_icon(rs.ACCENT)
         for fix in ev.suggestions:
             item = QListWidgetItem(blue, fix.text)
-            item.setData(_DOT, "mark:isoform")
+            # △ is for a new isoform only; moving an intron of this transcript is
+            # a plain blue dot (qian)
+            move = fix.kind == "move"
+            item.setData(_DOT, rs.ACCENT if move else "mark:isoform")
             item.setData(Qt.ItemDataRole.UserRole, fix.start)
             item.setData(Qt.ItemDataRole.UserRole + 1, fix)
-            item.setToolTip(f"{fix.text}\nClick to see it grey on the track, "
-                            "double-click to add it")
+            if move and 0 <= fix.k < len(t.introns()):
+                s0, e0 = t.introns()[fix.k]
+                item.setToolTip(f"{fix.text}\nThe model has {s0 + 1:,}–{e0:,}: "
+                                f"{_shift_text(s0, e0, fix.start, fix.end)}\n"
+                                "Click to go there, double-click to move the intron")
+            else:
+                item.setToolTip(f"{fix.text}\nClick to see it grey on the track, "
+                                "double-click to add it")
             self.fixes.addItem(item)
         self.fixes.setVisible(bool(ev.suggestions))
         self._mark_shown_fix()
@@ -1513,7 +1533,9 @@ class GenePanel(QWidget):
             item = QListWidgetItem(_dot_icon(_KIND_COLOR[issue_kind(issue.text)]),
                                    short_issue(issue.text, t))
             item.setData(_DOT, _issue_mark(issue_kind(issue.text)))
-            item.setToolTip(f"{issue.text}\nClick to go there")
+            item.setToolTip(f"{issue.text}\nClick to go there"
+                            + (", double-click to splice it as the reads do"
+                               if self._move_fix_for(issue.pos, t) is not None else ""))
             item.setData(Qt.ItemDataRole.UserRole, issue.pos)
             self.issues.addItem(item)
         # track name is red on any failing check; mirror that in the panel title
@@ -1605,6 +1627,32 @@ class GenePanel(QWidget):
             return
         k = item.data(Qt.ItemDataRole.UserRole)
         self.editor.run(lambda: track.doc.revert_gene(gene, k), track)
+
+    def _move_fix_for(self, pos, tr=None):
+        """The "Improve intron" row for the intron starting at ``pos``, or None."""
+        if pos is None:
+            return None
+        if tr is None:
+            track = self.editor.track()
+            got = track.primary() if track is not None else None
+            if got is None:
+                return None
+            tr = got[1]
+        introns = tr.introns()
+        for k in range(self.fixes.count()):
+            row = self.fixes.item(k)
+            fix = row.data(Qt.ItemDataRole.UserRole + 1)
+            if fix is not None and fix.kind == "move" and 0 <= fix.k < len(introns) \
+                    and introns[fix.k][0] == int(pos):
+                return row
+        return None
+
+    def _fix_issue(self, item: QListWidgetItem) -> None:
+        """Double click on a warning: an intron the reads splice elsewhere is moved
+        there (the same as double-clicking its "Improve intron" row)."""
+        row = self._move_fix_for(item.data(Qt.ItemDataRole.UserRole))
+        if row is not None:
+            self._apply_fix(row)
 
     def _go_to_issue(self, item: QListWidgetItem) -> None:
         pos = item.data(Qt.ItemDataRole.UserRole)

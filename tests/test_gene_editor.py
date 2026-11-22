@@ -534,9 +534,34 @@ def test_suggested_fix_from_reads(qapp, browser, tmp_path):
     browser.genes.refresh()
     fixes = browser.genes.panel.fixes
     assert fixes.count() == 1 and "1,191–1,410" in fixes.item(0).text()
+    # moving an intron is not an isoform: no △, and the hint says how far it moves
+    assert fixes.item(0).data(gene_editor._DOT) != "mark:isoform"
+    assert "start 10 bp earlier and end 10 bp later" in fixes.item(0).toolTip()
     browser.genes.panel._apply_fix(fixes.item(0))
     assert t.doc.find("t1")[1].exons == [(1000, 1190), (1410, 1600)]
     assert "0/1" not in browser.genes.panel.evidence.text()
+
+
+def test_double_click_on_an_intron_warning_takes_the_reads_splice(qapp, browser, tmp_path):
+    """'Intron 1: no reads' double-clicked moves the intron to where the reads
+    splice, like the 'Improve intron 1' row under it (qian)."""
+    c = browser.canvas
+    t = _track(browser)
+    sam = tmp_path / "r.sam"
+    rows = ["@SQ\tSN:chr1\tLN:6000"]
+    for k in range(4):
+        rows.append(f"r{k}\t0\tchr1\t1141\t60\t50M220N50M\t*\t0\t0\t{'A' * 100}\t*")
+    sam.write_text("\n".join(rows) + "\n")
+    _add_reads(qapp, c, sam)
+    c.show_range(1000, 1700)
+    t.select("t1")
+    browser.genes.refresh()
+    p = browser.genes.panel
+    warn = [p.issues.item(i) for i in range(p.issues.count())
+            if p.issues.item(i).data(Qt.ItemDataRole.UserRole) == 1200]
+    assert warn and "double-click" in warn[0].toolTip()
+    p._fix_issue(warn[0])
+    assert t.doc.find("t1")[1].exons == [(1000, 1190), (1410, 1600)]
 
 
 def test_snap_to_evidence_while_dragging(qapp, browser, tmp_path):
