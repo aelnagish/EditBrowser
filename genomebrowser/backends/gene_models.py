@@ -945,7 +945,10 @@ class GeneDocument:
         exons = merge_intervals(exons)
         if not exons:
             raise EditError("A transcript needs at least one exon.")
-        base = clean_id(name) or f"{SOURCE.lower()}_gene{len(self.genes) + 1}"
+        # in a team each curator's new genes carry their name, so two never get one ID
+        tag = getattr(self, "id_tag", "")
+        base = clean_id(name) or f"{SOURCE.lower()}_{tag + '_' if tag else ''}gene" \
+            f"{len(self.genes) + 1}"
         gid = self._new_id(base)
         tid = self._new_id(f"{gid}.1")
         cds: list[tuple[int, int]] = []
@@ -1910,6 +1913,53 @@ def check_transcript(t: Transcript, fetch, support: dict | None = None, *,
     return out
 
 
+# The curator's word on the checks (the ✕ Problem button; qian 2026-11-23), kept on
+# the transcript in the GFF3:
+#   curation_flag=problem; curation_reason=<why>   marked a problem by hand
+#   curation_flag=ok; curation_accepted=<keys>     the checks' warnings shown then are
+#                                                  not a problem (a new one still is)
+# "unsure" (and curation_evidence=weak), written for a day, read as "problem".
+FLAG_KEY, FLAG_REASON, FLAG_ACCEPTED = "curation_flag", "curation_reason", "curation_accepted"
+MARKED_PROBLEM = "Marked as a problem"
+
+
+def curator_flag(t: Transcript) -> str:
+    """"problem", "ok" or ""."""
+    v = unescape(t.attrs.get(FLAG_KEY, "")).strip().lower()
+    if v in ("problem", "unsure") or \
+            unescape(t.attrs.get("curation_evidence", "")).lower() == "weak":
+        return "problem"
+    return "ok" if v == "ok" else ""
+
+
+def issue_key(issue: Issue) -> str:
+    """A warning, the same whichever reads counted it: its kind and its place
+    ("reads:12344"), or its text with the numbers left out when it has no place."""
+    import re
+
+    text = issue.text
+    kind = "reads" if "read support" in text else "splice" if text.startswith(
+        "Intron") else "cds"
+    if issue.pos is not None:
+        return f"{kind}:{issue.pos}"
+    return f"{kind}:" + re.sub(r"[\d,]+", "#", text).replace(" ", "_")
+
+
+def with_curator_flag(t: Transcript, issues: list[Issue]) -> list[Issue]:
+    """The checks' warnings after the curator's word: a problem marked by hand comes
+    first ("Marked as a problem: why"); warnings the curator took as no problem are
+    left out (not one that came later)."""
+    flag = curator_flag(t)
+    if flag == "problem":
+        why = unescape(t.attrs.get(FLAG_REASON, "")).strip()
+        return [Issue(MARKED_PROBLEM + (f": {why}" if why else ""),
+                      t.start if t.exons else None), *issues]
+    if flag == "ok":
+        took = set(unescape(t.attrs.get(FLAG_ACCEPTED, "")).split())
+        return [i for i in issues if issue_key(i) not in took]
+    return list(issues)
+
+
 @dataclass
 class Suggestion:
     """A fix the reads point to: ``kind`` "move" (intron ``k`` to [start, end)) or
@@ -2549,7 +2599,11 @@ class GeneEditTrack(gt.Track):
         Genes keep the rows they had: after an edit only a gene that no longer fits
         where it was (it overlaps one that grew) moves, to the nearest free rows."""
         cache = self.__dict__.setdefault("_gene_rows", {})
-        got = cache.get(id(ix))
+        # the team's blocks band (``overlay_spans``) takes the top row (two when the
+        # rows are too thin for its label, ``overlay_rows``): genes start lower, so every row-based paint and click stays in step
+        top = max(1, int(self.__dict__.get("overlay_rows", 1))) \
+            if self.__dict__.get("overlay_spans") else 0
+        got = cache.get((id(ix), top))
         if got is not None:
             return got
         memory: dict[str, int] = self.__dict__.setdefault("_gene_base", {})
@@ -2558,19 +2612,28 @@ class GeneEditTrack(gt.Track):
         for it in ix.items:
             if "_gid" not in it.info:          # a transcript, or a predicted isoform
                 sizes[it.info["Parent"]] = sizes.get(it.info["Parent"], 0) + 1
-        taken: list[list[tuple[int, int]]] = []          # per row: (start, end) used
+        from bisect import bisect_left
+
+        # per row: the starts and ends used, sorted by start (the spans of one row
+        # never overlap, so only the span starting just before ``b`` can touch)
+        taken: list[tuple[list[int], list[int]]] = []
 
         def free(r: int, h: int, a: int, b: int) -> bool:
-            for k in range(r, r + h):
-                if k < len(taken) and any(s < b and a < e for s, e in taken[k]):
+            for k in range(r, min(r + h, len(taken))):
+                starts, ends = taken[k]
+                i = bisect_left(starts, b)
+                if i and ends[i - 1] > a:
                     return False
             return True
 
         def put(r: int, h: int, a: int, b: int) -> None:
             while len(taken) < r + h:
-                taken.append([])
+                taken.append(([], []))
             for k in range(r, r + h):
-                taken[k].append((a, b))
+                starts, ends = taken[k]
+                i = bisect_left(starts, a)
+                starts.insert(i, a)
+                ends.insert(i, b)
 
         base: dict[str, int] = {}
         # genes with a row from before go first, in their old order, then the new ones
@@ -2615,7 +2678,9 @@ class GeneEditTrack(gt.Track):
                 k = order.get(gid, 0)
                 order[gid] = k + 1
                 rows.append(base.get(gid, 0) + 1 + k)
-        got = cache[id(ix)] = (rows, len(taken))
+        if top:
+            rows = [r + top for r in rows]
+        got = cache[(id(ix), top)] = (rows, len(taken) + top)
         return got
 
     def set_previews(self, gene_id: str | None, cands) -> None:

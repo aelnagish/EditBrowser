@@ -148,7 +148,7 @@ class InfoDialog(QDialog):
             fields[key] = w
         if with_lists:
             status = QComboBox(group)
-            status.addItems(["", *gm.TAGS])
+            status.addItems(["", "Approved"])
             status.setEditable(True)
             status.setCurrentText(gm.unescape(attrs.get(gm.TAG_KEY, "")))
             form.addRow("Status", status)
@@ -245,7 +245,8 @@ def _paint_dot_or_mark(p, value, x: float, y: float, size: float, ink) -> float:
 
 
 _MINOR = "#5b2a86"          # GC–AG / AT–AC: alternative splice sites, violet (not red)
-_KIND_COLOR = {"splice": "#d7191c", "minor": _MINOR, "reads": "#d7191c", "cds": "#d7191c"}
+_KIND_COLOR = {"splice": "#d7191c", "minor": _MINOR, "reads": "#d7191c", "cds": "#d7191c",
+               "marked": "#d7191c"}
 
 
 def _dot_icon(color: str, size: int = 8) -> QIcon:
@@ -320,6 +321,9 @@ def short_issue(text: str, t=None) -> str:
     m = re.match(r"CDS is ([\d,]+) bp, not a whole number of codons", text)
     if m:
         return f"CDS not in codons ({m.group(1)} bp)"
+    if text.startswith(gm.MARKED_PROBLEM):
+        why = text[len(gm.MARKED_PROBLEM):].lstrip(": ")
+        return "Problem: " + why if why else "Marked as a problem"
     return {"CDS does not follow the exons": "CDS off the exons",
             "mRNA without a CDS": "No CDS"}.get(text, text)
 
@@ -444,10 +448,89 @@ class ProgressBar(QWidget):
 
 
 # what the list under the gene shows (and what ‹ › / Approve step through)
-SHOW = (("To fix", "check"), ("Not approved", "open"), ("Needs review", "review"),
-        ("All genes", "all"))
-SHOW_NOUN = {"check": "to fix", "open": "not approved", "review": "need review",
-             "all": "genes"}
+# (no "Needs review" any more, qian 2026-11-23: Later is gone; an old "Needs
+# review" status in a file is simply not approved)
+# "Unsure, new RNA data" and "Approved, new evidence" were taken off the menu (qian
+# 2026-11-23: unclear); "To fix" is now "With problem"
+# Unsure became the ✕ Problem button, so its list is With problem (qian 2026-11-23)
+SHOW = (("With problem", "check"), ("Not approved", "open"), ("All genes", "all"))
+SHOW_NOUN = {"check": "with problems", "open": "not approved",
+             "weak": "marked unsure", "all": "genes"}
+WEAK_MODES = ("weak", "weak_new")
+
+# Marked a problem by hand (the ✕ Problem button; was "Unsure" / "Weak evidence"),
+# kept in the GFF3 on the transcript: curation_flag=problem; curation_reason=<why>
+# (gm.curator_flag / gm.with_curator_flag; "unsure" is still read as a problem).
+WEAK_KEY, WEAK_VALUE, WEAK_WITH = gm.FLAG_KEY, "problem", "unsure_with"
+REASON_KEY = gm.FLAG_REASON
+_OLD_WEAK = ("curation_evidence", "weak_evidence_with")     # written for a day
+
+
+def is_weak(tr) -> bool:
+    """Marked a problem by hand."""
+    return gm.curator_flag(tr) == "problem"
+
+
+def unsure_reason(tr) -> str:
+    return gm.unescape(tr.attrs.get(REASON_KEY, "")) if is_weak(tr) else ""
+
+
+def weak_new_rna(tr, now: set[str]) -> list[str]:
+    """RNA tracks loaded now that were not when ``tr`` was marked unsure."""
+    if not is_weak(tr):
+        return []
+    raw = tr.attrs.get(WEAK_WITH, tr.attrs.get(_OLD_WEAK[1], ""))
+    used = set(filter(None, gm.unescape(raw).split(",")))
+    return sorted(now - used)
+
+
+def shown_tag(tag: str) -> str:
+    """The status as shown: only Approved (and the old Finished) are statuses now;
+    an old Needs review / TBD in a file reads as not reviewed (qian 2026-11-23)."""
+    return tag if tag in ("Approved", "Finished") else ""
+# the team's own lists (team_more.TEAM_SHOW): shown in a team only
+from genomebrowser.widgets.team_more import TEAM_SHOW  # noqa: E402
+
+# My region and the blocks are WHERE (a scope), not WHICH genes: they combine with
+# the lists above (qian: "To fix" inside one block)
+SHOW += tuple((text, key) for text, key, _n in TEAM_SHOW if key != "mine")
+SHOW_NOUN.update({key: noun for _t, key, noun in TEAM_SHOW})
+SHOW_TEAM_KEYS = {key for _t, key, _n in TEAM_SHOW}
+SCOPES = (("Whole genome", ""), ("My region", "mine"))
+
+
+def _is_scope(key: str) -> bool:
+    return key == "mine" or key.startswith("block:")
+
+
+def _is_team_mode(key: str) -> bool:
+    """A team list: Waiting for confirm, …, My region, or one block ("block:N")."""
+    return key in SHOW_TEAM_KEYS or key.startswith("block:")
+
+
+def _scope_noun(scope: str) -> str:
+    if scope.startswith("block:"):
+        return " in block " + scope[6:]
+    return " in my region" if scope == "mine" else ""
+
+
+def _scope_text(scope: str) -> str:
+    if scope.startswith("block:"):
+        return "Block " + scope[6:]
+    return "My region" if scope == "mine" else ""
+
+
+def _show_noun(key: str) -> str:
+    if key.startswith("block:"):
+        return "in block " + key[6:]
+    return SHOW_NOUN.get(key, "genes")
+
+
+def _show_text(key: str) -> str:
+    if key.startswith("block:"):
+        return "Block " + key[6:]
+    return dict((k, t) for t, k in SHOW).get(key, key)
+WEAK_COLOR = "#d1242f"        # red, as the ✕ it puts on the transcript
 _TID = Qt.ItemDataRole.UserRole
 _ROW = Qt.ItemDataRole.UserRole + 1
 
@@ -545,9 +628,16 @@ class _GeneRowDelegate(QStyledItemDelegate):
         p.setFont(small)
         p.setPen(QColor(note_color) if note_color else muted)
         y2 = y + fm.height()
+        note, _tab, extra = note.partition("\t")      # extra: shown only when it fits
         p.drawText(QRectF(x, y2, right - x, fs.height()),
                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                    fs.elidedText(note, Qt.TextElideMode.ElideRight, right - x))
+        if extra:
+            x2 = x + fs.horizontalAdvance(note + "   ")
+            if x2 + fs.horizontalAdvance(extra) <= right:
+                p.setPen(muted)
+                p.drawText(QRectF(x2, y2, right - x2, fs.height()),
+                           Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, extra)
         p.restore()
 
 
@@ -626,6 +716,64 @@ def _ask_text(parent, title: str, label: str, text: str = "",
     ok = d.exec() == QDialog.DialogCode.Accepted
     return d.textValue(), ok
 
+UNSURE_REASONS = (
+    "RNA support is weak",
+    "No reads for an intron",
+    "Non-canonical splice site",
+    "UTR ends uncertain",
+    "Possible missing exon",
+    "Possible extra exon",
+    "Start or stop codon uncertain",
+    "Maybe two genes, or part of another gene",
+)
+UNSURE_OTHER = "Other (type below)"
+
+
+class UnsureDialog(QDialog):
+    """Why a transcript is marked Unsure: a reason from a drop-down (its current
+    warnings first, when it has any; else "RNA support is weak") and a text box to
+    add to it or to write one's own (qian 2026-11-23)."""
+
+    def __init__(self, parent=None, warnings: str = "") -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Mark as a problem")
+        box = QVBoxLayout(self)
+        box.addWidget(QLabel("Why is it a problem? Kept in the GFF3, to come back to "
+                             "later (with new RNA data, say).", self))
+        form = QFormLayout()
+        self.reason = QComboBox(self)
+        if warnings:
+            self.reason.addItem(f"Its warnings: {warnings}", warnings)
+        for r in UNSURE_REASONS:
+            self.reason.addItem(r, r)
+        self.reason.addItem(UNSURE_OTHER, "")
+        self.reason.setCurrentIndex(0)
+        self.reason.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.reason.setMinimumContentsLength(30)
+        form.addRow("Reason:", self.reason)
+        self.note = QLineEdit(self)
+        self.note.setPlaceholderText("More detail (optional), e.g. only 2 reads over intron 3")
+        form.addRow("Note:", self.note)
+        box.addLayout(form)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel, self)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        box.addWidget(buttons)
+        self.resize(520, self.sizeHint().height())
+
+    def text(self) -> str:
+        """The reason and the note, joined by "; " (either may be empty)."""
+        parts = [str(self.reason.currentData() or "").strip(), self.note.text().strip()]
+        return "; ".join(x for x in parts if x)
+
+
+def _ask_unsure(parent, warnings: str = "") -> tuple[str, bool]:
+    d = UnsureDialog(parent, warnings)
+    ok = d.exec() == QDialog.DialogCode.Accepted
+    return d.text(), ok
+
+
 class GeneList(QWidget):
     """The lower part of the Gene editor: a filter box, the count with "Show: … ▾",
     the progress bar, and the genes to fix (or another set), as tall as the page
@@ -659,11 +807,30 @@ class GeneList(QWidget):
         self.count.setFont(rs.small_font(self))
         self.count.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.count.setMinimumWidth(0)
+        self._hints = panel.hints
+        panel.hints.bind(self.count, "")
         row.addWidget(self.count, 1)
         self.show_btn = QToolButton(self)
         self.show_btn.setObjectName("geneShowBtn")
         _flat_sort_style(self.show_btn, muted, rs.small_font(self))
         menu = QMenu(self.show_btn)
+        # where, on top (qian): the whole genome, my region, or one block (in a
+        # team); it combines with the list below, e.g. To fix in block 3
+        self._scope_group = QActionGroup(menu)
+        self._scope_group.setExclusionPolicy(
+            QActionGroup.ExclusionPolicy.ExclusiveOptional)
+        self._scope_actions = {}
+        for text, key in SCOPES:
+            act = menu.addAction(text)
+            act.setCheckable(True)
+            act.setData(key)
+            self._scope_group.addAction(act)
+            self._scope_actions[key] = act
+        self._scope_group.triggered.connect(lambda a: self.set_scope(str(a.data())))
+        # in a team with blocks: every block, its holder's mark at the right
+        self._blocks_menu = menu.addMenu("Blocks")
+        self._blocks_menu.menuAction().setVisible(False)
+        self._scope_sep = menu.addSeparator()
         self._group = QActionGroup(menu)
         self._group.setExclusive(True)
         self._actions = {}
@@ -674,6 +841,7 @@ class GeneList(QWidget):
             self._group.addAction(act)
             self._actions[key] = act
         self._group.triggered.connect(lambda a: self.set_mode(str(a.data())))
+        menu.aboutToShow.connect(self._fill_blocks_menu)
         self.show_btn.setMenu(menu)
         panel.hints.bind(self.show_btn, "Which genes the list shows; Approve and › go on "
                          "to the next of them")
@@ -713,8 +881,14 @@ class GeneList(QWidget):
         box.addStretch(1)       # room given beyond the rows stays under them, the
         self._outer = None      # search and count rows never move            # the rail page's scroll area (found when shown)
         mode = str(QSettings().value(_QUEUE_KEY, "check") or "check")
-        self._mode = mode if mode in SHOW_NOUN else "check"
-        self._actions[self._mode].setChecked(True)
+        scope = str(QSettings().value(_QUEUE_KEY + "_scope", "") or "")
+        if _is_scope(mode):                  # saved before Where was its own choice
+            mode, scope = "check", mode
+        self._mode = mode if mode in SHOW_NOUN and not _is_scope(mode) else "check"
+        if self._mode not in {k for _t, k in SHOW}:     # a list since taken away
+            self._mode = "check"
+        self._scope = scope if _is_scope(scope) else ""
+        self._check_action()
         self._label_show()
 
     # ---- what is shown ------------------------------------------------------------
@@ -722,26 +896,83 @@ class GeneList(QWidget):
     def mode(self) -> str:
         return self._mode
 
+    def scope(self) -> str:
+        """Where the list looks: "" (whole genome), "mine" or "block:N"."""
+        return self._scope
+
+    def _check_action(self) -> None:
+        act = self._actions.get(self._mode)
+        if act is not None:
+            act.setChecked(True)
+        act = self._scope_actions.get(self._scope)
+        if act is not None:
+            act.setChecked(True)
+        elif self._scope_group.checkedAction() is not None:
+            self._scope_group.checkedAction().setChecked(False)   # a block
+
+    def _fill_blocks_menu(self) -> None:
+        team = getattr(self.editor, "team", None)
+        t = self.editor.track()
+        in_team = team is not None and t is not None and team.team_on(t)
+        self._scope_sep.setVisible(in_team)
+        for act in self._scope_actions.values():
+            act.setVisible(in_team)
+
+        def pick(key: str) -> None:
+            self.set_scope(key)
+            team.go_to_block_of_mode(key)
+
+        ok = in_team and team.fill_show_blocks(self._blocks_menu, self._scope, pick)
+        self._blocks_menu.menuAction().setVisible(bool(ok))
+        if self._scope.startswith("block:") and not ok:
+            self.set_scope("")                      # the team has no blocks now
+
+    def set_scope(self, scope: str) -> None:
+        if scope and not _is_scope(scope):
+            return
+        changed = scope != self._scope
+        self._scope = scope
+        self._check_action()
+        if not changed:
+            return
+        QSettings().setValue(_QUEUE_KEY + "_scope", scope)
+        self._label_show()
+        self.fill()
+        self.editor.update_position()
+
     def set_mode(self, key: str) -> None:
+        if _is_scope(key):
+            self.set_scope(key)
+            return
         if key not in SHOW_NOUN:
             return
-        self._actions[key].setChecked(True)
-        if key == self._mode:
-            return
+        changed = key != self._mode
         self._mode = key
+        self._check_action()
+        if not changed:
+            return
         QSettings().setValue(_QUEUE_KEY, key)
         self._label_show()
         self.fill()
         self.editor.update_position()
 
     def _label_show(self) -> None:
-        self.show_btn.setText("Show: " + dict((k, t) for t, k in SHOW)[self._mode] + " ▾")
+        where = _scope_text(self._scope)
+        self.show_btn.setText("Show: " + _show_text(self._mode)
+                              + (" · " + where if where else "") + " ▾")
 
     def _rows(self, t) -> list[tuple]:
         """The rows for the mode and the filter, along the genome."""
         review = self.editor.review
         q = self.search.text().strip().lower()
-        mode = self._mode
+        # a search looks through every gene, whatever the list and the place (qian)
+        mode = "all" if q or _is_team_mode(self._mode) else self._mode
+        weak = mode if mode in WEAK_MODES else None
+        if weak:
+            mode = "all"
+            from genomebrowser.widgets import team_live as tl
+
+            now = set(tl.evidence_names(self.editor.canvas))
         muted = rs.muted(self)
         rows = []
 
@@ -766,14 +997,15 @@ class GeneList(QWidget):
                 # the second line is the status, never the error (qian 2026-11-20);
                 # the problems are in the tooltip and the selected gene's panel
                 bad, star = _flag_marks(f)
-                mk = palette.mark_kind(tr.tag, bad, isoforms=len(g.transcripts) > 1,
-                                       star=star)
+                mk = palette.mark_kind(tr.tag, bad,
+                                       isoforms=len(g.transcripts) > 1, star=star)
                 # the transcript's name, as in All genes (qian: the transcript is
                 # enough; the filter still matches gene names and IDs)
                 name = tr.name if tr.name != tr.id or tr.name != g.id else g.name
+                tag = shown_tag(tr.tag)
                 rows.append((name, f"{f.seqid}:{f.start + 1:,}",
-                             tr.tag or "Not reviewed", "mark:" + mk,
-                             _tag_color(tr.tag) if tr.tag else "", f.tid,
+                             tag or "Not reviewed",
+                             "mark:" + mk, _tag_color(tag) if tag else "", f.tid,
                              [name, f"Gene: {g.name}", f"{f.seqid}:{f.start + 1:,}"]
                              + [i.text for i in f.issues]))
             return rows
@@ -784,6 +1016,8 @@ class GeneList(QWidget):
                     continue
                 if mode == "review" and tr.tag != "Needs review":
                     continue
+                if weak and not (is_weak(tr) if weak == "weak" else weak_new_rna(tr, now)):
+                    continue
                 if not hit(g, tr):
                     continue
                 flag = next((f for f in flagged.get(g.id, ()) if f.tid == tr.id), None)
@@ -793,13 +1027,14 @@ class GeneList(QWidget):
 
                 # the mark says it all; the second line is the status (qian 2026-11-20)
                 bad, star = _flag_marks(flag)
-                mk = palette.mark_kind(tr.tag, bad, isoforms=len(g.transcripts) > 1,
-                                       star=star)
+                mk = palette.mark_kind(tr.tag, bad,
+                                       isoforms=len(g.transcripts) > 1, star=star)
                 dot = "mark:" + mk if mk != "none" else muted
-                note = tr.tag or "Not reviewed"
-                note_c = _tag_color(tr.tag) if tr.tag else ""
-                tip = [name, f"Gene: {g.name}", where, note] + ([i.text for i in flag.issues]
-                                             if flag is not None else [])
+                tag = shown_tag(tr.tag)
+                note = tag or "Not reviewed"
+                note_c = _tag_color(tag) if tag else ""
+                tip = [name, f"Gene: {g.name}", where, note] + (
+                    [i.text for i in flag.issues] if flag is not None else [])
                 rows.append((name, where, note, dot, note_c, tr.id, tip))
         return rows
 
@@ -809,15 +1044,29 @@ class GeneList(QWidget):
         t = self.editor.track()
         review = self.editor.review
         key = (id(t), id(t.doc) if t is not None else 0,
-               t.revision if t is not None else 0, self._mode,
+               t.revision if t is not None else 0, (self._mode, self._scope),
                self.search.text(), review.version, review.busy)
         if not force and key == self._key:
             self.select_current()
             return
+        # the same list again (an edit, an approval): the rows stay where they were
+        # on screen, the picked one included; a new list centres the picked gene
+        same = self._key is not None and \
+            (self._key[0], self._key[3], self._key[4]) == (key[0], key[3], key[4])
+        bar = self.view.verticalScrollBar()
+        keep = (bar.value(), self._screen_y_of_current()) if same else None
         self._key = key
         self.stale = False
-        rows = self._rows(t) if t is not None else []
+        searching = bool(self.search.text().strip())
+        rows = self.editor.team.list_rows(t, self._rows(t), "all" if searching
+                                          else self._mode) if t is not None else []
+        where = None if searching else self.editor.scope_genes(t)
+        if where is not None:
+            gene_of = t.doc.tx_gene
+            rows = [r for r in rows if gene_of.get(r[5]) in where]
         self.model.set_rows(rows)
+        if keep is not None:
+            self._keep_scroll = keep
         n = len(rows)
         if self._mode == "check" and review.busy and not n:
             pct = 100 * review.done // max(1, review.total)
@@ -828,13 +1077,72 @@ class GeneList(QWidget):
             self.empty.setText({"check": "Every gene passes the checks.",
                                 "open": "Every gene is approved.",
                                 "review": "No gene is marked Needs review.",
-                                "all": "No genes on this track."}[self._mode])
+                                "all": "No genes on this track."}.get(
+                                    self._mode, "No gene in this list."))
         else:
             self.empty.setText("")
         self.empty.setVisible(bool(self.empty.text()))
         self.view.setVisible(n > 0)
         self.select_current()
         self.fit_height()
+
+    def _screen_y_of_current(self) -> int | None:
+        """The picked row's top on the screen (None: not in view)."""
+        idx = self.view.currentIndex()
+        if not idx.isValid() or not self.view.isVisible():
+            return None
+        r = self.view.visualRect(idx)
+        if r.isNull() or r.bottom() < 0 or r.top() > self.view.viewport().height():
+            return None
+        return self.view.viewport().mapToGlobal(r.topLeft()).y()
+
+    _guard_until = 0.0
+
+    def _guard(self, seconds: float = 1.2) -> None:
+        """For a moment after a pick (or Approve), the picked row is kept whole."""
+        import time
+
+        self._guard_until = time.monotonic() + seconds
+
+    def _shown_band(self) -> tuple[int, int]:
+        """The part of the list's viewport one can see (top, bottom), in its own
+        coordinates: the page around it may cut its bottom off (qian, fig 3)."""
+        vp = self.view.viewport()
+        top, bottom = 0, vp.height()
+        area = self._scroll_area()
+        if area is not None:
+            a = area.viewport()
+            y0 = vp.mapFrom(a, QPoint(0, 0)).y()
+            top, bottom = max(top, y0), min(bottom, y0 + a.height())
+        win = self.window()
+        if win is not None:
+            y0 = vp.mapFrom(win, QPoint(0, 0)).y()
+            bottom = min(bottom, y0 + win.height())
+        return top, bottom
+
+    def _keep_whole(self, force: bool = False) -> None:
+        """The picked row in full: hidden above, it comes to the top of the list;
+        cut off below, it is scrolled up just enough to end at the list's bottom."""
+        import time
+
+        from shiboken6 import isValid
+
+        if not isValid(self) or not isValid(self.view):
+            return
+        if not force and time.monotonic() > self._guard_until:
+            return
+        idx = self.view.currentIndex()
+        if not idx.isValid() or not self.view.isVisible():
+            return
+        r = self.view.visualRect(idx)
+        top, bottom = self._shown_band()
+        if r.isNull() or bottom - top < r.height():
+            return
+        bar = self.view.verticalScrollBar()
+        if r.top() < top:
+            bar.setValue(bar.value() - (top - r.top()))
+        elif r.bottom() > bottom:
+            bar.setValue(bar.value() + (r.bottom() - bottom) + 1)
 
     def select_current(self) -> None:
         """Highlight the selected transcript's row, if it is in the list."""
@@ -846,6 +1154,29 @@ class GeneList(QWidget):
             sel.clearSelection()
             return
         idx = self.model.index(k)
+        keep = getattr(self, "_keep_scroll", None)
+        self._keep_scroll = None
+        if keep is not None and not sel.isSelected(idx):
+            # rebuilt rows: select again and keep the picked row where it was on the
+            # screen, even when the gene part above grew or shrank meanwhile
+            sel.setCurrentIndex(idx, QItemSelectionModel.SelectionFlag.ClearAndSelect)
+            from shiboken6 import isValid
+
+            value, y0 = keep
+            self.view.verticalScrollBar().setValue(value)
+
+            def settle() -> None:
+                if not isValid(self.view) or y0 is None:
+                    return
+                y1 = self._screen_y_of_current()
+                if y1 is not None and y1 != y0:
+                    bar = self.view.verticalScrollBar()
+                    bar.setValue(bar.value() + (y1 - y0))
+                self._keep_whole(force=True)
+            self._guard()
+            for ms in (0, 60, 200):     # the gene part above settles in steps
+                QTimer.singleShot(ms, settle)
+            return
         if not sel.isSelected(idx):
             sel.setCurrentIndex(idx, QItemSelectionModel.SelectionFlag.ClearAndSelect)
             # the picked gene in the middle of the list (again once the list has
@@ -858,11 +1189,17 @@ class GeneList(QWidget):
                               i.isValid() and isValid(self.view) and self.view.scrollTo(
                                   self.model.index(i.row()), centre))
 
-    def set_count(self, text: str) -> None:
+    def set_count(self, text: str, words: str = "") -> None:
+        """The count over the list: only the number (qian), "3 / 120"; ``words`` (say
+        "3 of 120 genes to fix in block 2") in its hover card."""
         if self.search.text().strip():
             n = self.model.rowCount()
-            text = f"{n:,} match{'' if n == 1 else 'es'}"
+            text = f"{n:,}"
+            words = f"{n:,} match{'' if n == 1 else 'es'} in all genes"
         self.count.setText(text)
+        hints = getattr(self, "_hints", None)
+        if hints is not None:
+            hints.set_lines(self.count, words or text)
 
     def _row_menu(self, pos) -> None:
         """Right-click on a gene of the list: it is selected, then what one does to
@@ -893,6 +1230,7 @@ class GeneList(QWidget):
             # above the list grows or shrinks with the new gene (qian)
             rect = self.view.visualRect(index)
             self._anchor = (tid, self.view.viewport().mapToGlobal(rect.topLeft()).y())
+            self._guard()
             self.editor.go_to_transcript(tid)
             self._keep_anchor()
             QTimer.singleShot(0, self._keep_anchor)
@@ -919,13 +1257,9 @@ class GeneList(QWidget):
         if y != y0:
             bar = self.view.verticalScrollBar()
             bar.setValue(bar.value() + (y - y0))
-        # Keeping the place would hide the row (the gene info above grew over
-        # it): show it in full at the top of the list instead.
-        rect = self.view.visualRect(self.model.index(k))
-        if rect.top() < 0 or rect.bottom() > self.view.viewport().height():
-            self.view.scrollTo(self.model.index(k),
-                               QAbstractItemView.ScrollHint.PositionAtTop)
-            self._anchor = None
+        # Keeping the place would hide the row (the gene info above grew over it,
+        # or the window cuts it off): show it in full, at the top or the bottom
+        self._keep_whole(force=True)
 
     # ---- as tall as the page allows ---------------------------------------------------
 
@@ -967,6 +1301,13 @@ class GeneList(QWidget):
     def moveEvent(self, e) -> None:  # noqa: N802
         super().moveEvent(e)
         self._fit_later()          # the gene part above came, went or changed height
+        # ... and the list moved on the screen: its rows stay put (scrolled the same
+        # amount), so the gene just picked or approved is still under the mouse
+        dy = e.pos().y() - e.oldPos().y()
+        if dy and self.view.isVisible() and self.view.currentIndex().isValid():
+            bar = self.view.verticalScrollBar()
+            bar.setValue(bar.value() + dy)
+            self._keep_whole()           # ... but never pushed out of sight
 
     def showEvent(self, e) -> None:  # noqa: N802
         super().showEvent(e)
@@ -992,6 +1333,7 @@ class GeneList(QWidget):
         try:
             self.fit_height()
             self._keep_anchor()             # after the list got its new height
+            self._keep_whole()
         except RuntimeError:            # "Internal C++ object … already deleted"
             self._outer = None
 
@@ -1136,13 +1478,41 @@ class GenePanel(QWidget):
         tf.setPointSizeF((tf.pointSizeF() or 12.0) + 1.5)
         self.title.setFont(tf)
         box.addWidget(self.title)       # the name has the whole width (qian)
+        # in a team: whose gene this is (the holder of its block), or Not assigned
+        self.owner_row = QWidget(card)
+        orow = QHBoxLayout(self.owner_row)
+        orow.setContentsMargins(0, 0, 0, 0)
+        orow.setSpacing(5)
+        self.owner_icon = QHBoxLayout()
+        self.owner_icon.setContentsMargins(0, 0, 0, 0)
+        orow.addLayout(self.owner_icon)
+        self.owner_label = QLabel("", card)
+        self.owner_label.setFont(rs.small_font(card, 0.5))
+        orow.addWidget(self.owner_label)
+        orow.addStretch(1)
+        self.owner_row.hide()
+        box.addWidget(self.owner_row)
         # Approved / Needs review: under the name, on the left
         head = QHBoxLayout()
         head.setContentsMargins(0, 0, 0, 0)
         self.state_chip = rs.chip(card)
         head.addWidget(self.state_chip, 0)
         head.addStretch(1)
+        self._head = head
         box.addLayout(head)
+        # in a team, a second line under it: Confirmed ✓✓ and the manager
+        head2 = QHBoxLayout()
+        head2.setContentsMargins(0, 0, 0, 0)
+        self.state_chip2 = rs.chip(card)
+        head2.addWidget(self.state_chip2, 0)
+        head2.addStretch(1)
+        box.addLayout(head2)
+        # Weak evidence goes here when it does not fit beside the status chip (the
+        # chip was cut: "pproved Jiangzhao Qia", qian)
+        self._head3 = QHBoxLayout()
+        self._head3.setContentsMargins(0, 0, 0, 0)
+        self._head3.addStretch(1)
+        box.addLayout(self._head3)
         self.sub = QLabel("", card)
         self.sub.setWordWrap(True)
         self.sub.setFont(rs.small_font(card, 0.5))
@@ -1163,6 +1533,22 @@ class GenePanel(QWidget):
         warn.setSpacing(0)                 # the two lists read as one: even gaps
         warn.addWidget(self.issues)
         box.addLayout(warn)
+        # in a team: comments on this gene, to the manager or the curator (qian
+        # 2026-11-23: easy to find). "💬 Comment…" / "💬 2 comments", the newest open
+        # one under it; a click shows them (reply, done) or writes a new one
+        crow = QHBoxLayout()
+        crow.setContentsMargins(0, 0, 0, 0)
+        self.comment_btn = rs.link("💬 Comment…", card)
+        self.comment_btn.clicked.connect(lambda: editor.team.comment_click(self))
+        crow.addWidget(self.comment_btn, 0)
+        crow.addStretch(1)
+        box.addLayout(crow)
+        self.comment_note = rs.note("", card)
+        self.comment_note.setSizePolicy(QSizePolicy.Policy.Ignored,
+                                        QSizePolicy.Policy.Preferred)
+        box.addWidget(self.comment_note)
+        for w in (self.comment_btn, self.comment_note):
+            w.hide()
         self.evidence = rs.note("", card)
         self.hints.bind(self.evidence, "Introns: read alignments that splice exactly "
                         "there. Edges: exon edges that other tracks or read introns share")
@@ -1187,9 +1573,21 @@ class GenePanel(QWidget):
         self.hints.bind(self.approve, f"Status Approved ({_keys('Alt+A')})",
                         "Click again to take the approval back")
         self.approve.clicked.connect(lambda: editor.toggle_approve())
-        self.review = rs.button("Later", card)
-        self.hints.bind(self.review, "Status Needs review")
-        self.review.clicked.connect(lambda: editor.set_tag("Needs review"))
+        # weak evidence (qian: in place of Later): approved or not, too little RNA
+        # to be sure; to check again when new RNA data come
+        self.weak = rs.button("✕ Problem", card)
+        self.weak.setObjectName("railButton")
+        self.weak.setCheckable(True)
+        self.weak.setStyleSheet(
+            "QPushButton#railButton:checked { background: rgba(209,36,47,0.10);"
+            f" border-color: {WEAK_COLOR}; color: {WEAK_COLOR}; }}")
+        self.hints.bind(self.weak, f"Problem ({_keys('Alt+U')})",
+                        "Red when the transcript has a problem: the checks found one, "
+                        "or you marked it. Click to mark it a problem (with a reason), "
+                        "or, when red, to say it is not a problem. Kept in the GFF3 "
+                        "(curation_flag); it can be approved too")
+        self.weak.clicked.connect(lambda: editor.toggle_weak())
+        self.review = self.weak            # the second button of the row
         # ‹ ›: round arrows as the browser's own Back / Forward
         self.back = self._round_arrow(-1, card)
         self.hints.bind(self.back, "Previous gene of the list below")
@@ -1201,7 +1599,7 @@ class GenePanel(QWidget):
         self.skip.clicked.connect(lambda: editor.step_queue(1))
         # Approve carries a tick and may read "Approved": it gets the wider share
         decide.addWidget(self.approve, 3)
-        decide.addWidget(self.review, 2)
+        decide.addWidget(self.weak, 2)
         decide.addSpacing(2)
         decide.addWidget(self.back)
         decide.addWidget(self.skip)
@@ -1397,6 +1795,26 @@ class GenePanel(QWidget):
 
     # ---- the selected gene ---------------------------------------------------------
 
+    def _place_weak(self) -> None:
+        """The status chips are never cut; Unsure drops "· new RNA" when narrow."""
+        from shiboken6 import isValid
+
+        if not isValid(self) or not isValid(self.weak):
+            return
+        full = "✕ Problem"
+        fm = self.weak.fontMetrics()
+        if fm.horizontalAdvance(full) + 22 > self.weak.width():
+            full = "Problem"
+        if self.weak.text() != full:
+            self.weak.setText(full)
+        for c in (self.state_chip, self.state_chip2):
+            c.setMinimumWidth(c.sizeHint().width() if c.text() else 0)
+
+    def resizeEvent(self, e) -> None:  # noqa: N802
+        super().resizeEvent(e)
+        if getattr(self, "weak", None) is not None and self.weak.isVisibleTo(self):
+            self._place_weak()
+
     def show_state(self, track, fetch, support) -> None:
         got = track.primary() if track is not None else None
         tid = got[1].id if got is not None else None
@@ -1444,6 +1862,10 @@ class GenePanel(QWidget):
         self.evidence.clear()
         self.who.clear()
         rs.set_chip(self.state_chip, "", "")
+        rs.set_chip(self.state_chip2, "", "")
+        self.owner_row.hide()
+        for w in (self.comment_btn, self.comment_note):
+            w.hide()
         gsel = track.doc.genes.get(track.genes_sel[0]) \
             if got is None and track is not None and track.genes_sel else None
         show = got is not None
@@ -1480,11 +1902,18 @@ class GenePanel(QWidget):
             self.fixes.hide()
             return
         g, t = got
-        if t.tag:
+        if shown_tag(t.tag):
             rs.set_chip(self.state_chip, t.tag, _tag_color(t.tag))
         approved = t.tag == "Approved"
         self.approve.setChecked(approved)
         self.approve.setText("Approved" if approved else "Approve")
+        from genomebrowser.widgets import team_live as tl
+
+        self._place_weak()
+        QTimer.singleShot(0, self._place_weak)       # once the row has its width
+        self._place_weak()
+        self.editor.team.dress_approve(self, g, t)     # in a team: ✓ / ✓✓, Confirm
+        self.editor.team.dress_comments(self, g, t)    # in a team: 💬 Comment…
         cds = sum(e - s for s, e in t.cds)
         k = len(t.exons)
         size = f"{k} exon{'' if k == 1 else 's'} · " + (
@@ -1525,11 +1954,21 @@ class GenePanel(QWidget):
         self.fixes.setVisible(bool(ev.suggestions))
         self._mark_shown_fix()
         want = allowed_canonical_sites()
-        found = gm.check_transcript(t, fetch, support, allowed=want)
-        self.issues.setVisible(bool(found))
+        raw = gm.check_transcript(t, fetch, support, allowed=want)
+        found = gm.with_curator_flag(t, raw)      # the curator's word on them
         from genomebrowser.widgets.gene_review import issue_kind
 
+        # the ✕ Problem button: on while a ✕ problem is left (the checks' or marked)
+        self.weak.setChecked(any(issue_kind(i.text) != "minor" for i in found))
+        self.issues.setVisible(bool(found))
         for issue in found:
+            if issue.text.startswith(gm.MARKED_PROBLEM):
+                item = QListWidgetItem(_dot_icon(rs.RED), short_issue(issue.text, t))
+                item.setData(_DOT, "mark:problem")
+                item.setToolTip(issue.text + "\nKept in the GFF3 (curation_flag, "
+                                "curation_reason). Click ✕ Problem to clear it")
+                self.issues.addItem(item)
+                continue
             item = QListWidgetItem(_dot_icon(_KIND_COLOR[issue_kind(issue.text)]),
                                    short_issue(issue.text, t))
             item.setData(_DOT, _issue_mark(issue_kind(issue.text)))
@@ -1719,6 +2158,22 @@ _SPLICE_GC_KEY = "gene_editor/accept_gc_ag"
 _SPLICE_AT_KEY = "gene_editor/accept_at_ac"
 
 
+GOOD_COLOR = "#1a7f37"       # every check passes
+MINOR_COLOR = "#5b2a86"      # only an alternative (GC-AG / AT-AC) splice site
+
+
+def candidate_checks(cand, fetch, support) -> None:
+    """Run a clicked transcript's checks on a predicted isoform: ``cand.issues`` (a
+    list of gm.Issue), ``cand.checked_as`` (the transcript checked) and
+    ``cand.introns_in_reads`` (None without reads)."""
+    tx = gm.Transcript("candidate", strand=cand.strand,
+                       exons=gm.merge_intervals(cand.exons), cds=list(cand.cds or []))
+    cand.checked_as = tx
+    cand.issues = gm.check_transcript(tx, fetch, support, allowed=allowed_canonical_sites())
+    cand.introns_in_reads = (None if support is None else
+                             sum(1 for s, e in tx.introns() if gm.intron_supported(support, s, e)))
+
+
 def allowed_canonical_sites() -> frozenset:
     """GT–AG plus any optional pairs ticked in the Gene editor."""
     s = QSettings()
@@ -1766,18 +2221,24 @@ class IsoformDialog(QDialog):
                 self.sources.append((b, x))
         self.empty = QLabel("", self)
         box.addWidget(self.empty)
-        self.table = QTableWidget(0, 6, self)
-        self.table.setHorizontalHeaderLabels(["Add", "Type", "Event", "Reads", "%",
-                                              "Exons"])
-        self.table.horizontalHeaderItem(3).setToolTip(
+        # "#": the number the isoform carries on the track ("1. read-based (52)")
+        self.table = QTableWidget(0, 8, self)
+        self.table.setHorizontalHeaderLabels(["Add", "#", "Type", "Event", "Reads", "%",
+                                              "Exons", "Checks"])
+        self.table.horizontalHeaderItem(1).setToolTip(
+            "Its number on the track")
+        self.table.horizontalHeaderItem(4).setToolTip(
             "Reads behind the event: those splicing its junction; for intron retention, "
             "the mean read depth through the intron")
-        self.table.horizontalHeaderItem(4).setToolTip(
+        self.table.horizontalHeaderItem(5).setToolTip(
             "Its share: for a splice, its reads out of all reads spliced at the same "
             "donor or acceptor; for intron retention, the depth through the intron out "
             "of that depth plus the reads splicing it out")
-        self.table.horizontalHeaderItem(5).setToolTip(
+        self.table.horizontalHeaderItem(6).setToolTip(
             "Exons of the whole predicted isoform")
+        self.table.horizontalHeaderItem(7).setToolTip(
+            "The checks a clicked transcript gets: splice sites, intron read support, "
+            "start and stop codons. ✓ when all pass; hover a row for the details")
         self.table.verticalHeader().setVisible(False)
         # no cell or row lights up blue: a row's state is its tick, and the track
         self.table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -1788,7 +2249,7 @@ class IsoformDialog(QDialog):
         self.table.viewport().installEventFilter(self)
         head = self.table.horizontalHeader()
         head.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        head.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        head.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         head.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
         self.table.setColumnWidth(0, 44)
         self.rh = self.table.fontMetrics().height() + 6
@@ -1846,7 +2307,10 @@ class IsoformDialog(QDialog):
             tick.toggled.connect(lambda _on: self.ticked.emit(self.ticked_rows()))
             self.table.setCellWidget(r, 0, holder)
             detail = cand.text.split(": ", 1)[1] if ": " in cand.text else ""
-            self.table.setItem(r, 1, QTableWidgetItem(cand.kind))
+            num = QTableWidgetItem(str(r + 1))
+            num.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.table.setItem(r, 1, num)
+            self.table.setItem(r, 2, QTableWidgetItem(cand.kind))
             event = QTableWidgetItem(detail)
             # which exon: numbered 5' to 3' along the transcript the event changes
             where = (f"junction {cand.junction[0] + 1:,}–{cand.junction[1]:,}"
@@ -1855,10 +2319,11 @@ class IsoformDialog(QDialog):
                 (f"{detail} — exons numbered 5'→3' in {cand.based_on}" if cand.based_on
                  else f"{detail} — built from the reads alone")
                 + (f"\n{where}" if where else ""))
-            self.table.setItem(r, 2, event)
-            self.table.setItem(r, 3, QTableWidgetItem(f"{cand.reads:,}"))
-            self.table.setItem(r, 4, QTableWidgetItem(f"{cand.share * 100:.0f}%"))
-            self.table.setItem(r, 5, QTableWidgetItem(str(len(gm.merge_intervals(cand.exons)))))
+            self.table.setItem(r, 3, event)
+            self.table.setItem(r, 4, QTableWidgetItem(f"{cand.reads:,}"))
+            self.table.setItem(r, 5, QTableWidgetItem(f"{cand.share * 100:.0f}%"))
+            self.table.setItem(r, 6, QTableWidgetItem(str(len(gm.merge_intervals(cand.exons)))))
+            self.table.setItem(r, 7, self._checks_item(cand))
             self.table.setRowHeight(r, self.rh)
         if self.sources and not self.chosen_sources():
             text = "Choose at least one mapping track."
@@ -1871,6 +2336,37 @@ class IsoformDialog(QDialog):
 
     def chosen_sources(self) -> list:
         return [x for b, x in self.sources if b.isChecked()]
+
+    @staticmethod
+    def _checks_item(cand) -> QTableWidgetItem:
+        """The Checks cell: ✓ when every check passes, else the first problem in short
+        (and how many more), red (violet for only an alternative splice site); the
+        hover lists every check, as the gene panel does for a clicked transcript."""
+        issues = getattr(cand, "issues", None)
+        tx = getattr(cand, "checked_as", None)
+        item = QTableWidgetItem("")
+        if issues is None:
+            return item
+        lines = []
+        n_in = len(tx.introns()) if tx is not None else 0
+        seen = getattr(cand, "introns_in_reads", None)
+        if n_in and seen is not None:
+            lines.append(f"Introns seen in the reads: {seen} / {n_in}")
+        if not issues:
+            item.setText("✓")
+            item.setForeground(QColor(GOOD_COLOR))
+            item.setToolTip("\n".join(lines + ["All checks pass"]))
+            return item
+        from genomebrowser.widgets.gene_review import issue_kind
+
+        kinds = {issue_kind(i.text) for i in issues}
+        more = len(issues) - 1
+        item.setText(("✕ " if kinds - {"minor"} else "□ ")
+                     + short_issue(issues[0].text, tx) + (f"  (+{more})" if more > 0 else ""))
+        item.setForeground(QColor(WEAK_COLOR if kinds - {"minor"} else MINOR_COLOR))
+        lines += [f"{short_issue(i.text, tx)} — {i.text}" for i in issues]
+        item.setToolTip("\n".join(lines))
+        return item
 
     def _recompute(self) -> None:
         if self.compute is None:
@@ -1897,7 +2393,7 @@ class IsoformDialog(QDialog):
             for r, on in ((self._row, False), (row, True)):
                 if r is None or not 0 <= r < len(self.found):
                     continue
-                for col in range(1, 6):
+                for col in range(1, 8):
                     item = self.table.item(r, col)
                     if item is not None:
                         item.setBackground(self.HOVER if on else QBrush())
@@ -2036,6 +2532,9 @@ class GeneEditor(QObject):
             team_section.holder.setVisible(True)
             if team_section.body.isVisible():
                 self.team_panel.refresh()
+        if track is not None:
+            # the blocks band shows from the start, not only once Team was opened
+            self.team.ensure_blocks(track)
         support = None
         got = track.primary() if track is not None else None
         if got is not None and self.canvas.model is not None:
@@ -2106,6 +2605,8 @@ class GeneEditor(QObject):
     def start_editing(self, i: int) -> None:
         """Edit gene models: a working copy of the annotation opens as a new track, and
         the annotation stays as it is, to compare with."""
+        if not self.team.one_edit_track(self.canvas.tracks[i].path):
+            return                               # only one track is edited at a time
         target = self._working_copy(self.canvas.tracks[i].path)
         if target is not None:
             self.owner._load_tracks([target], [{"editable": True}])
@@ -2124,7 +2625,7 @@ class GeneEditor(QObject):
         for p in fresh:
             out.append(p)
             settings.append({})
-            if gm.has_gene_models(p) and self.ask_mode(p):
+            if gm.has_gene_models(p) and self.ask_mode(p) and self.team.one_edit_track(p):
                 target = self._working_copy(p)
                 if target is not None:
                     out.append(target)
@@ -2345,6 +2846,11 @@ class GeneEditor(QObject):
                 for cand in found:
                     best = gm.best_orf(gm.merge_intervals(cand.exons), cand.strand, fetch)
                     cand.cds = best[1] if best is not None else []
+            # the checks a clicked transcript gets (splice sites, intron reads, CDS),
+            # for the table's Checks column (qian)
+            support = c.read_introns(g.start, g.end, strand=g.strand)
+            for cand in found:
+                candidate_checks(cand, fetch, support)
             return found
 
         # the mapping tracks ticked last time (by file); none of them here: all
@@ -2491,9 +2997,87 @@ class GeneEditor(QObject):
         got = self._selected()
         if got is None:
             return
-        t, _g, tr = got
+        t, g, tr = got
+        if self.team.approve_click(t, g, tr):      # a manager confirms (✓✓)
+            return
         tag = "" if tr.tag == "Approved" else "Approved"
-        self.run(lambda: t.doc.set_tag(tr.id, tag), t)
+        self.run(lambda: self.team.set_tag(t, tr.id, tag), t)
+        self.team.after_approve(t, g.id, tag)
+
+    def confirm_selected(self) -> None:
+        """Status > Confirm: a manager confirms a gene a curator approved (✓✓)."""
+        got = self._selected()
+        if got is not None:
+            t, g, tr = got
+            if self.team.approve_click(t, g, tr):
+                self.refresh()
+
+    def return_selected(self) -> None:
+        """Status > Return to the curator…: a manager sends the gene back."""
+        if self.team.later_click():
+            self.refresh()
+
+    def _raw_checks(self, tr) -> list:
+        """The checks' warnings on a transcript (gm.Issue), as a click shows them."""
+        try:
+            support = self.canvas.read_introns(tr.start, tr.end, strand=tr.strand)
+            return gm.check_transcript(tr, self._fetch(), support,
+                                       allowed=allowed_canonical_sites())
+        except Exception:                 # noqa: BLE001 - a Qt handler must not raise
+            return []
+
+    def _warnings_of(self, tr) -> list[str]:
+        """The transcript's failing checks in short ("Intron 2: no reads")."""
+        return [short_issue(i.text, tr) for i in self._raw_checks(tr)]
+
+    def is_problem(self, tr) -> bool:
+        """Whether the ✕ Problem button is on: a ✕ warning is left after the
+        curator's word (marked by hand, or a check the curator did not clear)."""
+        from genomebrowser.widgets.gene_review import issue_kind
+
+        return any(issue_kind(i.text) != "minor"
+                   for i in gm.with_curator_flag(tr, self._raw_checks(tr)))
+
+    def toggle_weak(self) -> None:
+        """The ✕ Problem button (qian 2026-11-23: Unsure and the checks in one).
+        Off → on: marked a problem by hand, with a reason (curation_flag=problem).
+        On → off: not a problem; the checks' warnings shown now are taken as fine
+        (curation_flag=ok, curation_accepted=their keys), so the ✕ goes although
+        the checks still see them; a warning that comes later still shows."""
+        got = self._selected()
+        if got is None:
+            return
+        t, _g, tr = got
+        on = not self.is_problem(tr)
+        tids = [x for x in t.selected if x in t.doc.tx_gene] or [tr.id]
+        why = ""
+        if on:
+            why, ok = _ask_unsure(self.owner, "; ".join(self._warnings_of(tr)))
+            if not ok:
+                return
+            why = why.strip()
+        raws = {tid: self._raw_checks(t.doc.find(tid)[1]) for tid in tids}
+
+        def change(x) -> None:
+            for k in (*_OLD_WEAK, WEAK_WITH, gm.FLAG_KEY, gm.FLAG_REASON,
+                      gm.FLAG_ACCEPTED):
+                x.attrs.pop(k, None)
+            if on:
+                x.attrs[gm.FLAG_KEY] = "problem"
+                if why:
+                    x.attrs[gm.FLAG_REASON] = gm.escape(why)
+                return
+            keys = sorted({gm.issue_key(i) for i in raws.get(x.id, ())})
+            if keys:                     # the checks see something: say it is fine
+                x.attrs[gm.FLAG_KEY] = "ok"
+                x.attrs[gm.FLAG_ACCEPTED] = gm.escape(" ".join(keys))
+
+        label = "Mark as a problem" if on else "Not a problem"
+
+        def edit() -> None:
+            for tid in tids:
+                t.doc._in_transcript(label, tid, change)
+        self.run(edit, t)
 
     def restore_original(self, gene_id: str) -> None:
         t = self.track()
@@ -2832,10 +3416,24 @@ class GeneEditor(QObject):
             self._queues = {}
         return self._order
 
+    def scope_genes(self, t) -> set[str] | None:
+        """The genes of the chosen Where (my region, a block); None: everywhere."""
+        scope = self.panel.list.scope()
+        if t is None or not scope or not self.team.team_on(t):
+            return None
+        key = (id(t), t.revision, scope, id(getattr(self.team, "_claims", None)))
+        if getattr(self, "_scope_memo", (None,))[0] != key:
+            self._scope_memo = (key, self.team.mode_genes(t, scope))
+        return self._scope_memo[1]
+
     def _queue(self, t, mode: str) -> list[int]:
         """Places in ``_gene_order`` of the genes ‹ › step through."""
         order = self._gene_order(t)
-        key = (mode, self.review.version if mode == "check" else 0)
+        scope = self.panel.list.scope() if self.team.team_on(t) else ""
+        key = (mode, self.review.version if mode == "check" else
+               t.revision if _is_team_mode(mode) or mode in WEAK_MODES else 0,
+               len(self.canvas.tracks) if mode == "weak_new" else 0,
+               scope, t.revision if scope else 0)
         got = self._queues.get(key)
         if got is None:
             if mode == "check":
@@ -2848,8 +3446,23 @@ class GeneEditor(QObject):
             elif mode == "review":
                 got = [i for i, g in enumerate(order)
                        if any(x.tag == "Needs review" for x in g.transcripts)]
+            elif mode == "weak":
+                got = [i for i, g in enumerate(order)
+                       if any(is_weak(x) for x in g.transcripts)]
+            elif mode == "weak_new":
+                from genomebrowser.widgets import team_live as tl
+
+                now = set(tl.evidence_names(self.canvas))
+                got = [i for i, g in enumerate(order)
+                       if any(weak_new_rna(x, now) for x in g.transcripts)]
+            elif _is_team_mode(mode):
+                keep = self.team.mode_genes(t, mode)
+                got = [i for i, g in enumerate(order) if g.id in keep]
             else:
                 got = list(range(len(order)))
+            where = self.scope_genes(t)
+            if where is not None:
+                got = [i for i in got if order[i].id in where]
             self._queues = {k: v for k, v in self._queues.items() if k[0] != mode}
             self._queues[key] = got
         return got
@@ -2891,7 +3504,7 @@ class GeneEditor(QObject):
         else:
             k = bisect_left(queue, here) - 1
         if not queue or not 0 <= k < len(queue):
-            last = {"check": "to fix", "open": "not approved",
+            last = {"check": "with problems", "open": "not approved",
                     "review": "to review"}.get(mode, "")
             self.panel.list.count.setText(
                 ("No more genes" + (" " + last if last else "")) if step > 0
@@ -2926,7 +3539,8 @@ class GeneEditor(QObject):
         queue = self._queue(t, mode)
         here = self._current_place(t)
         n = len(queue)
-        noun = "genes" + ("" if mode == "all" else " " + SHOW_NOUN[mode])
+        noun = "genes" + ("" if mode == "all" else " " + _show_noun(mode)) \
+            + (_scope_noun(p.list.scope()) if self.team.team_on(t) else "")
         if n == 1:
             noun = noun.replace("genes", "gene").replace("need ", "needs ")
         if here is not None and here == int(here):
@@ -2934,9 +3548,9 @@ class GeneEditor(QObject):
 
             k = bisect_left(queue, int(here))
             if k < n and queue[k] == int(here):
-                p.list.set_count(f"{k + 1:,} of {n:,} {noun}")
+                p.list.set_count(f"{k + 1:,} / {n:,}", f"{k + 1:,} of {n:,} {noun}")
                 return
-        p.list.set_count(f"{n:,} {noun}" if n else f"No {noun}")
+        p.list.set_count(f"{n:,}", f"{n:,} {noun}" if n else f"No {noun}")
 
     DONE_TAGS = ("Approved", "Finished")
 
@@ -3166,6 +3780,9 @@ class GeneEditor(QObject):
         act("rename_gene", "Rename gene…", self.rename_gene)
         act("attrs", "Information editor…", self.edit_attributes, "Alt+E")
         act("approve", "Approve", self.toggle_approve, "Alt+A")
+        act("weak", "Problem…", self.toggle_weak, "Alt+U")
+        act("confirm", "Confirm", self.confirm_selected)
+        act("return", "Return to the curator…", self.return_selected)
         act("edge_next", "Next exon edge", lambda: self.jump_edge(1), "]")
         act("edge_prev", "Previous exon edge", lambda: self.jump_edge(-1), "[")
         act("tx_next", "Next transcript", lambda: self.jump_transcript(1), "}")
@@ -3210,8 +3827,19 @@ class GeneEditor(QObject):
         for key in ("save_as", "next", "prev", "problem", "new_gene",
                     "paste", "export", "split"):
             a[key].setEnabled(doc is not None)
-        for key in ("edge_next", "edge_prev", "approve"):
+        for key in ("edge_next", "edge_prev", "approve", "weak"):
             a[key].setEnabled(picked)
+        a["weak"].setCheckable(True)
+        a["approve"].setCheckable(True)
+        got = t.primary() if picked else None
+        a["weak"].setChecked(bool(got and self.is_problem(got[1])))
+        a["approve"].setChecked(bool(got and got[1].tag in self.DONE_TAGS))
+        team = getattr(self, "team", None)
+        in_team, can_confirm, can_return = team.confirm_state(t, got) \
+            if team is not None else (False, False, False)
+        a["confirm"].setVisible(in_team)
+        a["confirm"].setEnabled(can_confirm)
+        a["return"].setVisible(can_return)
         for key in ("tx_next", "tx_prev"):
             a[key].setEnabled(doc is not None)
         for key in ("copy", "rename", "flip", "delete", "split_t", "add_exon",
@@ -3248,6 +3876,10 @@ class GeneEditor(QObject):
             keys_text = a.shortcut().toString(_K.SequenceFormat.NativeText)
             b = menu.addAction(f"{a.text()}\t{keys_text}" if keys_text else a.text())
             b.setEnabled(a.isEnabled())
+            b.setVisible(a.isVisible())
+            if a.isCheckable():
+                b.setCheckable(True)
+                b.setChecked(a.isChecked())
             b.setToolTip(a.toolTip())
             b.triggered.connect(lambda _on=False, a=a: a.trigger())
 
@@ -3263,13 +3895,7 @@ class GeneEditor(QObject):
         gene = menu.addMenu("Gene")
         self._add(gene, "new_gene", "assemble", "dup_gene", "rename_gene", "merge_g", "", "delete_gene")
         self._types_menu(gene)
-        tags = menu.addMenu("Status")
-        self._add(tags, "approve", "")
-        for name in gm.TAGS:
-            tags.addAction(name, lambda n=name: self.set_tag(n))
-        tags.addAction("Other…", lambda: self.set_tag(None))
-        tags.addSeparator()
-        tags.addAction("Clear status", lambda: self.set_tag(""))
+        self._status_entries(menu.addMenu("Status"))
         copy = menu.addMenu("Copy sequence")
         for label, kind in (("Genomic", "genomic"), ("cDNA (spliced)", "exon"),
                             ("CDS", "cds"), ("Protein", "protein")):
@@ -3299,12 +3925,14 @@ class GeneEditor(QObject):
         kinds.setEnabled(got is not None)
 
     def _status_menu(self, menu: QMenu) -> None:
-        tags = menu.addMenu("Status")
-        self._add(tags, "approve", "")
-        for name in gm.TAGS:
-            tags.addAction(name, lambda n=name: self.set_tag(n))
-        tags.addAction("Other…", lambda: self.set_tag(None))
-        tags.addSeparator()
+        self._status_entries(menu.addMenu("Status"))
+
+    def _status_entries(self, tags: QMenu) -> None:
+        """Approve and Unsure (both may be on), in a team Confirm (grey but
+        for a manager on a gene a curator approved) and Return…, then Clear status.
+        (Finished, TBD, Needs review and Other… are gone: qian 2026-11-23.)"""
+        self._update_actions()
+        self._add(tags, "approve", "weak", "confirm", "return", "")
         tags.addAction("Clear status", lambda: self.set_tag(""))
 
     def _go_menu(self, menu: QMenu) -> None:
@@ -3369,6 +3997,7 @@ class GeneEditor(QObject):
         elif t.kind == gt.KIND_ANNOTATION and gm.can_edit(t.path):
             menu.addAction("Edit gene models", lambda: self.start_editing(i))
             menu.addSeparator()
+        self.team.fill_track_entries(menu, t)      # RNA tracks: Use for gene checks
 
     def fill_context_menu(self, menu: QMenu, i: int) -> bool:
         """A right-click in a track body. On a curated track the gene commands, with the
@@ -3425,6 +4054,7 @@ class GeneEditor(QObject):
                     menu.addAction("Hide history models" if showing
                                    else "Show history models",
                                    lambda g=gid: self.team.toggle_history_models(t, g))
+                self.team.fill_comment_entries(menu, t, gid)
                 menu.addSeparator()
             if on_gene:
                 self._fill_gene_menu(menu)
@@ -3435,9 +4065,12 @@ class GeneEditor(QObject):
                 self._add(menu, "new_gene", "", "paste")
                 self._add(menu, "", "prev", "next")
             menu.addSeparator()
+            self.team.fill_block_menu(menu, t)        # in a team: the block here
             self.owner._fill_track_menu(menu.addMenu("Track"), i)
             return True
         if t.kind == gt.KIND_ANNOTATION and hits:
+            # another GFF: copy its gene into the edit track; a team block: comment
+            self.team.fill_copy_entries(menu, t, hits[0])
             # Same Copy sequence as the editing track (genomic / cDNA / CDS / protein)
             self._add_get_sequence_menu(menu, hits[0])
             menu.addSeparator()

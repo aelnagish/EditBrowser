@@ -10,6 +10,9 @@ Each unit (gene) is merged against the version both sides started from (the base
   only one side changed is taken from that side. The result must still be a sound
   gene (parts in order, not overlapping, the CDS inside exons, one strand), and the
   spans are recomputed;
+* the same model on both sides, only the transcript ends moved a little (``tolerance``
+  bp: every intron and the CDS the same; UTR ends are rarely known to the base): no
+  conflict, the version curated first stays (so its curator keeps the credit);
 * otherwise a conflict. With ``prefer`` (the team's Sync) nothing stops: one version
   is shown for now and the other is kept beside it (a ``#two/<gene>`` unit) until the
   two curators settle it. Without it the conflict is returned for the caller.
@@ -35,6 +38,7 @@ class StateMerge:
     new_blobs: dict[str, str] = field(default_factory=dict)   # hash -> text made here
     warnings: list[str] = field(default_factory=list)
     two: list[str] = field(default_factory=list)   # units now kept in two versions
+    near: list[str] = field(default_factory=list)  # same model, ends apart: one kept
 
 
 def _pick(b, o, t):
@@ -172,6 +176,95 @@ def merge_transcripts(base: str, ours: str, theirs: str) -> str | None:
     return "\n".join(out) + "\n"
 
 
+# ---- the same model, the ends a little apart ---------------------------------------
+
+UTR_TOLERANCE = 30          # bp the 5' / 3' end of a transcript may differ (team default)
+_TAG_ATTRS = ("curation_status", "approved_by", "approved_at", "Note")
+
+
+def _exons(lines: list[ser.Feature]) -> list[tuple[int, int]]:
+    """A transcript's exons (1-based, closed); from its CDS and UTRs when it has no exon
+    lines."""
+    ex = sorted((f.start, f.end) for f in lines[1:] if f.type == "exon")
+    if ex:
+        return ex
+    parts = sorted((f.start, f.end) for f in lines[1:]
+                   if f.type in ("CDS", "five_prime_UTR", "three_prime_UTR", "UTR"))
+    out: list[list[int]] = []
+    for a, z in parts:
+        if out and a <= out[-1][1] + 1:
+            out[-1][1] = max(out[-1][1], z)
+        else:
+            out.append([a, z])
+    return [(a, z) for a, z in out]
+
+
+def _cds(lines: list[ser.Feature]) -> list[tuple[int, int]]:
+    return sorted((f.start, f.end) for f in lines[1:] if f.type == "CDS")
+
+
+def _head_key(f: ser.Feature) -> str:
+    """A transcript's or gene's own line without its span, stamps or status."""
+    g = ser.Feature(f.seqid, f.source, f.type, 0, 0, f.score, f.strand, f.phase,
+                    [(k, v) for k, v in f.attrs
+                     if k not in ser.STAMP_ATTRS and k not in _TAG_ATTRS])
+    return g.line()
+
+
+def ends_apart(a: list[ser.Feature], b: list[ser.Feature]) -> tuple[int, int] | None:
+    """How far apart the two ends of two versions of a transcript are (bp, start and
+    end), when they are the same model otherwise: one strand, every intron (so every
+    splice site) the same, the same CDS. None when they are not."""
+    if a[0].strand != b[0].strand or _head_key(a[0]) != _head_key(b[0]):
+        return None
+    ea, eb = _exons(a), _exons(b)
+    if not ea or len(ea) != len(eb):
+        return None
+    for i in range(len(ea) - 1):
+        if ea[i][1] != eb[i][1] or ea[i + 1][0] != eb[i + 1][0]:
+            return None
+    if _cds(a) != _cds(b):
+        return None
+    return abs(ea[0][0] - eb[0][0]), abs(ea[-1][1] - eb[-1][1])
+
+
+def near_same(ours: str | None, theirs: str | None, tolerance: int) -> tuple[int, int] | None:
+    """Two versions of a gene that are the same model but for transcript ends at most
+    ``tolerance`` bp apart: the largest (start, end) distance; None otherwise. Their
+    transcripts pair up by ID, else by their intron chains."""
+    if tolerance <= 0 or ours is None or theirs is None:
+        return None
+    so, st = df.structure(ours), df.structure(theirs)
+    if so is None or st is None or so.root.id != st.root.id:
+        return None
+    if _head_key(so.root) != _head_key(st.root) or len(so.transcripts) != len(st.transcripts):
+        return None
+    left = dict(st.transcripts)
+    worst = (0, 0)
+    for tid, lines in so.transcripts.items():
+        other = left.pop(tid, None)
+        if other is None:
+            other = next((v for k, v in left.items() if ends_apart(lines, v) is not None
+                          and max(ends_apart(lines, v)) <= tolerance), None)
+            if other is None:
+                return None
+            left = {k: v for k, v in left.items() if v is not other}
+        got = ends_apart(lines, other)
+        if got is None or max(got) > tolerance:
+            return None
+        worst = (max(worst[0], got[0]), max(worst[1], got[1]))
+    return worst
+
+
+def first_made(ours: str, theirs: str) -> str:
+    """"ours" or "theirs": the version curated first (the earlier stamp on its gene
+    or transcripts), the same answer on every computer."""
+    def when(text: str):
+        stamps = [f.attr("last_edited") for f in ser.features(text) if f.attr("last_edited")]
+        return (min(stamps) if stamps else "~", ser.digest(text))
+    return "ours" if when(ours) <= when(theirs) else "theirs"
+
+
 def default_prefer(owner=None):
     """Which of two versions of a gene is shown until its curators settle it: the one
     by the curator who holds the gene's block (``owner(unit) -> name``), else the one
@@ -193,13 +286,18 @@ def default_prefer(owner=None):
 
 
 def merge_states(base: dict[str, str], ours: dict[str, str], theirs: dict[str, str],
-                 load, prefer=None, names: tuple[str, str] = ("", "")) -> StateMerge:
+                 load, prefer=None, names: tuple[str, str] = ("", ""),
+                 tolerance: int = 0) -> StateMerge:
     """Merge states of unit -> blob hash; ``load(hash)`` gives a unit's text.
 
     ``prefer(unit, ours_text, theirs_text) -> "ours" | "theirs"``: with it a gene both
     sides changed differently is no conflict: that version is shown and the other is
     kept under ``#two/<unit>`` (``names``: who to name for a version with no curator
-    stamp, ours and theirs)."""
+    stamp, ours and theirs).
+
+    ``tolerance`` (bp, 0: off): a gene both sides curated to the same model, with the
+    transcript ends at most this far apart, is no conflict: the version made first
+    stays (``auto`` says how far apart the ends were)."""
     merged = dict(ours)
     result = StateMerge(merged, [])
     touched: list[str] = []
@@ -229,6 +327,20 @@ def merge_states(base: dict[str, str], ours: dict[str, str], theirs: dict[str, s
                     result.new_blobs[h] = text
                     merged[key] = h
                     result.auto[key] = "merged piece by piece"
+                    touched.append(key)
+                    continue
+            if side is None and texts[1] and texts[2] and not key.startswith("#"):
+                apart = near_same(texts[1], texts[2], tolerance)
+                if apart is not None:
+                    side = first_made(texts[1], texts[2])
+                    who = ser.author_of(texts[1 if side == "ours" else 2])
+                    result.auto[key] = (f"same model, 5' end {apart[0]} bp and 3' end "
+                                        f"{apart[1]} bp apart: "
+                                        f"{who + chr(39) + 's' if who else 'the first'} "
+                                        "version (curated first) stays")
+                    result.near.append(key)
+                    if side == "theirs":
+                        merged[key] = t
                     touched.append(key)
                     continue
             if side is None and prefer is not None and key not in (ser.HEADER, ser.FASTA):

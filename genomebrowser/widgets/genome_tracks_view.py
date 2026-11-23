@@ -38,6 +38,7 @@ ALN_SQUISH_H = 4
 ALN_COLLAPSE_H = 2          # collapsed: 2 px lines, no gap, a density picture
 NOTE_H = 14
 TRACK_GAP = 6
+OVERLAY_H = 16              # a band under a track's rows for spans laid over it (blocks)
 MISSING_SEQ_NOTE = "No reads:"   # a BAM with no sequence by the name in view
 ROWS_AIR = 2                # at most this under the last read row, in every display mode
 DEFAULT_ANN_ROWS = 8
@@ -1202,6 +1203,73 @@ class GenomeTracksMixin:
         if fn is not None and self.model is not None:
             fn(self.model.ref_id)
 
+    @staticmethod
+    def _overlay_h(t) -> int:
+        """Extra room for ``t.overlay_spans``: none, the band uses the track's top
+        row (the track leaves that row free while it has spans)."""
+        return 0
+
+    def _paint_overlay_spans(self, p, t, top, bp0, bp1) -> None:
+        """``t.overlay_spans`` {seqid: [(start, end, colour, mark, label)]} as a band
+        in the track's top row: one bar per span in its colour, ``mark`` (a small
+        round QPixmap: whose it is) at its right end, and ``label`` under the bar."""
+        spans = getattr(t, "overlay_spans", None)
+        if not spans:
+            return
+        ref = self.model.ref_id
+        got = spans.get(ref)
+        if got is None and hasattr(t, "resolve"):
+            got = spans.get(t.resolve(ref))
+        if not got:
+            return
+        rh = self._row_h(t)
+        y = top + 5           # room above for the round mark
+        bar_h = 6
+        font = QFont(self.font())
+        font.setPointSizeF(max(7.0, font.pointSizeF() - 2))
+        fm = QFontMetrics(font)
+        need_h = 5 + bar_h + 3 + fm.height() + 2
+        # thin rows (on a Mac about 21 px): the band takes two rows, so its label fits;
+        # in Squished it stays one row with no label
+        rows = 1 if rh >= need_h or self._mode(t) == MODE_SQUISHED else \
+            min(3, -(-need_h // max(1, rh)))
+        if t.__dict__.get("overlay_rows", 1) != rows:
+            t.overlay_rows = rows
+            t.revision = getattr(t, "revision", 0) + 1     # genes move: redraw tiles
+            from PySide6.QtCore import QTimer
+
+            QTimer.singleShot(0, self._tracks_changed)      # not inside this paint
+            QTimer.singleShot(0, self.viewport().update)
+        with_text = rows * rh >= need_h
+        p.save()
+        p.setFont(font)
+        view_x0, view_x1 = self.x_of(bp0), self.x_of(bp1 + 1)
+        for span in got:
+            start, end, color, mark = span[:4]
+            label = span[4] if len(span) > 4 else ""
+            if end < bp0 or start > bp1 + 1:
+                continue
+            x0, x1 = self.x_of(max(start, bp0)), self.x_of(min(end, bp1 + 1))
+            if x1 - x0 < 1:
+                continue
+            # a 2 px gap where one block meets the next, so neighbours stay apart
+            gap = 2 if x1 - x0 > 6 else 0
+            p.fillRect(QRectF(x0, y, x1 - x0 - gap, bar_h), QColor(color))
+            side = 14
+            room_mark = mark is not None and end <= bp1 + 1 and x1 - x0 > side + 6
+            if room_mark:
+                p.drawPixmap(QRectF(x1 - side - 3, y + bar_h / 2 - side / 2, side, side),
+                             mark, QRectF(mark.rect()))
+            if with_text and label:
+                # under the bar, from the block's left edge (or the view's), kept in it
+                lx0 = max(x0, view_x0) + 2
+                lx1 = min(x1, view_x1) - 4
+                if lx1 - lx0 > 24:
+                    text = fm.elidedText(label, Qt.TextElideMode.ElideRight, int(lx1 - lx0))
+                    p.setPen(QColor(color).darker(150))
+                    p.drawText(QPointF(lx0, y + bar_h + 3 + fm.ascent()), text)
+        p.restore()
+
     def _aln_reads_here(self, t) -> bool:
         """Whether this alignment/junction track draws reads in the current view
         (False past BAM_READ_WINDOW: coverage / note only)."""
@@ -1221,8 +1289,8 @@ class GenomeTracksMixin:
             return self.rows_height(t) + TRACK_GAP
         if t.kind == gt.KIND_ANNOTATION:
             if t.settings.get("show_all"):
-                return self._shown_rows(t) * self._row_h(t) + TRACK_GAP
-            return self.rows_height(t) + TRACK_GAP
+                return self._shown_rows(t) * self._row_h(t) + TRACK_GAP + self._overlay_h(t)
+            return self.rows_height(t) + TRACK_GAP + self._overlay_h(t)
         # zoomed out past the read window: no empty row stack under coverage
         if not self._aln_reads_here(t):
             band = self._aln_cov_band(t)
@@ -3862,6 +3930,7 @@ class GenomeTracksMixin:
             self._paint_gene_marks(p, t, top, bp0, bp1, rh, max_rows, body_h,
                                    checks=getattr(self, "_wrap_origin", None) is not None
                                    or getattr(self, "_exporting", False))
+            self._paint_overlay_spans(p, t, top, bp0, bp1)
 
     # ---------------------------------------------------------------- curated gene models
 
@@ -3911,7 +3980,8 @@ class GenomeTracksMixin:
 
             if len(cache) > 20_000:
                 cache.clear()
-            found = gm.check_transcript(tr, self._reference_bases(), support, allowed=want)
+            found = gm.with_curator_flag(   # the curator's ✕ Problem button counts
+                tr, gm.check_transcript(tr, self._reference_bases(), support, allowed=want))
             got = cache[key] = bool(found)
             # the kinds, for the mark before the name (□ GC-AG / AT-AC, ✕ the rest)
             kinds = t.__dict__.setdefault("_flag_kinds", {})
@@ -4313,11 +4383,21 @@ class GenomeTracksMixin:
         minor = QColor(GENE_MINOR)
         support_by = {}
         for it, row in shown:
-            if row >= max_rows or "_tid" not in it.info:
+            if row >= max_rows:
+                continue
+            if "_tid" in it.info:
+                _g, tr = t.doc.find(it.info["_tid"])
+                sites = self._splice_sites_of(t, tr, fetch) if fetch is not None else []
+            elif it.info.get("_preview") is not None and it.blocks:
+                # a predicted isoform (Assemble isoforms): the same checks as a model,
+                # so its splice sites and intron support show before it is added (qian)
+                tr = gm.Transcript(f"preview {it.info['_preview']}", strand=it.strand,
+                                   exons=[(s0, e0) for s0, e0, *_r in it.blocks])
+                sites = (gm.splice_sites(tr, fetch, allowed=self._canonical_sites())
+                         if fetch is not None else [])
+            else:
                 continue
             y = top + row * rh
-            _g, tr = t.doc.find(it.info["_tid"])
-            sites = self._splice_sites_of(t, tr, fetch) if fetch is not None else []
             bases: list = []
             for site in sites:
                 if site.canonical:

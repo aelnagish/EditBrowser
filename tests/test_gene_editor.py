@@ -406,11 +406,17 @@ def test_adding_an_annotation_offers_editing(qapp, browser, tmp_path, monkeypatc
     plain.write_text("chr1\t2\t12\tTE1\n")
     asked = []
     monkeypatch.setattr(browser.genes, "ask_mode", lambda p: asked.append(p.name) or True)
+    # only one track is edited (qian 2026-11-22): asked, and the one before stops
+    before = [t.name for t in browser.genes.tracks()]
+    monkeypatch.setattr(type(browser.genes.team), "ask_choice",
+                        lambda self, *a: asked.append("one") or True)
     browser.genes.add_files([other, plain])
-    _wait(qapp, browser, 5)
-    assert asked == ["other.gff3"]
+    _wait(qapp, browser, 4)
+    assert asked == ["other.gff3", "one"]
     names = [t.name for t in browser.canvas.tracks]
     assert "other.gff3" in names and "other (editing)" in names and "plain.bed" in names
+    assert [t.name for t in browser.genes.tracks()] == ["other (editing)"]
+    assert not set(before) & set(names)
 
 
 def test_paste_and_export(qapp, browser, tmp_path, monkeypatch):
@@ -465,7 +471,7 @@ def test_gene_list_and_approve_toggle(qapp, browser):
     panel.set_queue("all")
     assert lst.model.rowCount() == 2
     lst.search.setText("t2")
-    assert lst.model.rowCount() == 1 and lst.count.text() == "1 match"
+    assert lst.model.rowCount() == 1 and lst.count.text() == "1"
     lst._picked(lst.model.index(0))
     t = _track(browser)
     assert t.selected == ["t2"]
@@ -487,9 +493,9 @@ def test_gene_list_and_approve_toggle(qapp, browser):
     t.doc.set_tag("t2", "Needs review")
     t.sync()
     g.refresh()
-    panel.set_queue("review")
+    # an old "Needs review" (no such list now): simply not approved
+    panel.set_queue("open")
     assert [r[5] for r in lst.model.rows] == ["t2"]
-    assert lst.model.rows[0][2] == "Needs review" or lst.model.rows[0][2]
     panel.set_queue("check")
 
 
@@ -1764,6 +1770,9 @@ def test_isoform_dialog_shift_click_ticks_a_range(qapp):
     found = [gm.IsoformCandidate("exon skipping", f"e{k}", [(0, 10), (50, 60)], 5, "t",
                                  "+", (10, 50)) for k in range(5)]
     d = ge.IsoformDialog(gm.Gene("g", "c"), found)
+    # the number each isoform has on the track ("1. exon skipping (5)")
+    assert d.table.horizontalHeaderItem(1).text() == "#"
+    assert [d.table.item(r, 1).text() for r in range(5)] == ["1", "2", "3", "4", "5"]
     for b in d.ticks:
         b.setChecked(False)
     d._toggle(1, 1, shift=False)
@@ -1771,6 +1780,34 @@ def test_isoform_dialog_shift_click_ticks_a_range(qapp):
     assert d.ticked_rows() == {1, 2, 3}
     d._toggle(0, 1, shift=True)                 # from 3 back to 0: all off like row 0's flip
     assert d.ticked_rows() == {0, 1, 2, 3}
+
+
+def test_isoform_dialog_checks_column(qapp):
+    """Each predicted isoform gets a clicked transcript's checks: splice sites and
+    intron reads, ✓ when all pass, the first problem (and how many more) otherwise."""
+    from genomebrowser.widgets import gene_editor as ge
+
+    ref = "A" * 10 + "GT" + "A" * 36 + "AG" + "A" * 10 + "GC" + "A" * 26 + "AC" + "A" * 20
+    fetch = lambda s, e: ref[s:e]
+    good = gm.IsoformCandidate("read-based", "a", [(0, 10), (50, 60)], 5, "", "+")
+    bad = gm.IsoformCandidate("read-based", "b", [(0, 10), (50, 60), (90, 110)], 5, "",
+                              "+")
+    support = {(10, 50): 9}
+    for c in (good, bad):
+        ge.candidate_checks(c, fetch, support)
+    assert [i.text for i in good.issues if "Intron" in i.text] == []
+    assert good.introns_in_reads == 1
+    texts = [i.text for i in bad.issues if "Intron" in i.text]
+    assert any("GC…AC" in t for t in texts) and any("no read support" in t for t in texts)
+    d = ge.IsoformDialog(gm.Gene("g", "c"), [good, bad])
+    assert d.table.horizontalHeaderItem(7).text() == "Checks"
+    good.issues = []
+    d._fill([good, bad])
+    assert d.table.item(0, 7).text() == "✓"
+    cell = d.table.item(1, 7)
+    assert cell.text().startswith("✕ Intron 2: GC-AC") and "(+" in cell.text()
+    assert "Introns seen in the reads: 1 / 2" in cell.toolTip()
+    assert "no reads" in cell.toolTip()
 
 
 def test_transcripts_are_drawn_in_name_order(browser):
@@ -1823,15 +1860,17 @@ def test_to_check_list_and_stepping(qapp, browser):
     p.set_queue("check")
     g.refresh()
     assert [r[5] for r in p.list.model.rows] == ["t1", "t2"]
-    assert "2 genes to fix" in p.list.count.text()
+    assert p.list.count.text() == "2"
+    assert p.list.count.tip_lines == ["2 genes with problems"]
     g.check_picked("t2")
     assert t.selected == ["t2"]
-    assert p.mode() == "check" and p.list.count.text() == "2 of 2 genes to fix"
+    assert p.mode() == "check" and p.list.count.text() == "2 / 2"
+    assert p.list.count.tip_lines == ["2 of 2 genes with problems"]
     assert p.list.view.selectionModel().isSelected(p.list.model.index(1))
     assert not g.step_queue(1)                             # nothing after it
     p.set_queue("all")
     assert g.step_queue(-1) and t.selected == ["t1"]
-    assert p.list.count.text() == "1 of 2 genes"
+    assert p.list.count.text() == "1 / 2"
     # an edit re-checks only that gene
     t.doc.set_tag("t1", "Approved")
     t.sync()

@@ -242,7 +242,7 @@ def test_sync_with_team_and_the_panel(qapp, tmp_path, monkeypatch):
     t.doc.set_exon_edge("t2", 0, "end", 1450)
     t.sync()
     g.team.sync()
-    at.doc.set_exon_edge("t2", 0, "end", 1480)
+    at.doc.set_exon_edge("t2", 0, "end", 1300)   # 150 bp apart: not the same model
     at.sync()
     a.team.sync()
     assert "both versions are kept" in a.team.last_result, a.team.last_result
@@ -606,11 +606,18 @@ def test_blocks_who_works_where(qapp, tmp_path, monkeypatch):
     [mine] = g.team.my_blocks(repo)
     g.refresh()
     assert f"Block {mine}: 1 genes" in p.blocks_text.text()
-    track = next(x for x in bob.canvas.tracks if getattr(x, "team_blocks", False))
-    names = sorted(it.name for it, _row in track.fetch("c", 0, 4000))
-    assert f"Block {mine} · Bob" in names and sum("free" in n for n in names) == 2
-    assert track.path.is_file() and "Bob" in track.path.read_text()
-    assert not bob.canvas.grab().isNull()            # the Blocks track is drawn
+    # the blocks are a band inside the edited track: no separate Blocks track
+    assert not any(getattr(x, "team_blocks", False) for x in bob.canvas.tracks)
+    spans = t.overlay_spans["c"]
+    assert len(spans) == 3
+    assert sum(sp[3] is None for sp in spans) == 2         # two Not assigned, grey
+    assert sum(sp[2] == "#c3c9d0" for sp in spans) == 2
+    assert f"Block {mine} · Bob" in [sp[4] for sp in spans]
+    assert not bob.canvas.grab().isNull()            # the band is drawn
+    g.team.set_blocks_shown(False)                   # right-click > Show blocks
+    assert not t.overlay_spans
+    g.team.set_blocks_shown(True)
+    assert len(t.overlay_spans["c"]) == 3
     # a block that is taken cannot be taken again
     assert not team.take("Alice", mine)
     # two curators take the same block before seeing each other: the earlier holds it

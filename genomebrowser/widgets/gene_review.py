@@ -31,6 +31,8 @@ def issue_kind(text: str) -> str:
     non-canonical site) or "cds"."""
     import re
 
+    if text.startswith(gm.MARKED_PROBLEM):
+        return "marked"
     if "read support" in text:
         return "reads"
     if text.startswith("Intron"):
@@ -108,8 +110,8 @@ class GeneReview(QObject):
         """Alignment tracks whose junctions cover the whole genome cheaply."""
         out = []
         for x in getattr(self.editor.canvas, "tracks", []):
-            if x.kind != gt.KIND_ALIGNMENT:
-                continue
+            if x.kind != gt.KIND_ALIGNMENT or x.settings.get("gene_checks") is False:
+                continue                     # not an RNA track, or left out by the user
             try:
                 if x.has_junction_cache() and x.has_spliced_reads():
                     out.append(x)
@@ -215,7 +217,9 @@ class GeneReview(QObject):
         for tr in g.transcripts:
             sup = self._support(tracks, g, tr.strand) if tracks and tr.introns() else (
                 {} if tracks else None)
-            found = gm.check_transcript(tr, fetch, sup, allowed=want)
+            # the curator's ✕ Problem / not a problem is part of the answer
+            found = gm.with_curator_flag(tr, gm.check_transcript(tr, fetch, sup,
+                                                                 allowed=want))
             if found:
                 name = g.name if len(g.transcripts) == 1 else f"{g.name} · {tr.name}"
                 out.append(Flag(g, tr.id, name, g.seqid, tr.start, tr.end, found,

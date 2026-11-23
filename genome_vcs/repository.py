@@ -104,6 +104,7 @@ class MergeResult:
     conflicts: list[Conflict] | None = None
     warnings: list[str] | None = None
     two: list[str] | None = None    # genes now kept in two versions (never a stop)
+    near: list[str] | None = None   # the same model, only the ends apart: one kept
 
 
 @dataclass
@@ -351,14 +352,21 @@ class Repository:
         path = self.working
         if not path.is_file():
             raise VCSError(f"The annotation file {path} is missing.")
-        units = ser.split_units(path.read_text(encoding="utf-8"))
-        self.db.execute("BEGIN")
-        try:
-            out = {k: self.put_blob(v) for k, v in units.items()}
-            self.db.execute("COMMIT")
-        except Exception:
-            self.db.execute("ROLLBACK")
-            raise
+        raw = path.read_bytes()
+        key = hashlib.sha1(raw).hexdigest()
+        cached = self.__dict__.get("_working_cache")
+        if cached is not None and cached[0] == key:
+            out = dict(cached[1])       # the same text as last time: no new split
+        else:
+            units = ser.split_units(raw.decode("utf-8"))
+            self.db.execute("BEGIN")
+            try:
+                out = {k: self.put_blob(v) for k, v in units.items()}
+                self.db.execute("COMMIT")
+            except Exception:
+                self.db.execute("ROLLBACK")
+                raise
+            self._working_cache = (key, dict(out))
         # the kept second versions are not in the file: they stay as they are
         out.update({k: h for k, h in self.state(self.head_commit()).items()
                     if ser.is_extra(k)})
@@ -602,13 +610,15 @@ class Repository:
     def merging(self) -> bool:
         return bool(self._get("merge_state", "theirs"))
 
-    def merge(self, branch: str, author: str | None = None, prefer=None) -> MergeResult:
+    def merge(self, branch: str, author: str | None = None, prefer=None,
+              tolerance: int = 0) -> MergeResult:
         """Merge another branch into this one, gene by gene. Without conflicts this makes
         the merge commit; with conflicts the working file keeps our version of those
         genes until ``resolve`` and ``finish_merge``.
 
         With ``prefer`` (see ``merge.merge_states``) the merge never stops: a gene both
-        sides changed differently keeps both versions (``two_versions``)."""
+        sides changed differently keeps both versions (``two_versions``). ``tolerance``:
+        the same model with transcript ends this many bp apart is no conflict."""
         self._need_clean("merging")
         theirs = self.resolve_ref(branch)
         ours = self.head_commit()
@@ -627,7 +637,7 @@ class Repository:
         base = self.merge_base(ours, theirs)
         other = branch.split("/")[-1]
         sm = mg.merge_states(self.state(base), self.state(ours), self.state(theirs), self.blob,
-                             prefer, (self.head.split("/")[-1], other))
+                             prefer, (self.head.split("/")[-1], other), tolerance)
         for text in sm.new_blobs.values():
             self.put_blob(text)
         n = sum(1 for how in sm.auto.values() if how != "ours")
@@ -637,7 +647,7 @@ class Repository:
                 f"{', …' if len(sm.two) > 5 else ''})" if sm.two else "")
             cid = self.commit(note, author, state=sm.merged, parent2=theirs)
             self.write_working(sm.merged)
-            return MergeResult(branch, "merged", cid, n, [], sm.warnings, sm.two)
+            return MergeResult(branch, "merged", cid, n, [], sm.warnings, sm.two, sm.near)
         self.db.execute("BEGIN")
         self._set("merge_state", "theirs", theirs)
         self._set("merge_state", "branch", branch)
@@ -645,7 +655,8 @@ class Repository:
         self.db.executemany("INSERT OR REPLACE INTO conflicts VALUES (?,?,?,?)", sm.conflicts)
         self.db.execute("COMMIT")
         self.write_working(sm.merged)
-        return MergeResult(branch, "conflicts", None, n, self.conflicts(), sm.warnings)
+        return MergeResult(branch, "conflicts", None, n, self.conflicts(), sm.warnings,
+                           near=sm.near)
 
     def conflicts(self) -> list[Conflict]:
         out = []
