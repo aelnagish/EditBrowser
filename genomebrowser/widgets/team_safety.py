@@ -431,9 +431,7 @@ class TeamSafety:
         for name, tip in sources:
             if not tip or tip in have:
                 continue
-            base = repo.merge_base(head, tip) if head else None
-            s0 = repo.state(base) if base else {}
-            s1 = repo.state(tip)
+            s0, s1 = self._incoming_states(repo, head, tip)
             a, c, d = _changed(s0, s1)
             confirm += sum(1 for u in s1 if u.startswith(vser.REVIEW) and s0.get(u) != s1[u])
             if not (a or c or d):
@@ -446,6 +444,20 @@ class TeamSafety:
             both |= {u for u in set(a + c + d) & mine_now if s1.get(u) != work.get(u)}
             have |= repo.ancestors(tip, graph)
         return {"out": out, "inc": inc, "both": sorted(both), "confirm": confirm}
+
+    @staticmethod
+    def _incoming_states(repo, head, tip) -> tuple[dict, dict]:
+        """The states a Sync compares for one teammate: where the two lines met, and
+        their newest save point."""
+        base = repo.merge_base(head, tip) if head else None
+        return (repo.state(base) if base else {}), repo.state(tip)
+
+    def incoming_genes(self, repo, tip, head=None) -> tuple[list, list, list]:
+        """Genes a Sync would bring from one teammate's save point ``tip``: added,
+        changed, deleted (the same count the Sync preview shows)."""
+        head = head or repo.head_commit()
+        s0, s1 = self._incoming_states(repo, head, tip)
+        return _changed(s0, s1)
 
     @staticmethod
     def _preview_wanted(info: dict) -> bool:
@@ -938,17 +950,21 @@ class TeamSafety:
         return n
 
 
+PREVIEW_ROWS = 12            # the Sync preview's gene list: taller lists scroll
+
+
 class SyncPreviewDialog(QDialog):
     """What a Sync will do: your genes going out, teammates' genes coming in, genes
     changed on both sides (merged piece by piece, or kept as two versions)."""
+
+
 
     def __init__(self, parent, info: dict, name_of, go_text: str = "Sync") -> None:
         super().__init__(parent)
         from genomebrowser.widgets import team_live as tl
 
         self.setWindowTitle("Sync with team")
-        body, foot, c = tl._help_frame(self, "Sync with team",
-                                       "What this Sync will do, before it does it")
+        body, foot, c = tl._help_frame(self, "Sync with team", "")   # no subtitle (qian)
         muted = c["muted"].name()
         added, changed, deleted = info["out"]
         rows: list[tuple[str, str, str]] = []        # (gene, what, who)
@@ -1016,7 +1032,18 @@ class SyncPreviewDialog(QDialog):
                     item.setForeground(QColor(rs.AMBER))
                 self.table.setItem(r, col, item)
         self.table.setVisible(bool(rows))
-        body.addWidget(self.table, 1)
+        # as tall as its rows, up to MAX_ROWS; more scroll (qian 2026-11-24)
+        self.table.resizeRowsToContents()
+        row_h = self.table.verticalHeader().defaultSectionSize()
+        if rows:
+            row_h = max(row_h, self.table.rowHeight(0))
+        shown = min(len(rows), PREVIEW_ROWS)
+        self.table.setFixedHeight(self.table.horizontalHeader().sizeHint().height()
+                                  + shown * row_h + 2 * self.table.frameWidth() + 2)
+        self.table.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded if len(rows) > PREVIEW_ROWS
+            else Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        body.addWidget(self.table)
         self.always = QCheckBox("Show this before every Sync", self)
         self.always.setChecked(str(QSettings().value(PREVIEW_KEY, "true")).lower()
                                != "false")
@@ -1031,7 +1058,9 @@ class SyncPreviewDialog(QDialog):
         foot.addWidget(cancel)
         foot.addWidget(self.go)
         self.rows = rows
-        self.resize(560, 200 + min(10, len(rows)) * 22 if rows else 220)
+        from genomebrowser.widgets.dialogs import fit_height
+
+        fit_height(self, 560)
 
 
 class RestorePointsDialog(QDialog):
@@ -1158,7 +1187,18 @@ class RestorePreviewDialog(QDialog):
             self.table.setItem(r, 0, QTableWidgetItem(name_of(u)))
             self.table.setItem(r, 1, QTableWidgetItem(what))
         self.table.setVisible(bool(rows))
-        body.addWidget(self.table, 1)
+        # as tall as its rows, up to MAX_ROWS; more scroll (qian 2026-11-24)
+        self.table.resizeRowsToContents()
+        row_h = self.table.verticalHeader().defaultSectionSize()
+        if rows:
+            row_h = max(row_h, self.table.rowHeight(0))
+        shown = min(len(rows), PREVIEW_ROWS)
+        self.table.setFixedHeight(self.table.horizontalHeader().sizeHint().height()
+                                  + shown * row_h + 2 * self.table.frameWidth() + 2)
+        self.table.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded if len(rows) > PREVIEW_ROWS
+            else Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        body.addWidget(self.table)
         self.rows = rows
         foot.addStretch(1)
         cancel = tl._help_button("Cancel", self, c)

@@ -263,12 +263,13 @@ class Repository:
 
     @classmethod
     def init(cls, working: Path, user: str, branch: str = "main",
-             message: str = "Start curation") -> "Repository":
+             message: str = "Start curation", file_name: str = "") -> "Repository":
         """A repository for the annotation ``working``, next to it, with a first commit
-        of the file as it is."""
+        of the file as it is. ``file_name``: the team's name of the annotation when the
+        local file carries the member's name (bgh.Anna.curated.gff3)."""
         working = Path(working)
-        repo = cls.create(cls.path_for(working), name=working.name)
-        repo._set("meta", "file_name", working.name)
+        repo = cls.create(cls.path_for(working), name=file_name or working.name)
+        repo._set("meta", "file_name", file_name or working.name)
         repo.working = working
         repo.user = user
         repo._set("config", "head", branch)
@@ -1108,13 +1109,14 @@ class Repository:
 
     @classmethod
     def clone(cls, remote: Path, folder: Path, user: str,
-              branch: str | None = None) -> "Repository":
+              branch: str | None = None, working_name: str = "") -> "Repository":
         """A copy of the shared repository in ``folder``, with the annotation file
-        written there; the curator works on ``branch`` (default: main)."""
+        written there (as ``working_name`` when given: the member's own file name);
+        the curator works on ``branch`` (default: main)."""
         remote, folder = Path(remote), Path(folder)
         src = cls.open(remote)
         name = src._get("meta", "file_name") or "annotation.gff3"
-        working = folder / name
+        working = folder / (working_name or name)
         target = cls.path_for(working)
         if target.exists() or working.exists():
             src.close()

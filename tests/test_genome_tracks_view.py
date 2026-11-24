@@ -362,6 +362,49 @@ def test_multiple_tracks_select_and_delete(qapp, genome, tmp_path):
     panel.close()
 
 
+def test_name_column_clicks_shift_either_way_and_cmd_toggles(qapp, genome, tmp_path):
+    """Real clicks (press + release) on track names: Shift selects the range from the
+    last plain click, downward or upward; Cmd / Ctrl / Alt adds or removes one track
+    (both were undone by the release before, qian 2026-11-24)."""
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+
+    for name in ("b.bed", "c.bed"):
+        (tmp_path / name).write_text("chr1\t10\t50\tA\n")
+    _session, panel = _browser(qapp, genome)
+    c = panel.canvas
+    for name in ("b.bed", "c.bed"):
+        c.add_track(gt.open_track(tmp_path / name), above_reads=True)
+    qapp.processEvents()
+    panel.grab()
+    n = len(c.tracks)
+    assert n >= 3
+    M = Qt.KeyboardModifier
+
+    def click(k, mods=M.NoModifier):
+        top = c._extra_spans[k][0] - c.verticalScrollBar().value()
+        QTest.mouseClick(c.viewport(), Qt.MouseButton.LeftButton, mods, QPoint(20, int(top) + 5))
+        qapp.processEvents()
+
+    click(0)
+    click(n - 1, M.ShiftModifier)
+    assert c.selected_tracks == list(range(n))          # top first, then Shift down
+    click(n - 1)
+    click(0, M.ShiftModifier)
+    assert c.selected_tracks == list(range(n))          # bottom first, then Shift up
+    click(0)
+    click(1, M.ShiftModifier)
+    click(2, M.ShiftModifier)
+    assert c.selected_tracks == [0, 1, 2]               # the anchor stays on the first click
+    for mod in (M.ControlModifier, M.AltModifier):
+        click(0)
+        click(2, mod)
+        assert c.selected_tracks == [0, 2]
+        click(0, mod)
+        assert c.selected_tracks == [2]
+    panel.close()
+
+
 def test_gap_under_reads_is_the_same_in_every_mode(qapp, genome, tmp_path):
     """Expanded, Squished and Collapsed leave the same small gap under the last row."""
     from genomebrowser.widgets.genome_tracks_view import (MODE_COLLAPSED, MODE_SQUISHED,

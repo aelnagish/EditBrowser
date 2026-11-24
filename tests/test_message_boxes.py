@@ -89,3 +89,23 @@ def test_input_boxes(qapp, styled):
     assert QInputDialog.getInt(None, "Size", "Size:", 5, 1, 9, 1) == (5, True)
     _look(qapp, seen, press="Cancel")
     assert QInputDialog.getItem(None, "Pick", "Name:", ["a", "b"], 1, False) == ("b", False)
+
+
+def test_the_window_title_survives_macos(qapp, styled, monkeypatch):
+    """Qt drops a QMessageBox's title on macOS; the styled window keeps the one asked for."""
+    seen = {}
+
+    def look():
+        w = qapp.activeModalWidget()
+        seen["window"] = w.windowTitle()
+        w.reject()
+    from genomebrowser.widgets import dialogs
+
+    box = QMessageBox()
+    box.setWindowTitle("Shared team file not found")
+    monkeypatch.setattr(QMessageBox, "windowTitle", lambda self: "")   # as on macOS
+    box.setText("Find it?")
+    QTimer.singleShot(150, look)
+    box.exec()
+    assert seen["window"] == "Shared team file not found"
+    assert dialogs._title_of(box) == "Shared team file not found"

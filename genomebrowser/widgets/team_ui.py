@@ -209,6 +209,150 @@ def _fit_height(dlg: QDialog, width: int) -> None:
     fit_height(dlg, width)
 
 
+def member_file_name(file_name: str, user: str) -> str:
+    """A member's own local file name (qian 2026-11-24): the name goes in before
+    ".curated", else before the extension: bgh_dh14_v4.curated.gff3 →
+    bgh_dh14_v4.Jiangzhao.curated.gff3; ann.gff3 → ann.Jiangzhao.gff3."""
+    who = clean_name(user or "")
+    if not who or f".{who}." in file_name:
+        return file_name
+    if ".curated." in file_name:
+        i = file_name.index(".curated.")
+        return file_name[:i] + "." + who + file_name[i:]
+    p = Path(file_name)
+    return (p.stem + "." + who + p.suffix) if p.suffix else f"{file_name}.{who}"
+
+
+def _folder_empty(p: Path) -> bool:
+    """No files in it (hidden files such as .DS_Store do not count)."""
+    try:
+        return not any(not x.name.startswith(".") for x in p.iterdir())
+    except OSError:
+        return False
+
+
+def _new_folder_state(text: str, *, avoid: dict | None = None) -> tuple[bool, str]:
+    """A folder for a new local copy: it must be empty, or not exist yet (qian
+    2026-11-24). ``avoid``: {folder: why} refused as they are."""
+    if not text.strip():
+        return False, ""
+    p = Path(text.strip()).expanduser()
+    for d, why in (avoid or {}).items():
+        try:
+            if d and p.resolve() == Path(d).expanduser().resolve():
+                return False, why
+        except OSError:
+            pass
+    if p.exists() and not p.is_dir():
+        return False, "This is a file, not a folder."
+    if not p.exists():
+        # never made for you (qian 2026-11-24): you create it, so you know where it is
+        return False, "Folder does not exist. Create it first, then choose it."
+    if not _folder_empty(p):
+        return False, "Folder is not empty. Choose an empty folder."
+    return True, "✓ Empty folder"
+
+
+def _path_row(dlg, body, c, title: str, value: str, hint: str, browse_title: str):
+    """A bold title, a path box with Browse…, a state line, then the grey hint."""
+    from PySide6.QtWidgets import QLineEdit
+
+    from genomebrowser.widgets.genome_navigator import RAIL_FIELD_H
+
+    head = QLabel(title, dlg)
+    f = head.font()
+    f.setBold(True)
+    head.setFont(f)
+    body.addWidget(head)
+    row = QHBoxLayout()
+    row.setSpacing(6)
+    box = QLineEdit(value, dlg)
+    box.setFixedHeight(RAIL_FIELD_H + 8)
+    browse = tl._help_button("Browse…", dlg, c)
+    browse.setFixedHeight(RAIL_FIELD_H + 8)
+
+    def pick() -> None:
+        start = box.text().strip()
+        while start and not Path(start).expanduser().is_dir():
+            up = str(Path(start).parent)
+            start = up if up != start else ""
+        got = QFileDialog.getExistingDirectory(dlg, browse_title, start or str(Path.home()))
+        if got:
+            box.setText(got)
+    browse.clicked.connect(pick)
+    row.addWidget(box, 1)
+    row.addWidget(browse)
+    body.addLayout(row)
+    state = QLabel("", dlg)
+    state.setWordWrap(True)
+    state.hide()
+    body.addWidget(state)
+    expl = QLabel(hint, dlg)
+    expl.setWordWrap(True)
+    expl.setStyleSheet(f"color: {c['muted'].name()}; font-size: 12px;")
+    body.addWidget(expl)
+    return box, state
+
+
+def _show_state(state: QLabel, ok: bool, text: str) -> None:
+    state.setText(text)
+    state.setStyleSheet(f"font-size: 12px; color: {rs.GREEN if ok else rs.RED};")
+    state.setVisible(bool(text))
+
+
+class MemberFolderDialog(QDialog):
+    """Switch to a member with no folder on this computer yet (qian 2026-11-24): the
+    member's own local folder, in a window with a path box. An empty (or new) folder
+    gets a copy made from the shared file; a folder with that member's copy is used
+    as it is; anything else is refused."""
+
+    def __init__(self, parent, name: str, start: str, check) -> None:
+        super().__init__(parent)
+        self.check = check
+        self.folder = ""
+        title = f"Local folder for {name}"
+        self.setWindowTitle(title)
+        body, foot, c = tl._help_frame(self, title, "")
+        self.box, self.state = _path_row(
+            self, body, c, f"{name}'s local folder", start,
+            f"Each member uses a separate folder. In an empty folder, {name}'s personal "
+            f"copy is created from the shared team database. A folder that already "
+            f"contains {name}'s copy is used as it is. The folder must already exist.",
+            f"Local folder for {name}")
+        foot.addStretch(1)
+        cancel = tl._help_button("Cancel", self, c)
+        cancel.clicked.connect(self.reject)
+        self.ok = tl._help_button(f"Work as {name}", self, c)
+        self.ok.setDefault(True)
+        self.ok.clicked.connect(self._done)
+        foot.addWidget(cancel)
+        foot.addWidget(self.ok)
+        self.box.textChanged.connect(lambda _t: self._update())
+        self._ready = False
+        self._update()
+        self._ready = True
+        _fit_height(self, 520)
+
+    def _update(self) -> bool:
+        ok, text = self.check(self.box.text())
+        _show_state(self.state, ok, text)
+        self.ok.setEnabled(ok)
+        if self._ready:
+            _fit_height(self, 520)
+        return ok
+
+    def _done(self) -> None:
+        if self._update():
+            self.folder = str(Path(self.box.text().strip()).expanduser())
+            self.accept()
+
+
+def ask_member_folder(owner, name: str, start: str, check) -> str:
+    """The member folder window; "" when cancelled. (Tests replace it.)"""
+    d = MemberFolderDialog(owner, name, start, check)
+    return d.folder if d.exec() == QDialog.DialogCode.Accepted else ""
+
+
 class NameDialog(QDialog):
     """Your name in a team (qian 2026-11-24: the plain "Your name (for the history)"
     box was unclear). With the team's list: pick yours. Without one (you start the
@@ -220,7 +364,8 @@ class NameDialog(QDialog):
     def __init__(self, parent, title: str, subtitle: str, names: list[str] | None = None,
                  last: str = "", roles: dict | None = None, where: dict | None = None,
                  note: str = "", ask_name: bool = True, blocks: bool = False,
-                 shared_stem: str | None = None, own_dir: str = "") -> None:
+                 shared_stem: str | None = None, own_dir: str = "",
+                 own_folder: str | None = None) -> None:
         super().__init__(parent)
         from PySide6.QtWidgets import QLineEdit, QListWidget, QListWidgetItem
 
@@ -259,7 +404,7 @@ class NameDialog(QDialog):
             rows = min(8, len(self.names))
             self.list.setFixedHeight(rows * 32 + 12)
             body.addWidget(self.list)
-            hint = "Not in the list? Ask a manager to add you (Team > Manage members…)."
+            hint = "Not in the list? Ask a manager to add your name."
         else:
             self.field = QLineEdit(last or _account_name(), self)
             self.field.setPlaceholderText("Your own name, e.g. Jiangzhao Qian")
@@ -337,14 +482,29 @@ class NameDialog(QDialog):
             self.where_state = QLabel("", self)
             self.where_state.setWordWrap(True)
             body.addWidget(self.where_state)
-            expl = QLabel(f"The team's shared file ({shared_stem}.team.gvcs) will be made "
-                          "in this folder. Choose a folder every curator can open, such as "
-                          "Dropbox or a network drive. You can also start in a private "
-                          "folder and move the file to a shared folder later.", self)
+            expl = QLabel(f"The team's shared file ({shared_stem}.team.gvcs) will be created "
+                          "in this folder. The folder must already exist, be empty, and be "
+                          "accessible to all members (for example Dropbox or a network "
+                          "drive). The file can also be created in a private folder and "
+                          "moved to a shared location later.", self)
             expl.setWordWrap(True)
             expl.setStyleSheet(f"color: {muted}; font-size: 12px;")
             body.addWidget(expl)
             self.where.textChanged.connect(lambda _t: self._update_ok())
+        # your own local folder, empty (qian 2026-11-24): your copy is made there and
+        # the file you opened stays as it is
+        self.own_box = self.own_state = None
+        self.own_folder = ""
+        if own_folder is not None:
+            body.addSpacing(10)
+            self.own_box, self.own_state = _path_row(
+                self, body, c, "Your local folder", own_folder,
+                "Your personal copy of the annotation and its database will be created in "
+                "this folder, named with your user name (for example "
+                f"{member_file_name((shared_stem or 'annotation') + '.gff3', 'Jiangzhao')}). "
+                "The folder must already exist and be empty. The original annotation file "
+                "is not modified.", "Your local folder")
+            self.own_box.textChanged.connect(lambda _t: self._update_ok())
         foot.addStretch(1)
         cancel = tl._help_button("Cancel", self, c)
         cancel.clicked.connect(self.reject)
@@ -405,11 +565,14 @@ class NameDialog(QDialog):
                         "reaches (Dropbox, a network drive).")
             elif target.exists():
                 text = (f"{target.name} is there already: choose another folder, or use "
-                        "Join a team… to work in that team.")
+                        "Join a team to work in that team.")
+            elif not p.is_dir():
+                text = "Folder does not exist. Create it first, then choose it."
+            elif not _folder_empty(p):
+                text = "Folder is not empty. Choose an empty folder."
             else:
                 ok = True
-                text = "✓ The shared file: " + str(target) + (
-                    "" if p.is_dir() else " (the folder will be made)")
+                text = "✓ The shared file: " + str(target)
         self.where_state.setText(text)
         self.where_state.setStyleSheet(f"font-size: 12px; color: "
                                        f"{rs.GREEN if ok else rs.RED};")
@@ -418,10 +581,24 @@ class NameDialog(QDialog):
             _fit_height(self, self._width)
         return ok
 
+    def _own_ok(self) -> bool:
+        if self.own_box is None:
+            return True
+        avoid = {}
+        if self.where is not None and self.where.text().strip():
+            avoid[self.where.text().strip()] = ("This is the shared folder: your local copy "
+                                                "goes in a folder of its own.")
+        ok, text = _new_folder_state(self.own_box.text(), avoid=avoid)
+        _show_state(self.own_state, ok, text)
+        if getattr(self, "_ready", False):
+            _fit_height(self, self._width)
+        return ok
+
     def _update_ok(self) -> None:
         name_ok = self.field is None or bool(self.field.text().strip())
         where_ok = self._shared_ok()
-        self.ok.setEnabled(name_ok and where_ok)
+        own_ok = self._own_ok()
+        self.ok.setEnabled(name_ok and where_ok and own_ok)
 
     def _done(self) -> None:
         if self.list is not None:
@@ -437,6 +614,10 @@ class NameDialog(QDialog):
             if not self._shared_ok():
                 return
             self.shared_folder = str(Path(self.where.text().strip()).expanduser())
+        if self.own_box is not None:
+            if not self._own_ok():
+                return
+            self.own_folder = str(Path(self.own_box.text().strip()).expanduser())
         if self.name:
             self.accept()
 
@@ -485,7 +666,7 @@ class JoinDialog(QDialog):
 
         self.setWindowTitle("Join a team")
         body, foot, c = tl._help_frame(
-            self, "Join a team", "Two places: the team's shared file, and your own copy")
+            self, "Join a team", "")          # no subtitle (qian 2026-11-24)
         self._c = c
         muted = c["muted"].name()
         self._folder_touched = bool(folder)
@@ -496,8 +677,9 @@ class JoinDialog(QDialog):
              "The team's .team.gvcs file, in the folder everyone shares (Dropbox, a "
              "network drive). Your manager tells you where it is."),
             ("folder", "Your own copy",
-             "A folder on this computer for your own copy of the annotation. Your edits "
-             "stay here until you Sync. It can't be the shared folder."))
+             "Your personal copy of the annotation and its database will be created in "
+             "this folder. The folder must already exist and be empty, and it cannot be "
+             "the shared folder. Your changes are stored here until you Sync."))
         for key, head, why in texts:
             if key == "folder":
                 body.addSpacing(10)
@@ -604,13 +786,14 @@ class JoinDialog(QDialog):
                       False)
         elif Path(folder).exists() and not Path(folder).is_dir():
             self._say("folder", "This is a file, not a folder.", False)
-        elif file_name and (Path(folder) / file_name).exists():
-            self._say("folder", f"{file_name} is there already (an earlier copy?): choose "
-                      "another folder.", False)
+        elif not Path(folder).expanduser().is_dir():
+            # never made for you (qian 2026-11-24)
+            self._say("folder", "Folder does not exist. Create it first, then choose it.",
+                      False)
+        elif not _folder_empty(Path(folder).expanduser()):
+            self._say("folder", "Folder is not empty. Choose an empty folder.", False)
         else:
-            where = folder if not file_name else str(Path(folder) / file_name)
-            self._say("folder", ("\u2713 Your copy: " + where) +
-                      ("" if Path(folder).is_dir() else " (the folder will be made)"), True)
+            self._say("folder", "\u2713 Your copy goes in " + folder, True)
             good_folder = True
         ok = good_shared and good_folder
         self.ok.setEnabled(ok)
@@ -627,7 +810,7 @@ class JoinDialog(QDialog):
 def ask_join_paths(owner) -> tuple[str, str]:
     """The Join window: (shared file, your folder), or ("", "") when cancelled.
     (Tests route it to the two QFileDialogs.)"""
-    d = JoinDialog(owner, "", _default_join_folder())
+    d = JoinDialog(owner, "", "")         # no default folder: you choose (qian 2026-11-24)
     if d.exec() != QDialog.DialogCode.Accepted:
         return "", ""
     QSettings().setValue(_JOIN_KEY, d.folder)
@@ -636,19 +819,21 @@ def ask_join_paths(owner) -> tuple[str, str]:
 
 def ask_team_setup(owner, *, last: str = "", ask_name: bool = True, blocks: bool = True,
                    file_stem: str = "annotation", own_dir: str = "",
-                   title: str = "") -> tuple[str, int | None, str]:
-    """Start a team: your name, the block size and the shared folder in one window.
-    (name, size, folder); ("", None, "") when cancelled; size 0: no blocks, None: not
-    asked. (Tests route it to QInputDialog and QFileDialog.)"""
+                   title: str = "", own_folder: str | None = None) -> tuple:
+    """Start a team: your name, the block size, the shared folder and (``own_folder``
+    not None) your own empty local folder, in one window.
+    (name, size, folder) or, with ``own_folder``, (name, size, folder, own);
+    ("", None, "") when cancelled; size None: not asked. (Tests replace it.)"""
     # no subtitle under the heading (qian 2026-11-24: "remove this")
     d = NameDialog(owner, title or ("Start a team project" if ask_name else "Make it a team"),
                    "", last=last, ask_name=ask_name, blocks=blocks,
-                   shared_stem=file_stem, own_dir=own_dir)
+                   shared_stem=file_stem, own_dir=own_dir, own_folder=own_folder)
     if d.exec() != QDialog.DialogCode.Accepted:
-        return "", None, ""
+        return ("", None, "", "") if own_folder is not None else ("", None, "")
     QSettings().setValue(_SHARED_KEY, d.shared_folder)
-    return ("" if d.name == "-" else d.name), \
-        (d.genes_per_block if blocks else None), d.shared_folder
+    got = (("" if d.name == "-" else d.name),
+           (d.genes_per_block if blocks else None), d.shared_folder)
+    return got + (d.own_folder,) if own_folder is not None else got
 
 
 def ask_name_window(owner, *, title: str, subtitle: str, names: list[str] | None = None,
@@ -1033,13 +1218,13 @@ class ReviewDialog(QDialog):
              ("Returned to the curator", "returned"),
              ("Confirmed", "confirmed"))
 
-    def __init__(self, team_menu: "TeamMenu", t, repo: Repository):
+    def __init__(self, team_menu: "TeamMenu", t, repo: Repository, curator: str = ""):
         super().__init__(team_menu.owner)
         self.team, self.t, self.repo = team_menu, t, repo
         self.boss = team_menu.is_manager(repo)
         self.setWindowTitle("Approval")
         self.resize(900, 460)
-        body, foot, c = tl._help_frame(self, "Approval", self._subtitle())
+        body, foot, c = tl._help_frame(self, "Approval", "")     # no subtitle (qian)
         self._c = c
         muted = f"color: {c['muted'].name()};"
         top = QHBoxLayout()
@@ -1104,6 +1289,9 @@ class ReviewDialog(QDialog):
         self.rows: list[str] = []
         if not self.boss and team_menu.approval(t, repo)["returned_mine"]:
             self.view.setCurrentIndex(1)
+        if curator:                     # opened from a member's "N to confirm"
+            self.who.addItem(curator, curator)
+            self.who.setCurrentIndex(1)
         self.fill()
 
     def _subtitle(self) -> str:
@@ -1858,7 +2046,7 @@ class TeamMenu(TeamMore):
         while True:
             name = ask_name_window(
                 self.owner, title="Your name in the team",
-                subtitle="Who makes the changes in this copy", last=last, note=note)
+                subtitle="", last=last, note=note)
             if not name:
                 return ""
             if clean_name(name).lower() not in taken or self._is_me(name):
@@ -1905,7 +2093,7 @@ class TeamMenu(TeamMore):
                         if comps else "has not joined yet")
         while True:
             name = ask_name_window(
-                self.owner, title="Join a team", subtitle="Which member are you?",
+                self.owner, title="Join a team", subtitle="",
                 names=names, last=last, roles=roles, where=where)
             if not name:
                 return ""
@@ -2223,11 +2411,12 @@ class TeamMenu(TeamMore):
         if t is not None:
             self.review_genes(self._picked_genes(t), vser.RETURNED)
 
-    def approval_dialog(self) -> None:
+    def approval_dialog(self, curator: str = "") -> None:
+        """Approval; ``curator``: only that curator's checked genes at first."""
         t, repo = self._ready()
         if repo is None:
             return
-        ReviewDialog(self, t, repo).exec()
+        ReviewDialog(self, t, repo, curator).exec()
         self._overview_key = None
         self.editor.refresh()
 
@@ -2480,8 +2669,8 @@ class TeamMenu(TeamMore):
         if not ok:
             self._say(f"Block {k} is {claims[k]['name']}'s already.")
             return False
-        self.last_result = (f"Block {k} is yours: {len(b.genes):,} genes, {b.where()}. "
-                            "Everyone sees it within seconds.")
+        self.last_result = (f"Your block: Block {k} ({len(b.genes):,} genes), "
+                            f"{b.where()}.")
         self.event(f"took block {k} ({b.where()})", b.where(), "block", [k])
         self._absorb()
         self.show_blocks(t, repo, blocks, claims)
@@ -2794,13 +2983,20 @@ class TeamMenu(TeamMore):
                 new = len(repo.ancestors(tip, graph) - have)
                 try:
                     c = repo.get_commit(tip)
-                    when, author = _ago(c.time), c.author
+                    when, author, at = _ago(c.time), c.author, c.time
                 except VCSError:
-                    when, author = "", ""
+                    when, author, at = "", "", ""
                 if name == "main" and not new:
                     continue             # the starting point: only when it moved on
+                genes = 0
+                if new:                  # genes a Sync would bring (as its preview says)
+                    try:
+                        genes = len(sum(self.incoming_genes(repo, tip, mine), []))
+                    except VCSError:
+                        genes = 0
                 mates.append({"branch": name, "name": _who(name), "new": new,
-                              "when": when, "author": author})
+                              "genes": genes, "when": when, "at": at,
+                              "author": author})
             shared = repo.ref(SHARED + repo.head)
             unshared = (len(have - repo.ancestors(shared, graph)) if shared
                         else len(have)) if repo.remote else 0
@@ -2886,17 +3082,29 @@ class TeamMenu(TeamMore):
         if self.repo(t) is not None:
             return self._say("This annotation is in a team project already.")
         last = str(QSettings().value(_NAME_KEY, "") or "")
-        name, size, where = ask_team_setup(
-            self.owner, last=last, file_stem=Path(t.path).stem,
-            own_dir=str(Path(t.path).parent))
+        stem = Path(t.path).stem
+        got = ask_team_setup(
+            self.owner, last=last, file_stem=stem, own_dir=str(Path(t.path).parent),
+            own_folder="")                  # no default: you choose where it goes
+        name, size, where = got[:3]
+        own = got[3] if len(got) > 3 else ""
         if not name:
             return
         QSettings().setValue(_NAME_KEY, name)
         self._setup_block = size            # used when the shared file is made
         self.editor.save_track(t)
+        # your copy goes into your own empty folder (qian 2026-11-24); the file you
+        # opened stays as it was
+        base = Path(t.path).name
+        work_path = Path(own) / member_file_name(base, name) if own else Path(t.path)
 
         def work():
-            repo = Repository.init(t.path, name)
+            if own:
+                import shutil
+
+                Path(own).mkdir(parents=True, exist_ok=True)
+                shutil.copy2(str(t.path), str(work_path))
+            repo = Repository.init(work_path, name, file_name=base)
             self._my_branch(repo)
             return repo
 
@@ -2914,17 +3122,21 @@ class TeamMenu(TeamMore):
         solo = self.solo_to_team(t, repo) if shared else ""
         if shared:
             self.live_start(repo)
+        if own:                             # from now on you edit your own copy
+            if shared:
+                self._remember_my_dir(repo, Path(own))
+            self._reopen_local(t, work_path)
         # short (qian 2026-11-24): no branch, no name of your own copy
         if shared:
             self._say("Team project created. You are the manager.\n\n"
-                      "Add your curators in the Team tab with Add a member….\n\n"
+                      "Add more members in the Team tab.\n\n"
                       f"Shared file: {_short_path(shared)}"
                       + (f"\n\n{solo}" if solo else "")
                       + (f"\n\n{carried:,} confirmed gene{'' if carried == 1 else 's'} "
                          "stay confirmed." if carried else ""))
         else:
             self._say("The shared file could not be made, so this is not a team yet. "
-                      "Try again with Make it a team… in the Team tab.", True)
+                      "Try again with Make it a team in the Team tab.", True)
 
     def make_team(self) -> None:
         """A copy with no shared file yet becomes a team: choose the shared folder;
@@ -2941,7 +3153,7 @@ class TeamMenu(TeamMore):
         self.live_start(repo)
         self._overview_key = None
         self._say("Team project created. You are the manager.\n\n"
-                  "Add your curators in the Team tab with Add a member….\n\n"
+                  "Add more members in the Team tab.\n\n"
                   f"Shared file: {_short_path(shared)}"
                   + (f"\n\n{solo}" if solo else ""))
 
@@ -2953,14 +3165,17 @@ class TeamMenu(TeamMore):
         # one click points to where it is now (qian 2026-11-24)
         box = QMessageBox(self.owner)
         box.setIcon(QMessageBox.Icon.Warning)
-        box.setWindowTitle("Shared file not found")
-        box.setText(f"The team's shared file is not where it was:\n{repo.remote}")
+        box.setWindowTitle("Shared team file not found")
+        box.setText("Shared team file not found")
         box.setInformativeText(
-            "Moved it? Choose Find it… and pick it in its new place.\n"
-            "Deleted or lost? Make a new one from my copy… rebuilds it from your local "
-            "database, with everyone's work as you last synced it.\n"
-            "Drive not connected? Connect it and try again. Nothing in your own copy is "
-            "lost.")
+            "The shared team file could not be found at its last location:\n"
+            f"{_short_path(str(repo.remote))}\n\n"
+            "\u2022 If it was moved, choose Find it and select it in its new folder.\n"
+            "\u2022 If it was deleted, choose Make a new one from my copy to rebuild it "
+            "from your local database, including everyone's work up to your last Sync.\n"
+            "\u2022 If its drive or Dropbox folder is disconnected, reconnect it and try "
+            "again.\n\n"
+            "Your local copy is not affected.")
         find = box.addButton("Find it…", QMessageBox.ButtonRole.AcceptRole)
         remake = box.addButton("Make a new one from my copy…",
                                QMessageBox.ButtonRole.ActionRole)
@@ -2979,7 +3194,7 @@ class TeamMenu(TeamMore):
                     pass
                 self._say(f"New shared team file: {_short_path(got)}\n\nIt holds your "
                           "work, everyone's work as you last synced it, and the team's "
-                          "names, blocks and comments. Teammates choose Find it… at their "
+                          "names, blocks and comments. Teammates choose Find it at their "
                           "next Sync and pick this file.")
             return False              # the Sync goes ahead next time, from the new file
         return False
@@ -3025,8 +3240,169 @@ class TeamMenu(TeamMore):
         except (OSError, RuntimeError):
             pass
         self._say(f"Sync now uses {path}.\n\nTeammates who joined before it moved: "
-                  "they choose Find it… the next time they Sync.")
+                  "they choose Find it the next time they Sync.")
         return True
+
+    # your local annotation and database (qian 2026-11-24): they always sit side by
+    # side (<annotation> and <annotation>.gvcs), so they move together
+
+    LOCAL_SIDES = ("", ".gvcs", ".journal", ".gvcs-wal", ".gvcs-shm")
+
+    def change_local(self) -> None:
+        """Team settings > Your local annotation / database > Change…: move your copy
+        to another folder, or open another local copy."""
+        t, repo = self._ready()
+        if repo is None:
+            return
+        box = QMessageBox(self.owner)
+        box.setWindowTitle("Change your local copy")
+        box.setText("Change where your local annotation and database are kept")
+        box.setInformativeText(
+            f"Now: {_short_path(str(t.path), 70)}\n\nThe annotation and its database "
+            "always stay together in one folder. Move them to another folder, or open "
+            "another copy of yours (only a copy in your own name is accepted).")
+        move = box.addButton("Move to another folder…", QMessageBox.ButtonRole.AcceptRole)
+        use = box.addButton("Use another copy…", QMessageBox.ButtonRole.ActionRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.exec()
+        if box.clickedButton() is move:
+            folder = QFileDialog.getExistingDirectory(
+                self.owner, "Move your local annotation and database to", str(t.path.parent))
+            if folder:
+                self.move_local(Path(folder))
+        elif box.clickedButton() is use:
+            path, _f = QFileDialog.getOpenFileName(
+                self.owner, "Open another local annotation", str(t.path.parent),
+                "Annotation (*.gff3 *.gff *.gtf);;All files (*)")
+            if path:
+                self.use_local(Path(path))
+
+    def change_local_db(self) -> None:
+        """The database row of Team settings: it moves with the annotation."""
+        self.change_local()
+
+    def _reopen_local(self, t, path: Path) -> None:
+        """The editing track now reads ``path`` (the old track goes, the new opens)."""
+        view = self.owner
+        try:
+            i = view.canvas.tracks.index(t)
+        except (AttributeError, ValueError):
+            i = -1
+        if i >= 0:
+            view._remove_tracks([i])
+        view._load_tracks([path], [{"editable": True}])
+
+    def move_local(self, folder: Path) -> bool:
+        """Your annotation, its database and its edit journal into ``folder``; nothing
+        is moved when a file of the same name is there already."""
+        import json
+        import shutil
+
+        t, repo = self._ready()
+        if repo is None:
+            return False
+        if repo.merging():
+            self._say("Two versions are still open (a merge is not finished). Settle "
+                      "them first, then move your copy.", True)
+            return False
+        folder = Path(folder).expanduser()
+        src = Path(t.path)
+        if folder.resolve() == src.parent.resolve():
+            return False                        # already there
+        if repo.remote and folder.resolve() == Path(repo.remote).resolve().parent:
+            self._say("Keep your local copy outside the shared folder: the shared folder "
+                      "should only hold the team's .team.gvcs file.", True)
+            return False
+        if not folder.is_dir():
+            self._say(f"The folder {folder} does not exist.", True)
+            return False
+        moves = [(src.with_name(src.name + end), folder / (src.name + end))
+                 for end in self.LOCAL_SIDES]
+        moves = [(a, b) for a, b in moves if a.exists()]
+        there = [b.name for _a, b in moves if b.exists()]
+        if there:
+            self._say(f"{folder} already holds {', '.join(there)}. Nothing was moved; "
+                      "choose another folder, or use that copy with Use another copy.",
+                      True)
+            return False
+        self.editor.save_track(t)
+        self._commit_pending(t, repo)
+        dirs = self.member_dirs(repo) if repo.remote and repo.user else None
+        user, key = repo.user, (self._dirs_key(repo) if repo.remote else "")
+        repo.close()
+        t._vcs = ...
+        done = []
+        try:
+            for a, b in moves:
+                shutil.move(str(a), str(b))
+                done.append((a, b))
+        except OSError as exc:
+            for a, b in reversed(done):         # put back what moved
+                try:
+                    shutil.move(str(b), str(a))
+                except OSError:
+                    pass
+            self._say(f"Could not move your copy: {exc}. Nothing was changed.", True)
+            return False
+        if dirs is not None:                    # your folder, as Switch knows it
+            dirs[user] = str(folder)
+            QSettings().setValue(key, json.dumps(dirs))
+        self._reopen_local(t, folder / src.name)
+        self.last_result = f"Your local copy is now in {folder}."
+        return True
+
+    def use_local(self, path: Path) -> bool:
+        """Edit another local copy of yours: only a copy with its team database next to
+        it, of this team, and in your own name (qian 2026-11-24: never a database or
+        annotation that does not match the user)."""
+        t, repo = self._ready()
+        if repo is None:
+            return False
+        path = Path(path).expanduser()
+        if path.suffix == ".gvcs":
+            path = path.with_name(path.name[:-len(".gvcs")])
+        if path.resolve() == Path(t.path).resolve():
+            return False
+        if not path.is_file():
+            self._say(f"{path} does not exist.", True)
+            return False
+        try:
+            other = Repository.find(path)
+        except VCSError:
+            other = None
+        if other is None:
+            self._say(f"{path.name} has no team database next to it ({path.name}.gvcs), "
+                      "so it cannot be your copy. Nothing was changed.", True)
+            return False
+        try:
+            user, remote = other.user or "", str(other.remote or "")
+        finally:
+            other.close()
+        me = repo.user or ""
+        if clean_name(user).lower() != clean_name(me).lower():
+            self._say(f"{path.name} is {user or 'nobody'}'s copy, not yours ({me}). Each "
+                      "member works only in their own copy: use Switch… to work as "
+                      f"{user}." if user else f"{path.name} has no member name, so it "
+                      "cannot be your copy. Nothing was changed.", True)
+            return False
+        if not remote or Path(remote).name != Path(str(repo.remote or "")).name:
+            self._say(f"{path.name} belongs to another team (it shares through "
+                      f"{Path(remote).name if remote else 'no shared file'}). Nothing was "
+                      "changed.", True)
+            return False
+        self.editor.save_track(t)
+        self._commit_pending(t, repo)
+        self._remember_my_dir(repo, path.parent)
+        self._reopen_local(t, path)
+        self.last_result = f"Now editing {path.name}."
+        return True
+
+    def _remember_my_dir(self, repo, folder: Path) -> None:
+        if repo is None or not repo.remote or not repo.user:
+            return
+        dirs = self.member_dirs(repo)
+        dirs[repo.user] = str(folder)
+        self._save_member_dirs(repo, dirs)
 
     def relink(self) -> None:
         """Change shared copy: a new one made from this copy (when the old one is lost
@@ -3048,7 +3424,7 @@ class TeamMenu(TeamMore):
                 self._overview_key = None
                 self._say(f"New shared copy: {got}\n\nIt holds your work and every "
                           "teammate's work as you last synced it. Tell your teammates to "
-                          "point to it: Team menu > Change shared database… > Use an existing one.")
+                          "point to it: Team settings > Shared team database > Change > Use an existing one.")
         elif box.clickedButton() is use:
             self.use_shared(repo)
 
@@ -3107,7 +3483,8 @@ class TeamMenu(TeamMore):
             return
 
         def work():
-            repo = Repository.clone(Path(shared), Path(folder), name)
+            repo = Repository.clone(Path(shared), Path(folder), name, working_name=(
+                member_file_name(_shared_file_name(shared), name)))
             self._my_branch(repo)
             return repo
 
@@ -3121,8 +3498,9 @@ class TeamMenu(TeamMore):
             c["id"] for c in (folder_.computers(name) if folder_.exists() else [])))
         repo.close()
         self.owner._load_tracks([path], [{"editable": True}])
-        self._say(f"You joined the team as {name}.\n\nPress Sync to share your work and "
-                  "get everyone else's." + (f"\n\n{genome}" if genome else ""),
+        self._say(f"You joined the team as {name}.\n\nUse Sync with team to send your "
+                  "changes to the shared file and receive updates from other members."
+                  + (f"\n\n{genome}" if genome else ""),
                   bool(genome))
 
     @staticmethod
@@ -3494,7 +3872,7 @@ class TeamMenu(TeamMore):
             return False
         folder = self.folder(repo)
         if folder is None:
-            self._say("Switching member needs a team: use Make it a team… first.")
+            self._say("Switching member needs a team: use Make it a team first.")
             return False
         try:
             members = folder.members()
@@ -3511,7 +3889,17 @@ class TeamMenu(TeamMore):
                          "me": clean_name(n).lower() == clean_name(me).lower(),
                          "where": ", ".join(f"{c.get('host', '?')} ({_day(c.get('last', ''))})"
                                             for c in comps.values()) or "has not joined yet"})
+        No = QMessageBox.StandardButton.No
         if not name:
+            # warned twice (qian 2026-11-24): before choosing, and on the name chosen
+            if QMessageBox.question(
+                    self.owner, "Switch member",
+                    "Work under another member's name?\n\nAfter switching, everything "
+                    "you edit, approve and Sync is recorded as that member's work. Only "
+                    f"switch when that member is using this computer. Your work so far "
+                    f"stays saved under {me}.",
+                    QMessageBox.StandardButton.Yes | No, No) != QMessageBox.StandardButton.Yes:
+                return False
             name = tp.ask_member(self.owner, rows, me)
         if not name or clean_name(name).lower() == clean_name(me).lower():
             return False
@@ -3529,30 +3917,32 @@ class TeamMenu(TeamMore):
                 self.owner, "Switch member",
                 f"Work as {name} ({role_word}) on this computer?\n\nYour edits stay saved "
                 f"under {me}. Everyone sees in Activity that this computer now works as "
-                f"{name}.") != QMessageBox.StandardButton.Yes:
+                f"{name}.", QMessageBox.StandardButton.Yes | No,
+                No) != QMessageBox.StandardButton.Yes:
             return False
 
-        def work():
-            self._commit_pending(t, repo)          # under the name that made the edits
-            repo.user = name
-            self._my_branch(repo)
-
-        _r, err = self._busy(work)
+        # each member has a local folder of their own, also on one computer (qian
+        # 2026-11-24): your copy stays where it is with your edits; theirs is opened
+        # from their folder (asked once, then remembered on this computer)
+        _r, err = self._busy(lambda: self._commit_pending(t, repo))
         if err:
-            repo.user = me
             self._say(err, True)
             return False
-        t.doc.curator = name
-        t.doc.id_tag = clean_name(name)
+        dirs = self.member_dirs(repo)
+        dirs[me] = str(Path(t.path).parent)
+        path = self._member_copy(Path(dirs[name]), name, repo) if dirs.get(name) else None
+        if path is None:
+            got = self._new_member_folder(t, repo, name, dirs)
+            if got is None:
+                self._save_member_dirs(repo, dirs)
+                return False
+            path, where = got
+            dirs[name] = str(where)
+        self._save_member_dirs(repo, dirs)
         QSettings().setValue(_NAME_KEY, name)
         self._claims_key = None
         self._blocks_sig = None
-        self._reload(t)
-        try:
-            self._seen(repo)
-        except OSError:
-            pass
-        role = role_word
+        self._reopen_local(t, path)
         try:
             _cid, host = this_computer()
             folder.add_event(me, f"this computer ({host}) now works as {name}", kind="role",
@@ -3561,9 +3951,125 @@ class TeamMenu(TeamMore):
                              share=True)
         except OSError:
             pass
-        self.last_result = f"You now work as {name} ({role}), on the branch {repo.head}."
+        self.last_result = (f"You now work as {name} ({role_word}), in {name}'s own "
+                            f"folder {_short_path(str(path.parent), 50)}.")
         self.editor.refresh()
         return True
+
+    # one local folder per member on this computer ------------------------------
+
+    @staticmethod
+    def _dirs_key(repo) -> str:
+        return f"team/member_dirs/{Path(str(repo.remote)).resolve()}"
+
+    def member_dirs(self, repo) -> dict[str, str]:
+        """Member → their local folder on this computer (for this shared file)."""
+        import json
+
+        try:
+            got = json.loads(str(QSettings().value(self._dirs_key(repo), "") or "{}"))
+        except ValueError:
+            got = {}
+        return {str(k): str(v) for k, v in got.items()} if isinstance(got, dict) else {}
+
+    def _save_member_dirs(self, repo, dirs: dict) -> None:
+        import json
+
+        QSettings().setValue(self._dirs_key(repo), json.dumps(dirs))
+
+    @staticmethod
+    def _copies_in(folder: Path) -> list[tuple[Path, str, str]]:
+        """(annotation, its user, its shared file) of every local copy in ``folder``."""
+        out = []
+        try:
+            files = sorted(Path(folder).glob("*.gvcs"))
+        except OSError:
+            return out
+        for db in files:
+            if db.name.endswith(".team.gvcs"):
+                continue
+            try:
+                r = Repository.open(db)
+            except (VCSError, sqlite3.Error):
+                continue
+            try:
+                out.append((db.with_name(db.name[:-len(".gvcs")]), r.user or "",
+                            str(r.remote or "")))
+            finally:
+                r.close()
+        return out
+
+    def _member_copy(self, folder: Path, name: str, repo) -> Path | None:
+        """``name``'s copy of this team in ``folder`` (None: there is none)."""
+        if not folder.is_dir():
+            return None
+        shared = Path(str(repo.remote)).name
+        for path, user, remote in self._copies_in(folder):
+            if clean_name(user).lower() == clean_name(name).lower() and \
+                    Path(remote).name == shared and path.is_file():
+                return path
+        return None
+
+    def _new_member_folder(self, t, repo, name: str, dirs: dict):
+        """Ask for ``name``'s own folder; their copy is made there from the shared file
+        (or found there). (path, folder), or None when refused or cancelled."""
+        start = dirs.get(name) or ""
+        avoid = {d: f"This folder belongs to {o}." for o, d in dirs.items()
+                 if clean_name(o).lower() != clean_name(name).lower()}
+        if repo.remote:
+            avoid[str(Path(repo.remote).parent)] = "This is the shared folder."
+
+        def check(text: str) -> tuple[bool, str]:
+            if text.strip() and self._member_copy(Path(text.strip()).expanduser(), name,
+                                                  repo) is not None:
+                return True, f"✓ {name}'s copy is here and will be used"
+            return _new_folder_state(text, avoid=avoid)
+
+        picked = ask_member_folder(self.owner, name, start, check)
+        if not picked:
+            return None
+        where = Path(picked).expanduser()
+        mine = {clean_name(n).lower() for n in (name,)}
+        for other, d in dirs.items():
+            if clean_name(other).lower() not in mine and d and \
+                    Path(d).expanduser().resolve() == where.resolve():
+                self._say(f"This folder belongs to {other}. Each member needs a local "
+                          f"folder of their own: choose or make another one for {name}.",
+                          True)
+                return None
+        if repo.remote and where.resolve() == Path(repo.remote).resolve().parent:
+            self._say("Keep local copies outside the shared folder: the shared folder "
+                      "should only hold the team's .team.gvcs file.", True)
+            return None
+        found = self._member_copy(where, name, repo)
+        if found is not None:
+            return found, where
+        others = [u for _p, u, _r in self._copies_in(where)
+                  if clean_name(u).lower() != clean_name(name).lower()]
+        if others:
+            self._say(f"This folder holds {others[0]}'s local copy. Each member needs a "
+                      f"local folder of their own: choose or make another one for {name}.",
+                      True)
+            return None
+        ok, why = _new_folder_state(str(where))
+        if not ok:
+            self._say(why or "Choose an empty folder.", True)
+            return None
+
+        def make():
+            r = Repository.clone(Path(str(repo.remote)), where, name, working_name=(
+                member_file_name(_shared_file_name(str(repo.remote)), name)))
+            try:
+                self._my_branch(r)
+                return r.working
+            finally:
+                r.close()
+
+        path, err = self._busy(make)
+        if err:
+            self._say(err, True)
+            return None
+        return Path(path), where
 
     def switch_branch(self) -> None:
         t, repo = self._ready()

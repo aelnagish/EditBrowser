@@ -421,7 +421,7 @@ class MessageDialog(Dialog):
         rich = _is_rich(box, head)
         if not info and not rich:
             head, info = split_message(head)
-        title = box.windowTitle() or QApplication.applicationName() or "GenomeBrowser"
+        title = _title_of(box)
         # a long headline (a whole paragraph) goes to the body, the window's own
         # title to the band
         if not rich and (len(head) > 90 or "\n" in head.strip()):
@@ -479,6 +479,19 @@ class MessageDialog(Dialog):
         if self.chosen is None:
             self.chosen = self.escape
         super().reject()
+
+
+def _title_of(box: QMessageBox) -> str:
+    """The title the code asked for. Qt drops a QMessageBox's title on macOS, so
+    ``install`` keeps a copy in the "gbTitle" property."""
+    kept = box.property("gbTitle")
+    return (str(kept) if kept else "") or box.windowTitle() or \
+        QApplication.applicationName() or "GenomeBrowser"
+
+
+def _set_title(box: QMessageBox, title: str) -> None:
+    box.setProperty("gbTitle", title or "")
+    QDialog.setWindowTitle(box, title or "")
 
 
 def _styled_exec(box: QMessageBox) -> int:
@@ -619,7 +632,8 @@ def ask_text(parent, title: str, label: str, text: str = "", *,
 
 _QT: dict = {}
 _PATCHED = (
-    (QMessageBox, "exec"), (QMessageBox, "question"), (QMessageBox, "warning"),
+    (QMessageBox, "exec"), (QMessageBox, "setWindowTitle"), (QMessageBox, "question"),
+    (QMessageBox, "warning"),
     (QMessageBox, "information"), (QMessageBox, "critical"),
     (QInputDialog, "getText"), (QInputDialog, "getInt"), (QInputDialog, "getDouble"),
     (QInputDialog, "getItem"),
@@ -634,6 +648,7 @@ def install(app: QApplication | None = None) -> None:
         _QT[(cls, name)] = cls.__dict__.get(name)     # None: inherited (exec)
     q = QMessageBox.StandardButton
     QMessageBox.exec = _styled_exec
+    QMessageBox.setWindowTitle = _set_title
     QMessageBox.question = _static(QMessageBox.Icon.Question, q.Yes | q.No)
     QMessageBox.warning = _static(QMessageBox.Icon.Warning, q.Ok)
     QMessageBox.information = _static(QMessageBox.Icon.Information, q.Ok)

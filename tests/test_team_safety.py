@@ -332,8 +332,14 @@ def test_switching_name_is_asked_once_and_shown_to_everyone(qapp, tmp_path, monk
     assert arepo.user == "Alice" and "Work as Bob (manager)" in asked[0]
     monkeypatch.setattr(team_ui.QMessageBox, "question",
                         lambda *a_, **k: QMessageBox.StandardButton.Yes)
+    # Bob's own folder on Alice's computer (qian 2026-11-24: one folder per member)
+    bob_dir = tmp_path / "bob_on_alice"
+    bob_dir.mkdir()
+    monkeypatch.setattr(team_ui, "ask_member_folder", lambda *a_, **k: str(bob_dir))
     assert a.team.switch_member("Bob")
-    assert arepo.user == "Bob"
+    assert arepo.user == "Alice"                       # her copy stays hers
+    assert a.team.member_dirs(arepo)["Bob"] == str(bob_dir)
+    assert any(p.name.endswith(".gff3") for p in bob_dir.iterdir())
     texts = [e["text"] for e in folder.activity(50)]
     assert any("now works as Bob" in x for x in texts), texts
     dlg = team_ui.MembersDialog(g.team, folder, "Bob")
@@ -476,9 +482,13 @@ def test_join_window_shows_both_places_and_checks_them(qapp, tmp_path, monkeypat
     d.rows["folder"][0].setText(os.path.dirname(shared))        # the shared folder
     assert not d.ok.isEnabled() and "shared folder" in d.rows["folder"][1].text()
     d.rows["folder"][0].setText(str(tmp_path / "alice" / "copy"))  # her copy is there
-    assert not d.ok.isEnabled() and "there already" in d.rows["folder"][1].text()
+    assert not d.ok.isEnabled() and "not empty" in d.rows["folder"][1].text()
+    d.rows["folder"][0].setText(str(tmp_path / "carol"))      # missing: create it first
+    assert not d.ok.isEnabled() and "does not exist" in d.rows["folder"][1].text()
+    (tmp_path / "carol").mkdir()
+    d.rows["folder"][0].setText("")
     d.rows["folder"][0].setText(str(tmp_path / "carol"))
-    assert d.ok.isEnabled() and "will be made" in d.rows["folder"][1].text()
+    assert d.ok.isEnabled() and "Your copy goes in" in d.rows["folder"][1].text()
     d._done()
     assert d.shared == shared and d.folder == str(tmp_path / "carol")
     assert os.path.getmtime(shared) == before            # never written by the check
@@ -565,7 +575,7 @@ def test_the_shared_file_can_be_moved_later(qapp, tmp_path, monkeypatch):
     monkeypatch.setattr(team_ui.QFileDialog, "getOpenFileName",
                         lambda *a_, **k: (str(new), ""))
     assert g.team.sync(), said
-    assert "not where it was" in shown[0] and Path(repo.remote) == new.resolve()
+    assert "not found" in shown[0] and Path(repo.remote) == new.resolve()
     assert g.team.folder(repo).members()                  # the team came along
     # a teammate who joined before: the same, at her next Sync
     assert a.team.sync(), said

@@ -6237,7 +6237,8 @@ class GenomeTracksMixin:
                 self.setFocus(Qt.FocusReason.MouseFocusReason)
                 mods = event.modifiers()
                 add = bool(mods & (Qt.KeyboardModifier.ControlModifier
-                                   | Qt.KeyboardModifier.MetaModifier))
+                                   | Qt.KeyboardModifier.MetaModifier
+                                   | Qt.KeyboardModifier.AltModifier))
                 extend = bool(mods & Qt.KeyboardModifier.ShiftModifier)
                 # Select on press so the left accent appears immediately. A plain
                 # press on one track of a multi-selection keeps the block until
@@ -6549,10 +6550,13 @@ class GenomeTracksMixin:
                 # a click without moving selects the track (no name-column tint);
                 # Cmd / Ctrl adds to the selection, Shift extends a range; menu on right-click.
                 # A plain click inside a multi-selection selects only the clicked track.
-                add = bool(mods & (Qt.KeyboardModifier.ControlModifier
-                                   | Qt.KeyboardModifier.MetaModifier))
-                extend = bool(mods & Qt.KeyboardModifier.ShiftModifier)
-                self.set_selected_track(src, add=add, extend=extend)
+                # Cmd / Ctrl / Alt and Shift were applied on press; applying them
+                # again here toggled the track back off and moved the Shift range
+                if not (mods & (Qt.KeyboardModifier.ControlModifier
+                                | Qt.KeyboardModifier.MetaModifier
+                                | Qt.KeyboardModifier.AltModifier
+                                | Qt.KeyboardModifier.ShiftModifier)):
+                    self.set_selected_track(src)
                 return True
             if dst is not None:
                 # dst is an insertion slot 0..n (before that track, or n = end).
@@ -6709,11 +6713,16 @@ class GenomeTracksMixin:
             cur = [i for i in self.selected_tracks if i >= 0]
             new = [i for i in cur if i != index] if index in cur else cur + [index]
         elif extend:
-            anchor = next((i for i in reversed(self.selected_tracks) if i >= 0), index)
+            # Shift: the range from the last track clicked without Shift (either way)
+            anchor = getattr(self, "_track_anchor", None)
+            if anchor is None or anchor < 0 or anchor >= len(self.tracks):
+                anchor = next((i for i in self.selected_tracks if i >= 0), index)
             lo, hi = sorted((anchor, index))
             new = list(range(lo, hi + 1))
         else:
             new = [index]
+        if not extend:
+            self._track_anchor = index if index is not None and index >= 0 else None
         if new != self.selected_tracks:
             self.selected_tracks = new
             self.viewport().update()

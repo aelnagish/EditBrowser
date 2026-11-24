@@ -221,7 +221,12 @@ def test_sync_with_team_and_the_panel(qapp, tmp_path, monkeypatch):
     assert "got" in g.team.last_result and "Alice" in g.team.last_result, g.team.last_result
     g.refresh()
     lines = p.waiting_lines()
-    assert lines == ["Up to date", "2 checked genes to confirm"], lines
+    assert lines == ["Up to date"], lines
+    # what waits for his Confirm is counted under each curator's name
+    got = {r.name: r.news_text() for r in p.member_rows}
+    assert got["Alice"].startswith("1 to confirm") or got["Alice"] == "2 to confirm", got
+    assert sum(int(x.split(" to confirm")[0].split()[-1]) for x in got.values()
+               if "to confirm" in x) == 2, got
     # the history notes are written from what changed, under the author's name
     notes = [(c.author, c.message) for c in g.team.repo(t).log()]
     assert ("Alice", "Alice: 2 genes (g2, g3)") in notes, notes
@@ -721,8 +726,9 @@ def test_a_manager_confirms_and_returns(qapp, tmp_path, monkeypatch):
     # bob (the manager) gets her work: two genes wait for him
     g.team.sync()
     g.refresh()
-    lines = g.team_panel.waiting_lines()
-    assert any("2 checked genes to confirm" in x for x in lines), lines
+    got = {r.name: r.news_text() for r in g.team_panel.member_rows}
+    assert sum(int(x.split(" to confirm")[0].split()[-1]) for x in got.values()
+               if "to confirm" in x) == 2, got
     dlg = team_ui.ReviewDialog(g.team, t, repo)
     assert dlg.rows == ["g1", "g2"] and dlg.confirm_all.isEnabled()
     assert "Changed by Alice" in dlg.table.item(1, 3).text()

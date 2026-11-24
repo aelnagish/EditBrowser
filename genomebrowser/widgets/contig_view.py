@@ -6122,9 +6122,10 @@ class ContigViewPanel(QWidget):
             QMessageBox.warning(self, title, f"Could not save {target.name}.\n\n{exc}")
             return
         self.fileWritten.emit(target)
-        box = QMessageBox(QMessageBox.Icon.Information, title,
-                          f"Saved {n:,} insertion{'s' if n != 1 else ''}{size}.\n\n{target}",
-                          QMessageBox.StandardButton.Ok, self)
+        box = QMessageBox(self)
+        box.setWindowTitle(title)          # (a title given to the constructor is lost on macOS)
+        box.setText(f"Saved {n:,} insertion{'s' if n != 1 else ''}{size}.\n\n{target}")
+        box.setStandardButtons(QMessageBox.StandardButton.Ok)
         import platform as _platform
 
         reveal = QPushButton("Reveal in Finder" if _platform.system() == "Darwin"

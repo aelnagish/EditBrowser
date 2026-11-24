@@ -36,12 +36,16 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from genome_vcs import VCSError
 from genome_vcs import team_files as tf
 from genome_vcs.repository import SHARED, clean_name
 from genomebrowser.widgets import rail_style as rs
 from genomebrowser.widgets import team_live as tl
 
-LIVE_SECONDS = 300          # "working now": something from them in the last 5 minutes
+# the green dot: they opened the team, synced or took a block in the last 30 minutes.
+# Nothing is written between Syncs (qian 2026-11-24), so what others see of you is
+# what your last Sync (or app start) recorded; 5 minutes made the dot vanish at once
+LIVE_SECONDS = 1800
 PALE = 0.42                 # approved, not confirmed yet: the person's colour, paler
 
 
@@ -78,6 +82,24 @@ def progress_model(team, repo, t) -> dict:
             last.setdefault(clean_name(e["name"]).lower(), e)
     except OSError:
         pass
+    incoming: dict[str, dict] = {}       # genes a Sync would bring, per member
+    try:
+        from genomebrowser.widgets.team_ui import BRANCH_PREFIX
+
+        for m in team.overview()["mates"] if repo.remote else []:
+            if m.get("genes") and m["branch"].startswith(BRANCH_PREFIX):
+                incoming[m["branch"][len(BRANCH_PREFIX):].lower()] = m
+    except (VCSError, OSError, KeyError, AttributeError):
+        pass
+    confirm: dict[str, list] = {}        # a manager sees each curator's checked genes
+    try:
+        if t is not None and repo.remote and team.is_manager(repo):
+            ap = team.approval(t, repo)
+            for u in ap["waiting"]:
+                who = clean_name(ap["curator"].get(u, "")).lower()
+                confirm.setdefault(who, []).append(u)
+    except (VCSError, OSError, KeyError, AttributeError):
+        pass
     rows = []
     for p in team.people(repo):
         g = p["progress"] or {}
@@ -110,6 +132,8 @@ def progress_model(team, repo, t) -> dict:
             "joined": bool(p["joined"] or p["me"]), "new": p["new"],
             "live": bool(p["me"] or _recent(p["last"])),
             "line": " · ".join(x for x in bits if x),
+            "incoming": None if p["me"] else incoming.get(clean_name(p["name"]).lower()),
+            "to_confirm": len(confirm.get(clean_name(p["name"]).lower(), [])),
             "color": team.color_of(p["name"], repo), "person": p})
     summed = sum(r["genes"] for r in rows)
     done = min(total, max(int(d["genes"]), summed))
@@ -258,7 +282,25 @@ class MemberRow(QFrame):
         self.who = _ElidedLabel(row["name"], self)
         if ghost:
             self.who.setStyleSheet(f"color: {rs.muted(self)};")
-        lay.addWidget(self.who, 1)
+        # what they synced and you have not got yet, under their name (qian 2026-11-24:
+        # here, not as a separate "new from teammates" row)
+        self.news = None
+        self.on_news = None
+        self.on_confirm = None
+        if self.news_text():
+            col = QVBoxLayout()
+            col.setContentsMargins(0, 0, 0, 0)
+            col.setSpacing(0)
+            col.addWidget(self.who)
+            self.news = _ElidedLabel(self.news_text(), self)
+            self.news.setFont(rs.small_font(self))
+            self.news.setStyleSheet(f"color: {rs.VIOLET};")
+            self.news.setMinimumHeight(self.news.fontMetrics().height() + 2)
+            self.who.setMinimumHeight(self.who.fontMetrics().height() + 1)
+            col.addWidget(self.news)
+            lay.addLayout(col, 1)
+        else:
+            lay.addWidget(self.who, 1)
         self.role = QLabel(self.role_text(), self)
         self.role.setFont(rs.small_font(self))
         self.role.setStyleSheet(f"color: {rs.muted(self)};")
@@ -267,11 +309,26 @@ class MemberRow(QFrame):
                            "QFrame#memberRow:hover { background: palette(alternate-base); }")
         self.on_click = None
         self.on_menu = None
-        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.setMinimumWidth(0)
 
     def role_text(self) -> str:
         return "Manager" if self.row["role"] == tf.MANAGER else "Curator"
+
+    def news_text(self) -> str:
+        """The small line under the name: genes they synced that you have not got,
+        and (for a manager) their checked genes waiting for Confirm."""
+        inc = self.row.get("incoming") or {}
+        n = int(inc.get("genes", 0))
+        k = int(self.row.get("to_confirm", 0))
+        bits = []
+        if n:
+            bits.append(f"{n} new gene{'' if n == 1 else 's'}")
+        if k:
+            bits.append(f"{k} to confirm")
+        if n and inc.get("when"):
+            bits.append(f"synced {inc['when']}")
+        return " · ".join(bits)
 
     def tip(self) -> list[str]:
         r = self.row
@@ -285,6 +342,22 @@ class MemberRow(QFrame):
                          if r["blocks"] else "No block taken")
             if r.get("line") and not r["me"]:
                 lines.append(f"Last: {r['line']}")
+            last = (r.get("person") or {}).get("last", "")
+            if last and not r["me"]:
+                from genomebrowser.widgets.team_ui import _ago
+
+                lines.append(f"Active {_ago(last)} (opened the team or synced). The green "
+                             "dot means within the last 30 minutes.")
+        inc = r.get("incoming") or {}
+        if inc.get("genes"):
+            n = int(inc["genes"])
+            lines.append(f"{n} gene{'' if n == 1 else 's'} synced by {r['name']} "
+                         "and not yet in your copy (Sync with team brings them in)")
+        if r.get("to_confirm"):
+            lines.append(f"{r['to_confirm']} checked gene"
+                         f"{'' if r['to_confirm'] == 1 else 's'} waiting for your Confirm")
+        if self.news is not None:
+            lines.append("Click the line under the name to see the genes")
         lines.append("Click: blocks, progress and last actions. Right-click: more")
         return [f"{r['name']} · {self.role_text()}", "\n".join(lines)]
 
@@ -293,8 +366,28 @@ class MemberRow(QFrame):
         if event.button() == Qt.MouseButton.RightButton:
             if self.on_menu is not None:
                 self.on_menu(pos)
+        elif (self.news is not None
+              and self.news.geometry().adjusted(0, -2, 0, 2).contains(
+                  event.position().toPoint())):
+            self.news_clicked(pos)
         elif self.on_click is not None:
             self.on_click(pos)
+
+
+    def news_clicked(self, pos) -> None:
+        """One thing on the line opens it; both: a small menu."""
+        acts = []
+        if (self.row.get("incoming") or {}).get("genes") and self.on_news is not None:
+            acts.append(("New genes from " + self.name + "…", self.on_news))
+        if self.row.get("to_confirm") and self.on_confirm is not None:
+            acts.append(("Genes to confirm…", self.on_confirm))
+        if len(acts) == 1:
+            acts[0][1]()
+        elif acts:
+            menu = QMenu(self)
+            for text, slot in acts:
+                menu.addAction(text, slot)
+            menu.exec(pos)
 
 
 def short_path(path: str) -> str:
@@ -396,11 +489,12 @@ class TeamSettingsDialog(QDialog):
             sub.setWordWrap(True)
             col.addWidget(sub)
             row.addLayout(col, 1)
-            btn = tl._help_button(label, self, c)
-            btn.clicked.connect(lambda _on=False, s=slot: self._pick(s))
-            self.buttons[slot] = btn
             self._labels[slot] = (val, sub)
-            row.addWidget(btn, 0, Qt.AlignmentFlag.AlignTop)
+            if label:                   # a row without a button only tells
+                btn = tl._help_button(label, self, c)
+                btn.clicked.connect(lambda _on=False, s=slot: self._pick(s))
+                self.buttons[slot] = btn
+                row.addWidget(btn, 0, Qt.AlignmentFlag.AlignTop)
             body.addLayout(row)
         body.addStretch(1)
         foot.addStretch(1)
@@ -430,17 +524,25 @@ class TeamSettingsDialog(QDialog):
         elif not size or blocks is None:
             block_now, block_more = "No blocks", ""
         else:
-            block_now = f"{size:,} genes"
+            block_now = _n(size, "gene")
             block_more = f"{_n(len(blocks), 'block')}, {taken:,} taken"
             if taken:
                 block_more += ". A new size changes only the free blocks"
         if shared and not boss:
             block_more = (block_more + ". " if block_more else "") + "A manager sets it"
         path = Path(str(repo.remote)) if shared else None
+        t = team._track() if repo is not None else None
+        here = Path(t.path) if t is not None else None
         rows = [
-            ("Shared team database", path.name if path else "Not a team yet",
+            ("Shared team\ndatabase", path.name if path else "Not a team yet",
              short_path(str(path.parent)) if path else "", "Change…", "relink",
              repo is not None),
+            ("Your local\nannotation", here.name if here else "",
+             short_path(str(here.parent)) if here else "", "Change…", "change_local",
+             repo is not None),
+            ("Your local\ndatabase", (here.name + ".gvcs") if here else "",
+             "Always kept next to your local annotation; it moves with it", "",
+             "local_db", repo is not None),
             ("Members", (f"{_n(len(members), 'member')}, "
                          f"{_n(len(managers), 'manager')}") if members else "",
              "Names and roles", "Manage…", "curator_names", shared),
@@ -448,8 +550,16 @@ class TeamSettingsDialog(QDialog):
             ("Working as", (f"{repo.user} · {'Manager' if boss else 'Curator'}"
                             if shared else (repo.user if repo is not None else "")),
              f"Branch {repo.head}" if repo is not None else "",
-             "Switch member…", "switch_member", shared and len(members) > 1),
+             "Switch…", "switch_member", shared and len(members) > 1),
         ]
+        dirs = team.member_dirs(repo) if shared and hasattr(team, "member_dirs") else {}
+        if here is not None and repo is not None and repo.user:
+            dirs[repo.user] = str(here.parent)
+        if len(dirs) > 1:              # each member's own folder on this computer
+            names = sorted(dirs, key=str.lower)
+            rows.append(("Member\nfolders", f"{len(names)} on this computer",
+                         "\n".join(f"{n}: {short_path(dirs[n])}" for n in names), "",
+                         "member_dirs", True))
         self._path = str(path) if path is not None else ""
         return rows
 
@@ -463,7 +573,8 @@ class TeamSettingsDialog(QDialog):
             val.setVisible(bool(now))
             sub.setText(more)
             sub.setVisible(bool(more))
-            self.buttons[slot].setEnabled(on)
+            if slot in self.buttons:
+                self.buttons[slot].setEnabled(on)
             self.values[slot] = now + ("\n" + more if more else "")
         if self._path:
             self.values["path"] = self._path
@@ -1219,7 +1330,8 @@ class TeamPanel(QWidget):
         self.history_link.setCursor(Qt.CursorShape.PointingHandCursor)
         self.history_link.mousePressEvent = lambda _e: (self.team.history(), self.refresh())
         self.hints.bind(self.history_link, "History",
-                        "Every save point, yours and merged ones; undo one or go back to one")
+                        "All save points, your own and merged ones. Undo a save point or "
+                        "return to an earlier one.")
         srow.addWidget(self.history_link, 0)
         self.status_row = QWidget(self)
         self.status_row.setLayout(srow)
@@ -1266,8 +1378,8 @@ class TeamPanel(QWidget):
         self.report_link.setCursor(Qt.CursorShape.PointingHandCursor)
         self.report_link.mousePressEvent = lambda _e: open_report(self.team)
         self.hints.bind(self.report_link, "Progress report",
-                        "Genes, transcripts and share of the genome, for each person "
-                        "and the team. A person's row opens their progress in detail")
+                        "Genes, transcripts and genome share for each member and for the "
+                        "team. Select a member's row to see their progress in detail.")
         trow.addWidget(self.report_link, 0)
         pb.addLayout(trow)
         self.hints.bind(self.total2, "Reading the numbers",
@@ -1292,8 +1404,8 @@ class TeamPanel(QWidget):
         self.add_name.clicked.connect(lambda: (self.team.add_name(), self._forget(),
                                                self.refresh()))
         self.hints.bind(self.add_name, "Add a member",
-                        "A name and a role (Curator or Manager). The new person picks "
-                        "this name when they join the team")
+                        "Adds a name and a role (Curator or Manager). The new member "
+                        "selects this name when joining the team.")
         bb.addWidget(self.add_name)
         # where the shared database is: file name, then its folder; a click shows it
         self.shared_box = QFrame(self)
@@ -1330,8 +1442,8 @@ class TeamPanel(QWidget):
         self.settings_btn = rs.button("Team settings…", self)
         self.settings_btn.clicked.connect(lambda: (open_settings(self.team), self.refresh()))
         self.hints.bind(self.settings_btn, "Team settings",
-                        "Shared file, names and roles, block size, merging, branch. Every "
-                        "other command is in the Team menu of the menu bar")
+                        "Shared file, members and roles, block size, merging and branch. "
+                        "All other commands are in the Team menu of the menu bar.")
         bb.addWidget(self.settings_btn)
         box.addWidget(self.body)
         # nothing shown until refresh() knows whether this is a team (qian 2026-11-24:
@@ -1433,10 +1545,10 @@ QFrame#todoLine { background: palette(midlight); border: none; }
 
     def _fill_local(self, repo) -> None:
         files = {"gff": getattr(repo, "working", None), "db": getattr(repo, "path", None)}
-        tips = {"gff": "The annotation you edit, on this computer. Nothing in it reaches "
-                       "the team until you Sync.",
-                "db": "Every save point of your annotation and the team's records you "
-                      "have synced, on this computer."}
+        tips = {"gff": "The annotation you edit on this computer. Changes reach the team "
+                       "only when you Sync.",
+                "db": "All save points of your annotation and the team records from your "
+                      "last Sync, stored on this computer."}
         for key, (box_, name_, dir_) in self.local_boxes.items():
             path = Path(str(files[key])) if files[key] else None
             box_.setVisible(path is not None)
@@ -1449,7 +1561,7 @@ QFrame#todoLine { background: palette(midlight); border: none; }
             dir_.setToolTip(" ")
             self.hints.bind(box_, "Your local annotation" if key == "gff" else "Your local database",
                             f"{path}\n{tips[key]}",
-                            "Click: show it in the file manager. Right-click: copy its path.")
+                            "Click to show it in the file manager. Right-click to copy its path.")
 
     def _fill_shared(self, repo, solo: bool) -> None:
         import platform as _platform
@@ -1468,11 +1580,12 @@ QFrame#todoLine { background: palette(midlight); border: none; }
         where = {"Darwin": "Finder", "Windows": "Explorer"}.get(_platform.system(),
                                                                 "the file manager")
         self.hints.bind(self.shared_box, "Shared team database",
-                        f"{path}\nThe team's shared file: everyone's Sync reads and "
-                        "writes it." + ("" if there else "\nIt cannot be reached right "
-                                        "now (drive not connected?)."),
-                        f"Click: show it in {where}. Right-click: copy its path. "
-                        "To move it: Team settings…")
+                        f"{path}\nThe team's shared file. Every Sync reads from and "
+                        "writes to it." + ("" if there else "\nIt cannot be reached at "
+                                           "the moment. Check that the drive is "
+                                           "connected."),
+                        f"Click to show it in {where}. Right-click to copy its path. "
+                        "To move it, use Team settings.")
 
     def _fill_members(self) -> None:
         team = self.team
@@ -1480,7 +1593,10 @@ QFrame#todoLine { background: palette(midlight); border: none; }
         from genomebrowser.widgets import team_ui
 
         key = repr([(r["name"], r["role"], r["me"], r["joined"], r["live"], r["color"],
-                     r["blocks"], r["line"]) for r in people]) + repr(sorted(team_ui._PHOTOS))
+                     r["blocks"], r["line"],
+                     (r["incoming"] or {}).get("genes"), (r["incoming"] or {}).get("when"),
+                     r["to_confirm"])
+                    for r in people]) + repr(sorted(team_ui._PHOTOS))
         if key == self._members_key:
             return
         self._members_key = key
@@ -1489,6 +1605,12 @@ QFrame#todoLine { background: palette(midlight); border: none; }
         for r in people:
             row = MemberRow(r, self)
             row.on_click = lambda _pos, r=r: open_person(team, r)
+            if r.get("incoming") and hasattr(team, "mate_news_dialog"):
+                row.on_news = lambda m=r["incoming"]: (team.mate_news_dialog(m),
+                                                       self._forget(), self.refresh())
+            if r.get("to_confirm"):
+                row.on_confirm = lambda n=r["name"]: (team.approval_dialog(n),
+                                                      self._forget(), self.refresh())
             row.on_menu = lambda pos, p=r["person"]: (team.person_menu(p, pos, self),
                                                       self._forget(), self.refresh())
             self.hints.bind(row, *row.tip())
@@ -1558,13 +1680,7 @@ QFrame#todoLine { background: palette(midlight); border: none; }
             out.append(("Shared file not found: connect its drive, or choose it again",
                         None, rs.RED, act(team.relink)))
         from genomebrowser.widgets.team_ui import BRANCH_PREFIX, _who
-        news = team.news() if repo.remote and hasattr(team, "news") else []
-        if news:                        # teammates' news lives here, never over the tracks
-            k = len(news)
-            out.append(("new from teammates" + (" (in your region)"
-                                                 if team._news_amber else ""),
-                        k, rs.AMBER if team._news_amber else rs.VIOLET,
-                        act(team.news_dialog)))
+        # teammates' new work shows under each member's name (MemberRow), not here
 
         if repo.head != BRANCH_PREFIX + clean_name(info["me"]):
             out.append((f"You are on {_who(repo.head)}'s branch; Sync shares onto it",
@@ -1591,17 +1707,17 @@ QFrame#todoLine { background: palette(midlight); border: none; }
             out.append((f"{'gene' if k == 1 else 'genes'} returned to you by a manager",
                         k, rs.AMBER, act(team.approval_dialog)))
         if ap["waiting"] and repo.remote and team.is_manager(repo):
-            k = len(ap["waiting"])
-            out.append((f"checked {'gene' if k == 1 else 'genes'} to confirm", k, rs.ACCENT,
-                        act(team.approval_dialog)))
-        if repo.remote:
-            threads = team.threads_for_me("me")
-            if threads:
-                new = team.unread_count()
-                k = len(threads)
-                out.append((f"{'comment' if k == 1 else 'comments'} for you"
-                            + (f" ({new} new)" if new else ""), k, rs.ACCENT,
-                            lambda: self._comments(team.threads_for_me("me"), self.todo_box)))
+            # each member's count is under their name (qian 2026-11-24); only genes
+            # whose curator is not a member stay here
+            members = {clean_name(p["name"]).lower() for p in team.people(repo)}
+            k = sum(1 for u in ap["waiting"]
+                    if clean_name(ap["curator"].get(u, "")).lower() not in members)
+            if k:
+                out.append((f"checked {'gene' if k == 1 else 'genes'} to confirm "
+                            "(curator not in the team)", k, rs.ACCENT,
+                            act(team.approval_dialog)))
+        # comments show only on the card of the gene or transcript selected
+        # (qian 2026-11-24), never as a row here
         pc = team.two_pc_line()
         if pc:
             out.append((pc, None, rs.AMBER, None))
@@ -1662,10 +1778,11 @@ QFrame#todoLine { background: palette(midlight); border: none; }
         if self.team.last_result:
             more.append(self.team.last_result)
         self.hints.bind(self.status, text,
-                        "\n".join(more + ["Click: what did I change since my last Sync?"]))
+                        "\n".join(more + ["Click to see what you changed since your last Sync."]))
         self.hints.bind(self.buttons["sync"], "Sync with team",
-                        "Make a save point of your edits, bring in every teammate's new "
-                        "work (gene by gene), and share yours, in one go",
+                        "Saves a restore point of your edits, merges new changes from "
+                        "other members gene by gene, and uploads your changes to the "
+                        "shared file.",
                         self.team.last_result)
 
     def _fill_progress(self, repo) -> None:
@@ -1780,9 +1897,8 @@ QFrame#todoLine { background: palette(midlight); border: none; }
         alone = not solo and len(self.model.get("people", ())) <= 1
         self.mates_empty.setVisible(alone)
         self.mates_empty.setText(
-            "No curators yet. Add each curator's name with Add a member… below. Each of "
-            "them then chooses Join a team… on their own computer and picks the team's "
-            "shared file." if boss else
+            "No members yet. Add each member by name below. They then join from their "
+            "own computer by selecting the shared team file." if boss else
             "No one else has joined yet. Members appear here once they join.")
         self.add_name.setVisible(boss)
         self.settings_btn.setVisible(True)

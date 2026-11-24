@@ -220,6 +220,13 @@ class TeamMore(TeamSafety):
         if str(folder.shared) in paths and self.shared_has_news(repo):
             self._remote_new = True             # not when it was only our own push
             self._overview_key = None
+            try:
+                # read their save points (genes stay as they are until you Sync), so
+                # each member's row can say how many genes a Sync would bring
+                repo.fetch()
+                self._fetched(repo)
+            except (VCSError, OSError, sqlite3.Error):
+                pass
         self.claims(repo, fresh=True)
         self._threads_key = None
         lines, amber = self.arrival_lines(repo)
@@ -297,6 +304,39 @@ class TeamMore(TeamSafety):
         else:
             self.ack_arrivals()
 
+    def mate_news_dialog(self, mate: dict) -> None:
+        """A member's "N new genes" line: which genes, and Get now (a Sync)."""
+        t = self.editor.track()
+        repo = self.repo(t) if t is not None else None
+        if repo is None:
+            return
+        tip, _ref = self._tip(repo, mate["branch"])
+        try:
+            a, c, d = self.incoming_genes(repo, tip) if tip else ([], [], [])
+        except VCSError:
+            a, c, d = [], [], []
+        n = len(a) + len(c) + len(d)
+        name = mate["name"]
+        box = QMessageBox(self.owner)
+        box.setWindowTitle(f"New work from {name}")
+        box.setText(f"{name} shared {n} gene{'' if n == 1 else 's'} that you do not "
+                    f"have yet" + (f" (synced {mate['when']})." if mate.get("when") else "."))
+        parts = [f"{len(x)} {w}" for x, w in ((c, "changed"), (a, "new"), (d, "deleted"))
+                 if x]
+        genes = [self._gene_name(u) for u in (c + a + d)[:12]]
+        more = n - len(genes)
+        box.setInformativeText(", ".join(parts).capitalize() + ":\n"
+                               + "\n".join("\u2022 " + g for g in genes)
+                               + (f"\n… and {more} more" if more > 0 else "")
+                               + "\n\nSync with team brings them into your copy."
+                               if n else "Nothing new to get.")
+        get = box.addButton("Get now", QMessageBox.ButtonRole.AcceptRole) if n else None
+        close = box.addButton("Close", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(get or close)
+        box.exec()
+        if get is not None and box.clickedButton() is get:
+            self.get_now()
+
     def ack_arrivals(self) -> None:
         self._seen_at = _now()
         self._news = []
@@ -326,8 +366,7 @@ class TeamMore(TeamSafety):
             i = rail.page_keys().index("team")
         except ValueError:
             return
-        n = self.unread_count()
-        n += len(self._news)
+        n = len(self._news)          # comments are not counted (qian 2026-11-24)
         name = "Team" + (f" · {n}" if n else "")
         if tabs.names[i] != name:
             tabs.names[i] = name
@@ -852,11 +891,30 @@ class TeamMore(TeamSafety):
             self.event(f"confirmed {g.name or g.id}", g.id, "confirm",
                        self._blocks_of([g.id]))
             return True
+        if tr.tag == "Approved" and self.confirmed_now(t, g.id):
+            # a click on a confirmed gene takes the confirm back (qian 2026-11-24):
+            # approved by a curator → back to "Approved by <curator>" (True: the
+            # approval stays); approved by this manager too → both go (False: the
+            # editor then takes the approval back as well)
+            me = clean_name(self.repo(t).user or "").lower()
+            by = {clean_name(self.approved_by(g, x)).lower()
+                  for x in g.transcripts if x.tag in tl.DONE_TAGS} - {""}
+            self.take_back_confirm(t, g)
+            return bool(by - {me})
         return False
+
+    def take_back_confirm(self, t, g) -> None:
+        """The manager's confirm of ``g`` is undone (recorded or still due)."""
+        if g.id in self._confirm_due:
+            self._confirm_due.discard(g.id)   # not recorded yet: nothing to undo
+            return
+        if self.review_genes([g.id], ""):
+            self.event(f"took back the confirm of {g.name or g.id}", g.id, "confirm",
+                       self._blocks_of([g.id]))
 
     def after_approve(self, t, gid: str, tag: str) -> None:
         """After Approve: a manager's approval is also the confirm (✓✓, once the whole
-        gene is approved); the work is shared soon; an open comment may be done."""
+        gene is approved); the work is shared soon."""
         if not self.team_on(t):
             return
         if tag != "Approved":
@@ -869,13 +927,8 @@ class TeamMore(TeamSafety):
         if self.is_manager(self.repo(t)) and tl.gene_done(g):
             self._confirm_due.add(gid)
             self._confirm_timer.start()
-        open_ = [h for h in self.threads_about("gene", gid) if not h.get("done")]
-        if open_ and self.ask_yes(
-                "Comment",
-                f"{gid} has {len(open_)} open comment{'' if len(open_) == 1 else 's'}. "
-                "Mark done too?"):
-            for h in open_:
-                self.mark_thread(h, True)
+        # comments stay as they are: approving never asks to mark them done (qian
+        # 2026-11-24)
 
     def gene_word(self, t, g, tr=None, ap: dict | None = None) -> tuple[str, str] | None:
         """In a team, the approval of a transcript (or gene) in words with its mark and

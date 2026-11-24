@@ -90,16 +90,18 @@ def test_the_team_page_is_about_people(qapp, tmp_path, monkeypatch):
     b.refresh()
     assert p.model is model and p.member_rows[0] is first
 
-    # Bob gets her work: one row "1 checked gene to confirm"; a click opens Approval
+    # Bob gets her work: "1 to confirm" under Alice's name (qian 2026-11-24, no
+    # separate row); a click on it opens Approval for her genes
     assert b.team.sync()
     b.refresh()
-    assert "1 checked gene to confirm" in p.waiting_lines()
+    assert not any("to confirm" in x for x in p.waiting_lines())
+    row = next(r for r in p.member_rows if r.name == "Alice")
+    assert row.news_text() == "1 to confirm", row.news_text()
     opened = []
-    monkeypatch.setattr(team_ui.TeamMenu, "approval_dialog", lambda self: opened.append(1))
-    b.refresh()
-    row = next(r for r in p.todo_rows if "to confirm" in r.text)
-    row.slot()
-    assert opened == [1]
+    monkeypatch.setattr(team_ui.TeamMenu, "approval_dialog",
+                        lambda self, who="": opened.append(who))
+    row.news_clicked(row.mapToGlobal(row.news.geometry().center()))
+    assert opened == ["Alice"]
     # he confirms it: full colour for Alice, nothing waits
     b.team.review_genes(["g1"], "confirmed")
     a.team.sync()
@@ -108,12 +110,17 @@ def test_the_team_page_is_about_people(qapp, tmp_path, monkeypatch):
     assert p.model["confirmed"] == 1
     assert p.total2.full_text() == "1 confirmed · 0 waiting"
     assert not any("to confirm" in x for x in p.waiting_lines())
+    assert next(r for r in p.member_rows if r.name == "Alice").news is None
 
-    # a comment for Bob: one row; with nothing waiting the box is not there at all
+    # a comment for Bob: no row in the panel and no count on the Team tab (qian
+    # 2026-11-24: comments show only on the gene's card)
     tf.TeamFolder(shared).add_comment("Alice", "Is exon 1 real?", to="Bob")
     b.team._threads_key = None
     b.refresh()
-    assert any(x.startswith("1 comment for you") for x in p.waiting_lines()), p.waiting_lines()
+    assert not any("comment" in x for x in p.waiting_lines()), p.waiting_lines()
+    b.team._update_badge()
+    tabs = bob._rail.side_tabs
+    assert tabs.names[bob._rail.page_keys().index("team")] == "Team"
 
 
 def test_team_settings_window_and_menu(qapp, tmp_path, monkeypatch):
@@ -123,10 +130,15 @@ def test_team_settings_window_and_menu(qapp, tmp_path, monkeypatch):
     bob, alice, said, shared = _two(qapp, tmp_path, monkeypatch)
     b, a = bob.genes, alice.genes
     d = tp.TeamSettingsDialog(b.team)
-    # four rows (qian 2026-11-23): no "Merging and evidence", no "Earlier work"
-    assert list(d.buttons) == ["relink", "curator_names", "set_block_size", "switch_member"]
+    # no "Merging and evidence", no "Earlier work" (qian 2026-11-23); your local
+    # annotation and database under the shared one (qian 2026-11-24)
+    # the database row only tells (it moves with the annotation): no button
+    assert list(d.buttons) == ["relink", "change_local", "curator_names",
+                               "set_block_size", "switch_member"]
+    assert d.values["change_local"].startswith(b.track().path.name)
+    assert d.values["local_db"].startswith(b.track().path.name + ".gvcs")
     assert d.values["switch_member"] == "Bob · Manager\nBranch curator/Bob"
-    assert d.buttons["switch_member"].text() == "Switch member…"
+    assert d.buttons["switch_member"].text() == "Switch…"
     assert all(x.objectName() == "helpButton" for x in d.buttons.values())
     assert d.close_btn.objectName() == "helpButton"
     assert d.values["path"] == str(shared) and d.values["relink"].startswith(shared.name)
@@ -476,21 +488,210 @@ def test_switch_member(qapp, tmp_path, monkeypatch):
     assert d.ok.objectName() == "helpButton"
 
     # an edit of Bob's, then work as Carol (a curator who never worked yet)
+    from tests import test_team as tt
+
     b.go_to_transcript("t2")
     b.toggle_approve()
+    bob_path = b.track().path
     monkeypatch.setattr(tp, "ask_member", lambda *a: "Carol")
+    from PySide6.QtWidgets import QMessageBox
+
+    warned = []
+    monkeypatch.setattr(team_ui.QMessageBox, "question", lambda *a_, **k: (
+        warned.append(a_[2]), QMessageBox.StandardButton.Yes)[1])
+    # each member has a folder of their own (qian 2026-11-24): not Bob's, not Alice's
+    # the folder window (qian 2026-11-24): its state line refuses, OK stays off
+    picked, states = [], []
+
+    def folder_window(_owner, _name, _start, check):
+        p = picked.pop(0) if picked else ""
+        ok, text = check(p)
+        states.append(text)
+        return p if ok else ""
+    monkeypatch.setattr(team_ui, "ask_member_folder", folder_window)
+    picked[:] = [str(bob_path.parent)]
+    assert b.team.switch_member() is False and "belongs to Bob" in states[-1]
+    picked[:] = [str(alice.genes.track().path.parent)]
+    assert b.team.switch_member() is False and "not empty" in states[-1]
+    other = tmp_path / "full"
+    other.mkdir()
+    (other / "notes.txt").write_text("x")
+    picked[:] = [str(other)]
+    assert b.team.switch_member() is False and "not empty" in states[-1]
+    assert b.team.repo().user == "Bob" and b.track().path == bob_path
+    warned.clear()
+    carol_dir = tmp_path / "carol"
+    picked[:] = [str(carol_dir)]                       # missing: never made for you
+    assert b.team.switch_member() is False and "does not exist" in states[-1]
+    carol_dir.mkdir()
+    warned.clear()
+    picked[:] = [str(carol_dir)]
     assert b.team.switch_member() is True
+    assert states[-1] == "✓ Empty folder"
+    tt._wait(qapp, bob, 2)
+    # warned twice (qian 2026-11-24): before the picker, then on the name picked
+    assert len(warned) == 2 and "another member's name" in warned[0]
+    assert "Work as Carol (curator)" in warned[1]
+    t = b.track()
+    assert t.path.parent == carol_dir
     repo = b.team.repo()
     assert repo.user == "Carol" and repo.head == "curator/Carol"
-    assert not b.team.is_manager(repo) and b.track().doc.curator == "Carol"
+    assert not b.team.is_manager(repo) and t.doc.curator == "Carol"
     assert "You now work as Carol (curator)" in b.team.last_result
-    assert repo.log()[0].author == "Bob"                     # his edit, under his name
-    assert b.track().doc.find("t2")[1].tag == "Approved"
+    # Bob's edit stays in Bob's copy, under his name
+    from genome_vcs import Repository
+
+    old = Repository.find(bob_path)
+    assert old.user == "Bob" and old.log()[0].author == "Bob"
+    old.close()
     b.refresh()
     assert b.team_panel.me.full_text() == "Carol" and b.team_panel.role.text() == "Curator"
-    assert not tp.TeamSettingsDialog(b.team).buttons["set_block_size"].isEnabled()
-    # and back to the manager
+    d = tp.TeamSettingsDialog(b.team)
+    assert not d.buttons["set_block_size"].isEnabled()
+    assert "Bob: " in d.values["member_dirs"] and "Carol: " in d.values["member_dirs"]
+    # and back to the manager: his folder is remembered, nothing is asked
     assert b.team.switch_member("Bob") is True
+    tt._wait(qapp, bob, 2)
+    assert b.track().path == bob_path and not picked
     repo = b.team.repo()
     assert repo.user == "Bob" and repo.head == "curator/Bob" and b.team.is_manager(repo)
+    assert b.track().doc.find("t2")[1].tag == "Approved"
     assert b.team.switch_member("Nobody") is False and repo.user == "Bob"
+    # Carol again: straight into her folder
+    assert b.team.switch_member("Carol") is True
+    tt._wait(qapp, bob, 2)
+    assert b.track().path.parent == carol_dir
+
+
+def test_the_local_copy_moves_or_another_copy_is_used(qapp, tmp_path, monkeypatch):
+    """qian 2026-11-24: Team settings changes your local annotation and database:
+    they move together; another copy is used only when it is of this same team."""
+    from tests import test_team as tt
+
+    bob, alice, said, shared = _two(qapp, tmp_path, monkeypatch)
+    b = bob.genes
+    t = b.track()
+    old = t.path
+    b.go_to_transcript("t2")
+    b.toggle_approve()                                  # an edit not saved yet
+    # refused: the shared folder, a folder holding the same file name
+    assert not b.team.move_local(shared.parent)
+    full = tmp_path / "full"
+    full.mkdir()
+    (full / old.name).write_text("x")
+    assert not b.team.move_local(full) and "already holds" in said[-1]
+    assert old.is_file() and Path(str(old) + ".gvcs").is_file()
+    new_dir = tmp_path / "moved"
+    new_dir.mkdir()
+    assert b.team.move_local(new_dir)
+    tt._wait(qapp, bob, 2)
+    t2 = b.track()
+    assert t2.path == new_dir / old.name and not old.exists()
+    assert not Path(str(old) + ".gvcs").exists()
+    repo = b.team.repo(t2)
+    assert repo.path == new_dir / (old.name + ".gvcs") and repo.user == "Bob"
+    assert repo.remote and t2.doc.find("t2")[1].tag == "Approved"     # nothing lost
+    # another copy (qian 2026-11-24): only one in your own name; Alice's copy and a
+    # lone GFF are refused, and nothing is made for them
+    import shutil
+
+    apath = alice.genes.track().path
+    assert not b.team.use_local(apath) and "Alice's copy, not yours" in said[-1]
+    lone = tmp_path / "lone" / "lone.gff3"
+    lone.parent.mkdir()
+    lone.write_text(tt.GFF)
+    assert not b.team.use_local(lone) and "no team database" in said[-1]
+    assert not Path(str(lone) + ".gvcs").exists()
+    t2 = b.track()
+    mine = tmp_path / "bob2"
+    mine.mkdir()
+    shutil.copy(t2.path, mine / t2.path.name)
+    shutil.copy(str(t2.path) + ".gvcs", str(mine / t2.path.name) + ".gvcs")
+    assert b.team.use_local(mine / t2.path.name)
+    tt._wait(qapp, bob, 2)
+    assert b.track().path == mine / t2.path.name
+    assert b.team.member_dirs(b.team.repo())["Bob"] == str(mine)
+
+
+def test_member_folder_window_and_the_start_window_folder(qapp, tmp_path):
+    """qian 2026-11-24: a new local folder must be empty (or new)."""
+    from genomebrowser.widgets import team_ui
+
+    full = tmp_path / "full"
+    full.mkdir()
+    (full / "a.gff3").write_text("x")
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    (empty / ".DS_Store").write_text("")                # hidden files do not count
+    d = team_ui.MemberFolderDialog(None, "Keller", str(full),
+                                   lambda x: team_ui._new_folder_state(x))
+    assert not d.ok.isEnabled() and "not empty" in d.state.text()
+    d.box.setText(str(empty))
+    assert d.ok.isEnabled() and d.state.text() == "✓ Empty folder"
+    assert d.ok.text() == "Work as Keller"
+    d.box.setText(str(tmp_path / "new"))
+    assert not d.ok.isEnabled() and "does not exist" in d.state.text()
+    # the Start window: your own empty folder too
+    n = team_ui.NameDialog(None, "Start a team project", "", last="Bob", blocks=True,
+                           shared_stem="ann", own_dir=str(full),
+                           own_folder=str(full))
+    busy = tmp_path / "busy"
+    busy.mkdir()
+    (busy / "other.txt").write_text("x")
+    n.where.setText(str(busy))                         # the shared folder: empty too
+    assert "not empty" in n.where_state.text()
+    n.where.setText(str(tmp_path / "shared"))
+    assert "does not exist" in n.where_state.text()
+    (tmp_path / "shared").mkdir()
+    n.where.setText("")
+    n.where.setText(str(tmp_path / "shared"))
+    assert not n.ok.isEnabled() and "not empty" in n.own_state.text()
+    n.own_box.setText(str(tmp_path / "shared"))
+    assert not n.ok.isEnabled() and "shared folder" in n.own_state.text()
+    n.own_box.setText(str(tmp_path / "mine"))
+    assert not n.ok.isEnabled() and "does not exist" in n.own_state.text()
+    (tmp_path / "mine").mkdir()
+    n.own_box.setText("")
+    n.own_box.setText(str(tmp_path / "mine"))
+    assert n.ok.isEnabled()
+
+
+def test_start_a_team_in_your_own_empty_folder(qapp, tmp_path, monkeypatch):
+    """qian 2026-11-24: starting a team asks for your own empty folder; your copy is
+    made there and the file you opened stays as it was."""
+    from genome_vcs import Repository
+    from genomebrowser.widgets import team_ui
+    from tests import test_team as tt
+
+    p = tt._panel(qapp, tmp_path / "p", tt.GFF)
+    tt._wait(qapp, p, 1)
+    p.genes.start_editing(0)
+    tt._wait(qapp, p, 2)
+    t = p.genes.track()
+    first = t.path
+    before = first.read_text()
+    shared_dir, own = tmp_path / "shared", tmp_path / "mine"
+    shared_dir.mkdir()
+    monkeypatch.setattr(team_ui, "ask_team_setup",
+                        lambda *a, **k: ("Bob", 300, str(shared_dir), str(own)))
+    monkeypatch.setattr(team_ui.TeamMenu, "ask_yes", lambda self, *a: True)
+    monkeypatch.setattr(team_ui.QMessageBox, "information", lambda *a: None)
+    p.genes.team.setup()
+    tt._wait(qapp, p, 2)
+    t2 = p.genes.track()
+    assert t2.path == own / "ann.Bob.curated.gff3"           # the member's name in it
+    assert Path(str(t2.path) + ".gvcs").is_file()
+    assert first.read_text() == before and not Path(str(first) + ".gvcs").exists()
+    repo = Repository.find(t2.path)
+    assert repo is not None and repo.user == "Bob" and repo.remote
+    repo.close()
+    assert p.genes.team.member_dirs(p.genes.team.repo())["Bob"] == str(own)
+
+
+def test_member_file_names():
+    from genomebrowser.widgets.team_ui import member_file_name
+
+    assert member_file_name("bgh_dh14_v4.curated.gff3", "Jiangzhao") == \
+        "bgh_dh14_v4.Jiangzhao.curated.gff3"
+    assert member_file_name("ann.gff3", "Anna") == "ann.Anna.gff3"
+    assert member_file_name("ann.Anna.gff3", "Anna") == "ann.Anna.gff3"

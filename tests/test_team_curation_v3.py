@@ -294,6 +294,25 @@ def test_approve_and_confirm_people_progress_and_comments(qapp, tmp_path, monkey
     b.refresh()
     assert b.panel.state_chip.text() == "Approved  Alice"
     assert b.panel.state_chip2.text() == "Confirmed  Bob"
+    # qian 2026-11-24: a click on the confirmed gene takes the confirm back only;
+    # Alice's approval stays hers
+    b.toggle_approve()
+    assert not b.team.confirmed_now(bt, "g1")
+    assert bt.doc.find("t1")[1].tag == "Approved"
+    assert b.team.approved_by(bt.doc.genes["g1"], bt.doc.find("t1")[1]) == "Alice"
+    assert b.team.gene_word(bt, bt.doc.genes["g1"], bt.doc.find("t1")[1])[0] == "Approved ✓"
+    b.toggle_approve()                                  # confirmed again
+    assert b.team.confirmed_now(bt, "g1")
+    # his own approval and confirm (recorded): one click takes both back
+    b.go_to_transcript("t3")
+    b.toggle_approve()
+    assert not b.team.confirmed_now(bt, "g3") and not bt.doc.find("t3")[1].tag
+    assert "g3" not in b.team.repo(bt).reviews()
+    # and before it is recorded too
+    b.toggle_approve()
+    assert b.team.confirmed_now(bt, "g3") and "g3" in b.team._confirm_due
+    b.toggle_approve()
+    assert not b.team.confirmed_now(bt, "g3") and not bt.doc.find("t3")[1].tag
     # Bob comments on g2 for Alice; it waits for her
     b.team.comment_on("gene", "g2", "c:1,000", to="Alice", text="Please check the 3' end")
     a.team._threads_key = None
@@ -384,21 +403,38 @@ def test_my_region_and_the_arrival_strip(qapp, tmp_path, monkeypatch):
 
     assert not [w for w in b.canvas.findChildren(QFrame) if w.objectName() == "arrivalStrip"]
     b.team_panel.refresh()
-    rows = b.team_panel.waiting_lines()
-    assert any("new from teammates" in r for r in rows), rows
+    # qian 2026-11-24: no separate "new from teammates" row; new work shows under
+    # the member's name, and only once there are genes to get
+    assert not any("new from teammates" in r for r in b.team_panel.waiting_lines())
+    alice_row = next(r for r in b.team_panel.member_rows if r.name == "Alice")
+    assert alice_row.news is None
     b.team.ack_arrivals()
     assert b.team.news() == []
-    b.team_panel.refresh()
-    assert not any("new from teammates" in r for r in b.team_panel.waiting_lines())
     # an approval of hers makes her work go out by itself (no Sync click)
     a.go_to_transcript("t2")
     a.toggle_approve()
     assert a.team._share_due
     assert a.team.quiet_share()
     assert arepo.remote
+    # Bob's panel: "1 new gene · synced …" under Alice, the same count as the preview
+    b.team._arrived_now([str(shared)])
+    b.team_panel._forget()
+    b.team_panel.refresh()
+    alice_row = next(r for r in b.team_panel.member_rows if r.name == "Alice")
+    assert alice_row.news is not None
+    assert alice_row.news_text().startswith("1 new gene · synced"), alice_row.news_text()
+    info = b.team.sync_preview(b.team.repo())
+    assert [sum(len(x) for x in i[1:]) for i in info["inc"]] == [1]
+    assert b.track().doc.find("t2")[1].tag != "Approved"     # nothing moved yet
     # Bob, idle: merged by itself
     assert b.team.sync(quiet=True)
     assert b.track().doc.find("t2")[1].tag == "Approved"
+    # Bob (manager): her checked gene waits for his Confirm, counted under her name
+    b.team_panel._forget()
+    b.team_panel.refresh()
+    alice_row = next(r for r in b.team_panel.member_rows if r.name == "Alice")
+    assert alice_row.news_text() == "1 to confirm", alice_row.news_text()
+    assert not any("to confirm" in r for r in b.team_panel.waiting_lines())
 
 
 def test_copy_to_edit_track_and_one_edit_track(qapp, tmp_path, monkeypatch):
