@@ -1910,13 +1910,110 @@ def intron_supported(support: dict | None, s: int, e: int) -> int:
     return n if n >= INTRON_MINOR_SHARE * most else 0
 
 
+# ---------------------------------------------------------------- TE overlap
+
+TE_OVERLAP_SHARE = 0.30       # ✕ when TEs cover this share of the CDS (exons if none)
+TE_OVERLAP_PREFIX = "Overlaps TE"
+# not transposons: simple repeats, low complexity, satellites (and rRNA, tRNA… which
+# have no TE category) are left out
+_NOT_TE = ("simple_repeat",)
+
+
+def _te_name(family: str) -> str:
+    """'LTR · Copia' for a RepeatMasker class/family: its TE category, then the first
+    part of the family that says more ('LTR/Copia' → Copia, 'Ty3_gypsy/OTA/Athila' →
+    Ty3_gypsy); the category alone when nothing more is known."""
+    from genomebrowser.backends.te_classes import te_category
+
+    cat = te_category(family) or "Other"
+    skip = {"class_i", "class_ii", "subclass_1", "subclass_2", "repeat", cat.lower()}
+    name = next((x for x in str(family).split("/") if x and x.lower() not in skip), "")
+    return f"{cat} · {name}" if name else cat
+
+
+_TE_KEEP: dict[str, bool] = {}       # class/family -> counted as a TE (asked once)
+
+
+def _is_te(family: str) -> bool:
+    got = _TE_KEEP.get(family)
+    if got is None:
+        from genomebrowser.backends.te_classes import te_category
+
+        cat = te_category(family)
+        got = _TE_KEEP[family] = cat is not None and cat not in _NOT_TE
+    return got
+
+
+def te_hits(tracks, seqid: str | None, start: int, end: int) -> list[tuple]:
+    """TE hits ``(start, end, class/family)`` over [start, end) on ``seqid`` in the
+    loaded RepeatMasker tracks (indexed when the track loads, so this is a window
+    query). Simple repeats, low complexity and non-TE repeats are left out. Returns
+    None when no RepeatMasker track is loaded (the check is off then)."""
+    from genomebrowser.backends.te_classes import te_category
+
+    rm = [x for x in (tracks or ()) if getattr(x, "format", "") == "repeatmasker"]
+    if not rm or seqid is None:
+        return None
+    out = []
+    for x in rm:
+        chroms = getattr(x, "_chroms", None) or {}
+        idx = chroms.get(seqid)
+        if idx is None:            # "chr1" in the GFF, "1" in the .out (asked once)
+            names = x.__dict__.setdefault("_te_names", {})
+            if seqid not in names:
+                names[seqid] = gt.match_chrom(chroms, seqid)
+            idx = chroms.get(names[seqid]) if names[seqid] else None
+        if idx is None:
+            continue
+        for i in idx.query(start, end):
+            it = idx.items[i]
+            if not _is_te(it.kind):
+                continue
+            out.append((it.start, it.end, it.kind))
+    return out
+
+
+def te_overlap(t: Transcript, hits, share: float = TE_OVERLAP_SHARE) -> Issue | None:
+    """✕ when TE hits cover at least ``share`` of the transcript's CDS (its exons when
+    it has no CDS): "Overlaps TE: 45% of CDS (LTR · Ty3_gypsy)", naming the TE type
+    that covers most of it. None when below the share, or ``share`` is 0 (off)."""
+    if not hits or share <= 0:
+        return None
+    what = "CDS" if t.cds else "exons"
+    parts = merge_intervals(t.cds or t.exons)
+    total = sum(e - s for s, e in parts)
+    if total <= 0:
+        return None
+    covered = merge_intervals((max(a, s), min(b, e)) for a, b, _f in hits
+                              for s, e in parts if a < e and b > s)
+    n = sum(e - s for s, e in covered)
+    if n < share * total:
+        return None
+    by_type: dict[str, int] = {}
+    for a, b, fam in hits:
+        k = sum(max(0, min(b, e) - max(a, s)) for s, e in parts)
+        if k:
+            name = _te_name(fam)
+            by_type[name] = by_type.get(name, 0) + k
+    main = max(by_type.items(), key=lambda kv: kv[1])[0] if by_type else "TE"
+    return Issue(f"{TE_OVERLAP_PREFIX}: {round(100 * n / total)}% of {what} ({main})",
+                 covered[0][0] if covered else None)
+
+
 def check_transcript(t: Transcript, fetch, support: dict | None = None, *,
-                     allowed=None) -> list[Issue]:
+                     allowed=None, te=None,
+                     te_share: float = TE_OVERLAP_SHARE) -> list[Issue]:
     """What looks wrong with a gene model. ``fetch`` may be None: no sequence checks.
     ``support`` is ``{(intron start, end): read count}`` when RNA is loaded, or None
     when no alignment track is present (then missing read support is not an issue).
-    ``allowed`` is passed to ``splice_sites`` (default: GT–AG only)."""
+    ``allowed`` is passed to ``splice_sites`` (default: GT–AG only). ``te``: TE hits
+    over the transcript (``te_hits``; None when no RepeatMasker track is loaded),
+    flagged when they cover ``te_share`` of its CDS (see ``te_overlap``)."""
     out: list[Issue] = []
+    if te:
+        got = te_overlap(t, te, te_share)
+        if got is not None:
+            out.append(got)
     want = frozenset(allowed) if allowed is not None else frozenset(CANONICAL_SITES)
     label = format_splice_pairs(want) or "GT…AG"
     if t.cds and (t.cds[0][0] < t.start or t.cds[-1][1] > t.end
@@ -2216,7 +2313,7 @@ def predict_isoforms(gene: Gene, junctions: dict, depth=None, *,
                         t.exons[k + 2:]
                     num = len(introns) - k if rev else k + 1
                     offer(IsoformCandidate(
-                        "intron retention", f"intron retention: retains intron {num} (not spliced)",
+                        "intron retention", f"intron retention: deletes intron {num}",
                         exons, int(round(d)), t.id, t.strand, share=d / max(1e-9, d + n)),
                           ("retention", s, e))
     # the relatively strongest first (a share of what is spliced there), then the reads
@@ -2306,7 +2403,8 @@ def _against_annotation(gene: Gene, exons, introns) -> tuple[str, str]:
     if skipped:
         parts.append(nums("skips exon", skipped))
     if kept:
-        parts.append(nums("retains intron", kept) + " (not spliced)")
+        # the reads run through it: the intron is gone (qian 2026-11-24: "Delete intron")
+        parts.append(nums("deletes intron", kept))
     if alt5 or alt3:
         parts.append("other splice site of " + nums("intron", alt5 + alt3))
     if new_exon:

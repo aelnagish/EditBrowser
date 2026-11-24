@@ -1177,12 +1177,24 @@ class GeneChecksWindow(HelpWindow):
         for kind, title, what in checks:
             ColourSchemeWindow._row(self, sec, Swatch("mark", [], mark=kind, scheme=name),
                                         title, what, None)
+        sec = self.add_section("TE checks", "Need a RepeatMasker .out track")
+        checks = [
+            ("problem", "Overlaps TE: 45% of CDS (LTR · Ty3_gypsy)",
+             "RepeatMasker TEs cover at least 30% of the CDS (of the exons when there "
+             "is no CDS): the model may be a transposon gene. Named after the TE type "
+             "covering most of it. Simple repeats and low complexity do not count. "
+             "Change the % or turn it off in Genes › TE overlap…"),
+        ]
+        for kind, title, what in checks:
+            ColourSchemeWindow._row(self, sec, Swatch("mark", [], mark=kind, scheme=name),
+                                        title, what, None)
         sec = self.add_section("Predicted isoforms", "Isoform N: what differs (reads, share)")
         rows = [
             ("isoform", "skips exon 3",
              "Exon 3 is spliced out: the reads join exon 2 to exon 4."),
-            ("isoform", "retains intron 2 (not spliced)",
-             "Intron 2 is not spliced: the reads run through it."),
+            ("isoform", "deletes intron 2",
+             "Intron 2 is not spliced: the reads run through it, so this isoform has "
+             "no intron 2 (exons 2 and 3 are one)."),
             ("isoform", "other splice site of intron 2",
              "Intron 2 starts or ends elsewhere, so an exon next to it is longer or "
              "shorter. Junctions that fit no kind here show as \"N new splice "

@@ -23,18 +23,21 @@ from genomebrowser.backends import genome_tracks as gt
 
 SLICE_MS = 12          # work per timer tick, so the window stays responsive
 KINDS = (("All problems", ""), ("Splice sites", "splice"), ("Read support", "reads"),
-         ("CDS, start, stop", "cds"))
+         ("CDS, start, stop", "cds"),
+         ("TE overlap", "te"))
 
 
 def issue_kind(text: str) -> str:
     """"reads", "minor" (a GC–AG / AT–AC splice site), "splice" (any other
-    non-canonical site) or "cds"."""
+    non-canonical site), "te" (TEs cover the CDS) or "cds"."""
     import re
 
     if text.startswith(gm.MARKED_PROBLEM):
         return "marked"
     if "read support" in text:
         return "reads"
+    if text.startswith(gm.TE_OVERLAP_PREFIX):
+        return "te"
     if text.startswith("Intron"):
         m = re.search(r" is (\w+)…(\w+), not", text)
         if m and gm.is_minor_site(m.group(1), m.group(2)):
@@ -132,11 +135,16 @@ class GeneReview(QObject):
                 self.changed.emit()
             self._timer.stop()
             return
-        from genomebrowser.widgets.gene_editor import allowed_canonical_sites
+        from genomebrowser.widgets.gene_editor import (allowed_canonical_sites,
+                                                        te_overlap_share)
 
         support = self._support_tracks()
+        # a RepeatMasker track loaded / closed, or the TE share changed: check again
+        rm = tuple(id(x) for x in getattr(self.editor.canvas, "tracks", ())
+                   if getattr(x, "format", "") == "repeatmasker")
         key = (id(t), id(t.doc), frozenset(allowed_canonical_sites()),
-               tuple(id(x) for x in support), str(self.editor.owner._reference_fasta()))
+               tuple(id(x) for x in support), str(self.editor.owner._reference_fasta()),
+               rm, te_overlap_share())
         if key != self._key:
             self._key = key
             self.flags, self._checked = {}, {}
@@ -212,14 +220,21 @@ class GeneReview(QObject):
         return out
 
     def check_gene(self, t, g, want, tracks) -> list[Flag]:
+        from genomebrowser.widgets.gene_editor import canvas_te_hits, te_overlap_share
+
         fetch = self._fetch_for(t, g)
         out = []
+        rm = any(getattr(x, "format", "") == "repeatmasker"
+                 for x in getattr(self.editor.canvas, "tracks", ()))
+        share = te_overlap_share()
         for tr in g.transcripts:
             sup = self._support(tracks, g, tr.strand) if tracks and tr.introns() else (
                 {} if tracks else None)
             # the curator's ✕ Problem / not a problem is part of the answer
-            found = gm.with_curator_flag(tr, gm.check_transcript(tr, fetch, sup,
-                                                                 allowed=want))
+            te = canvas_te_hits(self.editor.canvas, tr.start, tr.end, g.seqid) \
+                if rm else None
+            found = gm.with_curator_flag(tr, gm.check_transcript(
+                tr, fetch, sup, allowed=want, te=te, te_share=share))
             if found:
                 name = g.name if len(g.transcripts) == 1 else f"{g.name} · {tr.name}"
                 out.append(Flag(g, tr.id, name, g.seqid, tr.start, tr.end, found,

@@ -246,7 +246,7 @@ def _paint_dot_or_mark(p, value, x: float, y: float, size: float, ink) -> float:
 
 _MINOR = "#5b2a86"          # GC–AG / AT–AC: alternative splice sites, violet (not red)
 _KIND_COLOR = {"splice": "#d7191c", "minor": _MINOR, "reads": "#d7191c", "cds": "#d7191c",
-               "marked": "#d7191c"}
+               "marked": "#d7191c", "te": "#d7191c"}
 
 
 def _dot_icon(color: str, size: int = 8) -> QIcon:
@@ -1833,6 +1833,11 @@ class GenePanel(QWidget):
         head.setEnabled(False)
         rules.addAction(self.accept_gc)
         rules.addAction(self.accept_at)
+        pct = round(100 * te_overlap_share())
+        act = menu.addAction(f"TE overlap: ✕ at {pct}% of CDS…" if pct
+                             else "TE overlap: off…", self.ask_te_share)
+        act.setToolTip("With a RepeatMasker .out track loaded, a transcript whose CDS "
+                       "(exons when it has none) TEs cover this much gets a ✕")
         menu.addAction("Colour key…", self.show_key)
         act = menu.addAction("Check every gene again", e.recheck)
         act.setEnabled(t is not None)
@@ -1893,6 +1898,25 @@ class GenePanel(QWidget):
                 "A transcript name turns red when any check fails",
                 compact=False)
 
+    def ask_te_share(self) -> None:
+        """Genes › TE overlap…: the share of the CDS TEs may cover (0 = off)."""
+        try:
+            now = round(100 * te_overlap_share())
+            pct, ok = QInputDialog.getInt(
+                self, "TE overlap",
+                "✕ a transcript when RepeatMasker TEs cover at least this % of its CDS\n"
+                "(its exons when it has no CDS). 0 turns the check off.\n"
+                "Simple repeats and low complexity are not counted.",
+                now, 0, 100, 5)
+            if not ok or pct == now:
+                return
+            QSettings().setValue(_TE_SHARE_KEY, int(pct))
+            self.editor.apply_canonical_sites()       # clears the cached checks
+            self.editor.recheck()
+            self.editor.refresh()
+        except Exception:                 # noqa: BLE001 - a Qt handler must not raise
+            pass
+
     def _splice_options_changed(self) -> None:
         QSettings().setValue(_SPLICE_GC_KEY, self.accept_gc.isChecked())
         QSettings().setValue(_SPLICE_AT_KEY, self.accept_at.isChecked())
@@ -1933,7 +1957,7 @@ class GenePanel(QWidget):
         self._mark_shown_fix()
 
     def _iso_item(self, k: int, cand) -> QListWidgetItem:
-        """An isoform row: "Isoform 1: retains intron 2 (not spliced) (12 reads, 12%)",
+        """An isoform row: "Isoform 1: deletes intron 2 (12 reads, 12%)",
         the whole width (qian 2026-11-24: no ✓ / Add at its end; hover shows it, a
         double click adds it; its checks are in the hover card)."""
         detail = cand.text.split(": ", 1)[1] if ": " in cand.text else cand.text
@@ -2238,7 +2262,9 @@ class GenePanel(QWidget):
             item.setToolTip("Open them all in a window, with the reads to use")
             self.fixes.addItem(item)
         want = allowed_canonical_sites()
-        raw = gm.check_transcript(t, fetch, support, allowed=want)
+        raw = gm.check_transcript(t, fetch, support, allowed=want,
+                                  te=canvas_te_hits(self.editor.canvas, t.start, t.end),
+                                  te_share=te_overlap_share())
         found = gm.with_curator_flag(t, raw)      # the curator's word on them
         # an intron the reads splice elsewhere: its fix goes on its own ✕ line
         # ("Intron 1: reads splice a–b (24 reads)"), not a second blue-dot line
@@ -2311,8 +2337,14 @@ class GenePanel(QWidget):
                     t.tag, any(issue_kind(i.text) != "minor" for i in found),
                     isoforms=len(g.transcripts) > 1,
                     star=any(issue_kind(i.text) == "minor" for i in found)), "")
-        self.title.set_name(t.name, mark=mark,
-                            color=palette.get("problem") if found else None)
+        # approved / confirmed: green whatever the checks say; only an alternative
+        # splice site: violet like its □; any other failing check: red (qian 2026-11-24)
+        done = t.tag in ("Approved", "Finished", "Confirmed") \
+            or g.id in self.editor.confirmed_genes(track)
+        color = (palette.get("approved") if done else
+                 palette.get("problem") if any(issue_kind(i.text) != "minor" for i in found)
+                 else palette.get("minor") if found else None)
+        self.title.set_name(t.name, mark=mark, color=color)
         sites = ({(x.start, x.end): x for x in gm.splice_sites(t, fetch, allowed=want)}
                  if fetch else {})
         parts = t.parts()
@@ -2678,6 +2710,32 @@ def flow_candidates(g, junctions: dict, cov, cov_start: int, chains=(),
     return out[:fl.MAX_ISOFORMS]
 
 
+_TE_SHARE_KEY = "gene_editor/te_overlap_percent"
+
+
+def te_overlap_share() -> float:
+    """The share of a transcript's CDS that TEs may cover before the ✕ "Overlaps TE"
+    check fires (Genes › TE overlap…; 0 = off)."""
+    try:
+        pct = int(QSettings().value(_TE_SHARE_KEY, round(100 * gm.TE_OVERLAP_SHARE),
+                                    type=int))
+    except (TypeError, ValueError):
+        pct = round(100 * gm.TE_OVERLAP_SHARE)
+    return max(0, min(100, pct)) / 100
+
+
+def canvas_te_hits(canvas, start: int, end: int, seqid: str | None = None):
+    """TE hits over [start, end) from the RepeatMasker tracks loaded on ``canvas``
+    (None when there are none: the TE check is off then)."""
+    if seqid is None:
+        m = getattr(canvas, "model", None)
+        seqid = m.ref_id if m is not None else None
+    try:
+        return gm.te_hits(getattr(canvas, "tracks", ()), seqid, start, end)
+    except Exception:                 # noqa: BLE001 - a broken track only loses this check
+        return None
+
+
 def allowed_canonical_sites() -> frozenset:
     """GT–AG plus any optional pairs ticked in the Gene editor."""
     s = QSettings()
@@ -2993,6 +3051,8 @@ class GeneEditor(QObject):
         self._orf_watch = None
         self._make_actions()
         self.apply_canonical_sites()
+        # the track writes "· Confirmed" and green names for these (qian 2026-11-24)
+        self.canvas.confirmed_genes = self.confirmed_genes
         self.canvas.geneSelectionChanged.connect(self.refresh)
         from genomebrowser.widgets.team_ui import TeamMenu
 
@@ -3054,11 +3114,27 @@ class GeneEditor(QObject):
     def _fetch(self):
         return self.owner._reference_fetcher()
 
+    def confirmed_genes(self, t=None) -> frozenset:
+        """Gene IDs a manager confirmed (this version) on editing track ``t``, also the
+        ones confirmed a moment ago and not yet recorded; empty outside a team."""
+        try:
+            team = getattr(self, "team", None)
+            t = t or self.track()
+            repo = team.repo(t) if team is not None and t is not None else None
+            if repo is None or not repo.remote:
+                return frozenset()
+            got = set(team.approval(t, repo).get("confirmed", ()))
+            got |= set(getattr(team, "_confirm_due", ()) or ())
+            return frozenset(got)
+        except Exception:                 # noqa: BLE001 - only the word and colour lost
+            return frozenset()
+
     def apply_canonical_sites(self) -> None:
         """Push the Gene editor's allowed splice pairs onto the canvas and clear
         cached site / flag checks so green / red marks update."""
         want = allowed_canonical_sites()
         self.canvas.canonical_sites = want
+        self.canvas.te_share = te_overlap_share()
         for t in self.tracks():
             t.__dict__.pop("_site_cache", None)
             t.__dict__.pop("_flag_cache", None)
@@ -3626,7 +3702,9 @@ class GeneEditor(QObject):
         try:
             support = self.canvas.read_introns(tr.start, tr.end, strand=tr.strand)
             return gm.check_transcript(tr, self._fetch(), support,
-                                       allowed=allowed_canonical_sites())
+                                       allowed=allowed_canonical_sites(),
+                                       te=canvas_te_hits(self.canvas, tr.start, tr.end),
+                                       te_share=te_overlap_share())
         except Exception:                 # noqa: BLE001 - a Qt handler must not raise
             return []
 

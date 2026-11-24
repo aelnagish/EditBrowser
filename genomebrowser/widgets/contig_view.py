@@ -118,6 +118,59 @@ IUPAC = {
 # --------------------------------------------------------------------------
 
 
+def wrap_name_lines(name: str, fm: QFontMetrics, width: int, max_lines: int = 5) -> list[str]:
+    """Break a file name (often with no spaces) anywhere so each line fits ``width``;
+    at most ``max_lines`` lines, the last one ending in "…" when the name goes on."""
+    lines: list[str] = []
+    rest = name
+    width = max(40, int(width))
+    while rest and len(lines) < max_lines:
+        if fm.horizontalAdvance(rest) <= width:
+            lines.append(rest)
+            rest = ""
+            break
+        n = 1
+        while n < len(rest) and fm.horizontalAdvance(rest[:n + 1]) <= width:
+            n += 1
+        lines.append(rest[:n])
+        rest = rest[n:]
+    if rest and lines:
+        lines[-1] = fm.elidedText(lines[-1] + rest, Qt.TextElideMode.ElideRight, width)
+    return lines
+
+
+class _NameLabel(QLabel):
+    """A progress window's file name: wraps anywhere, at most 5 lines, then "…";
+    the full name shows on hover. The window grows to fit the lines."""
+
+    MAX_LINES = 5
+
+    def __init__(self, text: str = "", text_width: int = 380, parent=None) -> None:
+        super().__init__(parent)
+        self._full = ""
+        self._text_width = text_width
+        self.setWordWrap(False)
+        self.setText(text)
+
+    def setText(self, text: str) -> None:  # noqa: N802
+        try:
+            self._full = text or ""
+            w = self.contentsRect().width() if self.isVisible() else 0
+            w = w if w > 40 else self._text_width
+            lines = wrap_name_lines(self._full, self.fontMetrics(), w, self.MAX_LINES)
+            super().setText("\n".join(lines))
+            self.setToolTip(self._full if len(lines) > 1 or "…" in "".join(lines) else "")
+            self.updateGeometry()
+            win = self.window()
+            if win is not None and win is not self and win.isVisible():
+                win.adjustSize()
+        except Exception:  # noqa: BLE001 - Qt handlers must not raise
+            super().setText(text or "")
+
+    def full_text(self) -> str:
+        return self._full
+
+
 def pack_lanes(spans: list[tuple[int, int]], gap: int = 2) -> tuple[list[int], int]:
     """Lane per (start, end) span, greedily, in the given order sorted by start."""
     order = sorted(range(len(spans)), key=lambda i: (spans[i][0], spans[i][1]))
@@ -7011,9 +7064,10 @@ class ContigViewPanel(QWidget):
         head.setStyleSheet("font-size: 13px; font-weight: 600;")
         root.addWidget(head)
 
-        file_lbl = QLabel("…")
-        file_lbl.setWordWrap(True)
+        file_lbl = _NameLabel(text_width=420 - 40)
         file_lbl.setStyleSheet("color: #5a6570; font-size: 12px;")
+        file_lbl.ensurePolished()
+        file_lbl.setText("…")
         root.addWidget(file_lbl)
 
         row = QHBoxLayout()

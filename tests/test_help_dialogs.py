@@ -101,8 +101,8 @@ def test_help_menu_after_view(qapp, tmp_path):
         cw.close()
         gc = win.show_gene_checks()
         assert [s.title for s in gc.sections] == ["Intron checks", "CDS checks",
-                                                  "Predicted isoforms"]
-        gc.search.setText("retains")
+                                                  "TE checks", "Predicted isoforms"]
+        gc.search.setText("deletes intron")
         assert [s.title for s in gc.sections if not s.isHidden()] == ["Predicted isoforms"]
         gc.close()
         # Help › Manual: one topic per entry on the left, searched (qian 2026-11-24)

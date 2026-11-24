@@ -596,6 +596,17 @@ _TRANSCRIPT_KINDS = {"mrna", "transcript", "ncrna", "lnc_rna", "lncrna", "mirna"
                      "snorna", "trna", "rrna", "primary_transcript", "pseudogenic_transcript"}
 
 
+def _status_name(it, confirmed) -> str:
+    """A model's name with its status: "… · Confirmed" for a confirmed gene's
+    approved transcript (the item says "… · Approved")."""
+    name = it.name
+    if confirmed and it.info.get("Parent") in confirmed:
+        for tag in (" · Approved", " · Finished"):
+            if name.endswith(tag):
+                return name[:-len(tag)] + " · Confirmed"
+    return name
+
+
 def _is_gene_model(it) -> bool:
     """A gene or one of its transcripts (not a repeat, a region, a BED interval)."""
     kind = (it.kind or "").lower()
@@ -3766,6 +3777,15 @@ class GenomeTracksMixin:
             flag_support[None] = self.read_introns(bp0, bp1)
             flag_support["+"] = self.read_introns(bp0, bp1, strand="+")
             flag_support["-"] = self.read_introns(bp0, bp1, strand="-")
+        # team: a confirmed gene's models say "Confirmed" (not "Approved"), and
+        # approved / confirmed names stay green whatever the checks say (qian 2026-11-24)
+        confirmed = frozenset()
+        if editable and labels:
+            try:
+                got = getattr(self, "confirmed_genes", None)
+                confirmed = frozenset(got(t) or ()) if got is not None else frozenset()
+            except Exception:  # noqa: BLE001 - only the word and colour are lost
+                confirmed = frozenset()
         x_of = self._x_mapper()
         cx0 = getattr(self, "_cx0", self.label_w)
         cx1 = getattr(self, "_cx1", None)
@@ -3821,11 +3841,12 @@ class GenomeTracksMixin:
                 p.setPen(QPen(GENE_SELECTED, 1.5, Qt.PenStyle.DashLine))
                 p.setBrush(Qt.BrushStyle.NoBrush)
                 p.drawRect(QRectF(x0 - 2, y, x1 - x0 + 4, body_h + 2))
-            if not labels or squished or not it.name or (row, it.name) in named:
+            name = _status_name(it, confirmed) if editable else it.name
+            if not labels or squished or not name or (row, name) in named:
                 continue
-            text_w = widths.get(it.name)
+            text_w = widths.get(name)
             if text_w is None:
-                text_w = widths[it.name] = fm.horizontalAdvance(it.name)
+                text_w = widths[name] = fm.horizontalAdvance(name)
             vis0 = max(x0, cx0)
             vis1 = min(x1, cx1)
             if below:
@@ -3850,8 +3871,8 @@ class GenomeTracksMixin:
                 # RNA intron support when reads are loaded, CDS/start/stop/…)
                 flagged = editable and self._gene_flagged(
                     t, it, support=flag_support.get(it.strand, flag_support.get(None)))
-                p.setPen(GENE_PROBLEM if flagged else fg)
-                p.drawText(rect, Qt.AlignmentFlag.AlignCenter, it.name)
+                p.setPen(self._name_pen(t, it, flagged, confirmed) or fg)
+                p.drawText(rect, Qt.AlignmentFlag.AlignCenter, name)
                 if editable:
                     self._paint_name_mark(p, t, it, flagged, rect, text_w)
             elif it.blocks:
@@ -3879,10 +3900,9 @@ class GenomeTracksMixin:
                     p.fillRect(patch, fill)
                 flagged = editable and self._gene_flagged(
                     t, it, support=flag_support.get(it.strand, flag_support.get(None)))
-                if flagged:
-                    pen = GENE_PROBLEM
+                pen = self._name_pen(t, it, flagged, confirmed) or pen
                 p.setPen(pen)
-                p.drawText(rect, Qt.AlignmentFlag.AlignCenter, it.name)
+                p.drawText(rect, Qt.AlignmentFlag.AlignCenter, name)
                 if editable:
                     self._paint_name_mark(p, t, it, flagged, rect, text_w)
             elif vis1 - vis0 > text_w + 10:
@@ -3891,16 +3911,18 @@ class GenomeTracksMixin:
                                                  x0 + 7)
                 patch = QRectF(round(left), round(y + 1), round(right - left), body_h)
                 p.fillRect(patch, color)
-                if editable and self._gene_flagged(
-                        t, it, support=flag_support.get(it.strand, flag_support.get(None))):
-                    p.setPen(GENE_PROBLEM)
+                special = editable and self._name_pen(t, it, self._gene_flagged(
+                    t, it, support=flag_support.get(it.strand, flag_support.get(None))),
+                    confirmed)
+                if special:
+                    p.setPen(special)
                 else:
                     p.setPen(QColor("#ffffff") if color.lightness() < 150
                              else QColor("#000000"))
-                p.drawText(patch, Qt.AlignmentFlag.AlignCenter, it.name)
+                p.drawText(patch, Qt.AlignmentFlag.AlignCenter, name)
             else:
                 continue
-            named.add((row, it.name))
+            named.add((row, name))
         if editable and labels:
             # splice / intron checks are in the tiles; only selection / drag on top
             self._paint_gene_marks(p, t, top, bp0, bp1, rh, max_rows, body_h,
@@ -3944,7 +3966,10 @@ class GenomeTracksMixin:
             support = self.read_introns(tr.start, tr.end, strand=tr.strand)
         cache = t.__dict__.setdefault("_flag_cache", {})
         want = self._canonical_sites()
-        key = (tid, t.revision, id(self.model), frozenset(want),
+        # RepeatMasker tracks and the TE share (Genes › TE overlap…) count too
+        rm = tuple(id(x) for x in self.tracks if getattr(x, "format", "") == "repeatmasker")
+        key = (tid, t.revision, id(self.model), frozenset(want), rm,
+               getattr(self, "te_share", None),
                None if support is None else
                (getattr(self, "_tiles_epoch", 0), getattr(self, "_reads_epoch", 0),
                 id(support) if support is not None else 0))
@@ -3957,7 +3982,11 @@ class GenomeTracksMixin:
             if len(cache) > 20_000:
                 cache.clear()
             found = gm.with_curator_flag(   # the curator's ✕ Problem button counts
-                tr, gm.check_transcript(tr, self._reference_bases(), support, allowed=want))
+                tr, gm.check_transcript(
+                    tr, self._reference_bases(), support, allowed=want,
+                    te=gm.te_hits(self.tracks, self.model.ref_id, tr.start, tr.end)
+                    if rm and self.model is not None else None,
+                    te_share=getattr(self, "te_share", gm.TE_OVERLAP_SHARE)))
             got = cache[key] = bool(found)
             # the kinds, for the mark before the name (□ GC-AG / AT-AC, ✕ the rest)
             kinds = t.__dict__.setdefault("_flag_kinds", {})
@@ -4411,6 +4440,24 @@ class GenomeTracksMixin:
                 p.setPen(QPen(bad, 2, Qt.PenStyle.DashLine))
                 p.drawLine(QPointF(x0, mid), QPointF(x1, mid))
             self._draw_splice_bases(p, bases, y, body_h)
+
+    def _name_pen(self, t, it, flagged: bool, confirmed=frozenset()) -> QColor | None:
+        """A model's name colour on the editing track: green when approved or
+        confirmed (always, qian 2026-11-24), violet when only an alternative splice
+        site (GC-AG / AT-AC) fails, red for any other failing check; None: as usual."""
+        if not _is_gene_edit(t):
+            return None
+        tid = it.info.get("_tid")
+        got = t.doc.find(tid) if tid in getattr(t.doc, "tx_gene", {}) else None
+        if got is not None and (got[1].tag in ("Approved", "Finished", "Confirmed")
+                                or got[0].id in confirmed):
+            from genomebrowser.ui import palette
+
+            return QColor(palette.get("approved"))
+        if not flagged:
+            return None
+        kinds = set(t.__dict__.get("_flag_kinds", {}).get(tid, ()))
+        return GENE_MINOR if kinds and not kinds - {"minor"} else GENE_PROBLEM
 
     def _paint_name_mark(self, p, t, it, flagged: bool, rect, text_w: float) -> None:
         """The curation mark left of a gene name on the editing track, as in the
@@ -6875,7 +6922,7 @@ class GenomeTracksMixin:
         d = self._gene_drag
         return None if d is None or self.model is None else self.x_of(d["pos"])
 
-    def edge_verdicts(self, a: int, b: int) -> dict[int, bool | None]:
+    def edge_verdicts(self, a: int, b: int, minor: bool = False) -> dict:
         """For every exon edge of the selected transcript: True (green vertical bar /
         guide) only when that edge is an allowed splice boundary (GT–AG by default;
         GC–AG / AT–AC if ticked in the Gene editor). False (red) for other internal
@@ -6891,15 +6938,22 @@ class GenomeTracksMixin:
         if tr is None:
             return {}
         canonical: set = set()
+        alt: set = set()        # ``minor``: GC-AG / AT-AC sites not ticked, "minor"
         fetch = self._reference_bases()
         if fetch is not None:
+            from genomebrowser.backends import gene_models as gm
+
             for site in self._splice_sites_of(track, tr, fetch):
                 if site.canonical:
                     canonical.update((site.start, site.end))
+                elif minor and gm.is_minor_site(site.donor, site.acceptor):
+                    alt.update((site.start, site.end))
         out: dict[int, bool | None] = {}
         for x in (v for s, e in tr.exons for v in (s, e)):
             if x in canonical:
                 out[x] = True
+            elif x in alt and x not in (tr.start, tr.end):
+                out[x] = "minor"
             else:
                 out[x] = None if x in (tr.start, tr.end) else False
         return out
@@ -6922,7 +6976,7 @@ class GenomeTracksMixin:
         if not edges or span is None or span[1] - span[0] > MATCH_SPAN \
                 or self._gene_drag is not None:
             return
-        verdicts = self.edge_verdicts(*span)
+        verdicts = self.edge_verdicts(*span, minor=True)
         good = QColor(GENE_MATCH)
         good.setAlpha(150)
         bad = QColor(GENE_PROBLEM)
@@ -6930,12 +6984,16 @@ class GenomeTracksMixin:
         p.save()
         p.setClipping(False)
         neutral = QColor(128, 128, 128, 140)
+        alt = QColor(GENE_MINOR)
+        alt.setAlpha(190)
         # the two edges of the intron picked in the Curate panel: twice as wide
         focus = getattr(self, "focus_edges", None) or ()
         for e, ok in verdicts.items():
             if not span[0] <= e <= span[1]:
                 continue
-            p.setPen(QPen(neutral if ok is None else good if ok else bad,
+            # an alternative site (□ GC-AG / AT-AC): violet like its □, not red (qian)
+            p.setPen(QPen(neutral if ok is None else alt if ok == "minor" else
+                          good if ok else bad,
                           2 if e in focus else 1, Qt.PenStyle.DashLine))
             x = self.x_of(e)
             if x >= self.label_w:

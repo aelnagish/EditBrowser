@@ -8,8 +8,8 @@ import time
 
 import pytest
 from PySide6.QtCore import QEvent, QPointF, Qt
-from PySide6.QtGui import QGuiApplication, QMouseEvent
-from PySide6.QtWidgets import QMenu
+from PySide6.QtGui import QColor, QGuiApplication, QMouseEvent, QPainter
+from PySide6.QtWidgets import QInputDialog, QMenu
 
 from genomebrowser.backends import gene_models as gm
 from genomebrowser.backends import genome_tracks as gt
@@ -2266,3 +2266,96 @@ def test_find_orfs_one_per_stop_longest_first():
     assert (2, 26, True) in got and not any(a == 14 for a, _b, _d in got)
     assert any(not done for _a, _b, done in got)
     assert got == sorted(got, key=lambda o: -(o[1] - o[0]))
+
+
+def test_te_overlap_on_the_card_and_its_threshold(qapp, browser, tmp_path, monkeypatch):
+    """A RepeatMasker .out over GeneA's exons: a ✕ "Overlaps TE" line on the card and
+    the transcript named red; Genes › TE overlap… sets the share (0 = off)."""
+    out = tmp_path / "genome.fa.out"
+    out.write_text(
+        "  781   20.6  9.6  3.4  chr1          1001     1200 (9600) + Copia1   "
+        "LTR/Copia               1    200    (0)    1\n")
+    from PySide6.QtCore import QSettings
+
+    QSettings().remove(gene_editor._TE_SHARE_KEY)       # the default, 30%
+    c = browser.canvas
+    t = _track(browser)
+    t.select("t1")
+    browser.genes.refresh()
+    p = browser.genes.panel
+    rows = [p.issues.item(i).text() for i in range(p.issues.count())]
+    assert not any(r.startswith("Overlaps TE") for r in rows)     # no .out: off
+    c.add_track(gt.open_track(out))
+    qapp.processEvents()
+    browser.genes.refresh()
+    rows = [p.issues.item(i).text() for i in range(p.issues.count())]
+    assert "Overlaps TE: 50% of exons (LTR · Copia)" in rows
+    # the problem-gene list (checked again once the .out is loaded) and the red name
+    g = browser.genes
+    g.review.schedule()
+    g.review.finish_now()
+    kinds = {k for fs in g.review.flags.values() for f in fs if f.tid == "t1"
+             for k in f.kinds}
+    assert "te" in kinds
+    it = next(x for x, _row in t.fetch(c.model.ref_id, 1000, 1600)
+              if x.info.get("_tid") == "t1")
+    assert c._gene_flagged(t, it, support=None)
+    assert "te" in t._flag_kinds["t1"]
+    from genomebrowser.widgets.gene_review import issue_kind
+    assert issue_kind(rows[rows.index("Overlaps TE: 50% of exons (LTR · Copia)")]) == "te"
+    monkeypatch.setattr(QInputDialog, "getInt", staticmethod(lambda *a, **k: (60, True)))
+    p.ask_te_share()
+    assert gene_editor.te_overlap_share() == 0.6
+    rows = [p.issues.item(i).text() for i in range(p.issues.count())]
+    assert not any(r.startswith("Overlaps TE") for r in rows)
+    monkeypatch.setattr(QInputDialog, "getInt", staticmethod(lambda *a, **k: (30, True)))
+    p.ask_te_share()
+    assert c.te_share == 0.3
+    rows = [p.issues.item(i).text() for i in range(p.issues.count())]
+    assert "Overlaps TE: 50% of exons (LTR · Copia)" in rows
+    QSettings().remove(gene_editor._TE_SHARE_KEY)
+
+
+def test_confirmed_names_green_and_alternative_site_lines_violet(qapp, browser, monkeypatch):
+    """A confirmed gene's model says "· Confirmed" (not "· Approved"), and approved /
+    confirmed names are green on the track and the card whatever the checks say; the
+    guide lines of an alternative (□ GC-AG) splice site are violet, not red (qian)."""
+    from genomebrowser.ui import palette
+    from genomebrowser.widgets import genome_tracks_view as tv
+
+    c = browser.canvas
+    t = _track(browser)
+    t.select("t1")
+    browser.genes.refresh()
+    browser.genes.panel.approve.click()
+    it = next(x for x, _row in t.fetch(c.model.ref_id, 1000, 1600)
+              if x.info.get("_tid") == "t1")
+    assert it.name.endswith("· Approved")
+    green = QColor(palette.get("approved"))
+    # t1 has no CDS (a ✕ check fails), still green once approved
+    assert c._name_pen(t, it, True) == green
+    assert tv._status_name(it, frozenset()) == it.name
+    assert tv._status_name(it, frozenset({"g1"})).endswith("· Confirmed")
+    title = browser.genes.panel.title.text()
+    assert palette.get("approved") in title
+    monkeypatch.setattr(browser.genes, "confirmed_genes", lambda t=None: frozenset({"g1"}))
+    c.confirmed_genes = browser.genes.confirmed_genes
+    drawn = []
+    orig = QPainter.drawText
+
+    def spy(self, *a):
+        if a and isinstance(a[-1], str) and a[-1].startswith("t1"):
+            drawn.append((a[-1], self.pen().color().name()))
+        return orig(self, *a)
+
+    monkeypatch.setattr(QPainter, "drawText", spy)
+    c.viewport().repaint()
+    assert ("t1 · Confirmed", green.name()) in drawn
+    monkeypatch.setattr(QPainter, "drawText", orig)
+    # an alternative splice site: its edges are "minor" (violet lines), not False (red)
+    sites = [gm.SpliceSite(1200, 1400, "GC", "AG", False)]
+    monkeypatch.setattr(c, "_splice_sites_of", lambda *a: sites)
+    v = c.edge_verdicts(800, 1800, minor=True)
+    assert v[1200] == "minor" and v[1400] == "minor"
+    assert c.edge_verdicts(800, 1800)[1200] is False       # other callers: as before
+    c.viewport().repaint()
