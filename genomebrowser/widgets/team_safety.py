@@ -353,6 +353,9 @@ class TeamSafety:
                 {"before": before, "after": after, "branch": repo.head,
                  "at": time.strftime("%H:%M"), "got": sum(len(x) for x in got)}))
         if ok:
+            from genome_vcs.repository import _now
+
+            repo._set("config", "synced_at", _now())   # what the next preview counts from
             self.note_here(repo)                # this computer works as my name
             bad = self._shared_problem(repo)
             if bad and not quiet:
@@ -443,7 +446,36 @@ class TeamSafety:
             mine_now = set(sum(_changed(s0, work), []))
             both |= {u for u in set(a + c + d) & mine_now if s1.get(u) != work.get(u)}
             have |= repo.ancestors(tip, graph)
-        return {"out": out, "inc": inc, "both": sorted(both), "confirm": confirm}
+        # a manager's words going out (confirm, return, taken back) and your comments
+        # since the last Sync: shown even when no gene changed (qian 2026-11-24)
+        mine_state = repo.state(mine) if mine else {}
+        words = []
+        for k in sorted(set(work) | set(mine_state)):
+            if not k.startswith(vser.REVIEW) or work.get(k) == mine_state.get(k):
+                continue
+            unit = k[len(vser.REVIEW):]
+            if k in work:
+                st = vser.review_parse(repo.blob(work[k])).get("state", "")
+                word = {vser.CONFIRMED: "confirmed", vser.RETURNED: "returned"}.get(st, st)
+            else:
+                word = "confirm taken back"
+            words.append((unit, word))
+        comments = []
+        since = repo._get("config", "synced_at")
+        folder = self.folder(repo)
+        if folder is not None:
+            from genome_vcs.repository import clean_name
+
+            me = clean_name(repo.user or "").lower()
+            try:
+                for e in folder.activity(400):
+                    if clean_name(e["name"]).lower() == me and e.get("kind") == "comment" \
+                            and since and e.get("at", "") > since:
+                        comments.append((e.get("where") or "", e["text"]))
+            except (OSError, KeyError):
+                pass
+        return {"out": out, "inc": inc, "both": sorted(both), "confirm": confirm,
+                "words": words, "comments": comments}
 
     @staticmethod
     def _incoming_states(repo, head, tip) -> tuple[dict, dict]:
@@ -461,7 +493,8 @@ class TeamSafety:
 
     @staticmethod
     def _preview_wanted(info: dict) -> bool:
-        if not (any(info["out"]) or info["inc"]):
+        if not (any(info["out"]) or info["inc"] or info.get("words")
+                or info.get("comments")):
             return False                       # nothing to share, nothing to get
         if len(info["out"][2]) > BIG_CHANGE or \
                 any(len(x[3]) > BIG_CHANGE for x in info["inc"]):
@@ -980,12 +1013,24 @@ class SyncPreviewDialog(QDialog):
         if n_out:
             parts = [f"{len(x)} {w}" for x, w in ((changed, "changed"), (added, "new"),
                                                    (deleted, "deleted")) if x]
-            line(rs.ACCENT, f"<b>Share {n_out} of your gene{'' if n_out == 1 else 's'}</b>"
+            line(rs.ACCENT, f"<b>Share {n_out} gene{'' if n_out == 1 else 's'}</b>"
                             f" ({', '.join(parts)})")
             rows += [(u, "changed", "you") for u in changed]
             rows += [(u, "new", "you") for u in added]
             rows += [(u, "deleted", "you") for u in deleted]
-        else:
+        words = info.get("words") or []
+        if words:
+            k = len(words)
+            line(rs.ACCENT, f"<b>Share {k} manager decision{'' if k == 1 else 's'}</b> "
+                            "(confirm or return)")
+            rows += [(u, w, "you") for u, w in words]
+        comments = info.get("comments") or []
+        if comments:
+            k = len(comments)
+            line(rs.ACCENT, f"{k} comment{'' if k == 1 else 's'} since the last Sync "
+                            "(already visible to the team)")
+            rows += [(u or "-", "comment", "you") for u, _t in comments]
+        if not (n_out or words or comments):
             line(muted, "Nothing of yours to share")
         for who, a, ch, d in info["inc"]:
             n = len(a) + len(ch) + len(d)
