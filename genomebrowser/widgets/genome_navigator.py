@@ -17,8 +17,6 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QColorDialog,
     QComboBox,
-    QDialog,
-    QDialogButtonBox,
     QFormLayout,
     QFrame,
     QHBoxLayout,
@@ -2491,16 +2489,6 @@ QLineEdit#bmField {{
     min-height: {RAIL_FIELD_H}px; max-height: {RAIL_FIELD_H}px;
 }}
 QLineEdit#bmField:focus {{ border-color: #3d7be0; }}
-QPushButton {{
-    border: 1px solid palette(mid); border-radius: 4px;
-    background: palette(base); padding: 0px 12px; margin: 0px;
-    min-height: {RAIL_FIELD_H}px; max-height: {RAIL_FIELD_H}px;
-}}
-QPushButton:hover {{ background: palette(midlight); }}
-QPushButton:pressed {{ background: palette(mid); }}
-QPushButton:default {{
-    border-color: #3d7be0; background: rgba(61, 123, 224, 0.10);
-}}
 QToolButton#bmAddColor {{
     border: 1px dashed palette(mid); border-radius: 10px;
     background: palette(base); color: palette(mid);
@@ -2513,21 +2501,26 @@ QToolButton#bmAddColor:hover {{
 """
 
 
-class BookmarkDialog(QDialog):
+def _dialog_base():
+    from genomebrowser.widgets.dialogs import Dialog
+
+    return Dialog
+
+
+class BookmarkDialog(_dialog_base()):
+    """Add / edit a bookmark, in the app's dialog look (widgets/dialogs.py)."""
+
     def __init__(self, bm: Bookmark, parent: QWidget | None = None, title: str = "Bookmark"
                  ) -> None:
-        super().__init__(parent)
+        super().__init__(parent, title, width=440)
         self.setObjectName("bookmarkDialog")
-        self.setWindowTitle(title)
         self.setModal(True)
-        self.setMinimumWidth(380)
         self.color = bm.color
         self._parsed: tuple[str, int, int] | None = None
-        self.setStyleSheet(_BM_DIALOG_QSS)
+        from genomebrowser.widgets import rail_style as rs
 
-        root = QVBoxLayout(self)
-        root.setContentsMargins(16, 14, 16, 14)
-        root.setSpacing(12)
+        self.setStyleSheet(rs.RAIL_QSS + _BM_DIALOG_QSS)
+        root = self.body
 
         form = QFormLayout()
         form.setContentsMargins(0, 0, 0, 0)
@@ -2568,15 +2561,9 @@ class BookmarkDialog(QDialog):
         self._swatch_row.addStretch(1)
         form.addRow(self._label("Colour"), self._swatch_row)
         root.addLayout(form)
-
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
-                                   | QDialogButtonBox.StandardButton.Cancel, self)
-        ok = buttons.button(QDialogButtonBox.StandardButton.Ok)
-        if ok is not None:
-            ok.setDefault(True)
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        root.addWidget(buttons)
+        self.place_hint = self.hint("Position as chromosome:start-end, e.g. "
+                                    "scaffold_9:1,000-2,000.")
+        self.ok_cancel("Save" if title.startswith("Edit") else "Add")
         self._bm = bm
 
     def _label(self, text: str) -> QLabel:
@@ -2638,15 +2625,14 @@ class BookmarkDialog(QDialog):
         from genomebrowser.backends.genome_tracks import parse_locus
 
         locus = parse_locus(self.place.text())
-        if locus is None:
+        if locus is None or locus[1] < 1:
             self.place.setFocus()
             self.place.selectAll()
+            self.place_hint.setText("Not a position. Write it as chromosome:start-end, "
+                                    "e.g. scaffold_9:1,000-2,000.")
+            self.place_hint.setStyleSheet("color: #c77700; font-size: 12px;")
             return
         chrom, start1, end1 = locus
-        if start1 < 1:
-            self.place.setFocus()
-            self.place.selectAll()
-            return
         self._parsed = (chrom, start1 - 1, end1 if end1 > start1 else start1)
         super().accept()
 

@@ -77,9 +77,8 @@ class FolderWatcher(QObject):
         self._stable.timeout.connect(self._settled)
 
     def _watch(self) -> None:
-        root = self.folder.root
-        want = [str(p) for p in (root, root / "people", root / "comments",
-                                 self.folder.shared.parent) if p.is_dir()]
+        # one file: the shared database (the team's records are rows inside it)
+        want = [str(p) for p in (self.folder.shared.parent,) if p.is_dir()]
         if self.folder.shared.is_file():
             want.append(str(self.folder.shared))
         have = set(self._fs.directories()) | set(self._fs.files())
@@ -378,8 +377,8 @@ class ProgressDialog(QDialog):
     def __init__(self, parent, rows: list[list[str]]) -> None:
         super().__init__(parent)
         self.setWindowTitle("Team progress")
-        self.resize(760, 320)
-        box = QVBoxLayout(self)
+        self.resize(760, 360)
+        box, foot, _c = _help_frame(self, "Team progress", "")
         self.table = QTableWidget(len(rows), len(self.HEAD), self)
         self.table.setHorizontalHeaderLabels(self.HEAD)
         self.table.verticalHeader().setVisible(False)
@@ -402,72 +401,26 @@ class ProgressDialog(QDialog):
         bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, self)
         bb.rejected.connect(self.reject)
         bb.accepted.connect(self.accept)
-        box.addWidget(bb)
+        from genomebrowser.widgets import dialogs
+
+        dialogs.footer(self, foot, bb)
 
 
 def _help_frame(dlg: QDialog, title: str, subtitle: str):
     """The Help windows' look for a small dialog (qian 2026-11-23): a title with a
     grey line under it, a hairline, the body, a hairline and a footer of light grey
-    rounded buttons (no blue). Returns (body layout, footer layout, colours)."""
-    from genomebrowser.widgets.help_dialogs import _colors, _px_font
+    rounded buttons (no blue). Returns (body layout, footer layout, colours).
+    The one look of every dialog now lives in widgets/dialogs.py."""
+    from genomebrowser.widgets import dialogs
 
-    c = _colors(dlg)
-    dlg.setStyleSheet(rs.RAIL_QSS)        # the rail's rounded fields and combo
-    outer = QVBoxLayout(dlg)
-    outer.setContentsMargins(0, 0, 0, 0)
-    outer.setSpacing(0)
-    head = QVBoxLayout()
-    head.setContentsMargins(22, 16, 22, 12)
-    head.setSpacing(2)
-    t = QLabel(title, dlg)
-    t.setFont(_px_font(dlg, 18, QFont.Weight.DemiBold))
-    head.addWidget(t)
-    if subtitle:
-        sub = QLabel(subtitle, dlg)
-        sub.setWordWrap(True)
-        sub.setFont(_px_font(dlg, 12))
-        sub.setStyleSheet(f"color: {c['muted'].name()};")
-        sub.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        head.addWidget(sub)
-    outer.addLayout(head)
-
-    def line() -> None:
-        ln = QFrame(dlg)
-        ln.setFixedHeight(1)
-        ln.setStyleSheet(f"background: {c['edge'].name()};")
-        outer.addWidget(ln)
-
-    line()
-    body = QVBoxLayout()
-    body.setContentsMargins(22, 14, 22, 14)
-    body.setSpacing(10)
-    outer.addLayout(body, 1)
-    line()
-    foot = QHBoxLayout()
-    foot.setContentsMargins(22, 10, 16, 12)
-    foot.setSpacing(8)
-    outer.addLayout(foot)
-    return body, foot, c
+    return dialogs.frame(dlg, title, subtitle)
 
 
 def _help_button(text: str, dlg: QDialog, c: dict) -> QPushButton:
     """A footer button as the Help windows' Close: light grey, grey edge, rounded."""
-    from genomebrowser.widgets.help_dialogs import _button_qss
+    from genomebrowser.widgets import dialogs
 
-    b = QPushButton(text, dlg)
-    b.setObjectName("helpButton")
-    b.setAutoDefault(False)
-    b.setDefault(False)
-    # as low as the side panel's Sessions New / Save / Load (qian: 28 px too tall)
-    from genomebrowser.widgets.genome_navigator import RAIL_FIELD_H
-
-    b.setFont(rs.small_font(dlg))
-    b.setFixedHeight(RAIL_FIELD_H + 2)
-    b.setMinimumWidth(72)
-    b.setCursor(Qt.CursorShape.PointingHandCursor)
-    b.setStyleSheet(_button_qss("helpButton", c).replace("border-radius: 6px",
-                                                         "border-radius: 5px"))
-    return b
+    return dialogs.footer_button(text, dlg, c)
 
 
 def _text_box_qss(c: dict) -> str:

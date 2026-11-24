@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import time
+from pathlib import Path
 
 from genome_vcs import Repository, team_files
 from genome_vcs import serialization as vser
@@ -21,7 +22,6 @@ from tests.test_team import GFF, _panel, _wait
 
 def _folder(tmp_path):
     shared = tmp_path / "ann.team.gvcs"
-    shared.write_text("")
     folder = team_files.TeamFolder(shared)
     folder.add_member("Bob", team_files.MANAGER, by="Bob")
     folder.add_member("Alice", by="Bob")
@@ -40,25 +40,57 @@ def test_one_sync_at_a_time_and_a_stale_lock_times_out(tmp_path):
     b = folder.try_lock("Bob", "pc")
     assert b
     old = time.time() - folder.LOCK_STALE_S - 5        # Bob's Sync died long ago
-    os.utime(folder.root / folder.LOCK, (old, old))
+    os.utime(folder.lock_path, (old, old))
     assert folder.lock_holder() is None
     c = folder.try_lock("Alice", "mac")
     assert c and folder.lock_holder()["name"] == "Alice"
 
 
-def test_team_files_are_backed_up_and_rebuild_a_lost_folder(tmp_path):
-    folder = _folder(tmp_path)
-    folder.add_comment("Alice", "look at g2", about={"gene": "g2"})
-    dest = tmp_path / "backup"
-    folder.backup_to(dest)
-    assert (dest / "latest" / "team.json").is_file()
-    assert len(list((dest / "days").iterdir())) == 1
-    # the shared folder is gone: a new one gets everything back
-    new = team_files.TeamFolder(tmp_path / "new" / "ann.team.gvcs")
-    assert not new.exists()
-    assert new.restore_from(dest / "latest") >= 2
-    assert new.members().keys() == {"Bob", "Alice"} and new.managers() == ["Bob"]
-    assert any("look at g2" in str(th) for th in new.threads())
+def test_team_records_live_in_the_databases_and_rebuild_a_lost_shared_copy(tmp_path):
+    """qian 2026-11-24: the team's records are rows of the .gvcs files, nothing beside
+    the shared database; your own copy has them, so a new shared copy gets them back."""
+    (tmp_path / "ann.gff3").write_text(GFF)
+    repo = Repository.init(tmp_path / "ann.gff3", "Bob", branch="curator/Bob")
+    shared = repo.make_shared(tmp_path / "shared" / "ann.team.gvcs")
+    mine = team_files.TeamFolder(shared, local=repo.path)
+    mine.add_member("Bob", team_files.MANAGER, by="Bob")
+    mine.add_member("Alice", by="Bob")              # a manager's word: shared at once
+    assert team_files.TeamFolder(shared).members().keys() == {"Bob", "Alice"}
+    mine.add_event("Bob", "looked at g1")           # his own record: at his next Sync
+    assert not team_files.TeamFolder(shared).activity()
+    repo.push()
+    assert [e["text"] for e in team_files.TeamFolder(shared).activity()] == ["looked at g1"]
+    # a teammate's comment, shared by her: Bob reads it before he syncs
+    team_files.TeamFolder(shared).add_comment("Alice", "look at g2", about={"gene": "g2"})
+    assert any("look at g2" in str(th) for th in mine.threads())
+    repo.fetch()
+    assert {p.name for p in shared.parent.iterdir()} == {"ann.team.gvcs"}
+    # the shared copy is gone: a new one made from Bob's copy has everything
+    shared.unlink()
+    new = repo.make_shared(tmp_path / "new" / "ann.team.gvcs")
+    view = team_files.TeamFolder(new)
+    assert view.members().keys() == {"Bob", "Alice"} and view.managers() == ["Bob"]
+    assert any("look at g2" in str(th) for th in view.threads())
+
+
+def test_an_old_team_folder_moves_into_the_database(tmp_path):
+    import json as _json
+
+    (tmp_path / "ann.gff3").write_text(GFF)
+    repo = Repository.init(tmp_path / "ann.gff3", "Bob", branch="curator/Bob")
+    shared = repo.make_shared(tmp_path / "shared" / "ann.team.gvcs")
+    old = shared.with_name(shared.name + ".team")
+    (old / "people").mkdir(parents=True)
+    (old / "team.json").write_text(_json.dumps(
+        {"members": {"Bob": {"role": "manager"}, "Ann": {"role": "curator"}}}))
+    (old / "people" / "Ann.json").write_text(_json.dumps(
+        {"name": "Ann", "blocks": {"3": {"taken": "2026-11-20T10:00:00Z"}}}))
+    (old / "sync.lock").write_text("{}")
+    repo.fetch()                                    # Sync: get, then share
+    repo.push()
+    assert not old.exists() and shared.with_name(old.name + team_files.LEGACY_DONE).is_dir()
+    for f in (team_files.TeamFolder(shared), team_files.TeamFolder(shared, repo.path)):
+        assert f.members().keys() == {"Bob", "Ann"} and f.claims()[3]["name"] == "Ann"
 
 
 def test_restore_points_keep_the_team_files(tmp_path):
@@ -176,7 +208,7 @@ def test_safe_sync_preview_undo_and_protected_genes(qapp, tmp_path, monkeypatch)
     t.sync()
     assert g.team.sync(), said
     assert g.team.folder(repo).lock_holder() is None        # the lock is given back
-    assert (g.team.backup_dir(repo) / "latest" / "team.json").is_file()
+    assert not any(p.name.endswith(".team") for p in Path(repo.remote).parent.iterdir())
     at.doc.set_exon_edge("t2", 0, "end", 1300)
     at.sync()
 
@@ -403,7 +435,7 @@ def test_a_lock_left_by_a_crash_here_is_free_and_conflicted_copies_are_found(tmp
     folder = _folder(tmp_path)
     proc = subprocess.Popen([sys.executable, "-c", "pass"])
     proc.wait()                                    # a GenomeBrowser that has ended
-    (folder.root / folder.LOCK).write_text(json.dumps(
+    folder.lock_path.write_text(json.dumps(
         {"name": "Alice", "token": "t", "pid": proc.pid, "machine": socket.gethostname()}))
     assert folder.lock_holder() is None and folder.try_lock("Bob")
     shared = folder.shared
@@ -423,5 +455,162 @@ def test_sync_moves_conflicted_copies_out_of_the_way(qapp, tmp_path, monkeypatch
     odd.write_bytes(shared.read_bytes())
     assert g.team.sync(), said
     folder = g.team.folder(repo)
-    assert not odd.exists() and (folder.root / "old" / odd.name).is_file()
+    assert not odd.exists() and (folder.old_dir / odd.name).is_file()
     assert any("conflicted" in e["text"] for e in folder.activity(20))
+
+
+def test_join_window_shows_both_places_and_checks_them(qapp, tmp_path, monkeypatch):
+    """Join (qian 2026-11-24): one window with the shared file and your own folder,
+    each explained; Continue only when both are right; the shared file is only read."""
+    from genomebrowser.widgets import team_ui
+
+    bob, alice, _said, _texts, _w = _team(qapp, tmp_path, monkeypatch)
+    shared = bob.team.repo().remote
+    before = os.path.getmtime(shared)
+    d = team_ui.JoinDialog(None)
+    assert not d.ok.isEnabled()                          # nothing chosen yet
+    d.rows["shared"][0].setText(str(tmp_path / "nothing.team.gvcs"))
+    assert not d.ok.isEnabled() and "No such file" in d.rows["shared"][1].text()
+    d.rows["shared"][0].setText(shared)
+    assert "2 members" in d.rows["shared"][1].text()
+    d.rows["folder"][0].setText(os.path.dirname(shared))        # the shared folder
+    assert not d.ok.isEnabled() and "shared folder" in d.rows["folder"][1].text()
+    d.rows["folder"][0].setText(str(tmp_path / "alice" / "copy"))  # her copy is there
+    assert not d.ok.isEnabled() and "there already" in d.rows["folder"][1].text()
+    d.rows["folder"][0].setText(str(tmp_path / "carol"))
+    assert d.ok.isEnabled() and "will be made" in d.rows["folder"][1].text()
+    d._done()
+    assert d.shared == shared and d.folder == str(tmp_path / "carol")
+    assert os.path.getmtime(shared) == before            # never written by the check
+    assert team_ui._default_join_folder("/x/ann.team.gvcs").endswith("ann")
+    d.deleteLater()
+
+
+def test_genes_and_numbers_move_only_with_sync(qapp, tmp_path, monkeypatch):
+    """qian 2026-11-24: no timed writes to the team folder, no sharing on a timer, on
+    Approve or on quit, and no merging by itself: only Sync moves genes."""
+    bob, alice, _said, _texts, _w = _team(qapp, tmp_path, monkeypatch)
+    shared = bob.team.repo().remote
+    before = os.path.getmtime(shared)
+    at = alice.track()
+    alice.go_to_transcript("t1")
+    alice.toggle_approve()
+    alice.team._edited = True
+    alice.team._last_share = 0                        # long ago
+    for _ in range(3):
+        alice.team._heartbeat(force=True)
+    alice.team._on_quit()
+    assert os.path.getmtime(shared) == before
+    assert {p.name for p in Path(shared).parent.iterdir()} == {Path(shared).name}
+    assert not bob.team.auto_merge()                  # off unless turned on
+    assert at.doc.find("t1")[1].tag == "Approved"
+    assert alice.team.sync()                          # Sync shares it
+    assert os.path.getmtime(shared) != before
+
+
+def test_start_window_asks_where_the_shared_file_goes(qapp, tmp_path, monkeypatch):
+    """qian 2026-11-24: Start a team project sets the shared folder in its own window
+    (path, Browse…, what it is for), with no folder window popping up after it."""
+    from genomebrowser.widgets import team_ui
+
+    monkeypatch.setattr(team_ui.QSettings, "value", lambda *a, **k: "")
+    own = tmp_path / "mine"
+    own.mkdir()
+    d = team_ui.NameDialog(None, "Start a team project", "", last="Qian", blocks=True,
+                           shared_stem="ann", own_dir=str(own))
+    assert d.where is not None and not d.ok.isEnabled()          # no folder yet
+    d.where.setText(str(own))
+    assert not d.ok.isEnabled() and "own folder" in d.where_state.text()
+    box = tmp_path / "Dropbox" / "team"
+    box.mkdir(parents=True)
+    (box / "ann.team.gvcs").write_text("x")
+    d.where.setText(str(box))
+    assert not d.ok.isEnabled() and "there already" in d.where_state.text()
+    (box / "ann.team.gvcs").unlink()
+    d.where.setText("")
+    d.where.setText(str(box))
+    assert d.ok.isEnabled() and str(box / "ann.team.gvcs") in d.where_state.text()
+    d.field.setText("")
+    assert not d.ok.isEnabled()                                    # a name is needed too
+    d.field.setText("Qian")
+    d._done()
+    assert d.result() and d.shared_folder == str(box) and d.genes_per_block == 300
+    # Make it a team later, and a new shared file for a team: the same row
+    d2 = team_ui.NameDialog(None, "New shared file", "", ask_name=False,
+                            shared_stem="ann")
+    assert d2.spin is None and d2.where is not None and not d2.ok.isEnabled()
+
+
+def test_the_shared_file_can_be_moved_later(qapp, tmp_path, monkeypatch):
+    """qian 2026-11-24: make the shared file in one place, move it to Dropbox later;
+    Find it… points your copy (and Sync) to its new place."""
+    import shutil
+
+    from genomebrowser.widgets import team_ui
+
+    g, a, said, _texts, _keep = _team(qapp, tmp_path, monkeypatch)
+    repo, arepo = g.team.repo(g.track()), a.team.repo(a.track())
+    old = Path(repo.remote)
+    new = tmp_path / "Dropbox" / old.name
+    new.parent.mkdir()
+    shutil.move(str(old), str(new))
+    shown = []
+
+    def fake_exec(box):
+        shown.append(box.text())
+        box.clickedButton = lambda: next(b for b in box.buttons()
+                                         if b.text() == "Find it…")
+        return 0
+    monkeypatch.setattr(team_ui.QMessageBox, "exec", fake_exec)
+    monkeypatch.setattr(team_ui.QFileDialog, "getOpenFileName",
+                        lambda *a_, **k: (str(new), ""))
+    assert g.team.sync(), said
+    assert "not where it was" in shown[0] and Path(repo.remote) == new.resolve()
+    assert g.team.folder(repo).members()                  # the team came along
+    # a teammate who joined before: the same, at her next Sync
+    assert a.team.sync(), said
+    assert Path(arepo.remote) == new.resolve()
+    # another annotation's team file is refused
+    other = tmp_path / "other.team.gvcs"
+    from genome_vcs.repository import Repository
+
+    r = Repository.create(other)
+    r._set("meta", "file_name", "other.gff3")
+    r.close()
+    assert not g.team.use_shared(repo, str(other)) and Path(repo.remote) == new.resolve()
+
+
+def test_a_deleted_shared_file_is_made_again_from_my_copy(qapp, tmp_path, monkeypatch):
+    """qian 2026-11-24: the shared team file was deleted. Sync offers Make a new one
+    from my copy…: genes, teammates' work as last synced and the team's records."""
+    from genomebrowser.widgets import team_ui
+
+    g, a, said, _texts, _keep = _team(qapp, tmp_path, monkeypatch)
+    repo, arepo = g.team.repo(g.track()), a.team.repo(a.track())
+    assert a.team.sync(), said
+    assert g.team.sync(), said
+    old = Path(repo.remote)
+    old.unlink()
+
+    def fake_exec(box):
+        box.clickedButton = lambda: next(b for b in box.buttons()
+                                         if b.text().startswith("Make a new one"))
+        return 0
+    monkeypatch.setattr(team_ui.QMessageBox, "exec", fake_exec)
+    new_dir = tmp_path / "Dropbox2"
+    new_dir.mkdir()
+    monkeypatch.setattr(team_ui.QFileDialog, "getExistingDirectory",
+                        lambda *a_, **k: str(new_dir))
+    assert not g.team.sync()                      # this Sync: the file is made again
+    new = new_dir / old.name
+    assert new.is_file() and Path(repo.remote) == new.resolve()
+    view = team_files.TeamFolder(new)
+    assert set(view.members()) >= {"Bob", "Alice"}
+    from genome_vcs.repository import Repository
+
+    r = Repository.open(new)
+    try:
+        assert {"curator/Bob", "curator/Alice"} <= set(r.branches())
+    finally:
+        r.close()
+    assert g.team.sync(), said                    # and Sync works from it

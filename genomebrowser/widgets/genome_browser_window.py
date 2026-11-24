@@ -20,15 +20,11 @@ from PySide6.QtCore import QEventLoop, QObject, QSettings, Qt, QThread, QTimer, 
 from PySide6.QtGui import QAction, QColor, QGuiApplication, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
-    QDialog,
     QFileDialog,
-    QHBoxLayout,
     QLabel,
     QMainWindow,
     QMenu,
     QMessageBox,
-    QProgressBar,
-    QPushButton,
     QSplitter,
     QTabBar,
     QTabWidget,
@@ -175,43 +171,13 @@ def index_reference(path: Path, parent: QWidget | None = None) -> None:
 def _index_with_dialog(path: Path, parent: QWidget | None) -> None:
     from genomebrowser.backends import genome_tracks as gt
 
-    dlg = QDialog(parent)
-    dlg.setWindowTitle("Index reference")
-    dlg.setWindowModality(Qt.WindowModality.ApplicationModal if parent is None
-                          else Qt.WindowModality.WindowModal)
-    dlg.setFixedWidth(420)
-    root = QVBoxLayout(dlg)
-    root.setContentsMargins(20, 18, 20, 16)
-    root.setSpacing(10)
-    title = QLabel("Indexing reference")
-    title.setStyleSheet("font-size: 13px; font-weight: 600;")
-    root.addWidget(title)
-    file_lbl = QLabel(Path(path).name)
-    file_lbl.setWordWrap(True)
-    file_lbl.setStyleSheet("color: #5a6570; font-size: 12px;")
-    root.addWidget(file_lbl)
-    row = QHBoxLayout()
-    status = QLabel("Reading the FASTA…")
-    status.setStyleSheet("color: #8a949e; font-size: 11px;")
-    pct = QLabel("0%")
-    pct.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-    pct.setStyleSheet("color: #3d7be0; font-size: 11px; font-weight: 600;")
-    row.addWidget(status, 1)
-    row.addWidget(pct)
-    root.addLayout(row)
-    bar = QProgressBar()
-    bar.setRange(0, 1000)
-    bar.setValue(0)
-    bar.setTextVisible(False)
-    bar.setFixedHeight(8)
-    bar.setStyleSheet(
-        "QProgressBar { background: #e8ecf1; border: none; border-radius: 4px; }"
-        "QProgressBar::chunk { background: #3d7be0; border-radius: 4px; }"
-    )
-    root.addWidget(bar)
-    cancel_btn = QPushButton("Cancel")
-    cancel_btn.setFixedHeight(28)
-    root.addWidget(cancel_btn, 0, Qt.AlignmentFlag.AlignRight)
+    from genomebrowser.widgets.dialogs import ProgressDialog
+
+    dlg = ProgressDialog(parent, "Index reference", "Indexing the genome")
+    dlg.set_file(Path(path).name)
+    dlg.set_status("Reading the FASTA…")
+    bar, pct, status, cancel_btn = dlg._bar, dlg._pct_lbl, dlg._chrom_lbl, dlg._cancel_btn
+    cancel_btn.clicked.disconnect()
 
     class _Job(QThread):
         tick = Signal(int)
@@ -1193,7 +1159,8 @@ class GenomeBrowserWindow(QMainWindow):
         except gt.IndexCancelled:
             return None
         except (gt.TrackError, OSError) as exc:
-            QMessageBox.warning(self, "GenomeBrowser", f"Cannot open {Path(path).name}:\n{exc}")
+            QMessageBox.warning(self, "GenomeBrowser",
+                                f"Could not open {Path(path).name}.\n\n{exc}")
             return None
         open_tab = self._tab_of_session(session)
         if open_tab is not None:
@@ -1495,15 +1462,10 @@ class GenomeBrowserWindow(QMainWindow):
 
     def _run_samtools_job(self, title: str, work) -> None:
         """Run a long sort/index/convert off the UI thread with a simple wait dialog."""
-        from PySide6.QtWidgets import QProgressDialog
-
         from genomebrowser.backends import genome_tracks as gt
+        from genomebrowser.widgets.dialogs import ProgressDialog
 
-        dlg = QProgressDialog(f"{title}…", None, 0, 0, self)
-        dlg.setWindowTitle(title)
-        dlg.setWindowModality(Qt.WindowModality.WindowModal)
-        dlg.setMinimumDuration(0)
-        dlg.setCancelButton(None)
+        dlg = ProgressDialog(self, title, f"{title}…", busy=True)
         dlg.show()
 
         class _Job(QThread):
@@ -1522,7 +1484,7 @@ class GenomeBrowserWindow(QMainWindow):
             if err:
                 QMessageBox.warning(self, title, err)
                 return
-            QMessageBox.information(self, title, f"Done:\n{result}")
+            QMessageBox.information(self, title, f"Finished.\n\n{result}")
 
         job.done.connect(finished)
         job.finished.connect(job.deleteLater)
@@ -1574,7 +1536,7 @@ class GenomeBrowserWindow(QMainWindow):
             gt.write_session(out, self.reference, [t.to_json() for t in panel.canvas.tracks],
                              panel._current_locus(), extras)
         except OSError as exc:
-            QMessageBox.warning(self, "Save Session", f"Cannot save {out.name}: {exc}")
+            QMessageBox.warning(self, "Save Session", f"Could not save {out.name}.\n\n{exc}")
             return None
         self.session = out
         panel._path = out

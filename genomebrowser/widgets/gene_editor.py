@@ -44,7 +44,6 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
     QDialog,
-    QDialogButtonBox,
     QFileDialog,
     QHBoxLayout,
     QHeaderView,
@@ -93,17 +92,19 @@ class TextDialog(QDialog):
 
     def __init__(self, title: str, label: str, parent=None) -> None:
         super().__init__(parent)
+        from genomebrowser.widgets import dialogs
+
         self.setWindowTitle(title)
-        self.resize(560, 340)
-        box = QVBoxLayout(self)
+        self.resize(560, 360)
+        box, foot, _c = dialogs.frame(self, title)        # the app's dialog look
         box.addWidget(QLabel(label, self))
         self.text = QPlainTextEdit(self)
         box.addWidget(self.text)
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
-                                   | QDialogButtonBox.StandardButton.Cancel, self)
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        box.addWidget(buttons)
+        foot.addStretch(1)
+        for text, slot in (("Cancel", self.reject), ("OK", self.accept)):
+            b = dialogs.footer_button(text, self)
+            b.clicked.connect(slot)
+            foot.addWidget(b)
 
 
 class InfoDialog(QDialog):
@@ -113,9 +114,11 @@ class InfoDialog(QDialog):
 
     def __init__(self, gene, transcript, parent=None) -> None:
         super().__init__(parent)
+        from genomebrowser.widgets import dialogs
+
         self.setWindowTitle(f"Information: {transcript.id}")
-        self.resize(560, 620)
-        box = QVBoxLayout(self)
+        self.resize(560, 660)
+        box, foot, _c = dialogs.frame(self, f"Information: {transcript.id}")
         self.gene_fields = self._form(box, f"Gene {gene.id}", gene.attrs, with_lists=False)
         self.tx_fields = self._form(box, f"Transcript {transcript.id}", transcript.attrs,
                                     with_lists=True)
@@ -132,11 +135,11 @@ class InfoDialog(QDialog):
             self.table.setItem(r, 1, QTableWidgetItem(gm.unescape(v)))
         self.table.cellChanged.connect(self._keep_free_row)
         box.addWidget(self.table, 1)
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
-                                   | QDialogButtonBox.StandardButton.Cancel, self)
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        box.addWidget(buttons)
+        foot.addStretch(1)
+        for text, slot in (("Cancel", self.reject), ("OK", self.accept)):
+            b = dialogs.footer_button(text, self)
+            b.clicked.connect(slot)
+            foot.addWidget(b)
 
     def _form(self, box, title: str, attrs: dict, *, with_lists: bool) -> dict:
         group = QGroupBox(title, self)
@@ -788,14 +791,9 @@ def _ask_text(parent, title: str, label: str, text: str = "",
               width: int = 420) -> tuple[str, bool]:
     """QInputDialog.getText, but wide enough for a long ID (qian): at least
     ``width`` px, wider when the text needs it."""
-    d = QInputDialog(parent)
-    d.setWindowTitle(title)
-    d.setLabelText(label)
-    d.setTextValue(text)
-    need = QFontMetrics(d.font()).horizontalAdvance(text) + 80
-    d.resize(max(width, min(need, 900)), d.sizeHint().height())
-    ok = d.exec() == QDialog.DialogCode.Accepted
-    return d.textValue(), ok
+    from genomebrowser.widgets.dialogs import ask_text
+
+    return ask_text(parent, title, label, text, width=width)
 
 UNSURE_REASONS = (
     "RNA support is weak",
@@ -822,9 +820,11 @@ class UnsureDialog(QDialog):
 
         self.setWindowTitle("Mark as a problem")
         self.resize(520, 300)
+        # the window title says "Mark as a problem"; the heading asks why, so the
+        # two are not the same words twice (qian 2026-11-24)
         body, foot, c = _help_frame(
-            self, "Mark as a problem",
-            "Why? Kept in the GFF3, to come back to with new RNA data.")
+            self, "Why is it a problem?",
+            "Kept in the GFF3, to come back to with new RNA data.")
         # one field (qian 2026-11-23): pick a common reason from the list, or type
         # or change the text right there; no separate note
         self.reason = rs.combo(self)
@@ -846,7 +846,8 @@ class UnsureDialog(QDialog):
         ok.clicked.connect(self.accept)
         foot.addWidget(cancel)
         foot.addWidget(ok)
-        self.resize(520, 190)
+        ok.setDefault(True)                # Return marks it
+        self.resize(480, 170)
         self.reason.setFocus()
 
     def text(self) -> str:
@@ -1528,17 +1529,17 @@ class GeneDetails(QDialog):
 
     def __init__(self, panel: "GenePanel") -> None:
         super().__init__(panel)
+        from genomebrowser.widgets import dialogs
+
         self.setWindowTitle("Exons and history")
         self.setModal(False)
-        self.resize(380, 420)
-        box = QVBoxLayout(self)
-        box.setContentsMargins(12, 10, 12, 10)
-        box.setSpacing(6)
-        self.title = QLabel("", self)
-        tf = QFont(self.title.font())
-        tf.setWeight(QFont.Weight.DemiBold)
-        self.title.setFont(tf)
-        box.addWidget(self.title)
+        self.resize(400, 460)
+        box, foot, _c = dialogs.frame(self, "Exons and history")   # the dialog look
+        self.title = self.findChild(QLabel, "dialogTitle")         # the gene's name
+        close = dialogs.footer_button("Close", self)
+        close.clicked.connect(self.close)
+        foot.addStretch(1)
+        foot.addWidget(close)
         box.addWidget(rs.subhead("Exons, 5′ to 3′ (double-click a start or end to type it)",
                                  self))
         self.exons = QTableWidget(0, 4, self)
@@ -1566,6 +1567,69 @@ class GeneDetails(QDialog):
         from genomebrowser.widgets.genome_navigator import rail_button_qss
 
         self.setStyleSheet(rs.RAIL_QSS + rail_button_qss("railButton", "QPushButton"))
+
+
+class CurateEmpty(QWidget):
+    """The Curate page when no annotation is open for editing (qian 2026-11-24: it was
+    blank): what Curate is for and a button per loaded annotation to edit. Grey rail
+    buttons, no blue."""
+
+    def __init__(self, editor: "GeneEditor", parent=None) -> None:
+        super().__init__(parent)
+        from genomebrowser.widgets.help_dialogs import _colors
+
+        self.editor = editor
+        box = QVBoxLayout(self)
+        box.setContentsMargins(0, 2, 0, 0)
+        box.setSpacing(6)
+        self.head = QLabel("Nothing to curate yet", self)
+        f = QFont(rs.small_font(self))
+        f.setBold(True)
+        self.head.setFont(f)
+        box.addWidget(self.head)
+        self.note = QLabel("", self)
+        self.note.setWordWrap(True)
+        self.note.setFont(rs.small_font(self))
+        self.note.setStyleSheet(f"color: {_colors(self)['muted'].name()};")
+        box.addWidget(self.note)
+        self.rows = QVBoxLayout()
+        self.rows.setSpacing(4)
+        box.addLayout(self.rows)
+        box.addStretch(1)
+        self._names: tuple = ()
+
+    def _edit(self, path) -> None:
+        try:
+            tracks = self.editor.canvas.tracks
+            i = next((k for k, t in enumerate(tracks) if t.path == path), None)
+            if i is not None:
+                self.editor.start_editing(i)
+        except Exception:                 # noqa: BLE001
+            pass
+
+    def update_from(self, tracks) -> None:
+        """One "Edit <annotation>" button per gene annotation loaded but not edited."""
+        can = [t for t in tracks if t.kind == gt.KIND_ANNOTATION and not _is_editable(t)
+               and getattr(t, "path", None) is not None and gm.can_edit(t.path)]
+        names = tuple((str(t.path), t.name) for t in can)
+        if names == self._names:
+            return
+        self._names = names
+        while self.rows.count():
+            w = self.rows.takeAt(0).widget()
+            if w is not None:
+                w.deleteLater()
+        for t in can:
+            b = rs.button(f"Edit {t.name}", self)
+            b.setToolTip(f"Edit the gene models of {t.name} on a copy "
+                         f"({gm.curated_path(t.path).name}); the file stays as it is")
+            b.clicked.connect(lambda _c=False, path=t.path: self._edit(path))
+            self.rows.addWidget(b)
+        # qian 2026-11-24: no Open button, plain words
+        self.note.setText(
+            "Gene models are edited on a working copy; the original annotation file "
+            "is never changed. Choose an annotation below to start." if can else
+            "Load a GFF3 or GTF annotation track first.")
 
 
 class GenePanel(QWidget):
@@ -1843,15 +1907,12 @@ class GenePanel(QWidget):
         act.setEnabled(t is not None)
 
     def show_key(self) -> None:
-        d = QDialog(self)
-        d.setWindowTitle("Colour key")
+        from genomebrowser.widgets import dialogs
+
+        d = dialogs.Dialog(self, "Colour key", width=420)
         d.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        lay = QVBoxLayout(d)
-        lay.setContentsMargins(14, 12, 14, 12)
-        lab = QLabel(self.legend.text(), d)
-        lab.setWordWrap(True)
-        lab.setMinimumWidth(300)
-        lay.addWidget(lab)
+        d.text(self.legend.text(), rich=True)
+        d.button("Close", d.close, default=True)
         d.show()
 
     def show_details(self) -> None:
@@ -2761,7 +2822,9 @@ class IsoformDialog(QDialog):
         self.compute = compute
         name = getattr(gene, "name", None) or gene.id
         self.setWindowTitle(f"Predict isoform from reads: {name}")
-        box = QVBoxLayout(self)
+        from genomebrowser.widgets import dialogs
+
+        box, foot, _c = dialogs.frame(self, f"Predict isoform from reads: {name}")
         self.sources: list = []
         src_box = QVBoxLayout()
         src_box.setSpacing(0)
@@ -2855,22 +2918,21 @@ class IsoformDialog(QDialog):
             area.setMinimumHeight(row_h * min(4, len(self.sources)) + 4)
             src_box.addWidget(area)
         box.addLayout(src_box)
-        # grey rail buttons (no blue default); Add only with something ticked
-        row = QHBoxLayout()
-        row.addStretch(1)
-        cancel = rs.button("Cancel", self, expand=False)
+        # the dialog look's grey footer buttons (no blue default); Add only with
+        # something ticked
+        foot.addStretch(1)
+        cancel = dialogs.footer_button("Cancel", self)
         cancel.clicked.connect(self.reject)
-        self.add_button = rs.button("Add isoform", self, expand=False)
+        self.add_button = dialogs.footer_button("Add isoform", self)
         self.add_button.clicked.connect(self.accept)
         for b in (cancel, self.add_button):
             b.setMinimumWidth(96)
-            row.addWidget(b)
-        box.addLayout(row)
+            foot.addWidget(b)
         self.ticked.connect(lambda _rows: self._update_add())
         self._fill(found)
         extra = (24 + 22 * min(4, len(self.sources))) if self.sources else 0
         # at most this tall: the table scrolls (a vertical scroll bar) beyond it
-        self.resize(720, min(460, 150 + extra + self.rh * max(2, len(found))))
+        self.resize(720, min(520, 210 + extra + self.rh * max(2, len(found))))
         self.table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
 
     def _fill(self, found) -> None:
@@ -3099,6 +3161,11 @@ class GeneEditor(QObject):
         p.unsaved.setFixedHeight(section.HEAD_H)
         section.right.addWidget(p.unsaved)
         section.content.addWidget(p)
+        # no annotation open for editing: say what to do instead of a blank page
+        self.empty = CurateEmpty(self, section.body)
+        self.empty.setSizePolicy(ignored, self.empty.sizePolicy().verticalPolicy())
+        section.content.addWidget(self.empty)
+        self.empty.hide()
 
     # state ------------------------------------------------------------------
 
@@ -3153,7 +3220,14 @@ class GeneEditor(QObject):
     def refresh(self) -> None:
         track = self.track()
         if self.section is not None:
-            self.section.holder.setVisible(track is not None)
+            # with nothing to edit, the page says how to start (not blank, qian)
+            self.section.holder.setVisible(True)
+            self.panel.setVisible(track is not None)
+            empty = getattr(self, "empty", None)
+            if empty is not None:
+                if track is None:
+                    empty.update_from(self.canvas.tracks)
+                empty.setVisible(track is None)
         team_section = getattr(self, "team_section", None)
         if team_section is not None:
             # always there in the genome browser: Join a team needs no editing track yet
@@ -3265,9 +3339,9 @@ class GeneEditor(QObject):
     def ask_mode(self, path: Path) -> bool:
         box = QMessageBox(self.owner)
         box.setWindowTitle("Load annotation")
-        box.setText(f"Also open {path.name} for editing its gene models?")
-        box.setInformativeText("The file stays as it is: edits go to a copy, "
-                               f"{gm.curated_path(path).name}.")
+        box.setText(f"Edit the gene models of {path.name}?")
+        box.setInformativeText(f"Edits go to a copy, {gm.curated_path(path).name}. The "
+                               "original file is not changed.")
         yes = box.addButton("View and edit", QMessageBox.ButtonRole.AcceptRole)
         box.addButton("View only", QMessageBox.ButtonRole.RejectRole)
         box.exec()
@@ -3301,8 +3375,8 @@ class GeneEditor(QObject):
             self.owner.fileWritten.emit(t.path)
         except OSError as exc:
             QMessageBox.warning(self.owner, "Gene editor",
-                                f"Could not write {t.path.name}: {exc}\n\nThe edits are "
-                                f"kept in {t.path.name}{gm.JOURNAL_SUFFIX}.")
+                                f"Could not save {t.path.name}.\n\n{exc}\n\nYour edits "
+                                f"are kept in {t.path.name}{gm.JOURNAL_SUFFIX}.")
 
     def save_all(self, tell: bool = False) -> None:
         for t in self.tracks():
@@ -3532,8 +3606,8 @@ class GeneEditor(QObject):
         if not sources:
             QMessageBox.information(
                 self.owner, "Predict isoform from reads",
-                "No reads are shown over this gene: load a BAM / CRAM track and zoom in "
-                "until its reads show, then try again.")
+                "No reads are shown over this gene.\n\nLoad a BAM or CRAM track and "
+                "zoom in until its reads show, then try again.")
             return
         compute = self._iso_compute(g, make)
 
@@ -3544,9 +3618,10 @@ class GeneEditor(QObject):
         if not found and len(sources) == 1:
             QMessageBox.information(
                 self.owner, "Predict isoform from reads",
-                f"The reads show no other isoform of {named.name}: no junction it "
-                f"lacks has at least {gm.ISOFORM_MIN_READS} reads and "
-                f"{gm.ISOFORM_MIN_FRACTION:.0%} of the gene's strongest junction.")
+                f"The reads show no other isoform of {named.name}.\n\nA new junction "
+                f"needs at least {gm.ISOFORM_MIN_READS} reads and "
+                f"{gm.ISOFORM_MIN_FRACTION:.0%} of the reads of the gene's strongest "
+                "junction.")
             return
         dialog = IsoformDialog(named, found, self.owner, sources=sources, compute=compute,
                                chosen=chosen)
@@ -3676,9 +3751,11 @@ class GeneEditor(QObject):
         on the gene (‹ › move on)."""
         got = self._selected()
         if got is None:
+            self.refresh()          # a click with nothing to act on: button as it was
             return
         t, g, tr = got
         if self.team.approve_click(t, g, tr):      # a manager confirms (✓✓)
+            self.refresh()
             return
         tag = "" if tr.tag == "Approved" else "Approved"
         self.run(lambda: self.team.set_tag(t, tr.id, tag), t)
@@ -3728,6 +3805,7 @@ class GeneEditor(QObject):
         the checks still see them; a warning that comes later still shows."""
         got = self._selected()
         if got is None:
+            self.refresh()
             return
         t, _g, tr = got
         on = not self.is_problem(tr)
@@ -3736,6 +3814,9 @@ class GeneEditor(QObject):
         if on:
             why, ok = _ask_unsure(self.owner, "; ".join(self._warnings_of(tr)))
             if not ok:
+                # Cancel: nothing was marked, so the button goes back as it was (the
+                # click had already checked it; qian 2026-11-24)
+                self.refresh()
                 return
             why = why.strip()
         raws = {tid: self._raw_checks(t.doc.find(tid)[1]) for tid in tids}
@@ -3872,8 +3953,8 @@ class GeneEditor(QObject):
                 return
             if any(s <= bp < e for s, e in tr.exons):
                 QMessageBox.information(self.owner, "Gene editor",
-                                        "There is an exon here already. Right-click in an "
-                                        "intron or outside the transcript.")
+                                        "There is already an exon here.\n\nRight-click "
+                                        "in an intron or outside the transcript.")
                 return
             # a short exon at the mouse, kept clear of its neighbours; its edges are
             # then dragged into place
@@ -4498,8 +4579,9 @@ class GeneEditor(QObject):
             QMessageBox.warning(self.owner, "Gene editor", str(exc))
             return
         QMessageBox.information(self.owner, "Split for a team",
-                                f"Wrote {n} parts next to {t.path.name}, and {plan.name}, "
-                                "which Merge team parts reads.")
+                                f"Saved {n} parts beside {t.path.name}.\n\nThe plan, "
+                                f"{plan.name}, is saved with them. Merge team parts "
+                                "uses it to join the parts again.")
 
     def merge_team_parts(self) -> None:
         plan, _f = QFileDialog.getOpenFileName(self.owner, "The split plan", "",

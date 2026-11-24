@@ -16,7 +16,6 @@ from PySide6.QtWidgets import (
     QApplication,
     QFrame,
     QHBoxLayout,
-    QInputDialog,
     QLabel,
     QLineEdit,
     QMenu,
@@ -404,14 +403,11 @@ class SessionsPanel(QWidget):
         if name is None:
             stem = path.name[:-len(gt.SESSION_SUFFIX)] if path.name.endswith(
                 gt.SESSION_SUFFIX) else path.stem
-            dlg = QInputDialog(self)
-            dlg.setWindowTitle("Rename session")
-            dlg.setLabelText("Name:")
-            dlg.setTextValue(stem)
-            dlg.setMinimumWidth(480)
-            if dlg.exec() != QInputDialog.DialogCode.Accepted:
+            from genomebrowser.widgets.dialogs import ask_text
+
+            name, ok = ask_text(self, "Rename session", "Name", stem, width=480)
+            if not ok:
                 return None
-            name = dlg.textValue()
         name = (name or "").strip()
         if not name or "/" in name or "\\" in name:
             return None
@@ -421,12 +417,13 @@ class SessionsPanel(QWidget):
         if target == path:
             return None
         if target.exists():
-            QMessageBox.warning(self, "Rename session", f"{target.name} already exists.")
+            QMessageBox.warning(self, "Rename session",
+                                f"A session named {target.name} already exists.")
             return None
         try:
             path.rename(target)
         except OSError as exc:
-            QMessageBox.warning(self, "Rename session", f"Could not rename: {exc}")
+            QMessageBox.warning(self, "Rename session", f"Could not rename the session.\n\n{exc}")
             return None
         gbw.rename_recent_session(path, target)
         if self._current_path == path:

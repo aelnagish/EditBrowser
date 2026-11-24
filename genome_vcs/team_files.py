@@ -1,22 +1,26 @@
-"""The small files a team keeps beside its shared copy: who is in the team, and what
-each curator holds right now.
+"""The team's small records (who is in the team, what each curator holds, comments,
+photos, restore points), kept as rows INSIDE the repository databases (qian
+2026-11-24: one file in the shared folder, nothing beside it).
 
-The gene work itself travels through the shared repository (``.gvcs``) with Sync. What
-must be seen by everyone *at once* does not wait for a Sync and lives here, as plain
-JSON in a folder next to the shared copy::
+Each record is one row of the table ``team_files`` (``path``, ``body``, ``at``,
+``gone``), named like the files it replaces::
 
-    ann.team.gvcs            the shared repository
-    ann.team.gvcs.team/
-        team.json            settings and the list of names (written by managers)
-        people/Alice.json    Alice's computers and the blocks she holds (written by Alice)
-        people/Bob.json      …
-        comments/Alice.jsonl Alice's comments and replies, one per line (written by Alice)
-        photos/Alice.png     Alice's photo, a small square picture (Alice or a manager)
+    team.json                 settings and the list of names (managers)
+    people/Alice.json         Alice's computers and the blocks she holds (Alice)
+    comments/Alice.jsonl      Alice's comments and replies, one per line (Alice)
+    photos/Alice.png          Alice's photo (Alice or a manager)
+    points/Alice.jsonl        restore points Alice's Syncs made (Alice)
+    points/files/<id>/…       team.json and people/*.json as they were at a point
 
-Every file has one writer, so two people never write the same file at the same moment,
-and each write replaces the file in one step. That keeps the folder safe on a network
-drive and on a synced folder (Dropbox and the like), where small files also arrive
-within seconds.
+Every person works on the rows in their OWN copy (``TeamFolder(shared, local)``);
+Sync carries them both ways with the genes, the newest row of each path winning
+(``merge_rows``; each path has one writer, so this never loses work). Only the
+managers' ``team.json`` is also written straight into the shared database, so a
+member they add can join at once. ``TeamFolder(shared)`` alone reads the shared
+database (read only) and writes into it whole (``write_whole``).
+
+A team made before this kept the records as files in ``<shared>.team/``; the first
+Sync moves them into the databases (``import_legacy``).
 """
 
 from __future__ import annotations
@@ -25,15 +29,24 @@ import datetime as _dt
 import json
 import os
 import re
+import sqlite3
 from pathlib import Path
 
-SUFFIX = ".team"
+SUFFIX = ".team"                  # the old folder beside the shared database
 MANAGER = "manager"
 CURATOR = "curator"
+TABLE_SQL = ("CREATE TABLE IF NOT EXISTS team_files(path TEXT PRIMARY KEY, body BLOB, "
+             "at TEXT NOT NULL, gone INTEGER NOT NULL DEFAULT 0)")
+LEGACY_DONE = " (moved into the database)"
 
 
 def now() -> str:
     return _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def stamp() -> str:
+    """A row's time, to the microsecond (the newest row of a path wins)."""
+    return _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
 def file_name(name: str) -> str:
@@ -41,9 +54,24 @@ def file_name(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "_", name.strip()).strip("_") or "curator"
 
 
-def _read(path: Path) -> dict:
+def _loads(body) -> dict:
+    if body is None:
+        return {}
     try:
-        got = json.loads(path.read_text(encoding="utf-8"))
+        got = json.loads(bytes(body).decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return {}
+    return got if isinstance(got, dict) else {}
+
+
+def _dumps(data: dict) -> bytes:
+    return json.dumps(data, indent=1, sort_keys=True).encode("utf-8")
+
+
+def _read(path: Path) -> dict:
+    """A JSON file (the Sync lock, an old team folder's files)."""
+    try:
+        got = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     return got if isinstance(got, dict) else {}
@@ -93,24 +121,260 @@ def _write(path: Path, data: dict) -> None:
     os.replace(tmp, path)
 
 
-class TeamFolder:
-    """The team's settings and each person's own file, beside a shared copy."""
+# -- rows: the records in a database -------------------------------------------------
 
-    def __init__(self, shared: str | Path) -> None:
+def ensure_table(db: sqlite3.Connection) -> None:
+    db.execute(TABLE_SQL)
+
+
+def _has_table(db: sqlite3.Connection) -> bool:
+    return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND "
+                      "name='team_files'").fetchone() is not None
+
+
+def merge_rows(src: sqlite3.Connection, dst: sqlite3.Connection) -> int:
+    """Every row of ``src`` that ``dst`` lacks or has older goes into ``dst``. How
+    many rows moved."""
+    if not _has_table(src):
+        return 0
+    ensure_table(dst)
+    have = dict(dst.execute("SELECT path, at FROM team_files"))
+    moved = [r for r in src.execute("SELECT path, body, at, gone FROM team_files")
+             if r[0] not in have or str(r[2]) > str(have[r[0]])]
+    if moved:
+        dst.executemany("INSERT OR REPLACE INTO team_files(path, body, at, gone) "
+                        "VALUES (?, ?, ?, ?)", moved)
+    return len(moved)
+
+
+def legacy_folder(shared: str | Path) -> Path:
+    shared = Path(shared)
+    return shared.with_name(shared.name + SUFFIX)
+
+
+def import_legacy(shared: str | Path, dst: sqlite3.Connection) -> int:
+    """The files of a team folder made before the records moved into the database
+    (``<shared>.team/``) as rows of ``dst``, where it has none of that path. How many."""
+    root = legacy_folder(shared)
+    if not root.is_dir():
+        return 0
+    ensure_table(dst)
+    have = {r[0] for r in dst.execute("SELECT path FROM team_files")}
+    rows = []
+    for p in sorted(root.rglob("*")):
+        if not p.is_file() or any(x.startswith(".") for x in p.relative_to(root).parts):
+            continue
+        rel = p.relative_to(root).as_posix()
+        if rel == "sync.lock" or rel.startswith("old/") or rel in have:
+            continue
+        try:
+            body = p.read_bytes()
+            when = _dt.datetime.fromtimestamp(p.stat().st_mtime, _dt.timezone.utc)
+        except OSError:
+            continue
+        rows.append((rel, body, when.strftime("%Y-%m-%dT%H:%M:%S.%fZ"), 0))
+    if rows:
+        dst.executemany("INSERT OR REPLACE INTO team_files(path, body, at, gone) "
+                        "VALUES (?, ?, ?, ?)", rows)
+    return len(rows)
+
+
+def retire_legacy(shared: str | Path) -> None:
+    """After its files went into the shared database: the old folder is renamed (not
+    deleted) so nobody reads it any more."""
+    root = legacy_folder(shared)
+    if root.is_dir():
+        try:
+            root.rename(root.with_name(root.name + LEGACY_DONE))
+        except OSError:
+            pass
+
+
+class _Rows:
+    """The ``team_files`` rows of one database file. ``shared``: read it read only and
+    write it whole (it is in a synced folder); else an ordinary local database."""
+
+    def __init__(self, db: Path, shared: bool) -> None:
+        self.db = Path(db)
+        self.shared = shared
+
+    def _ro(self):
+        if not self.db.is_file():
+            return None
+        try:
+            con = sqlite3.connect(f"file:{self.db.as_posix()}?mode=ro", uri=True, timeout=10)
+        except sqlite3.Error:
+            return None
+        try:
+            if not _has_table(con):
+                con.close()
+                return None
+        except sqlite3.Error:
+            con.close()
+            return None
+        return con
+
+    def _rw(self):
+        con = sqlite3.connect(str(self.db), timeout=30, isolation_level=None)
+        ensure_table(con)
+        return con
+
+    def get(self, rel: str):
+        con = self._rw() if not self.shared else self._ro()
+        if con is None:
+            return None
+        try:
+            row = con.execute("SELECT body, gone FROM team_files WHERE path = ?",
+                              (rel,)).fetchone()
+        except sqlite3.Error:
+            row = None
+        finally:
+            con.close()
+        return None if row is None or row[1] else row[0]
+
+    def items(self, prefix: str) -> list[tuple[str, bytes]]:
+        con = self._rw() if not self.shared else self._ro()
+        if con is None:
+            return []
+        try:
+            got = con.execute("SELECT path, body FROM team_files WHERE gone = 0 AND "
+                              "substr(path, 1, ?) = ? ORDER BY path",
+                              (len(prefix), prefix)).fetchall()
+        except sqlite3.Error:
+            got = []
+        finally:
+            con.close()
+        return [(p, b) for p, b in got]
+
+    def all_at(self, prefix: str = "") -> dict[str, tuple]:
+        """{path: (body, at, gone)} of the rows whose path starts with ``prefix``."""
+        con = self._rw() if not self.shared else self._ro()
+        if con is None:
+            return {}
+        try:
+            got = con.execute("SELECT path, body, at, gone FROM team_files WHERE "
+                              "substr(path, 1, ?) = ?", (len(prefix), prefix)).fetchall()
+        except sqlite3.Error:
+            got = []
+        finally:
+            con.close()
+        return {p: (b, str(a), int(g or 0)) for p, b, a, g in got}
+
+    def put_many(self, rows: list[tuple[str, bytes | None]]) -> None:
+        """Write rows (body None: the record is gone)."""
+        at = stamp()
+        vals = [(rel, body, at, 1 if body is None else 0) for rel, body in rows]
+
+        def write(con) -> None:
+            ensure_table(con)
+            con.executemany("INSERT OR REPLACE INTO team_files(path, body, at, gone) "
+                            "VALUES (?, ?, ?, ?)", vals)
+
+        if not self.shared:
+            con = self._rw()
+            try:
+                write(con)
+            finally:
+                con.close()
+            return
+        from genome_vcs.repository import Repository, write_whole
+
+        if not self.db.is_file():
+            Repository.create(self.db).close()
+
+        def work(path: Path) -> None:
+            con = sqlite3.connect(str(path), isolation_level=None)
+            try:
+                write(con)
+            finally:
+                con.close()
+        write_whole(self.db, work)
+
+    def put(self, rel: str, body: bytes | None) -> None:
+        self.put_many([(rel, body)])
+
+
+_SHARED_SEEN: dict[str, tuple] = {}      # shared database: (stat, its rows)
+
+
+def shared_rows(db: Path) -> dict[str, tuple]:
+    """The shared database's rows (not the points' copies of the team), read again
+    only when the file changed: what others shared, seen without a Sync."""
+    db = Path(db)
+    try:
+        st = db.stat()
+    except OSError:
+        return {}
+    sig = (st.st_mtime_ns, st.st_size)
+    have = _SHARED_SEEN.get(str(db))
+    if have is not None and have[0] == sig:
+        return have[1]
+    got = {p: r for p, r in _Rows(db, True).all_at().items()
+           if not p.startswith("points/files/")}
+    _SHARED_SEEN[str(db)] = (sig, got)
+    return got
+
+
+class TeamFolder:
+    """The team's records: in your own copy (``local``, the repository file of your
+    copy) or, without one, in the shared database itself."""
+
+    def __init__(self, shared: str | Path, local: str | Path | None = None) -> None:
         self.shared = Path(shared)
-        self.root = self.shared.with_name(self.shared.name + SUFFIX)
+        self.local = Path(local) if local else None
+        self.rows = _Rows(self.local, False) if self.local else _Rows(self.shared, True)
+        self.lock_path = self.shared.with_name(self.shared.name + ".lock")
+        self.old_dir = self.shared.with_name(self.shared.name + ".old")
+
+    def shared_view(self) -> "TeamFolder":
+        """The same team as the shared database has it now (read only use)."""
+        return TeamFolder(self.shared)
+
+    # reading: your own copy's row, or the shared database's when that is newer (what
+    # others shared since your last Sync); writing: your own copy (``_put``)
+
+    def _get(self, rel: str):
+        if self.local is None:
+            return self.rows.get(rel)
+        mine = self.rows.all_at(rel).get(rel)
+        there = shared_rows(self.shared).get(rel)
+        row = there if there is not None and (mine is None or there[1] > mine[1]) else mine
+        return None if row is None or row[2] else row[0]
+
+    def _items(self, prefix: str) -> list[tuple[str, bytes]]:
+        if self.local is None:
+            return self.rows.items(prefix)
+        got = self.rows.all_at(prefix)
+        for rel, row in shared_rows(self.shared).items():
+            if rel.startswith(prefix) and (rel not in got or row[1] > got[rel][1]):
+                got[rel] = row
+        return [(rel, row[0]) for rel, row in sorted(got.items()) if not row[2]]
+
+    def _put(self, rel: str, body: bytes | None, share: bool = False) -> None:
+        """Into your own copy; ``share``: into the shared database too, at once (a
+        click that others must see before your next Sync: a manager's settings, a
+        block taken or given back, a comment, a photo)."""
+        self.rows.put(rel, body)
+        if share and self.local is not None and self.shared.is_file():
+            try:
+                _Rows(self.shared, True).put(rel, body)
+            except Exception:     # noqa: BLE001 - away or busy: the next Sync takes it
+                pass
 
     def exists(self) -> bool:
-        return (self.root / "team.json").is_file()
+        return self._get("team.json") is not None
 
     def reachable(self) -> bool:
         return self.shared.parent.is_dir()
+
+    def _json(self, rel: str) -> dict:
+        return _loads(self._get(rel))
 
     # settings and names -----------------------------------------------------
 
     def settings(self) -> dict:
         """``{"block_genes": int, "members": {name: {"role", "added", "by"}}}``."""
-        got = _read(self.root / "team.json")
+        got = self._json("team.json")
         got.setdefault("members", {})
         return got
 
@@ -118,7 +382,8 @@ class TeamFolder:
         for m in (data.get("members") or {}).values():
             if isinstance(m, dict):
                 m.pop("pw", None)       # passwords were tried for a day (23 Nov 2026)
-        _write(self.root / "team.json", data)
+        # a manager's word reaches everyone at once (a member added can join now)
+        self._put("team.json", _dumps(data), share=True)
 
     def members(self) -> dict[str, dict]:
         return dict(self.settings()["members"])
@@ -231,67 +496,77 @@ class TeamFolder:
 
     # each person's own file ---------------------------------------------------
 
-    def _person_path(self, name: str) -> Path:
-        return self.root / "people" / (file_name(name) + ".json")
+    @staticmethod
+    def _person_key(name: str) -> str:
+        return "people/" + file_name(name) + ".json"
 
     def person(self, name: str) -> dict:
         """``{"name", "computers": {id: {"host", "first", "last"}}, "blocks": {…}}``."""
-        got = _read(self._person_path(name))
+        got = self._json(self._person_key(name))
         got.setdefault("name", name)
         got.setdefault("computers", {})
         return got
 
-    def save_person(self, name: str, data: dict) -> None:
+    def save_person(self, name: str, data: dict, share: bool = False) -> None:
         data["name"] = name
-        _write(self._person_path(name), data)
+        self._put(self._person_key(name), _dumps(data), share)
 
     # photos ---------------------------------------------------------------------
 
-    def _photo_path(self, name: str) -> Path:
-        return self.root / "photos" / (file_name(name) + ".png")
+    @staticmethod
+    def _photo_key(name: str) -> str:
+        return "photos/" + file_name(name) + ".png"
+
+    @staticmethod
+    def _photo_file(body: bytes) -> Path:
+        """A photo as a file on this computer (Qt reads pictures from files)."""
+        import hashlib
+        import tempfile
+
+        d = Path(tempfile.gettempdir()) / "genomebrowser-photos"
+        p = d / (hashlib.sha1(body).hexdigest()[:20] + ".png")
+        if not p.is_file():
+            d.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+            tmp.write_bytes(body)
+            os.replace(tmp, p)
+        return p
 
     def photo(self, name: str) -> Path | None:
-        p = self._photo_path(name)
-        return p if p.is_file() else None
+        body = self._get(self._photo_key(name))
+        return self._photo_file(bytes(body)) if body else None
 
     def set_photo(self, name: str, png: bytes | None) -> None:
         """Save ``name``'s photo (PNG bytes, already small and square); None removes it."""
-        path = self._photo_path(name)
-        if png is None:
-            path.unlink(missing_ok=True)
-            return
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-        tmp.write_bytes(png)
-        os.replace(tmp, path)
+        self._put(self._photo_key(name), png, share=True)
 
     def photos(self) -> dict[str, Path]:
         """{file name of a person (lower case): their photo}."""
-        d = self.root / "photos"
-        if not d.is_dir():
-            return {}
-        return {p.stem.lower(): p for p in d.glob("*.png") if not p.name.startswith(".")}
+        out = {}
+        for rel, body in self._items("photos/"):
+            if body:
+                out[Path(rel).stem.lower()] = self._photo_file(bytes(body))
+        return out
 
     def everyone(self) -> dict[str, dict]:
         out = {}
-        folder = self.root / "people"
-        if folder.is_dir():
-            for p in sorted(folder.glob("*.json")):
-                got = _read(p)
-                if got.get("name"):
-                    got.setdefault("computers", {})
-                    out[got["name"]] = got
+        for _rel, body in self._items("people/"):
+            got = _loads(body)
+            if got.get("name"):
+                got.setdefault("computers", {})
+                out[got["name"]] = got
         return out
 
-    def seen(self, name: str, computer: str, host: str) -> list[dict]:
+    def seen(self, name: str, computer: str, host: str, share: bool = False) -> list[dict]:
         """Note that ``name`` works from this computer now; the *other* computers
-        that use the same name are returned (``[{"id", "host", "first", "last"}]``)."""
+        that use the same name are returned (``[{"id", "host", "first", "last"}]``).
+        ``share``: into the shared database at once (joining, switching name)."""
         data = self.person(name)
         stamp = now()
         mine = data["computers"].setdefault(computer, {"host": host, "first": stamp})
         mine["host"] = host
         mine["last"] = stamp
-        self.save_person(name, data)
+        self.save_person(name, data, share)
         return [dict(v, id=k) for k, v in sorted(data["computers"].items())
                 if k != computer]
 
@@ -458,14 +733,14 @@ class TeamFolder:
         data = self.person(name)
         data.setdefault("blocks", {})[str(block)] = {"taken": now(), "done": ""}
         (data.get("released") or {}).pop(str(block), None)
-        self.save_person(name, data)
+        self.save_person(name, data, share=True)
         return True
 
     def give_back(self, name: str, block: int) -> None:
         data = self.person(name)
         (data.get("blocks") or {}).pop(str(block), None)
         data.setdefault("released", {})[str(block)] = now()
-        self.save_person(name, data)
+        self.save_person(name, data, share=True)
 
     def set_done(self, name: str, block: int, done: bool = True) -> None:
         data = self.person(name)
@@ -474,7 +749,7 @@ class TeamFolder:
             # a block a manager gave: the finish mark goes into the curator's own file
             info = data["blocks"][str(block)] = {"taken": "", "done": ""}
         info["done"] = now() if done else ""
-        self.save_person(name, data)
+        self.save_person(name, data, share=True)
 
 
     # live numbers and what each person did lately (their own file) ---------------
@@ -489,7 +764,7 @@ class TeamFolder:
     EVENTS_KEPT = 60
 
     def add_event(self, name: str, text: str, where: str = "", kind: str = "",
-                  blocks=()) -> None:
+                  blocks=(), share: bool = False) -> None:
         """One line of what ``name`` did ("took block 15", "shared 12 genes …");
         ``blocks``: the blocks it touched (a change in someone's region shows amber)."""
         data = self.person(name)
@@ -497,7 +772,7 @@ class TeamFolder:
         ev.append({"at": now(), "text": text, "where": where, "kind": kind,
                    "blocks": sorted({int(b) for b in blocks})})
         data["events"] = ev[-self.EVENTS_KEPT:]
-        self.save_person(name, data)
+        self.save_person(name, data, share)
 
     def activity(self, limit: int = 100) -> list[dict]:
         """Everyone's recent lines, newest first: {"name", "at", "text", "where"}."""
@@ -511,8 +786,9 @@ class TeamFolder:
 
     # comments: each person appends to their own file ------------------------------
 
-    def _comments_path(self, name: str) -> Path:
-        return self.root / "comments" / (file_name(name) + ".jsonl")
+    @staticmethod
+    def _comments_key(name: str) -> str:
+        return "comments/" + file_name(name) + ".jsonl"
 
     def add_comment(self, name: str, text: str, to: str = "", about: dict | None = None,
                     reply_to: str = "") -> dict:
@@ -535,31 +811,24 @@ class TeamFolder:
         self._append(name, {"done": thread, "by": name, "at": now(), "on": bool(done)})
 
     def _append(self, name: str, entry: dict) -> None:
-        path = self._comments_path(name)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        old = path.read_text(encoding="utf-8") if path.is_file() else ""
-        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-        tmp.write_text(old + json.dumps(entry, sort_keys=True) + "\n", encoding="utf-8")
-        os.replace(tmp, path)
+        key = self._comments_key(name)
+        old = bytes(self._get(key) or b"")
+        self._put(key, old + (json.dumps(entry, sort_keys=True) + "\n").encode("utf-8"),
+                  share=True)
 
     def threads(self) -> list[dict]:
         """Every comment thread, newest activity first: the first comment's fields plus
         "replies" (oldest first), "done" (bool), "last" (time of the newest line)."""
         lines: list[dict] = []
-        folder = self.root / "comments"
-        if folder.is_dir():
-            for p in sorted(folder.glob("*.jsonl")):
+        for _rel, body in self._items("comments/"):
+            text = bytes(body or b"").decode("utf-8", "replace")
+            for ln in text.splitlines():
                 try:
-                    text = p.read_text(encoding="utf-8")
-                except OSError:
+                    got = json.loads(ln)
+                except ValueError:
                     continue
-                for ln in text.splitlines():
-                    try:
-                        got = json.loads(ln)
-                    except ValueError:
-                        continue            # a half-arrived line: next time
-                    if isinstance(got, dict):
-                        lines.append(got)
+                if isinstance(got, dict):
+                    lines.append(got)
         lines.sort(key=lambda e: (e.get("at", ""), e.get("id", "")))
         heads: dict[str, dict] = {}
         # edits: the newest by the line's own author wins
@@ -594,22 +863,14 @@ class TeamFolder:
     # what changed in the folder ------------------------------------------------------
 
     def signature(self) -> dict[str, tuple[int, int]]:
-        """{file: (mtime_ns, size)} of every team file and the shared copy: compared
-        between two looks to see what arrived."""
+        """{file: (mtime_ns, size)} of the shared database: compared between two looks
+        to see whether someone shared something."""
         out: dict[str, tuple[int, int]] = {}
-        paths = [self.shared, self.root / "team.json"]
-        for sub in ("people", "comments", "photos"):
-            d = self.root / sub
-            if d.is_dir():
-                paths += sorted(d.iterdir())
-        for p in paths:
-            if p.name.startswith("."):
-                continue                     # a write in progress
-            try:
-                st = p.stat()
-            except OSError:
-                continue
-            out[str(p)] = (st.st_mtime_ns, st.st_size)
+        try:
+            st = self.shared.stat()
+        except OSError:
+            return out
+        out[str(self.shared)] = (st.st_mtime_ns, st.st_size)
         return out
 
     # Sync lock: one Sync at a time --------------------------------------------------
@@ -620,7 +881,7 @@ class TeamFolder:
     def lock_holder(self) -> dict | None:
         """Who is syncing now: ``{"name", "host", "at", "token"}``, or None (none, or a
         stale lock)."""
-        path = self.root / self.LOCK
+        path = self.lock_path
         try:
             age = _dt.datetime.now().timestamp() - path.stat().st_mtime
         except OSError:
@@ -636,8 +897,7 @@ class TeamFolder:
         """Take the Sync lock; its token, or "" when someone else holds it."""
         import secrets
 
-        path = self.root / self.LOCK
-        path.parent.mkdir(parents=True, exist_ok=True)
+        path = self.lock_path
         token = secrets.token_hex(8)
         import socket
 
@@ -656,7 +916,7 @@ class TeamFolder:
         return token
 
     def unlock(self, token: str) -> None:
-        path = self.root / self.LOCK
+        path = self.lock_path
         if token and _read(path).get("token") == token:
             try:
                 path.unlink()
@@ -665,55 +925,56 @@ class TeamFolder:
 
     # restore points: the whole team at one moment ----------------------------------
     #
-    # points/<name>.jsonl   one line per point that name made (one writer per file)
-    # points/files/<id>/    team.json and people/*.json as they were then
+    # points/<name>.jsonl            one line per point that name made (one writer)
+    # points/files/<id>/team.json    the team's settings then
+    # points/files/<id>/people/…     each person's record then
     # The genes of a point are a save point in the shared repository (``commit``).
 
     POINTS = "points"
     KEEP_SYNC_POINTS = 40       # per person; daily, named and before-restore stay
 
-    def _points_path(self, name: str) -> Path:
-        return self.root / self.POINTS / (file_name(name) + ".jsonl")
+    @staticmethod
+    def _points_key(name: str) -> str:
+        return "points/" + file_name(name) + ".jsonl"
 
-    def point_dir(self, pid: str) -> Path:
-        return self.root / self.POINTS / "files" / file_name(pid)
+    @staticmethod
+    def point_key(pid: str) -> str:
+        return "points/files/" + file_name(pid) + "/"
 
     def add_point(self, by: str, kind: str, commit: str, name: str = "",
                   host: str = "") -> dict:
         """A restore point: ``kind`` is "sync", "daily", "named" or "undo" (made
         before a restore, so the restore can be taken back)."""
         import secrets
-        import shutil
 
         pid = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%d%H%M%S") + \
             "-" + secrets.token_hex(3)
-        dest = self.point_dir(pid)
-        tmp = dest.with_name(f".{dest.name}.tmp")
-        if (self.root / "team.json").is_file():
-            tmp.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(self.root / "team.json", tmp / "team.json")
-            if (self.root / "people").is_dir():
-                shutil.copytree(self.root / "people", tmp / "people", dirs_exist_ok=True)
-            os.replace(tmp, dest)
+        base = self.point_key(pid)
+        rows: list[tuple[str, bytes | None]] = []
+        team = self._get("team.json")
+        if team is not None:
+            rows.append((base + "team.json", bytes(team)))
+            for rel, body in self._items("people/"):
+                rows.append((base + rel, bytes(body)))
         entry = {"id": pid, "kind": kind, "name": name, "by": by, "host": host,
                  "at": now(), "commit": commit}
-        self._append_point(by, entry)
-        self._prune_points(by)
+        mine = self._read_points(by)
+        sync = [p for p in mine + [entry] if p.get("kind") == "sync"]
+        drop = {p["id"] for p in sync[:-self.KEEP_SYNC_POINTS]} if \
+            len(sync) > self.KEEP_SYNC_POINTS else set()
+        keep = [p for p in mine + [entry] if p["id"] not in drop]
+        rows.append((self._points_key(by), "".join(
+            json.dumps(p, sort_keys=True) + "\n" for p in keep).encode("utf-8")))
+        for old in drop:
+            for rel, _b in self.rows.items(self.point_key(old)):
+                rows.append((rel, None))
+        self.rows.put_many(rows)
         return entry
 
-    def _append_point(self, by: str, entry: dict) -> None:
-        path = self._points_path(by)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with open(path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(entry, sort_keys=True) + "\n")
-
-    def _read_points(self, path: Path) -> list[dict]:
+    @staticmethod
+    def _parse_points(body) -> list[dict]:
         out = []
-        try:
-            lines = path.read_text(encoding="utf-8").splitlines()
-        except OSError:
-            return out
-        for ln in lines:
+        for ln in bytes(body or b"").decode("utf-8", "replace").splitlines():
             try:
                 got = json.loads(ln)
             except ValueError:
@@ -722,31 +983,16 @@ class TeamFolder:
                 out.append(got)
         return out
 
-    def _prune_points(self, by: str) -> None:
-        import shutil
-
-        path = self._points_path(by)
-        mine = self._read_points(path)
-        sync = [p for p in mine if p.get("kind") == "sync"]
-        drop = {p["id"] for p in sync[:-self.KEEP_SYNC_POINTS]} if \
-            len(sync) > self.KEEP_SYNC_POINTS else set()
-        if not drop:
-            return
-        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-        tmp.write_text("".join(json.dumps(p, sort_keys=True) + "\n" for p in mine
-                               if p["id"] not in drop), encoding="utf-8")
-        os.replace(tmp, path)
-        for pid in drop:
-            shutil.rmtree(self.point_dir(pid), ignore_errors=True)
+    def _read_points(self, by: str) -> list[dict]:
+        return self._parse_points(self._get(self._points_key(by)))
 
     def points(self) -> list[dict]:
         """Every restore point of the team, newest first (the versions managers named
         before restore points existed are named points too)."""
         out = []
-        folder = self.root / self.POINTS
-        if folder.is_dir():
-            for path in folder.glob("*.jsonl"):
-                out += self._read_points(path)
+        for rel, body in self._items("points/"):
+            if rel.count("/") == 1 and rel.endswith(".jsonl"):
+                out += self._parse_points(body)
         seen = {(p.get("kind"), p.get("name")) for p in out}
         for who, data in self.everyone().items():
             for name, v in (data.get("versions") or {}).items():
@@ -758,15 +1004,20 @@ class TeamFolder:
         return out
 
     def point_team(self, pid: str) -> tuple[dict, dict[str, dict]] | None:
-        """(team.json, {name: person file}) of a point; None when it kept none."""
-        d = self.point_dir(pid)
-        if not (d / "team.json").is_file():
+        """(team.json, {name: person record}) of a point; None when it kept none."""
+        base = self.point_key(pid)
+        rows = self.rows
+        team = rows.get(base + "team.json")
+        if team is None and self.local is not None:
+            rows = _Rows(self.shared, True)     # a point made since your last Sync
+            team = rows.get(base + "team.json")
+        if team is None:
             return None
         people = {}
-        for f in sorted((d / "people").glob("*.json")) if (d / "people").is_dir() else []:
-            got = _read(f)
-            people[str(got.get("name") or f.stem)] = got
-        return _read(d / "team.json"), people
+        for rel, body in rows.items(base + "people/"):
+            got = _loads(body)
+            people[str(got.get("name") or Path(rel).stem)] = got
+        return _loads(team), people
 
     PLACE_KEYS = ("blocks", "released", "assigned")   # what a restore puts back per person
 
@@ -794,69 +1045,6 @@ class TeamFolder:
             if changed:
                 self.save_person(name, cur)
         return True
-
-    # a copy of the team files on each member's computer ----------------------------
-
-    BACKED_UP = ("team.json", "people", "comments", "photos", "points")
-
-    def backup_to(self, dest: str | Path, keep_days: int = 7) -> Path:
-        """Copy the team files (names, roles, blocks, comments, photos) to ``dest``
-        (a folder on this computer): ``dest/latest`` and one copy per day, the last
-        ``keep_days`` days kept. Returns the latest copy."""
-        import shutil
-
-        dest = Path(dest)
-        latest = dest / "latest"
-        tmp = dest / ".latest.tmp"
-        if tmp.exists():
-            shutil.rmtree(tmp, ignore_errors=True)
-        tmp.mkdir(parents=True)
-        for name in self.BACKED_UP:
-            src = self.root / name
-            if src.is_dir():
-                shutil.copytree(src, tmp / name)
-            elif src.is_file():
-                shutil.copy2(src, tmp / name)
-        (tmp / "backup.json").write_text(json.dumps(
-            {"shared": str(self.shared), "at": now()}), encoding="utf-8")
-        old = dest / ".latest.old"
-        if latest.exists():
-            if old.exists():
-                shutil.rmtree(old, ignore_errors=True)
-            latest.rename(old)
-        tmp.rename(latest)
-        shutil.rmtree(old, ignore_errors=True)
-        day = dest / "days" / now()[:10]
-        if day.exists():
-            shutil.rmtree(day, ignore_errors=True)
-        shutil.copytree(latest, day)
-        days = sorted(p for p in (dest / "days").iterdir() if p.is_dir())
-        for p in days[:-max(1, keep_days)]:
-            shutil.rmtree(p, ignore_errors=True)
-        return latest
-
-    def restore_from(self, src: str | Path) -> int:
-        """Put the team files of a backup (``backup_to``'s ``latest`` or a day) back
-        here; a file that is here already is kept (it is newer). Returns how many
-        files came back."""
-        import shutil
-
-        src = Path(src)
-        n = 0
-        for path in sorted(src.rglob("*")):
-            if not path.is_file() or path.name == "backup.json":
-                continue
-            rel = path.relative_to(src)
-            if rel.parts[0] not in self.BACKED_UP:
-                continue
-            target = self.root / rel
-            if target.exists():
-                continue
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(path, target)
-            n += 1
-        return n
-
 
 
 class Block:

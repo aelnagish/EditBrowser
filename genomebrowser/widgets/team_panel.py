@@ -438,7 +438,7 @@ class TeamSettingsDialog(QDialog):
             block_more = (block_more + ". " if block_more else "") + "A manager sets it"
         path = Path(str(repo.remote)) if shared else None
         rows = [
-            ("Shared database", path.name if path else "Not a team yet",
+            ("Shared team database", path.name if path else "Not a team yet",
              short_path(str(path.parent)) if path else "", "Change…", "relink",
              repo is not None),
             ("Members", (f"{_n(len(members), 'member')}, "
@@ -1145,9 +1145,10 @@ class TeamPanel(QWidget):
         ib.setContentsMargins(0, 0, 0, 0)
         ib.setSpacing(6)
         self.intro_text = rs.note(
-            "Curate this annotation with others. Each curator keeps their own copy; one "
-            "shared file in a folder you all reach (network drive, Dropbox, USB stick) "
-            "carries the work between you, gene by gene. No server or account.", self)
+            "Curate this annotation together with your team. Each curator edits a "
+            "personal copy. A single shared file, kept in a folder everyone can access "
+            "(for example Dropbox or a network drive), exchanges the work gene by gene "
+            "whenever you Sync. No server or account required.", self)
         ib.addWidget(self.intro_text)
         self.buttons["setup"] = rs.button("Start a team project…", self)
         self.buttons["join"] = rs.button("Join a team…", self)
@@ -1191,9 +1192,9 @@ class TeamPanel(QWidget):
         sb.setContentsMargins(0, 0, 0, 0)
         sb.setSpacing(6)
         sb.addWidget(rs.note(
-            "Only you so far: this is not a team yet. Choose a shared folder (Dropbox, "
-            "Google Drive, a network drive) for the team's file. You become the team's "
-            "manager, and you can then add your curators' names.", self))
+            "This is not a team yet: only you work on it. Make it a team to choose a "
+            "shared folder (for example Dropbox or a network drive) for the team's file. "
+            "You become the manager and can then add your curators.", self))
         self.make_team_btn = rs.button("Make it a team…", self)
         self.make_team_btn.clicked.connect(lambda: (self.team.make_team(), self.refresh()))
         sb.addWidget(self.make_team_btn)
@@ -1301,7 +1302,7 @@ class TeamPanel(QWidget):
         sb = QVBoxLayout(self.shared_box)
         sb.setContentsMargins(8, 4, 8, 5)
         sb.setSpacing(0)
-        self.shared_head = rs.subhead("Shared database", self.shared_box)
+        self.shared_head = rs.subhead("Shared team database", self.shared_box)
         sb.addWidget(self.shared_head)
         self.shared_name = _ElidedLabel("", self.shared_box)
         self.shared_name.setFont(rs.small_font(self))
@@ -1310,10 +1311,22 @@ class TeamPanel(QWidget):
         self.shared_dir.setFont(rs.small_font(self))
         self.shared_dir.setStyleSheet(f"color: {rs.muted(self)};")
         sb.addWidget(self.shared_dir)
+        # "not reachable" on a line of its own, so the path is never cut by it
+        self.shared_state = rs.note("Not reachable now (drive not connected?)",
+                                    self.shared_box)
+        self.shared_state.setStyleSheet(f"color: {rs.RED};")
+        self.shared_state.hide()
+        sb.addWidget(self.shared_state)
         self.shared_box.mousePressEvent = self._shared_press
         self.shared_box.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.shared_box.setMinimumWidth(0)
         bb.addWidget(self.shared_box)
+        # your own files on this computer, the same look (qian 2026-11-24)
+        self.local_boxes: dict[str, tuple] = {}
+        for key, head in (("gff", "Your local annotation"), ("db", "Your local database")):
+            got = self._file_box(head)
+            bb.addWidget(got[0])
+            self.local_boxes[key] = got
         self.settings_btn = rs.button("Team settings…", self)
         self.settings_btn.clicked.connect(lambda: (open_settings(self.team), self.refresh()))
         self.hints.bind(self.settings_btn, "Team settings",
@@ -1321,6 +1334,10 @@ class TeamPanel(QWidget):
                         "other command is in the Team menu of the menu bar")
         bb.addWidget(self.settings_btn)
         box.addWidget(self.body)
+        # nothing shown until refresh() knows whether this is a team (qian 2026-11-24:
+        # the team page flashed under the intro while the tracks were loading)
+        self.intro.hide()
+        self.body.hide()
 
         self._tick_timer = QTimer(self)
         self._tick_timer.setInterval(60_000)      # others' blocks and "x min ago"
@@ -1373,22 +1390,84 @@ QFrame#todoLine { background: palette(midlight); border: none; }
         else:
             self.reveal_shared()
 
+    def _file_box(self, head: str) -> tuple:
+        """A small box for one file: a grey head, its name and its folder; a click
+        shows it in the file manager, a right-click copies its path."""
+        from genomebrowser.widgets.genome_navigator import _ElidedLabel
+
+        box_ = QFrame(self)
+        box_.setObjectName("sharedBox")
+        box_.setCursor(Qt.CursorShape.PointingHandCursor)
+        lay = QVBoxLayout(box_)
+        lay.setContentsMargins(8, 4, 8, 5)
+        lay.setSpacing(0)
+        lay.addWidget(rs.subhead(head, box_))
+        name_ = _ElidedLabel("", box_)
+        name_.setFont(rs.small_font(self))
+        lay.addWidget(name_)
+        dir_ = _ElidedLabel("", box_)
+        dir_.setFont(rs.small_font(self))
+        dir_.setStyleSheet(f"color: {rs.muted(self)};")
+        lay.addWidget(dir_)
+        box_.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        box_.setMinimumWidth(0)
+        box_.path = ""
+
+        def press(event, b=box_, what=head.lower()):
+            from genomebrowser.ui.platform import reveal_in_file_manager
+
+            path = Path(b.path) if b.path else None
+            if path is None:
+                return
+            if event.button() == Qt.MouseButton.RightButton:
+                menu = QMenu(self)
+                menu.addAction("Show in the file manager",
+                               lambda: reveal_in_file_manager(path)).setEnabled(path.exists())
+                menu.addAction(f"Copy the path of {what}",
+                               lambda: QGuiApplication.clipboard().setText(str(path)))
+                menu.exec(event.globalPosition().toPoint())
+            elif path.exists():
+                reveal_in_file_manager(path)
+        box_.mousePressEvent = press
+        return box_, name_, dir_
+
+    def _fill_local(self, repo) -> None:
+        files = {"gff": getattr(repo, "working", None), "db": getattr(repo, "path", None)}
+        tips = {"gff": "The annotation you edit, on this computer. Nothing in it reaches "
+                       "the team until you Sync.",
+                "db": "Every save point of your annotation and the team's records you "
+                      "have synced, on this computer."}
+        for key, (box_, name_, dir_) in self.local_boxes.items():
+            path = Path(str(files[key])) if files[key] else None
+            box_.setVisible(path is not None)
+            if path is None:
+                continue
+            box_.path = str(path)
+            name_.setText(path.name)
+            dir_.setText(short_path(str(path.parent)))
+            name_.setToolTip(" ")
+            dir_.setToolTip(" ")
+            self.hints.bind(box_, "Your local annotation" if key == "gff" else "Your local database",
+                            f"{path}\n{tips[key]}",
+                            "Click: show it in the file manager. Right-click: copy its path.")
+
     def _fill_shared(self, repo, solo: bool) -> None:
         import platform as _platform
 
+        self._fill_local(repo)
         self.shared_box.setVisible(not solo)
         if solo:
             return
         path = Path(str(repo.remote))
         there = path.exists()
         self.shared_name.setText(path.name)
-        self.shared_dir.setText(short_path(str(path.parent))
-                                + ("" if there else "  (not reachable now)"))
+        self.shared_dir.setText(short_path(str(path.parent)))
+        self.shared_state.setVisible(not there)
         self.shared_dir.setToolTip(" ")       # the card below, not the plain tooltip
         self.shared_name.setToolTip(" ")
         where = {"Darwin": "Finder", "Windows": "Explorer"}.get(_platform.system(),
                                                                 "the file manager")
-        self.hints.bind(self.shared_box, "Shared database",
+        self.hints.bind(self.shared_box, "Shared team database",
                         f"{path}\nThe team's shared file: everyone's Sync reads and "
                         "writes it." + ("" if there else "\nIt cannot be reached right "
                                         "now (drive not connected?)."),
@@ -1624,6 +1703,14 @@ QFrame#todoLine { background: palette(midlight); border: none; }
 
     # ------------------------------------------------------------------ filling
 
+    def showEvent(self, e) -> None:  # noqa: N802
+        if not self.intro.isVisibleTo(self) and not self.body.isVisibleTo(self):
+            try:
+                self.refresh()               # the right page from the first paint
+            except Exception:                # noqa: BLE001 - never raise in a Qt handler
+                self.intro.show()
+        super().showEvent(e)
+
     def refresh(self) -> None:
         from genomebrowser.widgets.team_ui import set_photos
 
@@ -1637,8 +1724,8 @@ QFrame#todoLine { background: palette(midlight); border: none; }
         if not on:
             self.intro_hint.setText(
                 "" if state["enabled"]["setup"] else
-                "To start one, open an annotation for editing first (right-click a GFF3 "
-                "track: Edit gene models). Joining needs nothing open.")
+                "To start a team project, first open an annotation for editing (right-click "
+                "a GFF3 track > Edit gene models). Joining a team needs nothing open.")
             self.intro_hint.setVisible(bool(self.intro_hint.text()))
             return
         info = team.overview()
@@ -1693,7 +1780,9 @@ QFrame#todoLine { background: palette(midlight); border: none; }
         alone = not solo and len(self.model.get("people", ())) <= 1
         self.mates_empty.setVisible(alone)
         self.mates_empty.setText(
-            "No one else yet. Add your members with Add a member…; they join with Team > "
-            "Join a team… and the shared file." if boss else "No one else has joined yet.")
+            "No curators yet. Add each curator's name with Add a member… below. Each of "
+            "them then chooses Join a team… on their own computer and picks the team's "
+            "shared file." if boss else
+            "No one else has joined yet. Members appear here once they join.")
         self.add_name.setVisible(boss)
         self.settings_btn.setVisible(True)

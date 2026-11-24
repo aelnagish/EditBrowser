@@ -1,6 +1,6 @@
 """Team curation, made robust the git way (qian 2026-11-23, "apply all"):
 
-* **Sync lock**: one Sync at a time in the shared folder (``sync.lock``; a second
+* **Sync lock**: one Sync at a time in the shared folder (``<shared>.lock``; a second
   person waits a few seconds, a lock left by a Sync that died times out);
 * **health check**: the shared database is checked before and after a Sync, and it is
   never written in place: a copy is changed on this computer and swapped in whole
@@ -8,8 +8,9 @@
 * **preview**: what a Sync will share, get and maybe keep in two versions, before it
   does it (git fetch + diff);
 * **undo last Sync**: your copy back to just before it (git reset ORIG_HEAD);
-* **backup of the team files** (names, roles, blocks, comments, photos) on this
-  computer at each Sync; a shared folder made again from your copy gets them back;
+* **the team's records** (names, roles, blocks, comments, photos, restore points) are
+  rows inside every copy (``team_files``), so a shared copy made again from yours has
+  them; no separate backup;
 * **protected confirmed genes**: only a manager deletes a gene a manager confirmed;
 * **named versions** (git tags): a manager names the team's version now; anyone exports
   it, a manager brings it back;
@@ -21,6 +22,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import time
 from pathlib import Path
 
@@ -137,10 +139,6 @@ class TeamSafety:
     """Mixin: see the module."""
 
     # ------------------------------------------------------------------ helpers
-
-    def backup_dir(self, repo) -> Path:
-        """Where this computer keeps the team files' backup: beside your own copy."""
-        return Path(repo.path).with_name(Path(repo.path).name + ".backup") / "team"
 
     def _gene_name(self, unit: str) -> str:
         t = self.editor.track()
@@ -270,8 +268,8 @@ class TeamSafety:
 
     def tidy_conflicted(self, repo) -> int:
         """Copies of the shared database a synced folder made when two computers wrote
-        it at once (Dropbox: "… conflicted copy …"): moved into the team folder's
-        old/ folder, out of the way. Nothing is lost: every save point in them came
+        it at once (Dropbox: "… conflicted copy …"): moved into ``<shared>.old/``,
+        out of the way (the folder is only made when there is one). Nothing is lost: every save point in them came
         from someone's own copy, which shares it again at its next Sync."""
         if not repo.remote:
             return 0
@@ -280,7 +278,7 @@ class TeamSafety:
             return 0
         moved = 0
         for p in tf.conflicted_copies(repo.remote):
-            dest = folder.root / "old" / p.name
+            dest = folder.old_dir / p.name
             try:
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 p.replace(dest)
@@ -291,7 +289,7 @@ class TeamSafety:
             try:
                 folder.add_event(repo.user, f"moved {moved} conflicted cop"
                                  f"{'y' if moved == 1 else 'ies'} of the shared database "
-                                 "into the team folder's old/ folder", kind="tidy")
+                                 f"into {folder.old_dir.name}", kind="tidy")
             except OSError:
                 pass
         return moved
@@ -302,8 +300,8 @@ class TeamSafety:
                   "is lost: your own copy holds your work and everyone's work as you last "
                   "synced it. " + (
                       "Team ⋯ > Change shared database… > Make a new one rebuilds it from "
-                      "your copy, with the team's names, blocks and comments from this "
-                      "computer's backup." if boss else
+                      "your copy, with the team's names, blocks and comments (they are "
+                      "inside your copy too)." if boss else
                       "Ask a manager to rebuild it from their copy (Team ⋯ > Change "
                       "shared database…)."), True)
 
@@ -312,7 +310,7 @@ class TeamSafety:
     def safe_sync(self, quiet: bool = False) -> bool:
         """Sync with team, the safe way: preview (unless quiet or turned off), the
         confirmed-genes check, the health check, the lock, then the Sync itself
-        (``_sync``), then the check again and the backup of the team files. Undo last
+        (``_sync``), then the check again and the restore point. Undo last
         Sync takes it back."""
         t = self.editor.track()
         repo = self.repo(t) if t is not None else None
@@ -355,11 +353,12 @@ class TeamSafety:
                 {"before": before, "after": after, "branch": repo.head,
                  "at": time.strftime("%H:%M"), "got": sum(len(x) for x in got)}))
         if ok:
+            self.note_here(repo)                # this computer works as my name
             bad = self._shared_problem(repo)
             if bad and not quiet:
                 self._say_damaged(repo, bad)
-            self.backup_team_files(repo)
             self.auto_point(repo)
+            self.share_rows(repo)               # this computer's note, the point
             self.tidy_conflicted(repo)
         return ok
 
@@ -380,25 +379,18 @@ class TeamSafety:
             pass
         return before
 
-    def backup_team_files(self, repo) -> None:
-        folder = self.folder(repo)
-        if folder is None or not folder.exists():
-            return
+    def share_rows(self, repo) -> bool:
+        """The team records written after a Sync's push (this computer's note, a
+        restore point) into the shared database too, so others see them now."""
+        if repo is None or not repo.remote:
+            return False
         try:
-            folder.backup_to(self.backup_dir(repo))
-        except OSError:
-            pass
-
-    def restore_team_backup(self, repo, folder) -> int:
-        """A new shared folder (the old one lost): the team files from this computer's
-        backup, so names, roles, blocks and comments come back. How many files."""
-        src = self.backup_dir(repo) / "latest"
-        if folder is None or folder.exists() or not src.is_dir():
-            return 0
-        try:
-            return folder.restore_from(src)
-        except OSError:
-            return 0
+            done = repo.share_rows()
+        except (VCSError, OSError, sqlite3.Error):
+            return False
+        if done:
+            self._absorb()
+        return done
 
     def share_locked(self, repo, push) -> bool:
         """``push()`` (sharing your work only) under the Sync lock; False when someone
@@ -640,6 +632,7 @@ class TeamSafety:
             cid = repo.head_commit()
             folder.add_point(repo.user, "named", cid, name, this_computer()[1])
             folder.add_event(repo.user, f"named the version {name}", kind="version")
+            repo.share_rows()
             return cid
 
         cid, err = self._busy(work)
@@ -775,6 +768,7 @@ class TeamSafety:
             repo.push()
             folder.restore_point_files(p["id"])
             folder.add_event(repo.user, f"restored the team to {label}", kind="restore")
+            repo.share_rows()
             return undo
 
         try:

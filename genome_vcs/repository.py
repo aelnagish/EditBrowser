@@ -25,6 +25,7 @@ from urllib.parse import unquote
 from genome_vcs import diff as df
 from genome_vcs import merge as mg
 from genome_vcs import serialization as ser
+from genome_vcs import team_files as tf
 
 FORMAT = "1"
 SUFFIX = ".gvcs"
@@ -49,6 +50,8 @@ CREATE TABLE IF NOT EXISTS refs(name TEXT PRIMARY KEY, commit_id TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS merge_state(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS conflicts(
     unit TEXT PRIMARY KEY, base TEXT, ours TEXT, theirs TEXT);
+CREATE TABLE IF NOT EXISTS team_files(
+    path TEXT PRIMARY KEY, body BLOB, at TEXT NOT NULL, gone INTEGER NOT NULL DEFAULT 0);
 """
 
 
@@ -994,10 +997,49 @@ class Repository:
             other = Repository.open(path)
             try:
                 other._set_ref(branch, cid)
+                # the team's records (names, blocks, comments, points) go along
+                tf.import_legacy(remote, other.db)
+                tf.merge_rows(self.db, other.db)
             finally:
                 other.close()
         write_whole(Path(remote), work)
+        tf.retire_legacy(remote)
         self._set_ref(SHARED + branch, cid)
+
+    def rows_to_share(self, remote: str | Path | None = None) -> bool:
+        """This copy has team records (``team_files``) newer than the shared copy."""
+        remote = Path(remote or self.remote or "")
+        if not str(remote) or str(remote) == "." or not remote.is_file():
+            return False
+        mine = dict(self.db.execute("SELECT path, at FROM team_files"))
+        if not mine:
+            return False
+        try:
+            con = sqlite3.connect(f"file:{remote.as_posix()}?mode=ro", uri=True, timeout=30)
+            try:
+                there = dict(con.execute("SELECT path, at FROM team_files")) \
+                    if tf._has_table(con) else {}
+            finally:
+                con.close()
+        except sqlite3.Error:
+            return False
+        return any(p not in there or str(a) > str(there[p]) for p, a in mine.items())
+
+    def share_rows(self, remote: str | Path | None = None) -> bool:
+        """Only the team's records into the shared copy (after a Sync made a restore
+        point, a restore, a named version). False when there was nothing new."""
+        remote = Path(remote or self.remote or "")
+        if not self.rows_to_share(remote):
+            return False
+
+        def work(path: Path) -> None:
+            con = sqlite3.connect(str(path), isolation_level=None)
+            try:
+                tf.merge_rows(self.db, con)
+            finally:
+                con.close()
+        write_whole(remote, work)
+        return True
 
     def fetch(self, remote: str | Path | None = None) -> list[str]:
         """Bring every branch of the shared copy here (as ``shared/<name>``)."""
@@ -1028,8 +1070,10 @@ class Repository:
                 for cid in refs.values():
                     need |= other.ancestors(cid)
                 other._copy_to(self.path, need)
+                tf.merge_rows(other.db, self.db)      # the team's records, newest win
             finally:
                 other.close()
+        tf.import_legacy(remote, self.db)             # a team made before 24 Nov 2026
         for name, cid in refs.items():
             self._set_ref(SHARED + name, cid)
         return sorted(refs)
@@ -1041,6 +1085,7 @@ class Repository:
         shared = Repository.create(path, name=self._get("meta", "name"))
         shared._set("meta", "file_name", self._get("meta", "file_name"))
         shared._set("meta", "shared", "1")
+        tf.merge_rows(self.db, shared.db)            # names, blocks, comments, points
         shared.close()
         self.remote = str(path)
         for b in self.branches():

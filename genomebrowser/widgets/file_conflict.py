@@ -5,8 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtWidgets import (
-    QDialog,
-    QInputDialog,
     QMessageBox,
     QWidget,
 )
@@ -20,15 +18,9 @@ def prompt_rename_text(
     initial: str,
 ) -> tuple[str, bool]:
     """Wide rename prompt so long filenames fit without horizontal scrolling."""
-    dialog = QInputDialog(parent)
-    dialog.setWindowTitle(title)
-    dialog.setLabelText(label)
-    dialog.setTextValue(initial)
-    dialog.setInputMode(QInputDialog.InputMode.TextInput)
-    dialog.resize(560, dialog.sizeHint().height())
-    dialog.setMinimumWidth(520)
-    ok = dialog.exec() == QDialog.DialogCode.Accepted
-    return dialog.textValue(), ok
+    from genomebrowser.widgets.dialogs import ask_text
+
+    return ask_text(parent, title, label, initial, width=540)
 
 
 def confirm_existing_file_path(
@@ -54,12 +46,12 @@ def confirm_existing_file_path(
     box = QMessageBox(parent)
     box.setWindowTitle(title)
     box.setIcon(QMessageBox.Icon.Warning)
-    box.setText(f"“{proposed.name}” already exists in this folder.")
+    box.setText("Replace the existing file?")
     box.setInformativeText(
-        informative
-        or "Overwrite the existing file, or save under a different name?"
+        f"{proposed.name} is already in this folder.\n\n"
+        + (informative or "Replace it, or save under another name.")
     )
-    overwrite_btn = box.addButton("Overwrite", QMessageBox.ButtonRole.DestructiveRole)
+    overwrite_btn = box.addButton("Replace", QMessageBox.ButtonRole.DestructiveRole)
     rename_btn = box.addButton("Rename…", QMessageBox.ButtonRole.AcceptRole)
     box.addButton(QMessageBox.StandardButton.Cancel)
     box.setDefaultButton(rename_btn)
@@ -72,8 +64,8 @@ def confirm_existing_file_path(
 
     new_name, ok = prompt_rename_text(
         parent,
-        title=f"{title} — rename",
-        label="New file name:",
+        title="Save under another name",
+        label="File name",
         initial=proposed.name,
     )
     if not ok or not new_name.strip():
@@ -83,7 +75,7 @@ def confirm_existing_file_path(
         QMessageBox.warning(
             parent,
             title,
-            "Enter a file name only (no folder path).",
+            "Type a file name only, without a folder.",
         )
         return confirm_existing_file_path(
             parent,

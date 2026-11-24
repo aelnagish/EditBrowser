@@ -80,7 +80,7 @@ def test_two_curators_in_genomebrowser(qapp, tmp_path, monkeypatch):
     repo = g.team.repo(t)
     assert repo.head == "curator/Bob" and t.doc.curator == "Bob", said
     shared = next(shared_dir.glob("*.gvcs"))
-    assert str(shared) in said[-1]
+    assert shared.name in said[-1] and "branch" not in said[-1]
 
     # alice: joins in her own GenomeBrowser, with no annotation open
     alice = _panel(qapp, tmp_path / "alice", "")
@@ -456,7 +456,7 @@ def test_the_team_folder_keeps_names_roles_and_computers(tmp_path):
     assert not team.exists() and team.is_manager("Anyone")    # no list yet: all may
     team.add_member("Bob", team_files.MANAGER)
     team.add_member("Alice", by="Bob")
-    assert team.exists() and team.root.name == "ann.team.gvcs.team"
+    assert team.exists() and not (tmp_path / "ann.team.gvcs.team").exists()
     assert team.managers() == ["Bob"] and team.role("Alice") == "curator"
     assert team.is_manager("Bob") and not team.is_manager("Alice")
     try:

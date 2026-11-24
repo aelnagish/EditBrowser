@@ -166,18 +166,19 @@ def test_the_folder_watcher_sees_a_teammates_file(qapp, tmp_path):
 
     team = tf.TeamFolder(tmp_path / "s" / "ann.team.gvcs")
     team.add_member("Anna", tf.MANAGER)
-    mine = team._person_path("Anna")
-    w = tl.FolderWatcher(team, ignore=[mine])
+    w = tl.FolderWatcher(team)
     got = []
     w.changed.connect(got.append)
-    team.add_event("Anna", "my own line")           # ignored: this computer wrote it
-    team.add_event("Ben", "took block 1")
+    team.add_event("Anna", "my own line")
+    w.absorb()                                      # this computer wrote it: not news
+    team.add_event("Ben", "took block 1")           # one file: the shared database
     t0 = time.time()
     while not got and time.time() - t0 < 6:
         w.check()
         qapp.processEvents()
         time.sleep(0.05)
-    assert got and any("Ben" in p for p in got[0]) and not any(p == str(mine) for p in got[0])
+    assert got == [[str(team.shared)]]
+    assert [p.name for p in team.shared.parent.iterdir()] == ["ann.team.gvcs"]
 
 
 # ---------------------------------------------------------------- in the browser
@@ -235,8 +236,11 @@ def test_approve_and_confirm_people_progress_and_comments(qapp, tmp_path, monkey
     assert a.team.gene_word(at, at.doc.genes["g1"], tr)[0] == "Approved ✓"
     assert not a.team.approve_click(at, at.doc.genes["g1"], tr)     # not a manager
     assert a.team.sync()
-    # her numbers reach Bob through her own file, without his Sync
+    # her numbers reach Bob with her work, at his Sync (nothing on a timer)
     a.team._heartbeat(force=True)
+    people = {p["name"]: p for p in b.team.people(b.team.repo(bt))}
+    assert people["Alice"]["progress"]["genes"] == 0
+    assert b.team.sync()
     people = {p["name"]: p for p in b.team.people(b.team.repo(bt))}
     assert people["Alice"]["progress"]["genes"] == 1
     assert people["Bob"]["role"] == tf.MANAGER
@@ -504,7 +508,7 @@ def test_a_project_without_a_shared_folder_says_so_and_becomes_a_team(qapp, tmp_
     assert repo.remote and tf.TeamFolder(repo.remote).is_manager("Qian")
     assert panel.role.full_text() == "Manager" and not panel.add_name.isHidden()
     assert panel.solo_box.isHidden() and not panel.buttons["sync"].isHidden()
-    assert "you are its manager" in said[-1]
+    assert "You are the manager" in said[-1]
 
 
 def test_a_photo_for_each_person(qapp, tmp_path, monkeypatch):
@@ -546,7 +550,6 @@ def test_blocks_cover_the_genome_and_a_manager_gives_them(tmp_path):
     assert spans[1] == [("c", 1, 700)] and spans[2] == [("c", 701, 1700)]
     assert spans[3] == [("c", 1701, 4000)] and spans[4] == [("d", 1, 500)]
     shared = tmp_path / "s.team.gvcs"
-    shared.write_text("")
     f = tf.TeamFolder(shared)
     f.add_member("Boss", tf.MANAGER, by="Boss")
     f.add_member("Ann", by="Boss")

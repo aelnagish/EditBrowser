@@ -45,12 +45,14 @@ def test_the_team_page_is_about_people(qapp, tmp_path, monkeypatch):
     a.refresh()
     assert a.team_panel.add_name.isHidden()                # Alice is no manager
 
-    # Alice takes a block and approves a gene; Bob sees her numbers without a Sync
+    # Alice takes a block and approves a gene; Bob sees her numbers after his Sync
+    # (genes and numbers move only with Sync, qian 2026-11-24)
     a.team.take_block()
     a.go_to_transcript("t1")
     a.toggle_approve()
     assert a.team.sync()
     a.team._heartbeat(force=True)
+    assert b.team.sync()
     b.team.claims(b.team.repo(bt), fresh=True)
     b.refresh()
     m = p.model

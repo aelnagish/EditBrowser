@@ -79,12 +79,26 @@ def _team_windows_never_wait(monkeypatch):
 
     monkeypatch.setattr(team_ui, "ask_name_window", name_window)
 
-    def team_setup(owner, *, last="", ask_name=True):
+    def team_setup(owner, *, last="", ask_name=True, blocks=True, **_k):
         name = name_window(owner, title="Team", subtitle="", last=last) if ask_name else "-"
         if not name:
-            return "", None
-        size, ok = team_ui.QInputDialog.getInt(owner, "Block size", "", 300, 200, 100000, 50)
-        return ("" if name == "-" else name), (int(size) if ok else 0)
+            return "", None, ""
+        size = None
+        if blocks:
+            size, ok = team_ui.QInputDialog.getInt(owner, "Block size", "", 300, 200,
+                                                   100000, 50)
+            size = int(size) if ok else 0
+        folder = team_ui.QFileDialog.getExistingDirectory(owner, "")
+        return ("" if name == "-" else name), size, folder or ""
 
     monkeypatch.setattr(team_ui, "ask_team_setup", team_setup)
+
+    def join_paths(owner):
+        shared, _f = team_ui.QFileDialog.getOpenFileName(owner, "", "", "")
+        if not shared:
+            return "", ""
+        folder = team_ui.QFileDialog.getExistingDirectory(owner, "")
+        return (shared, folder) if folder else ("", "")
+
+    monkeypatch.setattr(team_ui, "ask_join_paths", join_paths)
     yield

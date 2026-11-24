@@ -85,13 +85,15 @@ class WindowManager(QObject):
         if suffix == ".rvmap":
             QMessageBox.warning(
                 None, APP_NAME,
-                f"{path.name} is a mapping result. GenomeBrowser opens genomes and browser sessions.")
+                f"Can't open {path.name}.\n\nIt is a mapping result. Open a genome (FASTA) or "
+                "a browser session instead.")
             return False
         if suffix == gt.SESSION_SUFFIX:
             reference = session_reference(path)
             if reference is None:
                 QMessageBox.warning(None, APP_NAME,
-                                    f"The reference of {path.name} cannot be found.")
+                                    f"Can't find the genome of {path.name}.\n\n"
+                                    "Its FASTA file may have moved or been renamed.")
                 return False
             self.show_genome(path, reference)
             return True
@@ -107,7 +109,7 @@ class WindowManager(QObject):
         except gt.IndexCancelled:
             return False
         except (gt.TrackError, OSError) as exc:
-            QMessageBox.warning(replace_window, APP_NAME, f"Cannot open {reference.name}:\n{exc}")
+            QMessageBox.warning(replace_window, APP_NAME, f"Could not open {reference.name}.\n\n{exc}")
             return False
         self.show_genome(session, reference, replace_window)
         return True

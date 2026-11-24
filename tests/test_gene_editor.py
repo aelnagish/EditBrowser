@@ -9,7 +9,7 @@ import time
 import pytest
 from PySide6.QtCore import QEvent, QPointF, Qt
 from PySide6.QtGui import QColor, QGuiApplication, QMouseEvent, QPainter
-from PySide6.QtWidgets import QInputDialog, QMenu
+from PySide6.QtWidgets import QInputDialog, QMenu, QPushButton
 
 from genomebrowser.backends import gene_models as gm
 from genomebrowser.backends import genome_tracks as gt
@@ -362,7 +362,9 @@ def test_removing_the_track_saves_it(browser):
     t.doc.delete_exon("t1", 0)
     browser._remove_track(browser.canvas.tracks.index(t))
     assert not t.doc.unsaved
-    assert browser.genes.track() is None and browser.genes.section.holder.isHidden()
+    assert browser.genes.track() is None
+    # the page then says how to start, not blank (qian 2026-11-24)
+    assert browser.genes.panel.isHidden() and not browser.genes.empty.isHidden()
 
 
 def test_marks_show_a_bad_splice_site_and_a_missing_read(qapp, browser, tmp_path):
@@ -2145,11 +2147,13 @@ def test_the_rename_window_is_wide_enough_for_a_long_id(qapp):
     from PySide6.QtCore import QTimer
     from PySide6.QtWidgets import QInputDialog
 
+    from genomebrowser.widgets.dialogs import InputDialog
+
     widths = []
 
     def answer():
         for w in qapp.topLevelWidgets():
-            if isinstance(w, QInputDialog) and w.isVisible():
+            if isinstance(w, (QInputDialog, InputDialog)) and w.isVisible():
                 widths.append(w.width())
                 w.accept()
 
@@ -2359,3 +2363,66 @@ def test_confirmed_names_green_and_alternative_site_lines_violet(qapp, browser, 
     assert v[1200] == "minor" and v[1400] == "minor"
     assert c.edge_verdicts(800, 1800)[1200] is False       # other callers: as before
     c.viewport().repaint()
+
+
+def test_cancel_on_mark_as_a_problem_leaves_the_button_off(qapp, browser, monkeypatch):
+    """Problem › Cancel marks nothing, and the button is not left red (qian)."""
+    t = _track(browser)
+    t.select("t2")
+    browser.genes.refresh()
+    p = browser.genes.panel
+    assert p.weak.isChecked()                  # red: no CDS
+    p.weak.click()                             # "not a problem": off
+    assert not p.weak.isChecked()
+    assert t.doc.find("t2")[1].attrs.get(gene_editor.gm.FLAG_KEY) == "ok"
+    monkeypatch.setattr(gene_editor, "_ask_unsure", lambda *a, **k: ("", False))
+    p.weak.click()                             # asks why; Cancel
+    assert not p.weak.isChecked()
+    assert t.doc.find("t2")[1].attrs.get(gene_editor.gm.FLAG_KEY) == "ok"
+    monkeypatch.setattr(gene_editor, "_ask_unsure", lambda *a, **k: ("weak RNA", True))
+    p.weak.click()
+    assert p.weak.isChecked()
+    assert t.doc.find("t2")[1].attrs.get(gene_editor.gm.FLAG_KEY) == "problem"
+
+
+def test_mark_as_a_problem_dialog_heading(qapp):
+    d = gene_editor.UnsureDialog(None, "")
+    texts = [w.text() for w in d.findChildren(gene_editor.QLabel)]
+    assert "Why is it a problem?" in texts and "Mark as a problem" not in texts
+    assert d.windowTitle() == "Mark as a problem"
+    d.deleteLater()
+
+
+def test_curate_page_says_how_to_start_without_an_editing_track(qapp, tmp_path):
+    """No annotation open for editing: the Curate page is not blank; it says what to
+    do, with Edit <annotation> for each one loaded (qian)."""
+    fa = tmp_path / "g.fa"
+    fa.write_text(">chr1\n" + "A" * 3000 + "\n")
+    ann = tmp_path / "ann.gff3"
+    ann.write_text("chr1\t.\tgene\t101\t600\t.\t+\t.\tID=g1\n"
+                   "chr1\t.\tmRNA\t101\t600\t.\t+\t.\tID=t1;Parent=g1\n"
+                   "chr1\t.\texon\t101\t600\t.\t+\t.\tParent=t1\n")
+    session = tmp_path / "g.fa_browser.rvgb"
+    gt.write_session(session, fa, [{"path": str(ann), "name": "ann.gff3", "settings": {}}])
+    panel = cv.ContigViewPanel(session)
+    panel.resize(1200, 700)
+    panel.show()
+    try:
+        _wait(qapp, panel, 1)
+        g = panel.genes
+        g.refresh()
+        assert g.track() is None
+        assert g.section.holder.isVisibleTo(panel) or not g.section.holder.isHidden()
+        assert not g.empty.isHidden() and g.panel.isHidden()
+        texts = [b.text() for b in g.empty.findChildren(QPushButton)]
+        assert texts == ["Edit ann.gff3"]
+        assert "Choose an annotation below" in g.empty.note.text()
+        edit = next(b for b in g.empty.findChildren(QPushButton)
+                    if b.text() == "Edit ann.gff3")
+        edit.click()
+        _wait(qapp, panel, 2)
+        g.refresh()
+        assert g.track() is not None
+        assert g.empty.isHidden() and not g.panel.isHidden()
+    finally:
+        panel.close()

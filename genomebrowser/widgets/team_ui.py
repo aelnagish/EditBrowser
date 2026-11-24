@@ -3,12 +3,13 @@
 genome_vcs (a package of its own, beside genomebrowser) keeps every version of the curated
 annotation in ``<file>.gvcs`` next to it: commits, one branch per curator, and a merge
 that works gene by gene, then transcript by transcript. A *shared copy* is one more
-``.gvcs`` file in a folder everyone reaches (a network drive, Dropbox, a USB stick):
+``.gvcs`` file in a folder everyone reaches (Dropbox or a network drive):
 Share sends your branch there, Get others' work brings theirs back and merges it. No git,
 no server, no account."""
 
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 
 from PySide6.QtCore import QSettings, Qt, QTimer
@@ -190,6 +191,24 @@ def _account_name() -> str:
         return ""
 
 
+def _short_path(path: str, keep: int = 60) -> str:
+    """A long path shortened in the middle, for a message."""
+    path = str(path)
+    if len(path) <= keep:
+        return path
+    name = Path(path).name
+    head = path[: max(10, keep - len(name) - 1)]
+    return f"{head}…/{name}" if len(name) < keep - 10 else f"…{path[-keep:]}"
+
+
+def _fit_height(dlg: QDialog, width: int) -> None:
+    """A small window exactly as tall as what it shows (qian 2026-11-24: a blank
+    region under the fields). Shared by every dialog: widgets/dialogs.py."""
+    from genomebrowser.widgets.dialogs import fit_height
+
+    fit_height(dlg, width)
+
+
 class NameDialog(QDialog):
     """Your name in a team (qian 2026-11-24: the plain "Your name (for the history)"
     box was unclear). With the team's list: pick yours. Without one (you start the
@@ -200,7 +219,8 @@ class NameDialog(QDialog):
 
     def __init__(self, parent, title: str, subtitle: str, names: list[str] | None = None,
                  last: str = "", roles: dict | None = None, where: dict | None = None,
-                 note: str = "", ask_name: bool = True, blocks: bool = False) -> None:
+                 note: str = "", ask_name: bool = True, blocks: bool = False,
+                 shared_stem: str | None = None, own_dir: str = "") -> None:
         super().__init__(parent)
         from PySide6.QtWidgets import QLineEdit, QListWidget, QListWidgetItem
 
@@ -248,8 +268,8 @@ class NameDialog(QDialog):
             self.field.textChanged.connect(self._check)
             self.field.returnPressed.connect(self._done)
             body.addWidget(self.field)
-            hint = ("It goes on every change you make, so teammates see who did what, and "
-                    "it names your branch. It is a person's name, not the team's.")
+            hint = ("Your own name, not the team's. Teammates see it on every change "
+                    "you make.")
         self.hint = QLabel(note or hint, self)
         self.hint.setWordWrap(True)
         self.hint.setStyleSheet(f"color: {muted}; font-size: 12px;")
@@ -259,12 +279,12 @@ class NameDialog(QDialog):
         self.split = self.spin = None
         if blocks:
             # the block size, in the same window (qian 2026-11-24: no second window)
-            from PySide6.QtWidgets import QCheckBox, QSpinBox
+            from PySide6.QtWidgets import QSpinBox
 
             if ask_name:
                 body.addSpacing(6)
-            self.split = QCheckBox("Split the genome into blocks of", self)
-            self.split.setChecked(True)
+            # a team always works in blocks (qian 2026-11-24): the size only, no tick box
+            self.split = QLabel("Block size", self)
             self.spin = QSpinBox(self)
             self.spin.setRange(self.BLOCK_MIN, 100000)
             self.spin.setSingleStep(50)
@@ -272,25 +292,59 @@ class NameDialog(QDialog):
             self.spin.setSuffix(" genes")
             self.spin.setFixedHeight(RAIL_FIELD_H + 8)
             self.spin.setMinimumWidth(130)
-            self.split.toggled.connect(self.spin.setEnabled)
             row = QHBoxLayout()
             row.setSpacing(8)
             row.addWidget(self.split)
             row.addWidget(self.spin)
             row.addStretch(1)
             body.addLayout(row)
-            why = QLabel("Each curator takes one block at a time, so no two work on the "
-                         f"same genes (at least {self.BLOCK_MIN}). Untick for no blocks; "
-                         "a manager can change it later in Team settings.", self)
+            why = QLabel("Each curator works on one block of genes at a time, and no two "
+                         f"people edit the same genes. At least {self.BLOCK_MIN}; a manager "
+                         "can change it later in Team settings.", self)
             why.setWordWrap(True)
-            why.setStyleSheet(f"color: {muted};")
+            why.setStyleSheet(f"color: {muted}; font-size: 12px;")
             body.addWidget(why)
         self.warn = QLabel("", self)
         self.warn.setWordWrap(True)
-        self.warn.setStyleSheet(f"color: {rs.AMBER};")
+        self.warn.setStyleSheet(f"color: {rs.RED};")
         self.warn.hide()
         body.addWidget(self.warn)
-        body.addStretch(1)
+        # where the shared file goes, in this window too (qian 2026-11-24: no folder
+        # window popping up after Continue)
+        self.shared_folder = ""
+        self.shared_stem = shared_stem
+        self.own_dir = own_dir
+        self.where = self.where_state = None
+        if shared_stem is not None:
+            if ask_name or blocks:
+                body.addSpacing(10)
+            head = QLabel("Shared folder", self)
+            f = head.font()
+            f.setBold(True)
+            head.setFont(f)
+            body.addWidget(head)
+            row = QHBoxLayout()
+            row.setSpacing(6)
+            self.where = QLineEdit(str(QSettings().value(_SHARED_KEY, "") or ""), self)
+            self.where.setFixedHeight(RAIL_FIELD_H + 8)
+            self.where.setPlaceholderText("Choose a folder everyone reaches")
+            browse = tl._help_button("Browse…", self, c)
+            browse.setFixedHeight(RAIL_FIELD_H + 8)
+            browse.clicked.connect(self._browse_shared)
+            row.addWidget(self.where, 1)
+            row.addWidget(browse)
+            body.addLayout(row)
+            self.where_state = QLabel("", self)
+            self.where_state.setWordWrap(True)
+            body.addWidget(self.where_state)
+            expl = QLabel(f"The team's shared file ({shared_stem}.team.gvcs) will be made "
+                          "in this folder. Choose a folder every curator can open, such as "
+                          "Dropbox or a network drive. You can also start in a private "
+                          "folder and move the file to a shared folder later.", self)
+            expl.setWordWrap(True)
+            expl.setStyleSheet(f"color: {muted}; font-size: 12px;")
+            body.addWidget(expl)
+            self.where.textChanged.connect(lambda _t: self._update_ok())
         foot.addStretch(1)
         cancel = tl._help_button("Cancel", self, c)
         cancel.clicked.connect(self.reject)
@@ -301,8 +355,11 @@ class NameDialog(QDialog):
         foot.addWidget(self.ok)
         if self.field is not None:
             self._check(self.field.text())
-        self.setMinimumWidth(440)
-        self.adjustSize()
+        else:
+            self._update_ok()
+        self._width = 520 if shared_stem is not None else 440
+        self._ready = True
+        _fit_height(self, self._width)
 
     def _check(self, text: str) -> None:
         low = text.strip().lower()
@@ -310,7 +367,61 @@ class NameDialog(QDialog):
         self.warn.setText("This reads like a team's name. Use your own name here: the "
                           "team is the shared folder." if team_like else "")
         self.warn.setVisible(team_like)
-        self.ok.setEnabled(bool(low))
+        self._update_ok()
+        if getattr(self, "_ready", False):
+            _fit_height(self, self._width)
+
+    def _browse_shared(self) -> None:
+        start = self.where.text().strip()
+        while start and not Path(start).is_dir():
+            up = str(Path(start).parent)
+            start = up if up != start else ""
+        path = QFileDialog.getExistingDirectory(
+            self, "Folder for the team's shared file", start or str(Path.home()))
+        if path:
+            self.where.setText(path)
+
+    def shared_target(self) -> Path | None:
+        folder = self.where.text().strip() if self.where is not None else ""
+        if not folder:
+            return None
+        return Path(folder).expanduser() / (self.shared_stem + ".team.gvcs")
+
+    def _shared_ok(self) -> bool:
+        """The shared folder row: what the file will be, or why not (amber)."""
+        if self.where is None:
+            return True
+        folder = self.where.text().strip()
+        ok, text = False, ""
+        if folder:
+            p = Path(folder).expanduser()
+            target = self.shared_target()
+            if p.exists() and not p.is_dir():
+                text = "This is a file, not a folder."
+            elif not p.parent.is_dir():
+                text = "No such place (is the shared drive connected?)"
+            elif self.own_dir and p.resolve() == Path(self.own_dir).expanduser().resolve():
+                text = ("This is your annotation's own folder: choose a folder everyone "
+                        "reaches (Dropbox, a network drive).")
+            elif target.exists():
+                text = (f"{target.name} is there already: choose another folder, or use "
+                        "Join a team… to work in that team.")
+            else:
+                ok = True
+                text = "✓ The shared file: " + str(target) + (
+                    "" if p.is_dir() else " (the folder will be made)")
+        self.where_state.setText(text)
+        self.where_state.setStyleSheet(f"font-size: 12px; color: "
+                                       f"{rs.GREEN if ok else rs.RED};")
+        self.where_state.setVisible(bool(text))
+        if getattr(self, "_ready", False):
+            _fit_height(self, self._width)
+        return ok
+
+    def _update_ok(self) -> None:
+        name_ok = self.field is None or bool(self.field.text().strip())
+        where_ok = self._shared_ok()
+        self.ok.setEnabled(name_ok and where_ok)
 
     def _done(self) -> None:
         if self.list is not None:
@@ -321,21 +432,223 @@ class NameDialog(QDialog):
         else:
             self.name = "-"                        # blocks only: no name asked
         if self.spin is not None:
-            self.genes_per_block = self.spin.value() if self.split.isChecked() else 0
+            self.genes_per_block = self.spin.value()
+        if self.where is not None:
+            if not self._shared_ok():
+                return
+            self.shared_folder = str(Path(self.where.text().strip()).expanduser())
         if self.name:
             self.accept()
 
 
-def ask_team_setup(owner, *, last: str = "", ask_name: bool = True) -> tuple[str, int | None]:
-    """Start a team: your name and the block size in one window. ("", None) when
-    cancelled; size 0: no blocks. (Tests route it to QInputDialog.)"""
-    d = NameDialog(owner, "Start a team project" if ask_name else "Make it a team",
-                   "Your name, and how the genome is shared out" if ask_name else
-                   "How the genome is shared out", last=last, ask_name=ask_name,
-                   blocks=True)
+_JOIN_KEY = "team/join_folder"
+_SHARED_KEY = "team/shared_parent"      # the folder the last shared file was made in
+
+
+def _default_join_folder(shared: str = "") -> str:
+    """Your own copy's folder: the last one used, else Documents/GenomeBrowser teams/<team>."""
+    last = str(QSettings().value(_JOIN_KEY, "") or "")
+    base = Path(last).parent if last else Path.home() / "Documents" / "GenomeBrowser teams"
+    if shared:
+        stem = Path(shared).name
+        for end in (".team.gvcs", ".gvcs"):
+            if stem.endswith(end):
+                stem = stem[: -len(end)]
+                break
+        return str(base / stem)
+    return last or str(base)
+
+
+def _shared_file_name(shared: str) -> str:
+    """The annotation's file name in a team file, read only (never writes to it)."""
+    from genome_vcs.repository import FORMAT
+
+    db = sqlite3.connect(f"file:{Path(shared).as_posix()}?mode=ro", uri=True, timeout=5)
+    try:
+        meta = dict(db.execute("SELECT key, value FROM meta").fetchall())
+    finally:
+        db.close()
+    if meta.get("format") != FORMAT:
+        raise VCSError("not a GenomeBrowser team file")
+    return meta.get("file_name") or "annotation.gff3"
+
+
+class JoinDialog(QDialog):
+    """Join a team: both places in one window, each with what it is for (qian
+    2026-11-24: two file windows in a row, with no word on what they were for)."""
+
+    def __init__(self, parent, shared: str = "", folder: str = "") -> None:
+        super().__init__(parent)
+        from PySide6.QtWidgets import QLineEdit
+
+        from genomebrowser.widgets.genome_navigator import RAIL_FIELD_H
+
+        self.setWindowTitle("Join a team")
+        body, foot, c = tl._help_frame(
+            self, "Join a team", "Two places: the team's shared file, and your own copy")
+        self._c = c
+        muted = c["muted"].name()
+        self._folder_touched = bool(folder)
+        self.shared = self.folder = ""
+        self.rows = {}
+        texts = (
+            ("shared", "Shared team file",
+             "The team's .team.gvcs file, in the folder everyone shares (Dropbox, a "
+             "network drive). Your manager tells you where it is."),
+            ("folder", "Your own copy",
+             "A folder on this computer for your own copy of the annotation. Your edits "
+             "stay here until you Sync. It can't be the shared folder."))
+        for key, head, why in texts:
+            if key == "folder":
+                body.addSpacing(10)
+            title = QLabel(head, self)
+            f = title.font()
+            f.setBold(True)
+            title.setFont(f)
+            body.addWidget(title)
+            row = QHBoxLayout()
+            row.setSpacing(6)
+            field = QLineEdit(shared if key == "shared" else folder, self)
+            field.setFixedHeight(RAIL_FIELD_H + 8)
+            field.setPlaceholderText("Choose the team's .team.gvcs file" if key == "shared"
+                                     else "Choose a folder on this computer")
+            browse = tl._help_button("Browse…", self, c)
+            browse.setFixedHeight(RAIL_FIELD_H + 8)
+            browse.clicked.connect(lambda _c=False, k=key: self._browse(k))
+            row.addWidget(field, 1)
+            row.addWidget(browse)
+            body.addLayout(row)
+            state = QLabel("", self)
+            state.setWordWrap(True)
+            state.setStyleSheet("font-size: 12px;")
+            body.addWidget(state)
+            expl = QLabel(why, self)
+            expl.setWordWrap(True)
+            expl.setStyleSheet(f"color: {muted}; font-size: 12px;")
+            body.addWidget(expl)
+            field.textChanged.connect(self._check)
+            self.rows[key] = (field, state)
+        self.rows["folder"][0].textEdited.connect(self._touched)
+        foot.addStretch(1)
+        cancel = tl._help_button("Cancel", self, c)
+        cancel.clicked.connect(self.reject)
+        self.ok = tl._help_button("Continue", self, c)
+        self.ok.clicked.connect(self._done)
+        foot.addWidget(cancel)
+        foot.addWidget(self.ok)
+        self._check()
+        self._ready = True
+        _fit_height(self, 520)
+
+    def _touched(self, _t: str = "") -> None:
+        self._folder_touched = True
+
+    def _browse(self, key: str) -> None:
+        field = self.rows[key][0]
+        start = field.text().strip()
+        if key == "shared":
+            path, _f = QFileDialog.getOpenFileName(
+                self, "The team's shared file", str(Path(start).parent) if start else "",
+                "Team projects (*.gvcs)")
+            if path:
+                field.setText(path)
+                if not self._folder_touched:
+                    self.rows["folder"][0].setText(_default_join_folder(path))
+        else:
+            parent = start
+            while parent and not Path(parent).is_dir():
+                parent = str(Path(parent).parent) if Path(parent).parent != Path(parent) \
+                    else ""
+            path = QFileDialog.getExistingDirectory(
+                self, "Where to keep your own copy", parent or str(Path.home()))
+            if path:
+                self._folder_touched = True
+                field.setText(path)
+
+    def _say(self, key: str, text: str, ok: bool) -> None:
+        label = self.rows[key][1]
+        label.setText(text)
+        label.setStyleSheet(f"font-size: 12px; color: "
+                            f"{rs.GREEN if ok else rs.RED};")
+        label.setVisible(bool(text))
+        if getattr(self, "_ready", False):
+            _fit_height(self, 520)
+
+    def _check(self, _t: str = "") -> bool:
+        shared = self.rows["shared"][0].text().strip()
+        folder = self.rows["folder"][0].text().strip()
+        good_shared = good_folder = False
+        file_name = ""
+        if not shared:
+            self._say("shared", "", False)
+        elif not Path(shared).is_file():
+            self._say("shared", "No such file (is the shared drive connected?)", False)
+        elif not shared.endswith(".gvcs"):
+            self._say("shared", "This is not a team file (it ends in .team.gvcs).", False)
+        else:
+            try:
+                file_name = _shared_file_name(shared)       # read only
+                folder_ = tf.TeamFolder(shared)
+                n = len(folder_.members()) if folder_.exists() else 0
+                self._say("shared", f"\u2713 Team of {n} member{'' if n == 1 else 's'}, "
+                          f"annotation {file_name}" if n else
+                          f"\u2713 Annotation {file_name}", True)
+                good_shared = True
+            except (VCSError, OSError, sqlite3.Error) as exc:
+                self._say("shared", f"This is not a team file ({exc}).", False)
+        if not folder:
+            self._say("folder", "", False)
+        elif shared and Path(folder).expanduser().resolve() == \
+                Path(shared).expanduser().resolve().parent:
+            self._say("folder", "This is the shared folder: choose a folder of your own.",
+                      False)
+        elif Path(folder).exists() and not Path(folder).is_dir():
+            self._say("folder", "This is a file, not a folder.", False)
+        elif file_name and (Path(folder) / file_name).exists():
+            self._say("folder", f"{file_name} is there already (an earlier copy?): choose "
+                      "another folder.", False)
+        else:
+            where = folder if not file_name else str(Path(folder) / file_name)
+            self._say("folder", ("\u2713 Your copy: " + where) +
+                      ("" if Path(folder).is_dir() else " (the folder will be made)"), True)
+            good_folder = True
+        ok = good_shared and good_folder
+        self.ok.setEnabled(ok)
+        return ok
+
+    def _done(self) -> None:
+        if not self._check():
+            return
+        self.shared = self.rows["shared"][0].text().strip()
+        self.folder = str(Path(self.rows["folder"][0].text().strip()).expanduser())
+        self.accept()
+
+
+def ask_join_paths(owner) -> tuple[str, str]:
+    """The Join window: (shared file, your folder), or ("", "") when cancelled.
+    (Tests route it to the two QFileDialogs.)"""
+    d = JoinDialog(owner, "", _default_join_folder())
     if d.exec() != QDialog.DialogCode.Accepted:
-        return "", None
-    return ("" if d.name == "-" else d.name), d.genes_per_block
+        return "", ""
+    QSettings().setValue(_JOIN_KEY, d.folder)
+    return d.shared, d.folder
+
+
+def ask_team_setup(owner, *, last: str = "", ask_name: bool = True, blocks: bool = True,
+                   file_stem: str = "annotation", own_dir: str = "",
+                   title: str = "") -> tuple[str, int | None, str]:
+    """Start a team: your name, the block size and the shared folder in one window.
+    (name, size, folder); ("", None, "") when cancelled; size 0: no blocks, None: not
+    asked. (Tests route it to QInputDialog and QFileDialog.)"""
+    # no subtitle under the heading (qian 2026-11-24: "remove this")
+    d = NameDialog(owner, title or ("Start a team project" if ask_name else "Make it a team"),
+                   "", last=last, ask_name=ask_name, blocks=blocks,
+                   shared_stem=file_stem, own_dir=own_dir)
+    if d.exec() != QDialog.DialogCode.Accepted:
+        return "", None, ""
+    QSettings().setValue(_SHARED_KEY, d.shared_folder)
+    return ("" if d.name == "-" else d.name), \
+        (d.genes_per_block if blocks else None), d.shared_folder
 
 
 def ask_name_window(owner, *, title: str, subtitle: str, names: list[str] | None = None,
@@ -540,13 +853,16 @@ class ConflictDialog(QDialog):
 
     def __init__(self, items, go_to, parent=None) -> None:
         super().__init__(parent)
+        from genomebrowser.widgets import dialogs
+
         self.setWindowTitle("Resolve conflicts")
-        self.resize(820, 380)
-        box = QVBoxLayout(self)
+        self.resize(820, 420)
+        box, foot, _c = dialogs.frame(self, "Resolve conflicts")
+        n = len(items)
         box.addWidget(QLabel(
-            f"{len(items)} gene(s) were changed differently by you and by the other "
-            "curator. Pick the version to keep; Go to shows the gene (the track shows "
-            "yours until you apply).", self))
+            f"You and the other curator changed {n:,} gene{'' if n == 1 else 's'} in "
+            "different ways. Pick the version to keep for each. Go to shows the gene; "
+            "the track shows your version until you apply.", self, wordWrap=True))
         self.table = QTableWidget(len(items), 6, self)
         self.table.setHorizontalHeaderLabels(["Gene", "Where", "You changed",
                                               "They changed", "Keep", ""])
@@ -587,7 +903,7 @@ class ConflictDialog(QDialog):
         buttons.addButton(QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
-        box.addWidget(buttons)
+        dialogs.footer(self, foot, buttons)
 
     def choices(self) -> dict[str, str]:
         return {gid: combo.currentData() for gid, combo in self.choice.items()}
@@ -601,9 +917,11 @@ class TwoVersionsDialog(QDialog):
     def __init__(self, team_menu: "TeamMenu", repo: Repository):
         super().__init__(team_menu.owner)
         self.team, self.repo = team_menu, repo
+        from genomebrowser.widgets import dialogs
+
         self.setWindowTitle("Two versions")
-        self.resize(900, 420)
-        box = QVBoxLayout(self)
+        self.resize(900, 460)
+        box, foot, _c = dialogs.frame(self, "Two versions")
         self.note = QLabel("", self)
         self.note.setWordWrap(True)
         box.addWidget(self.note)
@@ -637,7 +955,7 @@ class TwoVersionsDialog(QDialog):
             row.addWidget(b)
         row.addStretch(1)
         row.addWidget(close)
-        box.addLayout(row)
+        dialogs.footer(self, foot, row)
         self.items: list = []
         self.fill()
 
@@ -875,9 +1193,11 @@ class ContributionsDialog(QDialog):
     def __init__(self, team_menu: "TeamMenu", data: dict, start: int, total: int):
         super().__init__(team_menu.owner)
         self.team, self.data = team_menu, data
+        from genomebrowser.widgets import dialogs
+
         self.setWindowTitle("Contributions")
-        self.resize(820, 520)
-        box = QVBoxLayout(self)
+        self.resize(820, 560)
+        box, foot, _c = dialogs.frame(self, "Contributions")
         touched = sum(p["approved"] + p["modified"] + p["deleted"] + p["marked"]
                       for p in data.values())
         top = QLabel(f"The team started with {start:,} genes; there are {total:,} now. "
@@ -912,7 +1232,7 @@ class ContributionsDialog(QDialog):
         row.addWidget(save)
         row.addStretch(1)
         row.addWidget(close)
-        box.addLayout(row)
+        dialogs.footer(self, foot, row)
         if self.names:
             self.table.selectRow(0)
 
@@ -1319,10 +1639,11 @@ class TeamMenu(TeamMore):
 
     @staticmethod
     def folder(repo: Repository | None) -> tf.TeamFolder | None:
-        """The team's small files beside the shared copy (None: no shared copy)."""
+        """The team's records (rows in your own copy, Sync carries them; None: no
+        shared copy)."""
         if repo is None or not repo.remote:
             return None
-        return tf.TeamFolder(repo.remote)
+        return tf.TeamFolder(repo.remote, local=repo.path)
 
     def is_manager(self, repo: Repository | None) -> bool:
         folder = self.folder(repo)
@@ -1334,14 +1655,14 @@ class TeamMenu(TeamMore):
             return False
 
     def _seen(self, repo: Repository) -> str:
-        """Note in the shared folder that this name works from this computer; a line
+        """Note in the shared database that this name works from this computer; a line
         for the result when the same name is (newly) in use on another computer."""
         folder = self.folder(repo)
         if folder is None or not folder.exists() or not repo.user:
             return ""
         cid, host = this_computer()
         try:
-            others = folder.seen(repo.user, cid, host)
+            others = folder.seen(repo.user, cid, host, share=True)
         except OSError:
             return ""
         key = f"team/known_computers/{repo.path}"
@@ -2271,7 +2592,7 @@ class TeamMenu(TeamMore):
                     f"Genes in a free block (at least {low}):")
         else:
             text = ("Curators take the genome one block at a time, so no two work on the "
-                    f"same genes.\nGenes in a block (at least {low}; Cancel: no blocks):")
+                    f"same genes.\nGenes in a block (at least {low}):")
         size, ok = QInputDialog.getInt(self.owner, "Block size", text,
                                        max(low, start), low, 100000, 50)
         return int(size) if ok else None
@@ -2565,11 +2886,13 @@ class TeamMenu(TeamMore):
         if self.repo(t) is not None:
             return self._say("This annotation is in a team project already.")
         last = str(QSettings().value(_NAME_KEY, "") or "")
-        name, size = ask_team_setup(self.owner, last=last)
+        name, size, where = ask_team_setup(
+            self.owner, last=last, file_stem=Path(t.path).stem,
+            own_dir=str(Path(t.path).parent))
         if not name:
             return
         QSettings().setValue(_NAME_KEY, name)
-        self._setup_block = size            # used when the shared folder is chosen
+        self._setup_block = size            # used when the shared file is made
         self.editor.save_track(t)
 
         def work():
@@ -2586,21 +2909,22 @@ class TeamMenu(TeamMore):
         if carried:
             self._reload(t)                 # the two attributes left the file
         self._mark_clean(t)
-        shared = self._choose_shared(repo)
+        shared = self._choose_shared(repo, where) if where else ""
         self.__dict__.pop("_setup_block", None)   # not a team now: asked again later
         solo = self.solo_to_team(t, repo) if shared else ""
         if shared:
             self.live_start(repo)
-        self._say(f"The team project is set up ({repo.path.name}, next to the annotation). "
-                  f"You work on the branch {repo.head}.\n\n"
-                  + (solo + "\n\n" if solo else "")
-                  + (f"{carried:,} gene{'' if carried == 1 else 's'} confirmed by the "
-                     "earlier team's managers stay confirmed.\n\n" if carried else "")
-                  + (f"You are the team's manager. Add your curators' names with "
-                     f"Add a member… (Team tab); they then join with "
-                     f"Team > Join a team… and the shared file:\n{shared}"
-                     if shared else "It is not a team yet (no shared folder chosen). "
-                     "When you want one: Make it a team… on the Team tab."))
+        # short (qian 2026-11-24): no branch, no name of your own copy
+        if shared:
+            self._say("Team project created. You are the manager.\n\n"
+                      "Add your curators in the Team tab with Add a member….\n\n"
+                      f"Shared file: {_short_path(shared)}"
+                      + (f"\n\n{solo}" if solo else "")
+                      + (f"\n\n{carried:,} confirmed gene{'' if carried == 1 else 's'} "
+                         "stay confirmed." if carried else ""))
+        else:
+            self._say("The shared file could not be made, so this is not a team yet. "
+                      "Try again with Make it a team… in the Team tab.", True)
 
     def make_team(self) -> None:
         """A copy with no shared file yet becomes a team: choose the shared folder;
@@ -2616,21 +2940,93 @@ class TeamMenu(TeamMore):
         solo = self.solo_to_team(t, repo)
         self.live_start(repo)
         self._overview_key = None
-        self._say(f"It is a team now, and you are its manager.\n\n"
-                  + (solo + "\n\n" if solo else "")
-                  + "Add your curators' names with Add a member… (Team tab). "
-                  f"They join with Team > Join a team… and this shared file:\n{shared}")
+        self._say("Team project created. You are the manager.\n\n"
+                  "Add your curators in the Team tab with Add a member….\n\n"
+                  f"Shared file: {_short_path(shared)}"
+                  + (f"\n\n{solo}" if solo else ""))
 
     def _remote_ok(self, repo: Repository) -> bool:
         """The shared copy is where it was; else say what to do (False)."""
         if not repo.remote or Path(repo.remote).is_file():
             return True
-        self._say(f"The team's shared copy is missing:\n{repo.remote}\n\nIf its drive or "
-                  "Dropbox folder is just not connected, connect it and try again. If the "
-                  "file is gone: Team menu > Change shared copy… makes a new one from your "
-                  "copy (with everyone's work you have synced), or points to one a "
-                  "teammate made. Nothing in your own copy is lost.", True)
+        # moved on purpose (made in one place, then put in Dropbox) or not connected:
+        # one click points to where it is now (qian 2026-11-24)
+        box = QMessageBox(self.owner)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("Shared file not found")
+        box.setText(f"The team's shared file is not where it was:\n{repo.remote}")
+        box.setInformativeText(
+            "Moved it? Choose Find it… and pick it in its new place.\n"
+            "Deleted or lost? Make a new one from my copy… rebuilds it from your local "
+            "database, with everyone's work as you last synced it.\n"
+            "Drive not connected? Connect it and try again. Nothing in your own copy is "
+            "lost.")
+        find = box.addButton("Find it…", QMessageBox.ButtonRole.AcceptRole)
+        remake = box.addButton("Make a new one from my copy…",
+                               QMessageBox.ButtonRole.ActionRole)
+        box.addButton(QMessageBox.StandardButton.Close)
+        box.setDefaultButton(find)
+        box.exec()
+        if box.clickedButton() is find:
+            return self.use_shared(repo)
+        if box.clickedButton() is remake:
+            got = self._choose_shared(repo)
+            if got:
+                self._overview_key = None
+                try:
+                    self.live_start(repo)
+                except (OSError, RuntimeError):
+                    pass
+                self._say(f"New shared team file: {_short_path(got)}\n\nIt holds your "
+                          "work, everyone's work as you last synced it, and the team's "
+                          "names, blocks and comments. Teammates choose Find it… at their "
+                          "next Sync and pick this file.")
+            return False              # the Sync goes ahead next time, from the new file
         return False
+
+    def use_shared(self, repo: Repository, path: str = "") -> bool:
+        """Sync uses the shared file at ``path`` from now on (asked when empty): the
+        same team's file after it moved, or a new one a teammate made."""
+        if not path:
+            start = str(Path(repo.remote).parent) if repo.remote else ""
+            while start and not Path(start).is_dir():
+                up = str(Path(start).parent)
+                start = up if up != start else ""
+            path, _f = QFileDialog.getOpenFileName(
+                self.owner, "The team's shared file", start,
+                "Team projects (*.team.gvcs *.gvcs)")
+            if not path:
+                return False
+        try:
+            theirs = _shared_file_name(path)
+        except (VCSError, OSError, sqlite3.Error) as exc:
+            self._say(f"This is not a team file ({exc}).", True)
+            return False
+        mine = repo._get("meta", "file_name") or ""
+        if mine and theirs != mine:
+            self._say(f"This team file is for {theirs}, not {mine}: pick this "
+                      "annotation's team file.", True)
+            return False
+        old = repo.remote
+
+        def work():
+            repo.remote = str(Path(path).resolve())
+            return repo.fetch()
+
+        _n, err = self._busy(work)
+        if err:
+            repo.remote = old
+            self._say(err, True)
+            return False
+        self._fetched(repo)
+        self._overview_key = None
+        try:
+            self.live_start(repo)          # watch it in its new place
+        except (OSError, RuntimeError):
+            pass
+        self._say(f"Sync now uses {path}.\n\nTeammates who joined before it moved: "
+                  "they choose Find it… the next time they Sync.")
+        return True
 
     def relink(self) -> None:
         """Change shared copy: a new one made from this copy (when the old one is lost
@@ -2652,48 +3048,37 @@ class TeamMenu(TeamMore):
                 self._overview_key = None
                 self._say(f"New shared copy: {got}\n\nIt holds your work and every "
                           "teammate's work as you last synced it. Tell your teammates to "
-                          "point to it: Team menu > Change shared copy… > Use an existing one.")
+                          "point to it: Team menu > Change shared database… > Use an existing one.")
         elif box.clickedButton() is use:
-            path, _f = QFileDialog.getOpenFileName(
-                self.owner, "The team's shared copy", "", "Team projects (*.team.gvcs *.gvcs)")
-            if not path:
-                return
-            old = repo.remote
+            self.use_shared(repo)
 
-            def work():
-                repo.remote = str(Path(path).resolve())
-                return repo.fetch()
-
-            _n, err = self._busy(work)
-            if err:
-                repo.remote = old
-                return self._say(err, True)
-            self._fetched(repo)
-            self._say(f"Sync now uses {path}.")
-
-    def _choose_shared(self, repo: Repository) -> str:
-        """Make the shared copy in a folder everyone reaches; '' when not now."""
-        folder = QFileDialog.getExistingDirectory(
-            self.owner, "Folder for the team's shared copy (a network drive, Dropbox…; "
-            "cancel: not now)")
+    def _choose_shared(self, repo: Repository, folder: str = "") -> str:
+        """Make the shared copy in a folder everyone reaches; '' when not now. Without
+        ``folder``: one window asks for it (and, for a new team, the block size)."""
+        stem = Path(repo._get("meta", "file_name") or "annotation.gff3").stem
         if not folder:
-            return ""
-        target = Path(folder) / (Path(repo._get("meta", "file_name")).stem + ".team.gvcs")
+            new_team = tf._Rows(repo.path, False).get("team.json") is None
+            _n, size, folder = ask_team_setup(
+                self.owner, ask_name=False, blocks=new_team, file_stem=stem,
+                own_dir=str(Path(repo.path).parent),
+                title="Make it a team" if new_team else "New shared file")
+            if not folder:
+                return ""
+            if size is not None:
+                self._setup_block = size
+        target = Path(folder) / (stem + ".team.gvcs")
         got, err = self._busy(lambda: repo.make_shared(target))
         if err:
             self._say(err, True)
             return ""
-        folder_ = tf.TeamFolder(got)
+        # a lost shared copy made again: the members, roles, blocks and comments
+        # came along inside your own copy (make_shared)
+        folder_ = self.folder(repo)
         try:
-            # a lost team folder: members, roles, blocks and comments come back from
-            # this computer's copy of them (team_safety)
-            self.restore_team_backup(repo, folder_)
             if not folder_.exists() and repo.user:
                 # whoever makes the shared copy is the team's first manager
                 folder_.add_member(repo.user, tf.MANAGER, by=repo.user)
                 size = self.__dict__.pop("_setup_block", None)
-                if size is None:            # Make it a team: the block size alone
-                    _n, size = ask_team_setup(self.owner, ask_name=False)
                 if size:
                     folder_.set_value("block_genes", size)
             self._seen(repo)
@@ -2704,14 +3089,8 @@ class TeamMenu(TeamMore):
     def join(self) -> None:
         """Join a team: copy the shared copy here and open its annotation for editing
         (the genome stays the one open in this window)."""
-        shared, _f = QFileDialog.getOpenFileName(
-            self.owner, "The team's shared copy", "", "Team projects (*.gvcs)")
-        if not shared:
-            return
-        folder = QFileDialog.getExistingDirectory(
-            self.owner, "Where to keep your own copy (a folder on this computer, "
-            "not the shared folder)")
-        if not folder:
+        shared, folder = ask_join_paths(self.owner)
+        if not shared or not folder:
             return
         if Path(folder).resolve() == Path(shared).resolve().parent:
             return self._say("Keep your own copy outside the shared folder: the shared "
@@ -2735,8 +3114,6 @@ class TeamMenu(TeamMore):
         repo, err = self._busy(work)
         if err:
             return self._say(err, True)
-        brought = ("\n\nCurated this annotation on your own before? Team menu > Bring in my "
-                   "earlier work… adds it to your branch, gene by gene.")
         path = repo.working
         genome = self.check_genome(path)
         self._seen(repo)
@@ -2744,10 +3121,9 @@ class TeamMenu(TeamMore):
             c["id"] for c in (folder_.computers(name) if folder_.exists() else [])))
         repo.close()
         self.owner._load_tracks([path], [{"editable": True}])
-        self._say(f"You joined the team: your copy is {path}, open for editing, on the "
-                  f"branch {BRANCH_PREFIX + clean_name(name)}.\n\nEdit genes, then press Sync "
-                  "with team to share yours and get everyone else's." + brought
-                  + (f"\n\n{genome}" if genome else ""), bool(genome))
+        self._say(f"You joined the team as {name}.\n\nPress Sync to share your work and "
+                  "get everyone else's." + (f"\n\n{genome}" if genome else ""),
+                  bool(genome))
 
     @staticmethod
     def _note(repo: Repository):
@@ -3179,8 +3555,10 @@ class TeamMenu(TeamMore):
         role = role_word
         try:
             _cid, host = this_computer()
-            folder.add_event(me, f"this computer ({host}) now works as {name}", kind="role")
-            folder.add_event(name, f"works on {host} now (was {me} there)", kind="role")
+            folder.add_event(me, f"this computer ({host}) now works as {name}", kind="role",
+                             share=True)
+            folder.add_event(name, f"works on {host} now (was {me} there)", kind="role",
+                             share=True)
         except OSError:
             pass
         self.last_result = f"You now work as {name} ({role}), on the branch {repo.head}."
@@ -3206,13 +3584,14 @@ class TeamMenu(TeamMore):
         self._reload(t)
 
     def _text(self, title: str, text: str) -> None:
-        d = QDialog(self.owner)
-        d.setWindowTitle(title)
-        d.resize(620, 400)
-        box = QVBoxLayout(d)
+        from genomebrowser.widgets import dialogs
+
+        d = dialogs.Dialog(self.owner, title, width=0)
+        d.resize(620, 440)
         view = QPlainTextEdit(text, d)
         view.setReadOnly(True)
-        box.addWidget(view)
+        d.body.addWidget(view, 1)
+        d.button("Close", d.accept, default=True)
         d.exec()
 
     def _go_to(self, where: str) -> None:

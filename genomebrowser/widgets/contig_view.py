@@ -5765,7 +5765,8 @@ class ContigViewPanel(QWidget):
         except OSError as exc:
             from PySide6.QtWidgets import QMessageBox
 
-            QMessageBox.warning(self, "Extract sequences", f"Could not write {target.name}: {exc}")
+            QMessageBox.warning(self, "Extract sequences",
+                                f"Could not save {target.name}.\n\n{exc}")
             return
         self.fileWritten.emit(target)
         self.openRequested.emit(target)
@@ -6096,8 +6097,8 @@ class ContigViewPanel(QWidget):
         a, b = int(sel[0]), int(sel[1])
         title = "Extract insertion sequences"
         if not t.tile_complete(m.ref_id, a, b):
-            QMessageBox.information(self, title, "The reads of the selected region are "
-                                    "still loading. Try again in a moment.")
+            QMessageBox.information(self, title, "The reads here are still loading.\n\n"
+                                    "Try again in a moment.")
             return
         over = max(0, int(getattr(c, "ins_over", INDEL_OVER) or 0)) \
             if getattr(c, "show_insertions", True) else 0
@@ -6118,11 +6119,11 @@ class ContigViewPanel(QWidget):
         try:
             target.write_text(text, encoding="utf-8")
         except OSError as exc:
-            QMessageBox.warning(self, title, f"Could not write {target.name}: {exc}")
+            QMessageBox.warning(self, title, f"Could not save {target.name}.\n\n{exc}")
             return
         self.fileWritten.emit(target)
         box = QMessageBox(QMessageBox.Icon.Information, title,
-                          f"{n:,} insertion{'s' if n != 1 else ''}{size} saved to\n{target}",
+                          f"Saved {n:,} insertion{'s' if n != 1 else ''}{size}.\n\n{target}",
                           QMessageBox.StandardButton.Ok, self)
         import platform as _platform
 
@@ -6377,7 +6378,7 @@ class ContigViewPanel(QWidget):
         one = len(paths) == 1
         QMessageBox.warning(
             self, "Add tracks",
-            f"{'This file is' if one else 'These files are'} already in the view:\n\n{names}")
+            f"{'This file is' if one else 'These files are'} already open.\n\n{names}")
 
     def _drop_candidate_paths(self, mime) -> list[Path]:
         if not mime.hasUrls() or self.canvas.model is None or not self._data.get("contigs"):
@@ -6470,9 +6471,9 @@ class ContigViewPanel(QWidget):
 
                     QMessageBox.information(
                         self, "Add tracks",
-                        "Those alignments were not added. GenomeBrowser shows "
-                        "sorted, indexed BAM files; convert them (Tools → samtools) "
-                        "or add them again and choose to convert.")
+                        "The alignments were not added.\n\nGenomeBrowser needs sorted, "
+                        "indexed BAM files. Convert them with Tools › samtools, or add "
+                        "them again and choose Convert.")
                     # still load any files that do not need prep
                     keep = [i for i in range(len(paths)) if i not in set(need_i)]
                     if not keep:
@@ -6510,22 +6511,20 @@ class ContigViewPanel(QWidget):
             box.setWindowTitle("Convert to BAM")
             box.setText(f"Convert {who} to BAM before opening?")
             extra = (
-                "GenomeBrowser reads BAM files with its fast Rust reader, so a BAM scrolls "
-                "and zooms dramatically faster than SAM or CRAM, even at very high "
-                "depth.\n\n"
+                "A BAM file scrolls and zooms much faster than SAM or CRAM, even at "
+                "very high depth.\n\n"
                 f"{listed}\n\n"
-                "Each file is converted once to a sorted, indexed BAM beside it "
-                "(<name>.sorted.bam with its .bai); the original is not changed. Next "
-                "time, that BAM is opened straight away.")
+                "Each file is converted once, to a sorted, indexed <name>.sorted.bam "
+                "beside it. The original file is not changed.")
             label = "Convert to BAM"
         else:
             box.setWindowTitle("Sort and index")
             box.setText(f"Sort and index {who} before opening?")
             extra = (
-                "GenomeBrowser needs a coordinate-sorted, indexed BAM (.bai / .csi).\n\n"
+                "GenomeBrowser needs coordinate-sorted, indexed BAM files.\n\n"
                 f"{listed}\n\n"
-                "Unsorted files are written as *.sorted.bam beside the original; "
-                "already-sorted BAMs are indexed in place.")
+                "An unsorted file is saved as <name>.sorted.bam beside the original. "
+                "A sorted file only gets its index.")
             label = "Sort and index"
         box.setInformativeText(extra)
         yes = box.addButton(label, QMessageBox.ButtonRole.AcceptRole)
@@ -7048,84 +7047,10 @@ class ContigViewPanel(QWidget):
             "Coverage and junctions", "Computing coverage and junctions")
 
     def _status_progress_dialog(self, title: str, heading: str) -> QDialog:
-        """Fixed-width modern progress UI (label length must not resize the bar)."""
-        from PySide6.QtWidgets import QProgressBar, QPushButton
+        """The progress window in the app's dialog look (widgets/dialogs.py)."""
+        from genomebrowser.widgets.dialogs import ProgressDialog
 
-        dlg = QDialog(self)
-        dlg.setWindowTitle(title)
-        dlg.setWindowModality(Qt.WindowModality.WindowModal)
-        dlg.setFixedWidth(420)
-        dlg.setMinimumHeight(132)
-        root = QVBoxLayout(dlg)
-        root.setContentsMargins(20, 18, 20, 16)
-        root.setSpacing(10)
-
-        head = QLabel(heading)
-        head.setStyleSheet("font-size: 13px; font-weight: 600;")
-        root.addWidget(head)
-
-        file_lbl = _NameLabel(text_width=420 - 40)
-        file_lbl.setStyleSheet("color: #5a6570; font-size: 12px;")
-        file_lbl.ensurePolished()
-        file_lbl.setText("…")
-        root.addWidget(file_lbl)
-
-        row = QHBoxLayout()
-        row.setContentsMargins(0, 2, 0, 0)
-        chrom_lbl = QLabel("")
-        chrom_lbl.setStyleSheet("color: #8a949e; font-size: 11px;")
-        pct_lbl = QLabel("0%")
-        pct_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        pct_lbl.setStyleSheet("color: #3d7be0; font-size: 11px; font-weight: 600;")
-        row.addWidget(chrom_lbl, 1)
-        row.addWidget(pct_lbl)
-        root.addLayout(row)
-
-        bar = QProgressBar()
-        bar.setRange(0, 1000)
-        bar.setValue(0)
-        bar.setTextVisible(False)
-        bar.setFixedHeight(8)
-        bar.setStyleSheet(
-            "QProgressBar {"
-            "  background: #e8ecf1;"
-            "  border: none;"
-            "  border-radius: 4px;"
-            "}"
-            "QProgressBar::chunk {"
-            "  background: #3d7be0;"
-            "  border-radius: 4px;"
-            "}"
-        )
-        root.addWidget(bar)
-
-        cancel = QPushButton("Cancel")
-        cancel.setCursor(Qt.CursorShape.PointingHandCursor)
-        cancel.setFixedHeight(28)
-        cancel.setStyleSheet(
-            "QPushButton {"
-            "  background: #f3f5f7; border: none; border-radius: 6px;"
-            "  padding: 0 14px; color: #3a4450;"
-            "}"
-            "QPushButton:hover { background: #e5e9ee; }"
-            "QPushButton:pressed { background: #d8dde3; }"
-        )
-        root.addWidget(cancel, 0, Qt.AlignmentFlag.AlignRight)
-
-        dlg._file_lbl = file_lbl  # noqa: SLF001
-        dlg._chrom_lbl = chrom_lbl  # noqa: SLF001
-        dlg._pct_lbl = pct_lbl  # noqa: SLF001
-        dlg._bar = bar  # noqa: SLF001
-        dlg._cancel_btn = cancel  # noqa: SLF001
-        dlg._canceled = False
-
-        def _mark_cancel() -> None:
-            dlg._canceled = True
-            cancel.setEnabled(False)
-            chrom_lbl.setText("Cancelling…")
-
-        cancel.clicked.connect(_mark_cancel)
-        return dlg
+        return ProgressDialog(self, title, heading)
 
     def _build_coverage_indices(self, indices: list[int]) -> None:
         """Build the coverage bigWig (and, for RNA-seq, the junction BED) for the given
@@ -7391,7 +7316,7 @@ class ContigViewPanel(QWidget):
             from PySide6.QtWidgets import QMessageBox
 
             QMessageBox.information(self, "Genome browser session",
-                                    "The reference FASTA of this result was not found.")
+                                    "Can't find the genome (FASTA) of this result.")
             return
         target, _f = QFileDialog.getSaveFileName(
             self, "Save genome browser session", str(gt.session_path_for(ref)),
@@ -8059,7 +7984,7 @@ class ContigViewPanel(QWidget):
                 with open(path, encoding="utf-8", errors="replace") as fh:
                     text = fh.read()
         except OSError as exc:
-            QMessageBox.warning(self, "Import bookmarks", f"Could not read the file:\n{exc}")
+            QMessageBox.warning(self, "Import bookmarks", f"Could not read the file.\n\n{exc}")
             return
         chroms = dict(self._nav_chroms())
         new, skipped = bookmarks_from_bed(text, chroms or None,
@@ -8095,7 +8020,7 @@ class ContigViewPanel(QWidget):
             with open(path, "w", encoding="utf-8") as fh:
                 fh.write(bookmarks_to_bed(self._bookmarks))
         except OSError as exc:
-            QMessageBox.warning(self, "Export bookmarks", f"Could not write the file:\n{exc}")
+            QMessageBox.warning(self, "Export bookmarks", f"Could not save the file.\n\n{exc}")
 
     def _nav_bookmarks_changed(self) -> None:
         self._rail.set_bookmarks(self._bookmarks)

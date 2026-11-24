@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 import time
 from pathlib import Path
 
@@ -34,7 +35,6 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QSpinBox,
-    QVBoxLayout,
     QWidget,
 )
 
@@ -51,9 +51,9 @@ TEAM_SHOW = (("My region", "mine", "in my region"),
              ("Waiting for confirm", "confirm", "waiting for confirm"),
              ("With comments", "comments", "with comments"))
 IDLE_S = 20               # teammates' work is merged by itself after this long idle
-SHARE_S = 120             # own work is sent this often while editing (and on approve)
+SHARE_S = 120             # (no longer used: genes move only on Sync, qian 2026-11-24)
 HEARTBEAT_S = 300         # "works from this computer now", for the two-computer warning
-TWO_PC_S = 15 * 60
+TWO_PC_S = 3 * 3600       # a computer that opened or Synced this name in the last 3 h
 _AUTO_KEY = "team/auto_merge"
 GREEN_DARK = "#137a43"
 
@@ -152,9 +152,7 @@ class TeamMore(TeamSafety):
             self._live = None
         if key is None or not folder.reachable():
             return
-        me = repo.user
-        ignore = [folder._person_path(me), folder._comments_path(me)]
-        w = tl.FolderWatcher(folder, self.owner, ignore=ignore)
+        w = tl.FolderWatcher(folder, self.owner)
         w.changed.connect(self._arrived)
         self._live = (key, w)
         if not self._timers_on:
@@ -170,6 +168,7 @@ class TeamMore(TeamSafety):
             app = QCoreApplication.instance()
             if app is not None:
                 app.aboutToQuit.connect(self._safe(self._on_quit))
+        self.note_here(repo)
         self._heartbeat(force=True)
         self._update_badge()
 
@@ -198,7 +197,10 @@ class TeamMore(TeamSafety):
         if folder is None or not repo.user:
             return
         try:
-            folder.add_event(repo.user, text, where, kind, blocks)
+            # what others must see before your next Sync goes to the shared database
+            # with the click itself (blocks, comments, names); the rest waits for Sync
+            folder.add_event(repo.user, text, where, kind, blocks,
+                             share=kind in ("block", "comment", "role"))
         except OSError:
             pass
 
@@ -239,8 +241,9 @@ class TeamMore(TeamSafety):
         mine = set(self.my_blocks(repo)) if self.blocks(repo) is not None else set()
         per: dict[str, list[dict]] = {}
         try:
-            events = folder.activity(200)
-        except OSError:
+            # what others did, as the shared database has it now (not yet synced here)
+            events = folder.shared_view().activity(200)
+        except (OSError, sqlite3.Error):
             events = []
         for e in events:
             if e.get("at", "") <= self._seen_at or clean_name(e["name"]).lower() == me:
@@ -332,38 +335,45 @@ class TeamMore(TeamSafety):
             tabs.update()
 
     def _heartbeat(self, force: bool = False) -> None:
-        """Every 30 s: my numbers into my file when they changed, this computer's "here
-        now" every 5 min, my work shared when due."""
+        """Every 30 s, READ only (qian 2026-11-24: no timed writes to the team folder,
+        and genes move only when someone Syncs): which other computers use my name."""
         t = self.editor.track()
         repo = self.repo(t) if t is not None else None
         folder = self.folder(repo)
         if folder is None or not folder.reachable() or not repo.user:
             return
-        progress = self.my_progress(t, repo)
-        if force or progress != self._progress_sent:
-            try:
-                folder.save_progress(repo.user, progress)
-                self._progress_sent = progress
-            except OSError:
-                pass
         now = time.monotonic()
         if force or now - self._beat > HEARTBEAT_S:
             self._beat = now
             from genomebrowser.widgets.team_ui import this_computer
 
-            cid, host = this_computer()
+            cid, _host = this_computer()
             try:
-                others = folder.seen(repo.user, cid, host)
-            except OSError:
+                others = [c for c in folder.shared_view().computers(repo.user)
+                          if c["id"] != cid]
+            except (OSError, sqlite3.Error):
                 others = []
             self._other_pcs = [o for o in others if _age_s(o.get("last", "")) < TWO_PC_S]
         if t.revision != self._last_rev:
             self._last_rev = t.revision
             self._last_edit = now
             self._edited = True
-        if self._share_due or (getattr(self, "_edited", False)
-                               and now - self._last_share > SHARE_S):
-            self.quiet_share()
+
+    def note_here(self, repo=None) -> None:
+        """This computer works as my name: written when the app opens the team and at
+        each Sync (never on a timer)."""
+        repo = repo or self.repo()
+        folder = self.folder(repo)
+        if folder is None or not repo.user:
+            return
+        from genomebrowser.widgets.team_ui import this_computer
+
+        cid, host = this_computer()
+        try:
+            others = folder.seen(repo.user, cid, host)
+        except OSError:
+            return
+        self._other_pcs = [o for o in others if _age_s(o.get("last", "")) < TWO_PC_S]
 
     def _idle_check(self) -> None:
         t = self.editor.track()
@@ -393,7 +403,9 @@ class TeamMore(TeamSafety):
 
     @staticmethod
     def auto_merge() -> bool:
-        return str(QSettings().value(_AUTO_KEY, "true")).lower() != "false"
+        """Merge teammates' work by itself when idle: off unless turned on (qian
+        2026-11-24: genes move only when someone Syncs)."""
+        return str(QSettings().value(_AUTO_KEY, "false")).lower() == "true"
 
     def quiet_share(self) -> bool:
         """My work into the shared copy, no questions (after an approval, every 2 min
@@ -443,8 +455,7 @@ class TeamMore(TeamSafety):
     def _on_quit(self) -> None:
         self.release_edits()
         if self.team_on():
-            self.flush_confirms()
-            self.quiet_share()
+            self.flush_confirms()          # recorded in this copy; Sync shares them
 
     def flush_confirms(self) -> None:
         """Record the confirms waiting since a manager's last Approve clicks."""
@@ -468,6 +479,27 @@ class TeamMore(TeamSafety):
             return sum(int(e.length) for e in fai.values())
         except (AttributeError, TypeError, ValueError):
             return 0
+
+    def _progress_of(self, t, repo, name: str, claims: dict) -> dict:
+        """A person's numbers, counted on this copy (everyone's work up to the last
+        Sync); nothing is written to the team folder for it (qian 2026-11-24)."""
+        if t is None:
+            return {}
+        blocks = self.blocks(repo)
+        key = (id(t.doc), t.revision, repo.head_commit(), repr(sorted(claims.items())))
+        cache = self.__dict__.get("_prog_cache")
+        if cache is None or cache[0] != key:
+            cache = (key, {})
+            self.__dict__["_prog_cache"] = cache
+        got = cache[1].get(name)
+        if got is None:
+            held = sorted(k for k, c in claims.items() if c["name"] == name)
+            confirmed = set(self.approval(t, repo)["confirmed"])
+            got = tl.count_progress(t.doc, name, confirmed=confirmed, blocks=blocks,
+                                    mine=held if blocks is not None else [],
+                                    genome_bp=self.genome_bp())
+            cache[1][name] = got
+        return dict(got)
 
     def my_progress(self, t, repo) -> dict:
         blocks = self.blocks(repo)
@@ -505,11 +537,9 @@ class TeamMore(TeamSafety):
         for name in names:
             data = files.get(name, {})
             mine = clean_name(name).lower() == clean_name(repo.user).lower()
-            prog = self.my_progress(t, repo) if mine and t is not None else \
-                dict(data.get("progress") or {})
+            prog = self._progress_of(t, repo, name, claims)
             stamps = [c.get("last", "") for c in (data.get("computers") or {}).values()]
             stamps += [e.get("at", "") for e in data.get("events") or []]
-            stamps.append(str((data.get("progress") or {}).get("at", "")))
             held = sorted(k for k, c in claims.items() if c["name"] == name)
             out.append({"name": name, "role": members.get(name, {}).get("role", tf.CURATOR),
                         "progress": prog, "blocks": held,
@@ -1084,10 +1114,10 @@ class TeamMore(TeamSafety):
         folder = self.folder(repo)
         if folder is None:
             return []
-        d = folder.root / "comments"
         try:
-            key = tuple(sorted((p.name, p.stat().st_mtime_ns) for p in d.glob("*.jsonl"))) \
-                if d.is_dir() else ()
+            # comments: rows of your own copy and of the shared database
+            key = tuple((st.st_mtime_ns, st.st_size) for st in
+                        (Path(repo.path).stat(), Path(repo.remote).stat()))
         except OSError:
             key = None
         if key is None or key != self._threads_key:
@@ -1505,16 +1535,18 @@ class TeamMore(TeamSafety):
         if mine and len(mine) == len(tracks):
             return True            # the same annotation again
         old = tracks[0]
+        # the track's own name, without the " (editing)" the track list adds
+        old_name = old.name.removesuffix(" (editing)")
         if self.repo(old) is not None:
-            self._say(f"Only one track can be edited, and {old.name} is the team's edit "
-                      "track. Other annotations stay as evidence: right-click one of their "
-                      "genes > Copy to edit track.")
+            self._say(f"Only one track can be edited at a time.\n\n{old_name} is the "
+                      "team's edit track. Other annotations stay as evidence. To use one "
+                      "of their genes, right-click it and choose Copy to edit track.")
             return False
         if not self.ask_choice(
                 "Edit gene models", "Only one track can be edited at a time.",
-                f"Stop editing {old.name} (its edits are saved) and edit {src.name} "
-                "instead?\n\nTo take single genes from another annotation, right-click a "
-                "gene there > Copy to edit track.", f"Edit {src.name}"):
+                f"Switch to editing {src.name}? Your edits to {old_name} are "
+                "saved.\n\nTo copy only some genes from another annotation, right-click "
+                "a gene there and choose Copy to edit track.", f"Edit {src.name}"):
             return False
         for x in tracks:
             self.editor.save_track(x)
@@ -1715,9 +1747,11 @@ class TeamMore(TeamSafety):
             return
         folder = self.folder(repo)
         boss = self.is_manager(repo) and folder is not None
+        from genomebrowser.widgets import dialogs
+
         d = QDialog(self.owner)
-        d.setWindowTitle("Team settings")
-        box = QVBoxLayout(d)
+        d.setWindowTitle("Merging and evidence")
+        box, foot, _c = dialogs.frame(d, "Merging and evidence")
         box.addWidget(QLabel("UTR tolerance for merging (bp): the same model with the "
                              "transcript ends this close is kept once, not as two versions",
                              d, wordWrap=True))
@@ -1748,7 +1782,7 @@ class TeamMore(TeamSafety):
                               | QDialogButtonBox.StandardButton.Cancel, d)
         bb.accepted.connect(d.accept)
         bb.rejected.connect(d.reject)
-        box.addWidget(bb)
+        dialogs.footer(d, foot, bb)
         if d.exec() != QDialog.DialogCode.Accepted:
             return
         QSettings().setValue(_AUTO_KEY, "true" if auto.isChecked() else "false")
