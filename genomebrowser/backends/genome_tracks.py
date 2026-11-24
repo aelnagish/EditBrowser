@@ -203,7 +203,10 @@ class ChromIndex:
             # reads from a sorted BAM are usually in start order already, so the list
             # is only rebuilt when it is not
             order = np.lexsort((-ends, starts))
-            if (order != np.arange(len(order))).any():
+            if (order != np.arange(len(order))).any() and isinstance(items, _LazyReads):
+                items.reorder(order)
+                starts, ends, cols = starts[order], ends[order], None
+            elif (order != np.arange(len(order))).any():
                 items[:] = [items[i] for i in order.tolist()]
                 starts, ends = starts[order], ends[order]
                 if cols is not None:
@@ -244,6 +247,9 @@ class ChromIndex:
         excluded), built once."""
         if self._blk is None:
             items = self.items
+            if isinstance(items, _LazyReads):
+                self._blk = items.block_arrays()
+                return self._blk
             if (_RS is not None and items
                     and type(getattr(items[0], "seg", None)) is _RS.Record):
                 try:
@@ -279,12 +285,13 @@ class ChromIndex:
         span = max(1, end - start)
         bs, be = self.block_arrays()
         sel = (be > start) & (bs < end)
-        diff = np.zeros(span + 1, dtype=np.int32)
-        if sel.any():
-            a = np.clip(bs[sel], start, end) - start
-            b = np.clip(be[sel], start, end) - start
-            np.add.at(diff, a, 1)
-            np.add.at(diff, b, -1)
+        if not sel.any():
+            return np.zeros(span, dtype=np.float32)
+        a = np.clip(bs[sel], start, end) - start
+        b = np.clip(be[sel], start, end) - start
+        # counting is several times faster than np.add.at (a deep tile: 100,000 blocks)
+        diff = (np.bincount(a, minlength=span + 1)[:span + 1]
+                - np.bincount(b, minlength=span + 1)[:span + 1])
         return np.cumsum(diff[:span]).astype(np.float32)
 
 
@@ -311,21 +318,6 @@ def _max_per_point(values: np.ndarray, n: int) -> np.ndarray:
         b = max(a + 1, int(edges[i + 1]))
         out[i] = float(values[a:b].max())
     return out
-
-
-def _repack_debug(msg: str) -> None:
-    """TEMPORARY (qian, 2026-11-20): log the read re-sort to claude_work to find why it
-    does not show after a scroll on the Mac. Remove when found."""
-    try:
-        import time
-        from pathlib import Path
-
-        d = Path.home() / "Documents" / "TE_Trimmer" / "claude_work"
-        if d.is_dir():
-            with open(d / "repack_debug.log", "a") as f:
-                f.write(f"{time.strftime('%H:%M:%S')}.{int(time.time() * 1000) % 1000:03d} {msg}\n")
-    except Exception:  # noqa: BLE001, S110 - debugging only
-        pass
 
 
 def pack_rows(starts: np.ndarray, ends: np.ndarray, gap: int = 2) -> tuple[list[int], int]:
@@ -2000,10 +1992,59 @@ def _pack_left_pairs(items, starts, ends, last_end: list[int], first_start: list
     return rows
 
 
+class _FixedRows:
+    """Rows of every read a sequence shows, worked out once from all its reads
+    (``BamFile.fixed_rows``): long reads longest first, each in the lowest row free
+    over its whole span (on top, as in IGV), short reads in file order. A read's
+    row never depends on where the view is, so scrolling, stopping and jumping show
+    the same rows and no read ever moves."""
+
+    def __init__(self, offs, starts, ends, rows, n_rows: int, longest_first: bool) -> None:
+        self.offs = np.asarray(offs, dtype=np.int64)    # index of each tile's first read
+        self.n_rows = int(n_rows)
+        self.longest_first = bool(longest_first)
+        # 2 bytes a read (deep short reads: millions of them per sequence); the reads
+        # of a tile are told apart from others by their count and position sums
+        self.rows = np.asarray(rows).astype(np.uint16 if self.n_rows < 65535 else np.int32)
+        self._sums = np.zeros((max(0, len(self.offs) - 1), 2), dtype=np.int64)
+        for c, arr in enumerate((starts, ends)):
+            cs = np.concatenate(([0], np.cumsum(np.asarray(arr, dtype=np.int64))))
+            self._sums[:, c] = cs[self.offs[1:]] - cs[self.offs[:-1]]
+
+    def rows_for(self, t: int, ix) -> list[int] | None:
+        """The rows of tile ``t``'s reads (in the tile's order); None when the tile
+        holds other reads than were laid out (then rows are packed as they come)."""
+        n = len(ix)
+        if t < 0 or t + 1 >= len(self.offs):
+            return [] if n == 0 else None
+        a, b = int(self.offs[t]), int(self.offs[t + 1])
+        if b - a != n:
+            return None
+        if n and (int(self._sums[t, 0]) != int(np.sum(ix.starts, dtype=np.int64))
+                  or int(self._sums[t, 1]) != int(np.sum(ix.ends, dtype=np.int64))):
+            return None
+        return self.rows[a:b].tolist()
+
+
+_FIXED_POOL = None
+
+
+def _fixed_pool():
+    """One thread lays out the fixed rows of every BAM (a sequence at a time: each
+    reads its whole sequence once, the file decompressed on all cores)."""
+    global _FIXED_POOL
+    if _FIXED_POOL is None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        _FIXED_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bam-fixed-rows")
+    return _FIXED_POOL
+
+
 class _BamRegion:
-    """Reads of consecutive BAM tiles. Rows use IGV's packer (longest at each
-    start, rows filled left-to-right) over every loaded tile together, so long
-    ONT reads that begin left of the view sit on top like in IGV."""
+    """Reads of consecutive BAM tiles and their rows. With ``fixed`` (the rows of the
+    whole sequence) every tile takes its reads' rows from it; until those are worked
+    out, tiles are packed onto the rows as they are (IGV's packer), so reads already
+    drawn never move, and once they are in the rows change once (``use_fixed``)."""
 
     MAX_TILES = 32       # at least; wider read windows hold more (see max_tiles)
 
@@ -2015,13 +2056,14 @@ class _BamRegion:
         return max(_BamRegion.MAX_TILES, 3 * (-(-BAM_READ_WINDOW // tile)) + 6)
 
     def __init__(self, key: str, serial: int, tile: int, group_fn=None,
-                 pairs: bool = False) -> None:
+                 pairs: bool = False, fixed: _FixedRows | None = None) -> None:
         self.key = key
         self.serial = serial
-        self.pack_id = 0                  # bumps when IGV-repack changes rows
+        self.pack_id = 0                  # bumps when rows change
         self.tile = tile
         self.group_fn = group_fn
         self.pairs = pairs
+        self.fixed = fixed if group_fn is None else None
         self.placed: dict = {}                # pair key -> row kept for the mate
         self.group_placed: dict = {}
         self.groups: dict = {}                # label -> (last_end, first_start)
@@ -2030,25 +2072,12 @@ class _BamRegion:
         self.last_end: list[int] = []
         self.first_start: list[int] = []
         self.max_len = 0
-        # tiles dropped from one side (a long scroll): rows are then added to as they
-        # are (no IGV repack, which would move every read already drawn)
-        self.trimmed = False
-        # the rows have filled the place on screen once: from then on tiles coming in
-        # at the edges are packed onto the rows as they are (an IGV repack of every
-        # tile moved the reads already drawn, so they jumped about after a scroll)
-        self.settled = False
-        # Rows of reads already placed never move when a tile is packed onto the
-        # rows as they are: only the base pairs it reaches are drawn again. ``base``
-        # is the pack of every tile (an IGV repack); ``edits`` the spans changed since.
+        # Rows of reads already placed never move when a tile is added: only the
+        # base pairs it reaches are drawn again. ``base`` changes when every read may
+        # have moved (the fixed rows came in, groups packed again); ``edits`` are the
+        # spans changed since.
         self.base = 0
         self.edits: list[tuple[int, int, int]] = []
-        # reads were packed onto the rows as they were (a scroll): long reads coming
-        # in at an edge may sit in new rows at the bottom. ``repack`` once the view
-        # rests puts them back in IGV order.
-        self.in_place = False
-        # the left edge of the place shown when the rows were last packed (IGV packs
-        # from the edge of what it shows); None: packed from the first tile
-        self.origin: int | None = None
 
     def _edited(self, lo_bp: int, hi_bp: int) -> None:
         self.pack_id += 1
@@ -2056,6 +2085,10 @@ class _BamRegion:
             self.base, self.edits = self.pack_id, []
         else:
             self.edits.append((self.pack_id, int(lo_bp), int(hi_bp)))
+
+    def _all_changed(self) -> None:
+        self.pack_id += 1
+        self.base, self.edits = self.pack_id, []
 
     def version_for(self, start: int, end: int) -> int:
         """The last change of the rows over [start, end)."""
@@ -2086,10 +2119,13 @@ class _BamRegion:
         return sum(getattr(ix, "_mem", 0) for ix in list(self.chunks.values()))
 
     def can_trim(self) -> bool:
-        return not self.pairs and self.group_fn is None
+        return self.group_fn is None and (self.fixed is not None or not self.pairs)
 
     def _row_bounds(self) -> None:
-        """Each row's first start and last end from the reads still held."""
+        """Each row's first start and last end from the reads still held (what the
+        packer needs; the fixed rows need only how many rows there are)."""
+        if self.fixed is not None:
+            return
         n = len(self.last_end)
         le = [-(10 ** 18)] * n
         fs = [10 ** 18] * n
@@ -2104,6 +2140,13 @@ class _BamRegion:
                     le[r_] = e_
         self.last_end, self.first_start = le, fs
 
+    def _more_rows(self, lanes) -> None:
+        n = (max(lanes) + 1) if len(lanes) else 0
+        if n > len(self.last_end):
+            k = n - len(self.last_end)
+            self.last_end = self.last_end + [-(10 ** 18)] * k
+            self.first_start = self.first_start + [10 ** 18] * k
+
     def drop_left(self, new_lo: int) -> None:
         """Forget the tiles left of ``new_lo``; every other read keeps its row."""
         if new_lo <= self.lo:
@@ -2111,7 +2154,6 @@ class _BamRegion:
         self.chunks = {t: ix for t, ix in self.chunks.items() if t >= new_lo}
         self._edited(self.lo * self.tile, new_lo * self.tile + self.max_len)
         self.lo = new_lo
-        self.trimmed = True
         self._row_bounds()
 
     def drop_right(self, new_hi: int) -> None:
@@ -2121,105 +2163,93 @@ class _BamRegion:
         self.chunks = {t: ix for t, ix in self.chunks.items() if t < new_hi}
         self._edited(new_hi * self.tile, self.hi * self.tile + self.max_len)
         self.hi = new_hi
-        self.trimmed = True
         self._row_bounds()
 
-    def add_right(self, t: int, items: list[TrackItem]) -> None:
+    def _lay_out(self, t: int, ix, right: bool) -> None:
+        """Give tile ``t``'s reads their rows (before the tile is in ``chunks``: a
+        thread drawing meanwhile must never find a tile without rows)."""
+        if self.fixed is not None:
+            lanes = self.fixed.rows_for(t, ix)
+            if lanes is not None:
+                ix._lanes = lanes
+                self._more_rows(lanes)
+                return
+            # other reads than were laid out (should not happen): pack from here on
+            self.fixed = None
+            self._row_bounds()
+        if self.pairs:
+            pack = _pack_right_pairs if right else _pack_left_pairs
+            ix._lanes = pack(ix.items, ix.starts, ix.ends, self.last_end,
+                             self.first_start, self.placed, self.key)
+        else:
+            pack = _pack_right if right else _pack_left
+            ix._lanes = pack(ix.starts, ix.ends, self.last_end, self.first_start)
+
+    def _add(self, t: int, items: list[TrackItem], right: bool) -> None:
         ix = self._chunk(items)
-        if not self.chunks:
+        if self.group_fn is not None and not self.pairs:
+            # groups: every tile packed again together (rows inside each group)
+            ix._lanes = [0] * len(ix)
+            ix._labels = ix._group_rows = [0] * len(ix)
+            chunks = dict(self.chunks)
+            chunks[t] = ix
+            self.chunks = chunks
+            if right:
+                if len(chunks) == 1:
+                    self.lo = t
+                self.hi = t + 1
+            else:
+                self.lo = t
+            self._repack_all()
+            return
+        self._lay_out(t, ix, right)
+        if self.group_fn is not None:          # pairs in groups: packed as they come
+            self._pack_groups(ix, _pack_right_pairs if right else _pack_left_pairs)
+        if right and not self.chunks:
             self.lo = t
         self.chunks[t] = ix
-        self.hi = t + 1
-        if (self.trimmed or self.settled) and self.can_trim():
-            ix._lanes = _pack_right(ix.starts, ix.ends, self.last_end, self.first_start)
-            self._edited(*self._new_reads_span(t, ix))
-            self.in_place = True
-            return
-        if self.pairs:
-            ix._lanes = _pack_right_pairs(ix.items, ix.starts, ix.ends, self.last_end,
-                                          self.first_start, self.placed, self.key)
-            self._pack_groups(ix, _pack_right_pairs)
-            self.in_place = True
+        if right:
+            self.hi = t + 1
         else:
-            self._repack_all()
+            self.lo = t
+        self._edited(*self._new_reads_span(t, ix))
+
+    def add_right(self, t: int, items: list[TrackItem]) -> None:
+        self._add(t, items, True)
 
     def add_left(self, t: int, items: list[TrackItem]) -> None:
-        ix = self._chunk(items)
-        self.chunks[t] = ix
-        self.lo = t
-        if (self.trimmed or self.settled) and self.can_trim():
-            ix._lanes = _pack_left(ix.starts, ix.ends, self.last_end, self.first_start)
-            self._edited(*self._new_reads_span(t, ix))
-            self.in_place = True
-            return
-        if self.pairs:
-            ix._lanes = _pack_left_pairs(ix.items, ix.starts, ix.ends, self.last_end,
-                                         self.first_start, self.placed, self.key)
-            self._pack_groups(ix, _pack_left_pairs)
-            self.in_place = True
-        else:
-            self._repack_all()
+        self._add(t, items, False)
 
-    def _repack_all(self, origin: int | None = None) -> None:
-        """IGV pack over every loaded tile (and each group, when grouping).
+    def use_fixed(self, fixed: _FixedRows) -> bool:
+        """The rows of the whole sequence are in: every read held takes its row from
+        them (the one time the rows change). False when they do not fit the reads."""
+        if self.group_fn is not None:
+            return False
+        got = {}
+        for t, ix in list(self.chunks.items()):
+            lanes = fixed.rows_for(t, ix)
+            if lanes is None:
+                return False
+            got[t] = lanes
+        for t, lanes in got.items():
+            self.chunks[t]._lanes = lanes
+        self.fixed = fixed
+        self.placed = {}
+        n = max((max(v) + 1 for v in got.values() if v), default=0)
+        self.last_end = [-(10 ** 18)] * n
+        self.first_start = [10 ** 18] * n
+        self._all_changed()
+        return True
 
-        ``origin``: the left edge of the place shown. IGV packs the reads of what it
-        shows, a read starting left of it counting as starting at the edge (so the
-        reads running in from the left take the top rows, longest first); reads that
-        end before the edge are then fitted onto the rows from the left."""
-        self.in_place = False
-        self.origin = origin if self.group_fn is None else None
-        self.pack_id += 1
-        self.base, self.edits = self.pack_id, []
+    def _repack_all(self) -> None:
+        """Pack every loaded tile again, each group on its own (grouped reads)."""
+        self._all_changed()
         self.last_end = []
         self.first_start = []
         self.groups = {}
         self.group_placed = {}
         tiles = [self.chunks[t] for t in range(self.lo, self.hi) if t in self.chunks]
         if not tiles:
-            return
-        if self.group_fn is None:
-            starts = np.concatenate([ix.starts for ix in tiles])
-            ends = np.concatenate([ix.ends for ix in tiles])
-            if self.pairs:
-                # "view as pairs": the mates share a row (laid out in start order)
-                items = [it for ix in tiles for it in ix.items]
-                self.placed = {}
-                pack = lambda idx, st: pack_pairs(  # noqa: E731
-                    [items[i] for i in idx.tolist()], st, ends[idx], self.key,
-                    placed=self.placed)[0]
-            else:
-                pack = lambda idx, st: pack_rows(st, ends[idx])[0]  # noqa: E731
-            if origin is None:
-                first = np.arange(len(starts))
-                rows = list(pack(first, starts))
-                rest = None
-            else:
-                first = np.nonzero(ends > origin)[0]
-                rest = np.nonzero(ends <= origin)[0]
-                rows = [0] * len(starts)
-                got = pack(first, np.maximum(starts[first], origin))
-                for i, r_ in zip(first.tolist(), got):
-                    rows[i] = r_
-            if len(first):
-                n_rows = max(rows[i] for i in first.tolist()) + 1
-                self.last_end = [-(10 ** 18)] * n_rows
-                self.first_start = [10 ** 18] * n_rows
-                for i in first.tolist():
-                    s, e, r = int(starts[i]), int(ends[i]), rows[i]
-                    if s < self.first_start[r]:
-                        self.first_start[r] = s
-                    if e > self.last_end[r]:
-                        self.last_end[r] = e
-            if rest is not None and len(rest):
-                got = _pack_left(starts[rest], ends[rest], self.last_end, self.first_start)
-                for i, r_ in zip(rest.tolist(), got):
-                    rows[i] = int(r_)
-            off = 0
-            for ix in tiles:
-                n = len(ix)
-                ix._lanes = list(rows[off:off + n])
-                off += n
             return
         # group by label across all tiles, IGV-pack each group, map back
         labels_per: list[list] = []
@@ -2412,6 +2442,8 @@ def item_junctions(it) -> list[tuple[int, int, int]]:
 def _chunk_junctions(ix) -> np.ndarray:
     """Junction rows (start, end, strand) of every read in a chunk, worked out once."""
     got = getattr(ix, "_junctions", None)
+    if got is None and isinstance(ix.items, _LazyReads):
+        got = ix._junctions = ix.items.junctions()    # no read object made for it
     if got is None:
         rows = [j for it in ix.items for j in item_junctions(it)]
         got = np.array(rows, dtype=np.int64).reshape(-1, 3)
@@ -2622,6 +2654,66 @@ class _TileItems(list):
     cols: tuple | None = None
 
 
+class _LazyReads:
+    """A decoded tile's reads (``genomebrowser_rs.TileReads``) that become ``BamItem``
+    objects only when asked for, each once (the same object every time: what is
+    worked out for drawing is kept on it). A deep tile holds 50,000 reads, of which
+    a view draws a few thousand; making all of them Python objects held Python for
+    some 60 ms per tile while the window wanted to draw. Behaves as the list of
+    reads (length, index, slices, iteration)."""
+
+    __slots__ = ("_reads", "_idx", "_memo", "_base", "cols", "prepared", "kept",
+                 "kept_for")
+
+    def __init__(self, reads, cols, idx=None, memo=None, base=None) -> None:
+        self._reads = reads
+        self.cols = cols                              # (starts, ends, flags, mapqs)
+        self._base = cols if base is None else base   # the same, for every read
+        self._idx = np.arange(len(cols[0]), dtype=np.int64) if idx is None else idx
+        self._memo = {} if memo is None else memo
+        self.prepared = self.kept = self.kept_for = None
+
+    def __len__(self) -> int:
+        return len(self._idx)
+
+    def _item(self, k: int):
+        it = self._memo.get(k)
+        if it is None:
+            b = self._base
+            it = self._memo[k] = _rs_item(self._reads.record(k), int(b[0][k]),
+                                          int(b[1][k]), int(b[2][k]), int(b[3][k]))
+        return it
+
+    def __getitem__(self, i):
+        if isinstance(i, slice):
+            return [self._item(int(k)) for k in self._idx[i].tolist()]
+        return self._item(int(self._idx[i]))
+
+    def __iter__(self):
+        item = self._item
+        for k in self._idx.tolist():
+            yield item(k)
+
+    def __bool__(self) -> bool:
+        return len(self._idx) > 0
+
+    def subset(self, mask) -> "_LazyReads":
+        """The reads where ``mask`` is True (sharing the objects made so far)."""
+        return _LazyReads(self._reads, tuple(c[mask] for c in self.cols),
+                          self._idx[mask], self._memo, self._base)
+
+    def reorder(self, order) -> None:
+        self._idx = self._idx[order]
+        self.cols = tuple(c[order] for c in self.cols)
+
+    def block_arrays(self):
+        return self._reads.block_arrays(self._idx)
+
+    def junctions(self) -> np.ndarray:
+        """``item_junctions`` of every read, as (n, 3) rows (start, end, strand)."""
+        return self._reads.junctions(self._idx)
+
+
 # Decoding BAM tiles into reads is Python work in background threads. One pool per BAM
 # meant up to 18 threads wanting Python at once with six BAMs, and the window got a
 # small share of it (a 20 ms frame took 150 ms and more). Python runs one thread at a
@@ -2695,7 +2787,8 @@ _READS = _ReadQueue(int((os.environ.get("GENOMEBROWSER_READ_WORKERS") or os.envi
 
 
 def _prepare_tile(items: list, s0: int, tile: int, keep=None) -> list:
-    out = _TileItems(items)
+    lazy = isinstance(items, _LazyReads)
+    out = items if lazy else _TileItems(items)
     out.cols = cols = getattr(items, "cols", None)
     try:
         shown = out
@@ -2707,7 +2800,9 @@ def _prepare_tile(items: list, s0: int, tile: int, keep=None) -> list:
                 min_mapq = getattr(keep, "min_mapq", 0)
                 if min_mapq > 0:
                     ok &= cols[3] >= min_mapq
-                if ok.all():
+                if lazy:
+                    shown = out.subset(ok)
+                elif ok.all():
                     shown = _TileItems(out)
                     shown.cols = cols
                 else:
@@ -2795,6 +2890,7 @@ class IndexedBamTrack(Track):
         self._depth_limited_cache: dict = {}
         self.on_tile_ready = None   # called (from a worker) when a tile is decoded
         self._region_lock = threading.RLock()
+        self._fixed: dict = {}      # _fixed_params -> _FixedRows ("busy", "failed")
         self._layout_pool = None    # one worker laying out rows while the view draws
         self._layout_busy = None
         self._nonblocking = 0       # > 0 while the view draws: never wait long for a tile
@@ -2863,6 +2959,11 @@ class IndexedBamTrack(Track):
         if rs is not None:
             # the compiled reader: reads picked evenly, without holding Python while
             # the file is read (the window stays responsive)
+            if hasattr(rs, "decode_tile_reads"):
+                reads, starts, ends, flags, mapqs, n, truncated = rs.decode_tile_reads(
+                    key, s, e, step, cap, BAM_FETCH_LIMIT)
+                self._density[(key, t)] = n / self.TILE
+                return _LazyReads(reads, (starts, ends, flags, mapqs)), truncated
             recs, starts, ends, flags, mapqs, n, truncated = rs.decode_tile(
                 key, s, e, step, cap, BAM_FETCH_LIMIT)
             self._density[(key, t)] = n / self.TILE
@@ -3149,6 +3250,7 @@ class IndexedBamTrack(Track):
             self._view_req = (key, int(start), int(end))
         if key is None or not self.reads_visible(start, end):
             return
+        self.fixed_rows(key)          # rows of the whole sequence, worked out once
         length = self._lengths.get(key, end)
         span = max(1, end - start)
         T = self.TILE
@@ -3170,6 +3272,7 @@ class IndexedBamTrack(Track):
         d = self._density_near(start, end) if self._view_key == key else None
         if d is not None and (end - start) * d > self.VIEW_READ_BUDGET:
             return
+        self.fixed_rows(key)
         T = self.TILE
         for t in range(max(0, start) // T, max(start, end - 1) // T + 1):
             if t < 0 or t * T >= self._lengths.get(key, 0):
@@ -3271,9 +3374,6 @@ class IndexedBamTrack(Track):
         ahead = range(max(0, (start - lo_x) // T), min(length, end + hi_x) // T + 1)
         deadline = self._deadline if self._nonblocking else None
         r = self._region
-        if (r is not None and r.key == key and not r.settled and vr is not None
-                and vr[0] == key and r.covers(vr[1], min(vr[2], length), length)):
-            r.settled = True
         if r is not None and r.key == key and r.covers(want_lo, want_hi, length):
             for t in (*ahead, r.lo - 1, r.hi):
                 self._prefetch(key, t)
@@ -3348,7 +3448,7 @@ class IndexedBamTrack(Track):
                 return old
             self._region_serial += 1
             r = self._region = _BamRegion(key, self._region_serial, T, self._group_fn,
-                                          self.pairs)
+                                          self.pairs, self.fixed_rows(key))
             r.add_right(first, self._kept(got[0]))
             added = 1
         else:
@@ -3402,60 +3502,63 @@ class IndexedBamTrack(Track):
             except Exception:  # noqa: BLE001, S110 - the view may be gone
                 pass
 
-    def repack_rows(self, ref_id: str | None = None, start: int | None = None,
-                    end: int | None = None) -> bool:
-        """The view has come to rest after a scroll: pack the rows again in IGV order
-        (reads at each start, longest first, filled from the top). While scrolling,
-        tiles coming in at an edge are fitted onto the rows as they are, so no read on
-        screen moves; a long read reaching from a new tile into placed reads then got
-        a row at the bottom, under all the short ones. Done in the layout worker; the
-        view keeps its picture until the new rows are in. True when one was started."""
-        r = self._region
-        if r is None or r.group_fn is not None:
-            _repack_debug(f"repack_rows skipped: region={r is not None} "
-                          f"grouped={r is not None and r.group_fn is not None}")
-            return False
-        view = (ref_id is not None and start is not None and end is not None
-                and self.resolve(ref_id) == r.key)
-        if view:
-            # reads packed in place reach the view, or the rows were never packed
-            # from the edge of a view (a place just opened): IGV's rows for it
-            # or the view has moved since: packed from its own left edge, the rows
-            # at rest are the same as on jumping there (IGV's)
-            moved = r.origin is None or abs(r.origin - max(0, int(start))) > max(
-                1, (int(end) - int(start)) // 200)
-            stale = ((r.in_place and r.version_for(int(start), int(end)) != r.base)
-                     or moved)
-        else:
-            stale = r.in_place
-        _repack_debug(f"repack_rows view={view} {start}-{end} origin={r.origin} "
-                      f"in_place={r.in_place} base={r.base} stale={stale} pairs={r.pairs} "
-                      f"region={r.lo * r.tile}-{r.hi * r.tile} busy_layout="
-                      f"{self._layout_busy is not None and not self._layout_busy.done()}")
-        if not stale:
-            return False
-        origin = max(0, int(start)) if view else None
-        busy = self._layout_busy
-        if busy is not None and not busy.done():
-            return False
-        if self._layout_pool is None:
-            from concurrent.futures import ThreadPoolExecutor
+    FIXED_KEEP = 2               # sequences whose fixed rows are kept (per track)
 
-            self._layout_pool = ThreadPoolExecutor(max_workers=1,
-                                                   thread_name_prefix="bam-rows")
+    def _fixed_params(self, key: str) -> tuple | None:
+        """What the fixed rows of ``key`` depend on (None: not laid out that way:
+        grouped reads, CRAM, a filter the compiled reader cannot apply)."""
+        if not self._rs_ok or self._group_fn is not None:
+            return None
+        mask, min_mapq = 0, 0
+        keep = self._filter_fn
+        if keep is not None:
+            mask = getattr(keep, "flag_mask", None)
+            if mask is None:
+                return None
+            min_mapq = getattr(keep, "min_mapq", 0) or 0
+        step = self.SAMPLE_BP
+        cap = max(1, BAM_FETCH_LIMIT * step // self.TILE)
+        return (key, self.TILE, step, cap, BAM_FETCH_LIMIT, int(mask),
+                max(0, min(255, int(min_mapq))), bool(self.pairs))
 
-        def job():
-            with self._region_lock:
-                if self._region is not r:
-                    _repack_debug("job: region changed, dropped")
-                    return
-                r._repack_all(origin)
-                _repack_debug(f"job: repacked origin={origin} base={r.base} "
-                              f"rows={len(r.last_end)}")
-            self._tell_view()
+    def fixed_rows(self, ref_id: str) -> _FixedRows | None:
+        """The rows of every read of the sequence, when worked out; else they are
+        started (in the background) and None comes back."""
+        key = self.resolve(ref_id)
+        p = self._fixed_params(key) if key is not None else None
+        if p is None:
+            return None
+        with self._lock:
+            got = self._fixed.get(p)
+            if got is not None:
+                return got if isinstance(got, _FixedRows) else None
+            self._fixed[p] = "busy"
+            done = [k for k, v in self._fixed.items() if v != "busy" and k != p]
+            for k in done[:max(0, len(self._fixed) - self.FIXED_KEEP)]:
+                self._fixed.pop(k, None)
+        _fixed_pool().submit(self._fixed_job, p)
+        return None
 
-        self._layout_busy = self._layout_pool.submit(job)
-        return True
+    def _fixed_job(self, p: tuple) -> None:
+        fx = None
+        try:
+            bam = require_rust().BamFile(str(self.path), self._rs_index)
+            got = bam.fixed_rows(p[0], *p[1:8])
+            fx = _FixedRows(*got)
+        except Exception:  # noqa: BLE001 - rows are then packed as the tiles come
+            fx = None
+        with self._lock:
+            if p in self._fixed:
+                self._fixed[p] = fx if fx is not None else "failed"
+        if fx is None:
+            return
+        with self._region_lock:
+            r = self._region
+            if (r is None or r.key != p[0] or r.fixed is not None
+                    or self._fixed_params(p[0]) != p or r.pairs != p[7]
+                    or not r.use_fixed(fx)):
+                return
+        self._tell_view()
 
     def _layout_later(self, side: str, r, t: int, items: list, key: str) -> None:
         """Lay out a decoded tile's rows in the layout worker, one tile at a time and
@@ -3478,7 +3581,7 @@ class IndexedBamTrack(Track):
                         return
                     self._region_serial += 1
                     nr = _BamRegion(key, self._region_serial, self.TILE, self._group_fn,
-                                    self.pairs)
+                                    self.pairs, self.fixed_rows(key))
                     nr.add_right(t, items)
                     self._region = nr
                 elif cur is not r:
@@ -3609,14 +3712,15 @@ class IndexedBamTrack(Track):
         # version from 0 → serial and wipe every painted column, so later BAM
         # tracks (and the left of the view) showed coverage with no reads until
         # the bake budget caught up.
-        # pack_id changes when IGV-repack reshuffles rows (new tiles loaded)
+        # changes over [start, end) when a tile's reads are added there, or everywhere
+        # when the fixed rows come in
         ver = (r.serial, r.version_for(start, end))
         return (*ver, tuple(sorted(r.groups))) if self.grouped else ver
 
     def layout_base(self, ref_id: str, start: int, end: int):
         """The rows' version for a whole view: changes only when every read may move
-        (an IGV repack, a new region). Reads packed onto the rows as they are (a
-        scroll reaching new tiles) change just the tiles they reach, which
+        (a new region, the fixed rows of the sequence coming in, groups packed again).
+        A tile added at the edge changes just the tiles it reaches, which
         ``layout_version`` over one tile tells; keying the whole view on that made
         every tile in view redraw each time a tile came in at the edge."""
         if not self.reads_visible(start, end):

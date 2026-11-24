@@ -1297,11 +1297,25 @@ class GenomeBrowserWindow(QMainWindow):
         act.setMenuRole(QAction.MenuRole.NoRole)    # stays in Help on macOS
         act = menu.addAction("Colour and symbol scheme", self.show_colour_scheme)
         act.setMenuRole(QAction.MenuRole.NoRole)
+        act = menu.addAction("Gene checks", self.show_gene_checks)
+        act.setMenuRole(QAction.MenuRole.NoRole)
+        act = menu.addAction("Manual", self.show_manual)
+        act.setMenuRole(QAction.MenuRole.NoRole)
 
     def show_shortcuts(self):
         from genomebrowser.widgets.help_dialogs import show_shortcuts
 
         return show_shortcuts(self)
+
+    def show_manual(self):
+        from genomebrowser.widgets.help_dialogs import show_manual
+
+        return show_manual(self)
+
+    def show_gene_checks(self):
+        from genomebrowser.widgets.help_dialogs import show_gene_checks
+
+        return show_gene_checks(self)
 
     def show_colour_scheme(self):
         from genomebrowser.widgets.help_dialogs import show_colour_scheme

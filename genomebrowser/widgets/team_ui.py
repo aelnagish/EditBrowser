@@ -178,61 +178,258 @@ def make_block_track(path: Path, blocks: tf.Blocks, claims: dict[int, dict],
     return track
 
 
+def _account_name() -> str:
+    """This computer's user's full name (macOS / Linux), as a first guess."""
+    try:
+        import os
+        import pwd
+
+        full = pwd.getpwuid(os.getuid()).pw_gecos.split(",")[0].strip()
+        return full
+    except (ImportError, KeyError, OSError, AttributeError):
+        return ""
+
+
+class NameDialog(QDialog):
+    """Your name in a team (qian 2026-11-24: the plain "Your name (for the history)"
+    box was unclear). With the team's list: pick yours. Without one (you start the
+    team): type it, with a hint when it reads like a team's name."""
+
+    BLOCK_MIN = 200
+    BLOCK_DEFAULT = 300
+
+    def __init__(self, parent, title: str, subtitle: str, names: list[str] | None = None,
+                 last: str = "", roles: dict | None = None, where: dict | None = None,
+                 note: str = "", ask_name: bool = True, blocks: bool = False) -> None:
+        super().__init__(parent)
+        from PySide6.QtWidgets import QLineEdit, QListWidget, QListWidgetItem
+
+        from genomebrowser.widgets.genome_navigator import RAIL_FIELD_H
+
+        self.setWindowTitle(title)
+        body, foot, c = tl._help_frame(self, title, subtitle)
+        muted = c["muted"].name()
+        self.name = ""
+        self.names = list(names or [])
+        self.list = None
+        self.field = None
+        if not ask_name:
+            hint = ""
+        elif self.names:
+            self.list = QListWidget(self)
+            self.list.setStyleSheet(
+                "QListWidget { border: 1px solid #c9ced6; border-radius: 8px; padding: 4px;"
+                " background: palette(base); }"
+                "QListWidget::item { padding: 6px 8px; border-radius: 6px; }"
+                "QListWidget::item:selected { background: rgba(61,123,224,0.18);"
+                " color: palette(text); }"
+                "QListWidget:focus { outline: none; }")
+            self.list.setAttribute(Qt.WidgetAttribute.WA_MacShowFocusRect, False)
+            for n in self.names:
+                bits = [("Manager" if (roles or {}).get(n) == tf.MANAGER else "Curator")]
+                if (where or {}).get(n):
+                    bits.append(where[n])
+                detail = " \u00b7 ".join(bits)
+                item = QListWidgetItem(f"{n}  \u2014  {detail}")
+                item.setData(Qt.ItemDataRole.UserRole, n)
+                self.list.addItem(item)
+            pick = self.names.index(last) if last in self.names else 0
+            self.list.setCurrentRow(pick)
+            self.list.itemDoubleClicked.connect(lambda _i: self._done())
+            rows = min(8, len(self.names))
+            self.list.setFixedHeight(rows * 32 + 12)
+            body.addWidget(self.list)
+            hint = "Not in the list? Ask a manager to add you (Team > Manage members…)."
+        else:
+            self.field = QLineEdit(last or _account_name(), self)
+            self.field.setPlaceholderText("Your own name, e.g. Jiangzhao Qian")
+            self.field.setFixedHeight(RAIL_FIELD_H + 8)
+            self.field.selectAll()
+            self.field.textChanged.connect(self._check)
+            self.field.returnPressed.connect(self._done)
+            body.addWidget(self.field)
+            hint = ("It goes on every change you make, so teammates see who did what, and "
+                    "it names your branch. It is a person's name, not the team's.")
+        self.hint = QLabel(note or hint, self)
+        self.hint.setWordWrap(True)
+        self.hint.setStyleSheet(f"color: {muted}; font-size: 12px;")
+        self.hint.setVisible(bool(note or hint))
+        body.addWidget(self.hint)
+        self.genes_per_block = 0           # (not .size: QWidget.size())
+        self.split = self.spin = None
+        if blocks:
+            # the block size, in the same window (qian 2026-11-24: no second window)
+            from PySide6.QtWidgets import QCheckBox, QSpinBox
+
+            if ask_name:
+                body.addSpacing(6)
+            self.split = QCheckBox("Split the genome into blocks of", self)
+            self.split.setChecked(True)
+            self.spin = QSpinBox(self)
+            self.spin.setRange(self.BLOCK_MIN, 100000)
+            self.spin.setSingleStep(50)
+            self.spin.setValue(self.BLOCK_DEFAULT)
+            self.spin.setSuffix(" genes")
+            self.spin.setFixedHeight(RAIL_FIELD_H + 8)
+            self.spin.setMinimumWidth(130)
+            self.split.toggled.connect(self.spin.setEnabled)
+            row = QHBoxLayout()
+            row.setSpacing(8)
+            row.addWidget(self.split)
+            row.addWidget(self.spin)
+            row.addStretch(1)
+            body.addLayout(row)
+            why = QLabel("Each curator takes one block at a time, so no two work on the "
+                         f"same genes (at least {self.BLOCK_MIN}). Untick for no blocks; "
+                         "a manager can change it later in Team settings.", self)
+            why.setWordWrap(True)
+            why.setStyleSheet(f"color: {muted};")
+            body.addWidget(why)
+        self.warn = QLabel("", self)
+        self.warn.setWordWrap(True)
+        self.warn.setStyleSheet(f"color: {rs.AMBER};")
+        self.warn.hide()
+        body.addWidget(self.warn)
+        body.addStretch(1)
+        foot.addStretch(1)
+        cancel = tl._help_button("Cancel", self, c)
+        cancel.clicked.connect(self.reject)
+        self.ok = tl._help_button("Continue", self, c)
+        self.ok.setDefault(True)
+        self.ok.clicked.connect(self._done)
+        foot.addWidget(cancel)
+        foot.addWidget(self.ok)
+        if self.field is not None:
+            self._check(self.field.text())
+        self.setMinimumWidth(440)
+        self.adjustSize()
+
+    def _check(self, text: str) -> None:
+        low = text.strip().lower()
+        team_like = any(w in low for w in ("team", "project", "group", "lab"))
+        self.warn.setText("This reads like a team's name. Use your own name here: the "
+                          "team is the shared folder." if team_like else "")
+        self.warn.setVisible(team_like)
+        self.ok.setEnabled(bool(low))
+
+    def _done(self) -> None:
+        if self.list is not None:
+            item = self.list.currentItem()
+            self.name = str(item.data(Qt.ItemDataRole.UserRole)) if item else ""
+        elif self.field is not None:
+            self.name = self.field.text().strip()
+        else:
+            self.name = "-"                        # blocks only: no name asked
+        if self.spin is not None:
+            self.genes_per_block = self.spin.value() if self.split.isChecked() else 0
+        if self.name:
+            self.accept()
+
+
+def ask_team_setup(owner, *, last: str = "", ask_name: bool = True) -> tuple[str, int | None]:
+    """Start a team: your name and the block size in one window. ("", None) when
+    cancelled; size 0: no blocks. (Tests route it to QInputDialog.)"""
+    d = NameDialog(owner, "Start a team project" if ask_name else "Make it a team",
+                   "Your name, and how the genome is shared out" if ask_name else
+                   "How the genome is shared out", last=last, ask_name=ask_name,
+                   blocks=True)
+    if d.exec() != QDialog.DialogCode.Accepted:
+        return "", None
+    return ("" if d.name == "-" else d.name), d.genes_per_block
+
+
+def ask_name_window(owner, *, title: str, subtitle: str, names: list[str] | None = None,
+                    last: str = "", roles: dict | None = None, where: dict | None = None,
+                    note: str = "") -> str:
+    """The name window; "" when cancelled. (Tests route it to QInputDialog.)"""
+    d = NameDialog(owner, title, subtitle, names, last, roles, where, note)
+    return d.name if d.exec() == QDialog.DialogCode.Accepted else ""
+
+
 class MembersDialog(QDialog):
-    """Curator names: who is in the team, who is a manager, and from which computers
+    """Members: who is in the team, who is a manager, and from which computers
     each name works. Managers add names and name other managers."""
 
     def __init__(self, team_menu: "TeamMenu", folder: tf.TeamFolder, me: str):
         super().__init__(team_menu.owner)
         self.team, self.folder, self.me = team_menu, folder, me
-        self.setWindowTitle("Curator names")
-        self.resize(560, 380)
-        box = QVBoxLayout(self)
+        self.setWindowTitle("Members")
+        self.resize(600, 400)
+        # the Comment window's look (qian 2026-11-23)
+        body, foot, c = tl._help_frame(self, "Members", "")
         self.note = QLabel("", self)
         self.note.setWordWrap(True)
-        box.addWidget(self.note)
+        self.note.setFont(rs.small_font(self))
+        self.note.setStyleSheet(f"color: {c['muted'].name()};")
         self.table = QTableWidget(0, 3, self)
         self.table.setHorizontalHeaderLabels(["Name", "Role", "Works from"])
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.table.horizontalHeader().setSectionResizeMode(
-            QHeaderView.ResizeMode.ResizeToContents)
+        self.table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        rs.flat_table(self.table, 24)
+        self.table.setStyleSheet(
+            self.table.styleSheet().replace("border-radius: 6px", "border-radius: 8px")
+            + "QTableWidget { selection-background-color: rgba(61,123,224,0.18);"
+              " selection-color: palette(text); }")
         self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         self.table.itemSelectionChanged.connect(self._update)
-        box.addWidget(self.table, 1)
-        row = QHBoxLayout()
-        self.add = QPushButton("Add a name…", self)
+        body.addWidget(self.table, 1)
+        body.addWidget(self.note)
+        self.add = tl._help_button("Add a member…", self, c)
         self.add.clicked.connect(self._add)
-        self.role = QPushButton("Make manager", self)
+        self.role = tl._help_button("Make manager", self, c)
         self.role.clicked.connect(self._role)
-        self.remove = QPushButton("Remove", self)
+        self.remove = tl._help_button("Remove…", self, c)
         self.remove.clicked.connect(self._remove)
-        self.become = QPushButton("Become manager", self)
+        self.restore = tl._help_button("Restore", self, c)
+        self.restore.clicked.connect(self._restore)
+        self.become = tl._help_button("Become manager", self, c)
         self.become.clicked.connect(self._become)
-        close = QPushButton("Close", self)
-        close.clicked.connect(self.accept)
-        for b in (self.add, self.role, self.remove, self.become):
-            row.addWidget(b)
-        row.addStretch(1)
-        row.addWidget(close)
-        box.addLayout(row)
+        self.close_btn = tl._help_button("Close", self, c)
+        self.close_btn.clicked.connect(self.accept)
+        for b in (self.add, self.role, self.remove, self.restore, self.become):
+            foot.addWidget(b)
+        foot.addStretch(1)
+        foot.addWidget(self.close_btn)
+        self._members = 0
         self.fill()
 
     def names(self) -> list[str]:
-        return [self.table.item(r, 0).text() for r in range(self.table.rowCount())]
+        """The members (the removed names under them are not counted)."""
+        return [self.table.item(r, 0).text() for r in range(self._members)]
+
+    def removed_names(self) -> list[str]:
+        return [self.table.item(r, 0).text()
+                for r in range(self._members, self.table.rowCount())]
 
     def current(self) -> str:
         r = self.table.currentRow()
         return self.table.item(r, 0).text() if r >= 0 else ""
 
-    def fill(self) -> None:
+    def fill(self, pick: str = "") -> None:
         members = self.folder.members()
         people = self.folder.everyone()
-        keep = self.current()
+        gone = self.folder.removed_members()
+        keep = pick or self.current()
         names = sorted(members, key=lambda n: (members[n].get("role") != tf.MANAGER,
                                                n.lower()))
-        self.table.setRowCount(len(names))
+        self._members = len(names)
+        self.table.clearSelection()
+        self.table.setRowCount(len(names) + len(gone))
+        grey = QColor(rs.muted(self))
+        # removed names stay in sight, grey, so a removal can be undone (qian)
+        for r, name in enumerate(sorted(gone, key=str.lower), len(names)):
+            info = gone[name]
+            where = f"removed {_day(str(info.get('at', '')))}" + (
+                f" by {info['by']}" if info.get("by") else "") + " · their work is kept"
+            for col, text in enumerate((name, "Removed", where)):
+                item = QTableWidgetItem(text)
+                item.setForeground(grey)
+                self.table.setItem(r, col, item)
+            if name == keep:
+                self.table.selectRow(r)
         for r, name in enumerate(names):
             comps = people.get(name, {}).get("computers", {})
             where = ", ".join(f"{c.get('host', '?')} ({_day(c.get('last', ''))})"
@@ -248,16 +445,19 @@ class MembersDialog(QDialog):
         boss = self.folder.is_manager(self.me) and self.folder.role(self.me) == tf.MANAGER
         orphan = not self.folder.managers()
         who = self.current()
+        gone = 0 <= self._members <= self.table.currentRow()     # a removed name
         self.note.setText(
-            "You are a manager: add the names of your curators here. Each one then "
-            "picks their own name with Join a team." if boss else
+            (f"{who} was removed. Their edits, history, approvals and comments are "
+             "kept. Restore brings them back.") if gone and boss else
+            "Each member picks their own name with Team > Join a team…" if boss else
             "This team has no manager. Become manager to add names and do the final "
             "approval." if orphan else
-            "Managers (" + ", ".join(self.folder.managers()) + ") add names and do the "
-            "final approval.")
+            "Only managers (" + ", ".join(self.folder.managers()) + ") can add or "
+            "remove members and change roles.")
         self.add.setVisible(boss)
-        self.role.setVisible(boss)
-        self.remove.setVisible(boss)
+        self.role.setVisible(boss and not gone)
+        self.remove.setVisible(boss and not gone)
+        self.restore.setVisible(boss and gone)
         self.become.setVisible(orphan)
         is_boss = self.folder.role(who) == tf.MANAGER
         self.role.setEnabled(bool(who) and who != self.me)
@@ -265,17 +465,13 @@ class MembersDialog(QDialog):
         self.remove.setEnabled(bool(who) and who != self.me)
 
     def _add(self) -> None:
-        name, ok = QInputDialog.getText(self, "Add a name", "The curator's name:")
-        name = name.strip() if ok else ""
+        from genomebrowser.widgets import team_panel as tp
+
+        name, role = tp.ask_user(self, list(self.folder.members()))
         if not name:
             return
-        taken = {clean_name(n).lower() for n in self.folder.members()}
-        if clean_name(name).lower() in taken:
-            QMessageBox.warning(self, "Curator names",
-                                f"The name \"{name}\" is in the team already.")
-            return
-        self.folder.add_member(name, tf.CURATOR, by=self.me)
-        self.fill()
+        self.folder.add_member(name, role, by=self.me)
+        self.fill(name)
 
     def _role(self) -> None:
         who = self.current()
@@ -285,17 +481,49 @@ class MembersDialog(QDialog):
                 self.folder.set_role(who, tf.CURATOR if now == tf.MANAGER else tf.MANAGER,
                                      by=self.me)
             except ValueError as exc:
-                QMessageBox.warning(self, "Curator names", str(exc))
+                QMessageBox.warning(self, "Members", str(exc))
             self.fill()
 
     def _remove(self) -> None:
+        from genomebrowser.widgets import team_panel as tp
+
         who = self.current()
-        if who:
-            try:
-                self.folder.remove_member(who, by=self.me)
-            except ValueError as exc:
-                QMessageBox.warning(self, "Curator names", str(exc))
-            self.fill()
+        if not who or who == self.me:
+            return
+        if not tp.confirm(
+                self, f"Remove {who}?",
+                f"{who} leaves the team's list, and the blocks they hold become "
+                "free. Their edits, history, approvals and comments are kept, and "
+                "their name stays on them. You can undo this with Restore.",
+                f"Remove {who}"):
+            return
+        try:
+            self.folder.remove_member(who, by=self.me)
+        except (ValueError, OSError) as exc:
+            QMessageBox.warning(self, "Members", str(exc))
+        else:
+            self._told(f"took {who} off the team")
+        self.fill(who)                  # the removed name stays picked: Restore is there
+
+    def _restore(self) -> None:
+        who = self.current()
+        if not who:
+            return
+        try:
+            self.folder.restore_member(who, by=self.me)
+        except (ValueError, OSError) as exc:
+            QMessageBox.warning(self, "Members", str(exc))
+        else:
+            self._told(f"brought {who} back to the team")
+        self.fill(who)
+
+    def _told(self, text: str) -> None:
+        """A line for the team's activity list, and the blocks read again."""
+        try:
+            self.team.event(text, kind="role")
+            self.team.claims(self.team.repo(), fresh=True)
+        except Exception:               # noqa: BLE001 (never in the way of the list)
+            pass
 
     def _become(self) -> None:
         self.folder.add_member(self.me, tf.MANAGER, by=self.me)
@@ -493,59 +721,81 @@ class ReviewDialog(QDialog):
         self.boss = team_menu.is_manager(repo)
         self.setWindowTitle("Approval")
         self.resize(900, 460)
-        box = QVBoxLayout(self)
-        self.note = QLabel("", self)
-        self.note.setWordWrap(True)
-        box.addWidget(self.note)
+        body, foot, c = tl._help_frame(self, "Approval", self._subtitle())
+        self._c = c
+        muted = f"color: {c['muted'].name()};"
         top = QHBoxLayout()
-        self.view = QComboBox(self)
+        top.setSpacing(8)
+        self.view = rs.combo(self)
         for text, key in self.VIEWS:
             self.view.addItem(text, key)
+        self.view.setMinimumWidth(self.view.fontMetrics().horizontalAdvance(
+            max((v[0] for v in self.VIEWS), key=len)) + 76)      # never "Che…ger"
         self.view.currentIndexChanged.connect(self.fill)
         top.addWidget(self.view)
-        top.addWidget(QLabel("Curator:", self))
-        self.who = QComboBox(self)
+        who = QLabel("Curator", self)
+        who.setFont(rs.small_font(self))
+        who.setStyleSheet(muted)
+        top.addSpacing(8)
+        top.addWidget(who)
+        self.who = rs.combo(self)
+        self.who.setMinimumWidth(130)
         self.who.addItem("everyone", "")
         self.who.currentIndexChanged.connect(self.fill)
         top.addWidget(self.who)
         top.addStretch(1)
         self.count = QLabel("", self)
+        self.count.setFont(rs.small_font(self))
+        self.count.setStyleSheet(muted)
         top.addWidget(self.count)
-        box.addLayout(top)
+        body.addLayout(top)
         self.table = QTableWidget(0, 4, self)
         self.table.setHorizontalHeaderLabels(["Gene", "Where", "Curator", "What"])
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        rs.flat_table(self.table, 24)
+        self.table.setStyleSheet(self.table.styleSheet().replace(
+            "border-radius: 6px", "border-radius: 8px")
+            + "QTableWidget { selection-background-color: rgba(61,123,224,0.18);"
+              " selection-color: palette(text); }")
         head = self.table.horizontalHeader()
         head.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         head.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         self.table.itemSelectionChanged.connect(self._update)
         self.table.itemDoubleClicked.connect(lambda _i: self._go())
-        box.addWidget(self.table, 1)
-        row = QHBoxLayout()
-        self.go = QPushButton("Go to", self)
+        body.addWidget(self.table, 1)
+        self.go = tl._help_button("Go to", self, c)
         self.go.clicked.connect(self._go)
-        self.confirm = QPushButton("Confirm", self)
+        self.confirm = tl._help_button("Confirm", self, c)
         self.confirm.clicked.connect(lambda: self._word(vser.CONFIRMED, self.picked()))
-        self.confirm_all = QPushButton("Confirm all listed", self)
+        self.confirm_all = tl._help_button("Confirm all listed", self, c)
         self.confirm_all.clicked.connect(lambda: self._word(vser.CONFIRMED, list(self.rows)))
-        self.ret = QPushButton("Return to curator…", self)
+        self.ret = tl._help_button("Return to curator…", self, c)
         self.ret.clicked.connect(lambda: self._word(vser.RETURNED, self.picked()))
-        self.back = QPushButton("Take back", self)
+        self.back = tl._help_button("Take back", self, c)
         self.back.setToolTip("Remove the manager's word from the genes selected")
         self.back.clicked.connect(lambda: self._word("", self.picked()))
-        close = QPushButton("Close", self)
+        close = tl._help_button("Close", self, c)
         close.clicked.connect(self.accept)
         for b in (self.go, self.confirm, self.confirm_all, self.ret, self.back):
-            row.addWidget(b)
-        row.addStretch(1)
-        row.addWidget(close)
-        box.addLayout(row)
+            b.setVisible(self.boss or b is self.go)      # a curator only looks
+            foot.addWidget(b)
+        foot.addStretch(1)
+        foot.addWidget(close)
         self.rows: list[str] = []
         if not self.boss and team_menu.approval(t, repo)["returned_mine"]:
             self.view.setCurrentIndex(1)
         self.fill()
+
+    def _subtitle(self) -> str:
+        if self.boss:
+            return "Confirm what the curators checked, or return a gene with a note."
+        folder = self.team.folder(self.repo)
+        names = ", ".join(folder.managers()) if folder is not None else ""
+        return ("A manager" + (f" ({names})" if names else "") + " confirms the genes "
+                "you checked, or returns one with a note. Fix a returned gene and "
+                "approve it again.")
 
     LIMIT = 2000
 
@@ -589,14 +839,6 @@ class ReviewDialog(QDialog):
         self.count.setText(f"{len(units):,} gene{'' if len(units) == 1 else 's'}"
                            + (f" (first {self.LIMIT:,} shown)" if len(units) > self.LIMIT
                               else ""))
-        self.note.setText(
-            ("You are a manager: confirm what the curators checked, or return a gene "
-             "with a note. Confirmed genes are the team's official result (Team ⋯ > "
-             "Export a version > Confirmed version).") if self.boss else
-            ("A manager (" + (", ".join(self.team.folder(self.repo).managers())
-                              if self.team.folder(self.repo) is not None else "") +
-             ") confirms the genes you checked, or returns one with a note. Fix a "
-             "returned gene and approve it again; it then waits for the manager again."))
         self._update()
 
     def picked(self) -> list[str]:
@@ -716,49 +958,73 @@ class HistoryDialog(QDialog):
                  ref: str | None = None):
         super().__init__(team_menu.owner)
         self.team, self.repo, self.gene = team_menu, repo, gene
-        self.setWindowTitle(f"History of {gene}" if gene else
-                            f"{_who(ref)}'s save points" if ref else "History")
-        self.resize(760, 440)
-        box = QVBoxLayout(self)
+        title = (f"History of {gene}" if gene else
+                 f"{_who(ref)}'s save points" if ref else "History")
+        self.setWindowTitle(title)
+        self.resize(760, 480)
         if gene:
             self.rows = [c for c, _t in repo.history(gene)]
         else:
             tip = (repo.ref(SHARED + ref) or ref) if ref else None
             self.rows = repo.log(tip)
-        self.table = QTableWidget(len(self.rows), 4, self)
-        self.table.setHorizontalHeaderLabels(["When", "Who", "What", "Commit"])
+        n = len(self.rows)
+        count = "No save points yet" if not n else f"{n:,} save point" + ("s" if n != 1 else "")
+        sub = (f"{count} that changed this gene. Pick one to see what it changed."
+               if gene else
+               f"{count}, the newest first. Pick one to see what it changed." if ref else
+               f"{count}, the newest first. Pick one to see what it changed, "
+               "undo it, or go back to it.")
+        # the Comment window's look (qian 2026-11-23): title + a grey line, a table
+        # without grid, a rounded box for the details, small grey buttons
+        body, foot, c = tl._help_frame(self, title, sub)
+        self.table = QTableWidget(n, 3, self)
+        self.table.setHorizontalHeaderLabels(["When", "Who", "What"])
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.table.horizontalHeader().setSectionResizeMode(
-            QHeaderView.ResizeMode.ResizeToContents)
+        self.table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        rs.flat_table(self.table, 24)
+        self.table.setStyleSheet(
+            self.table.styleSheet().replace("border-radius: 6px", "border-radius: 8px")
+            + "QTableWidget { selection-background-color: rgba(61,123,224,0.18);"
+              " selection-color: palette(text); }")
         self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        for r, c in enumerate(self.rows):
-            for col, text in enumerate((c.time.replace("T", " ")[:16], c.author, c.message,
-                                        c.short)):
-                self.table.setItem(r, col, QTableWidgetItem(text))
+        grey = QColor(rs.muted(self))
+        for r, cm in enumerate(self.rows):
+            for col, text in enumerate((_when(cm.time), cm.author, cm.message)):
+                item = QTableWidgetItem(text)
+                if col == 0:
+                    item.setForeground(grey)
+                    item.setToolTip(f"{_when(cm.time, full=True)}  ·  save point {cm.short}")
+                elif col == 2:
+                    item.setToolTip(cm.message)
+                self.table.setItem(r, col, item)
         self.table.itemSelectionChanged.connect(self._show)
-        box.addWidget(self.table, 2)
+        body.addWidget(self.table, 3)
         self.details = QPlainTextEdit(self)
         self.details.setReadOnly(True)
-        box.addWidget(self.details, 1)
-        row = QHBoxLayout()
-        self.revert = QPushButton("Undo this commit", self)
+        self.details.setFont(rs.small_font(self))
+        # read only: no blue focus edge
+        self.details.setStyleSheet(tl._text_box_qss(c).split("QPlainTextEdit:focus")[0])
+        self.details.setPlaceholderText("Pick a save point to see what it changed.")
+        body.addWidget(self.details, 2)
+        self.revert = tl._help_button("Undo this save point", self, c)
         self.revert.clicked.connect(self._revert)
-        self.restore = QPushButton(f"Restore {gene} as it was here" if gene
-                                   else "Restore everything as it was here", self)
+        self.restore = tl._help_button(f"Restore {gene} as it was here" if gene
+                                       else "Restore everything as it was here", self, c)
         self.restore.clicked.connect(self._restore)
-        self.export = QPushButton("Export as GFF3…", self)
+        self.export = tl._help_button("Export as GFF3…", self, c)
         self.export.clicked.connect(self._export)
-        close = QPushButton("Close", self)
-        close.clicked.connect(self.accept)
-        for b in (self.revert, self.restore, self.export):
-            row.addWidget(b)
-        row.addStretch(1)
-        row.addWidget(close)
-        box.addLayout(row)
-        for b in (self.revert, self.restore):
-            b.setEnabled(ref is None)       # going back is for your own branch
+        self.close_btn = tl._help_button("Close", self, c)
+        self.close_btn.clicked.connect(self.accept)
+        for btn in (self.revert, self.restore, self.export):
+            foot.addWidget(btn)
+        foot.addStretch(1)
+        foot.addWidget(self.close_btn)
+        for btn in (self.revert, self.restore):
+            btn.setEnabled(ref is None and n > 0)   # going back is for your own branch
+        self.export.setEnabled(n > 0)
         if self.rows:
             self.table.selectRow(0)
 
@@ -773,7 +1039,7 @@ class HistoryDialog(QDialog):
         changes = self.repo.diff(c.parent, c.id) if c.parent else []
         if self.gene:
             changes = [x for x in changes if x.unit == self.gene]
-        head = f"{c.message}\n{c.author}, {c.time}  ({c.short})\n\n"
+        head = f"{c.message}\n{c.author} · {_when(c.time, full=True)} · save point {c.short}\n\n"
         self.details.setPlainText(head + ("\n".join(str(x) for x in changes)
                                           or "First version." if not c.parent else
                                           "\n".join(str(x) for x in changes) or "-"))
@@ -797,6 +1063,32 @@ class HistoryDialog(QDialog):
 def _who(branch: str) -> str:
     """curator/Alice -> Alice; other branches keep their name."""
     return branch[len(BRANCH_PREFIX):] if branch.startswith(BRANCH_PREFIX) else branch
+
+
+def _when(iso: str, full: bool = False) -> str:
+    """A save point's time in local time: "Today 19:35", "Yesterday 14:17",
+    "21 Nov 14:17" (with the year when it is another year); full = "23 Nov 2026 19:35"."""
+    import datetime as _dt
+
+    try:
+        when = _dt.datetime.fromisoformat(iso)
+    except (TypeError, ValueError):
+        return str(iso or "").replace("T", " ")[:16]
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=_dt.timezone.utc)
+    when = when.astimezone()
+    hm = when.strftime("%H:%M")
+    day = f"{when.day} {when.strftime('%b')}"
+    if full:
+        return f"{day} {when.year} {hm}"
+    days = (_dt.datetime.now().astimezone().date() - when.date()).days
+    if days == 0:
+        return f"Today {hm}"
+    if days == 1:
+        return f"Yesterday {hm}"
+    if when.year != _dt.datetime.now().year:
+        return f"{day} {when.year} {hm}"
+    return f"{day} {hm}"
 
 
 def _ago(iso: str) -> str:
@@ -943,543 +1235,6 @@ class _MateRow(QFrame):
             self.on_click(event.globalPosition().toPoint())
 
 
-class TeamPanel(QWidget):
-    """The Team section of the navigator rail.
-
-    Not in a team yet: what team work is, and Start / Join. In a team: who you are and
-    where the shared copy is, what is waiting (edits not in a save point, save points
-    not shared, teammates' new work), one Sync button that does all of it, the
-    teammates with their new work, and the history of the gene selected."""
-
-    def __init__(self, team_menu: "TeamMenu") -> None:
-        super().__init__()
-        from genomebrowser.widgets.track_item_popup import HoverTipBinder
-
-        self.team = team_menu
-        self.hints = HoverTipBinder(self)
-        self._cache_key = None
-        self._mates: list = []
-        box = QVBoxLayout(self)
-        box.setContentsMargins(0, 0, 0, 0)
-        box.setSpacing(8)
-        self.buttons: dict[str, QPushButton] = {}
-
-        # header: ⋯ (everything, as the Team menu); placed by GeneEditor.attach_team
-        self.more = rs.more_button(self)
-        menu = QMenu(self.more)
-        menu.aboutToShow.connect(lambda: self.team.fill(menu))
-        self.more.setMenu(menu)
-        self.hints.bind(self.more, "Every Team command")
-
-        # ---- not in a team
-        self.intro = QWidget(self)
-        ib = QVBoxLayout(self.intro)
-        ib.setContentsMargins(0, 0, 0, 0)
-        ib.setSpacing(6)
-        self.intro_text = rs.note(
-            "Curate this annotation with others. Each curator keeps their own copy; one "
-            "shared file in a folder you all reach (network drive, Dropbox, USB stick) "
-            "carries the work between you, gene by gene. No server or account.", self)
-        ib.addWidget(self.intro_text)
-        self.buttons["setup"] = rs.button("Start a team project…", self, primary=True)
-        self.buttons["join"] = rs.button("Join a team…", self)
-        self.buttons["join"].setFixedHeight(self.buttons["setup"].height())
-        ib.addWidget(self.buttons["setup"])
-        ib.addWidget(self.buttons["join"])
-        self.intro_hint = rs.note("", self)
-        ib.addWidget(self.intro_hint)
-        box.addWidget(self.intro)
-
-        # ---- in a team
-        self.body = QWidget(self)
-        bb = QVBoxLayout(self.body)
-        bb.setContentsMargins(0, 0, 0, 0)
-        bb.setSpacing(8)
-        me = QHBoxLayout()
-        me.setSpacing(8)
-        self.avatar_host = QHBoxLayout()
-        self.avatar_host.setContentsMargins(0, 0, 0, 0)
-        me.addLayout(self.avatar_host)
-        col = QVBoxLayout()
-        col.setSpacing(0)
-        from genomebrowser.widgets.genome_navigator import _ElidedLabel
-
-        # bold: the branch you work on; below, one line: the shared copy (middle "…",
-        # the full path on hover, Reveal in Finder / Copy file path on right-click)
-        self.me = _ElidedLabel("", self)
-        f = QFont(self.me.font())
-        f.setWeight(QFont.Weight.DemiBold)
-        self.me.setFont(f)
-        col.addWidget(self.me)
-
-        def line(caption: str):
-            row = QHBoxLayout()
-            row.setContentsMargins(0, 0, 0, 0)
-            row.setSpacing(4)
-            cap = rs.note(caption, self, wrap=False)
-            cap.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
-            row.addWidget(cap)
-            val = _ElidedLabel("", self)
-            val.setFont(rs.small_font(self))
-            val.setStyleSheet(f"color: {rs.muted(self)};")
-            row.addWidget(val, 1)
-            col.addLayout(row)
-            return cap, val
-
-        _c, self.role = line("Role:")
-        _c, self.branch = line("Branch:")
-        self.shared_lbl, self.where = line("Shared:")
-        self.where.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.where.customContextMenuRequested.connect(self._shared_menu)
-        me.addLayout(col, 1)
-        bb.addLayout(me)
-
-        # what is waiting: three short lines with a coloured dot each
-        self.waiting = QVBoxLayout()
-        self.waiting.setSpacing(2)
-        bb.addLayout(self.waiting)
-        # no shared copy yet: only you, not a team. One clear way to make it one.
-        self.solo_box = QWidget(self)
-        sb = QVBoxLayout(self.solo_box)
-        sb.setContentsMargins(0, 0, 0, 0)
-        sb.setSpacing(6)
-        sb.addWidget(rs.note(
-            "Only you so far: this is not a team yet. Choose a shared folder (Dropbox, "
-            "Google Drive, a network drive) for the team's file. You become the team's "
-            "manager, and you can then add your curators' names.", self))
-        self.make_team_btn = rs.button("Make it a team…", self, primary=True)
-        self.make_team_btn.clicked.connect(lambda: (self.team.make_team(), self.refresh()))
-        sb.addWidget(self.make_team_btn)
-        bb.addWidget(self.solo_box)
-        self.evidence_btn = rs.button("Add the team's evidence tracks", self)
-        self.evidence_btn.clicked.connect(lambda: (self.team.add_team_evidence(),
-                                                   self.refresh()))
-        bb.addWidget(self.evidence_btn)
-
-        # conflicts: an amber card instead of Sync
-        self.conflict_box = QFrame(self)
-        self.conflict_box.setObjectName("conflictBox")
-        self.conflict_box.setStyleSheet(
-            f"QFrame#conflictBox {{ border: 1px solid {rs.AMBER}; border-radius: 6px;"
-            " background: rgba(199,119,0,0.08); }")
-        cb = QVBoxLayout(self.conflict_box)
-        cb.setContentsMargins(8, 6, 8, 8)
-        cb.setSpacing(6)
-        self.conflict_text = QLabel("", self)
-        self.conflict_text.setWordWrap(True)
-        self.conflict_text.setFont(rs.small_font(self))
-        cb.addWidget(self.conflict_text)
-        self.buttons["resolve"] = rs.button("Resolve conflicts…", self, primary=True)
-        cb.addWidget(self.buttons["resolve"])
-        bb.addWidget(self.conflict_box)
-
-        self.buttons["sync"] = rs.button("Sync with team", self, primary=True)
-        self.hints.bind(self.buttons["sync"],
-                        "Make a save point of your edits, bring in every teammate's new "
-                        "work (gene by gene), and share yours, in one go")
-        bb.addWidget(self.buttons["sync"])
-        row = QHBoxLayout()
-        row.setSpacing(6)
-        for key, text, tip in (
-                ("changes", "My changes", "What you changed since your last Sync"),
-                ("history", "History", "Every save point, yours and merged ones; undo one "
-                                       "or go back to one")):
-            b = rs.button(text, self)
-            self.hints.bind(b, tip)
-            self.buttons[key] = b
-            row.addWidget(b, 1)
-        bb.addLayout(row)
-        self.result = rs.note("", self)
-        bb.addWidget(self.result)
-
-        # blocks: who works where
-        self.blocks_head = rs.subhead("MY REGION", self)
-        bb.addWidget(self.blocks_head)
-        self.blocks_text = rs.note("", self)
-        bb.addWidget(self.blocks_text)
-        brow = QHBoxLayout()
-        brow.setSpacing(6)
-        self.buttons["take"] = rs.button("Take next block", self)
-        self.hints.bind(self.buttons["take"],
-                        "Take the next free block of genes as yours and go there. Everyone "
-                        "sees it within a minute, without a Sync")
-        brow.addWidget(self.buttons["take"], 1)
-        self.go_block = rs.button("Go to my block", self)
-        self.go_block.clicked.connect(lambda: self.team.go_to_my_block())
-        brow.addWidget(self.go_block, 1)
-        bb.addLayout(brow)
-        self.next_gene = rs.button("Next unchecked gene", self)
-        self.hints.bind(self.next_gene, "The next gene of your blocks not approved yet "
-                        "(⌥M)" if __import__("sys").platform == "darwin"
-                        else "The next gene of your blocks not approved yet (Alt+M)")
-        self.next_gene.clicked.connect(lambda: (self.team.next_unchecked_gene(),
-                                                self.refresh()))
-        bb.addWidget(self.next_gene)
-        self._claims_timer = QTimer(self)
-        self._claims_timer.setInterval(60_000)       # others' blocks: looked up each minute
-        self._claims_timer.timeout.connect(self._tick)
-        self._claims_timer.start()
-
-        # people: everyone's numbers (live), click to go to their block
-        mates_head = QHBoxLayout()
-        self.people_head = rs.subhead("PEOPLE", self)
-        mates_head.addWidget(self.people_head)
-        mates_head.addStretch(1)
-        self.progress_link = rs.link("Progress…", self, height=18)
-        self.progress_link.setFont(rs.small_font(self))
-        self.progress_link.clicked.connect(lambda: self.team.progress_dialog())
-        mates_head.addWidget(self.progress_link)
-        self.fetched = rs.note("", self, wrap=False)
-        self.fetched.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
-        mates_head.addWidget(self.fetched)
-        bb.addLayout(mates_head)
-        self.mates = QVBoxLayout()
-        self.mates.setSpacing(2)
-        bb.addLayout(self.mates)
-        self.mates_empty = rs.note("No one else has shared work yet. Colleagues join with "
-                                   "Join a team and the shared copy.", self)
-        bb.addWidget(self.mates_empty)
-        self.total = rs.note("", self)
-        bb.addWidget(self.total)
-        self.add_name = rs.button("Add a name…", self)
-        self.add_name.clicked.connect(lambda: (self.team.add_name(), self.refresh()))
-        bb.addWidget(self.add_name)
-
-        # comments, both ways
-        ch = QHBoxLayout()
-        self.comments_head = rs.subhead("COMMENTS", self)
-        ch.addWidget(self.comments_head)
-        ch.addStretch(1)
-        self.comment_new = rs.link("New comment…", self, height=18)
-        self.comment_new.setFont(rs.small_font(self))
-        self.comment_new.clicked.connect(lambda: (self.team.new_comment(), self.refresh()))
-        ch.addWidget(self.comment_new)
-        bb.addLayout(ch)
-        self.comments = QVBoxLayout()
-        self.comments.setSpacing(2)
-        bb.addLayout(self.comments)
-        self.comments_empty = rs.note("No open comments for you. Right-click a gene, a "
-                                      "block or a person to write one.", self)
-        bb.addWidget(self.comments_empty)
-
-        # activity: what everyone did lately
-        ah = QHBoxLayout()
-        self.activity_head = rs.subhead("ACTIVITY", self)
-        ah.addWidget(self.activity_head)
-        ah.addStretch(1)
-        self.activity_all = rs.link("Show all…", self, height=18)
-        self.activity_all.setFont(rs.small_font(self))
-        self.activity_all.clicked.connect(self._all_activity)
-        ah.addWidget(self.activity_all)
-        bb.addLayout(ah)
-        self.activity = QVBoxLayout()
-        self.activity.setSpacing(1)
-        bb.addLayout(self.activity)
-
-        # the gene selected
-        self.gene_head = rs.subhead("THIS GENE", self)
-        bb.addWidget(self.gene_head)
-        gl = QHBoxLayout()
-        gl.setSpacing(6)
-        self.gene_line = rs.note("", self)
-        gl.addWidget(self.gene_line, 1)
-        self.buttons["gene"] = rs.link("History", self, height=18)
-        self.buttons["gene"].setFont(rs.small_font(self))
-        gl.addWidget(self.buttons["gene"], 0, Qt.AlignmentFlag.AlignTop)
-        bb.addLayout(gl)
-        box.addWidget(self.body)
-
-        # commands only in ⋯ (kept here so every command has a widget to enable)
-        for key in ("commit", "push", "get", "branch", "export", "stats", "names",
-                    "relink", "take_here", "done_block", "give_back", "block_size",
-                    "review", "confirm_gene", "return_gene", "progress", "comment",
-                    "next_mine", "settings", "bring", "make_team", "add_name", "photo"):
-            self.buttons[key] = QPushButton(self)
-            self.buttons[key].hide()
-        for key, _text, slot in team_menu.COMMANDS:
-            self.buttons[key].clicked.connect(
-                lambda _on=False, f=getattr(team_menu, slot): (f(), self.refresh()))
-        for w in (self, self.where, self.intro_text, *self.buttons.values()):
-            w.setSizePolicy(QSizePolicy.Policy.Ignored, w.sizePolicy().verticalPolicy())
-            w.setMinimumWidth(0)
-        self.buttons["gene"].setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        self.setStyleSheet(rs.RAIL_QSS)
-
-    def _fill_comments(self, repo) -> None:
-        self._clear(self.comments)
-        on = bool(repo.remote)
-        for w in (self.comments_head, self.comment_new):
-            w.setVisible(on)
-        threads = self.team.threads_for_me("me") if on else []
-        for h in threads[:6]:
-            text = h.get("text", "").replace("\n", " ")
-            n = len(h.get("replies", []))
-            row = tl.PersonRow(h.get("by", "?"), "", tl.comment_where(h) or
-                               f"To {h.get('to', 'Everyone')}",
-                               text[:160] + ("…" if len(text) > 160 else "")
-                               + (f" ({n} repl{'y' if n == 1 else 'ies'})" if n else ""),
-                               self.team.color_of(h.get("by", "?"), repo), self)
-            row.on_click = lambda _pos, h=h: (self.team.open_thread(h), self.refresh())
-            self.comments.addWidget(row)
-        self.comments_empty.setVisible(on and not threads)
-        if on and self.isVisible():
-            self.team.comments_seen(threads[:6])
-
-    def _fill_activity(self, repo) -> None:
-        self._clear(self.activity)
-        folder = self.team.folder(repo)
-        try:
-            events = folder.activity(6) if folder is not None else []
-        except OSError:
-            events = []
-        for e in events:
-            lab = rs.note(f"{e['name']} {e['text']} · {_ago(e.get('at', ''))}", self)
-            lab.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-            self.activity.addWidget(lab)
-        self.activity_all.setVisible(bool(events))
-        if not events and repo.remote:
-            self.activity.addWidget(rs.note("Nothing yet: taking a block, sharing work and "
-                                            "comments show here within seconds.", self))
-
-    def _all_activity(self) -> None:
-        repo = self.team.repo()
-        folder = self.team.folder(repo)
-        if folder is None:
-            return
-        lines = [f"{_ago(e.get('at', ''))}\t{e['name']} {e['text']}"
-                 for e in folder.activity(500)]
-        self.team._text("Team activity", "\n".join(lines) or "Nothing yet.")
-
-    def _tick(self) -> None:
-        if self.isVisible() and self.team.repo() is not None:
-            self.team.refresh_claims()
-            self.refresh()
-
-    def _shared_menu(self, pos) -> None:
-        """Right-click on the shared copy: show it in Finder, or copy its path."""
-        import platform as _platform
-
-        from genomebrowser.ui.platform import reveal_in_file_manager
-
-        repo = self.team.repo()
-        if repo is None or not repo.remote:
-            return
-        path = Path(repo.remote)
-        menu = QMenu(self)
-        system = _platform.system()
-        reveal = ("Reveal in Finder" if system == "Darwin" else
-                  "Show in Explorer" if system == "Windows" else "Show in File Manager")
-        menu.addAction(reveal, lambda: reveal_in_file_manager(path)).setEnabled(path.exists())
-        menu.addAction("Copy file path",
-                       lambda: QGuiApplication.clipboard().setText(str(path)))
-        menu.exec(self.where.mapToGlobal(pos))
-
-    # ------------------------------------------------------------------ filling
-
-    @staticmethod
-    def _clear(lay) -> None:
-        while lay.count():
-            item = lay.takeAt(0)
-            w = item.widget()
-            if w is not None:
-                w.hide()
-                w.setParent(None)
-                w.deleteLater()
-            elif item.layout() is not None:
-                TeamPanel._clear(item.layout())
-
-    def _my_avatar(self, me: str, repo, a: QLabel) -> QLabel:
-        """The header's avatar: in a team, a click sets your photo."""
-        if repo.remote:
-            a.setCursor(Qt.CursorShape.PointingHandCursor)
-            self.hints.bind(a, "Your photo", "Click: choose a photo of you; the team sees "
-                            "it in People and comments. Right-click your name under People "
-                            "to remove it")
-            a.mousePressEvent = lambda _e: (self.team.my_photo(), self.refresh())
-        return a
-
-    def _wait_line(self, color: str, text: str) -> None:
-        row = QHBoxLayout()
-        row.setSpacing(6)
-        row.addWidget(rs.dot(color, self), 0, Qt.AlignmentFlag.AlignVCenter)
-        lab = QLabel(text, self)
-        lab.setFont(rs.small_font(self))
-        lab.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        row.addWidget(lab, 1)
-        self.waiting.addLayout(row)
-
-    def refresh(self) -> None:
-        state = self.team.state()
-        for key, b in self.buttons.items():
-            b.setEnabled(state["enabled"].get(key, False))
-        on = state["repo"] is not None
-        self.intro.setVisible(not on)
-        self.body.setVisible(on)
-        if not on:
-            self.intro_hint.setText(
-                "" if state["enabled"]["setup"] else
-                "To start one, open an annotation for editing first (right-click a GFF3 "
-                "track: Edit gene models). Joining needs nothing open.")
-            self.intro_hint.setVisible(bool(self.intro_hint.text()))
-            return
-        info = self.team.overview()
-        repo = state["repo"]
-        self.me.setText(info["me"])
-        self.branch.setText(repo.head)
-        self.hints.bind(self.branch, repo.head, "The branch your edits go on")
-        self.where.setText(Path(repo.remote).name if repo.remote else "not shared yet")
-        solo = not repo.remote
-        self.solo_box.setVisible(solo)
-        self.role.setText("only you (no team yet)" if solo else
-                          ("Manager" if self.team.is_manager(repo) else "Curator"))
-        self.hints.bind(self.role, "Manager" if not solo and self.team.is_manager(repo)
-                        else "Your role",
-                        "Managers add names, make other managers and give the final "
-                        "approval (✓✓)" if not solo else
-                        "Make it a team to share the work and add curators")
-        if repo.remote:
-            self.hints.bind(self.where, Path(repo.remote).name, str(repo.remote))
-        folder = self.team.folder(repo)
-        try:
-            set_photos(folder.photos() if folder is not None else {})
-        except OSError:
-            pass
-        self._clear(self.avatar_host)
-        self.avatar_host.addWidget(self._my_avatar(info["me"], repo, _avatar(info["me"], self, 28,
-                                           self.team.color_of(info["me"], repo)
-                                           if repo.remote else None)))
-        n = state["conflicts"]
-        two = state["two_mine"]
-        self.conflict_box.setVisible(bool(n) or bool(two))
-        self.buttons["sync"].setVisible(not n and not solo)
-        if two and not n:
-            k = len(two)
-            others = sorted({w for x in two for w in (x.shown_by, x.kept_by)
-                             if clean_name(w).lower() != clean_name(info["me"]).lower()})
-            self.conflict_text.setText(
-                f"<b>{k} gene{'' if k == 1 else 's'}</b> kept in two versions"
-                + (f" (with {', '.join(others)})" if others else "")
-                + ". Nothing is lost; look at them and choose which stays.")
-            self.buttons["resolve"].setText(f"Settle {k} gene{'' if k == 1 else 's'}…")
-        if n:
-            self.conflict_text.setText(
-                f"<b>{n} gene{'' if n == 1 else 's'}</b> changed both by you and by "
-                f"{_who(info['merging'].removeprefix(SHARED)) or 'a teammate'}. Pick which version to keep, "
-                "then Sync shares the result.")
-            self.buttons["resolve"].setText(f"Resolve {n} conflict{'' if n == 1 else 's'}…")
-        self._clear(self.waiting)
-        if info["remote"] and not Path(info["remote"]).is_file():
-            self._wait_line(rs.RED, "Shared copy not found: connect its drive, or "
-                                    "⋯ > Change shared copy…")
-        own = BRANCH_PREFIX + clean_name(info["me"])
-        if repo.head != own:
-            self._wait_line(rs.AMBER, f"On {_who(repo.head)}'s branch: Sync shares onto it. "
-                                      "⋯ > Switch branch… to go back to yours")
-        if info["unsaved"]:
-            k = info["unsaved"]
-            self._wait_line(rs.AMBER, f"{k} edit{'' if k == 1 else 's'} not shared yet")
-        elif info["maybe_dirty"]:
-            self._wait_line(rs.AMBER, "Saved edits not shared yet")
-        elif info["unshared"]:
-            self._wait_line(rs.ACCENT, "Your work is not shared yet")
-        rest = len(state["two"]) - len(two)
-        if rest:
-            self._wait_line(rs.VIOLET, f"{rest} gene{'' if rest == 1 else 's'} in two "
-                                       "versions, for their curators (⋯ > Two versions…)")
-        new = sum(m["new"] for m in info["mates"])
-        if new:
-            names = ", ".join(m["name"] for m in info["mates"] if m["new"])
-            self._wait_line(rs.VIOLET, f"New work from {names}")
-        if not self.waiting.count() and info["remote"]:
-            self._wait_line(rs.GREEN, "Up to date with the shared copy")
-        ap = self.team.approval(self.team._track(), repo)
-        if ap["returned_mine"]:
-            k = len(ap["returned_mine"])
-            self._wait_line(rs.AMBER, f"{k} gene{'' if k == 1 else 's'} returned to you by "
-                                      "a manager (⋯ > Approval…)")
-        if ap["waiting"] and repo.remote and self.team.is_manager(repo):
-            k = len(ap["waiting"])
-            self._wait_line(rs.ACCENT, f"{k:,} checked gene{'' if k == 1 else 's'} to "
-                                       "confirm (⋯ > Approval…)")
-        pc = self.team.two_pc_line()
-        if pc:
-            self._wait_line(rs.AMBER, pc)
-        missing = self.team.missing_evidence(repo) if repo.remote else []
-        if missing:
-            self._wait_line(rs.ACCENT, "The team uses " + ", ".join(p.name for p in missing[:3])
-                            + (" and more" if len(missing) > 3 else "") + " for gene checks")
-        self.evidence_btn.setVisible(bool(missing))
-        if repo.remote:
-            self.team.live_start(repo)
-        bl = self.team.block_info(repo)
-        for w in (self.blocks_head, self.blocks_text, self.buttons["take"], self.go_block,
-                  self.next_gene):
-            w.setVisible(bl is not None)
-        if bl is not None:
-            self.team.show_blocks(self.team._track(), repo, self.team.blocks(repo),
-                                  self.team.claims(repo))
-            self.blocks_text.setText(bl["text"])
-            self.buttons["take"].setEnabled(bl["free"] > 0)
-            self.go_block.setEnabled(bool(bl["mine"]))
-        self._clear(self.mates)
-        people = self.team.people(repo) if repo.remote else []
-        blocks = self.team.blocks(repo)
-        for p in people:
-            where = []
-            if p["open"] and blocks is not None:
-                b = blocks.get(p["open"][0])
-                if b is not None:
-                    where.append(f"block {b.number} · {b.where()}")
-            elif p["blocks"]:
-                where.append(f"{len(p['blocks'])} block{'' if len(p['blocks']) == 1 else 's'}"
-                             " finished")
-            if p["me"]:
-                where.append("you")
-            elif p["last"]:
-                where.append(f"active {_ago(p['last'])}")
-            elif not p["joined"]:
-                where.append("has not joined yet")
-            if p["new"]:
-                where.append(f"{p['new']} new save point{'' if p['new'] == 1 else 's'}")
-            r = tl.PersonRow(p["name"], p["role"], tl.progress_line(p["progress"]),
-                             " · ".join(where), self.team.color_of(p["name"], repo), self)
-            r.on_click = lambda pos, n=p["name"]: self.team.go_to_person(n)
-            r.on_menu = lambda pos, p=p: (self.team.person_menu(p, pos, self), self.refresh())
-            self.hints.bind(r, p["name"], "Click: go to their block. Right-click: comment, "
-                            "their work" + (", role" if self.team.is_manager(repo) else ""))
-            self.mates.addWidget(r)
-        if not people:
-            for m in info["mates"]:
-                detail = (f"{m['new']} new save point{'' if m['new'] == 1 else 's'}"
-                          if m["new"] else "nothing new for you") + \
-                    (f" · {m['when']}" if m["when"] else "")
-                r = _MateRow(m["name"], detail, m["new"], self)
-                r.on_click = lambda pos, b=m["branch"]: self.team.mate_menu(b, pos, self)
-                self.mates.addWidget(r)
-        self.people_head.setVisible(not solo)
-        self.activity_head.setVisible(not solo)
-        self.mates_empty.setVisible(not solo and not info["mates"] and len(people) <= 1)
-        self.mates_empty.setText(
-            "No one else yet. Add your curators with Add a name…; they join with "
-            "Team > Join a team… and the shared file." if self.team.is_manager(repo) else
-            "No one else has shared work yet.")
-        self.total.setText(self.team.team_total(repo) if repo.remote else "")
-        self.total.setVisible(bool(self.total.text()))
-        self.progress_link.setVisible(bool(repo.remote))
-        self.add_name.setVisible(bool(repo.remote) and self.team.is_manager(repo))
-        self._fill_comments(repo)
-        self._fill_activity(repo)
-        self.fetched.setText(f"checked {info['fetched']}" if info["fetched"] else "")
-        gene = info["gene"]
-        self.gene_head.setVisible(gene is not None)
-        self.gene_line.setVisible(gene is not None)
-        self.buttons["gene"].setVisible(gene is not None)
-        if gene is not None:
-            self.gene_line.setText(gene)
-        self.result.setText(self.team.last_result)
-        self.result.setVisible(bool(self.team.last_result))
-
-
 class TeamMenu(TeamMore):
     """The Team commands, for the editing track of a ``GeneEditor``."""
 
@@ -1487,8 +1242,12 @@ class TeamMenu(TeamMore):
                 ("join", "Join a team…", "join"),
                 ("make_team", "Make it a team…", "make_team"),
                 ("photo", "My photo…", "my_photo"),
-                ("add_name", "Add a name…", "add_name"),
+                ("add_name", "Add a member…", "add_name"),
                 ("sync", "Sync with team", "sync"),
+                ("preview", "Preview Sync…", "preview_sync"),
+                ("undo_sync", "Undo last Sync", "undo_last_sync"),
+                ("name_version", "Name this version…", "name_version"),
+                ("versions", "Restore points…", "restore_points_dialog"),
                 ("commit", "Make a save point…", "commit"),
                 ("push", "Share my work only", "push"),
                 ("get", "Get one teammate's work…", "get_work"),
@@ -1496,6 +1255,7 @@ class TeamMenu(TeamMore):
                 ("changes", "What did I change?", "changes"),
                 ("history", "History…", "history"),
                 ("gene", "History of this gene…", "gene_history"),
+                ("member", "Switch member…", "switch_member"),
                 ("branch", "Switch branch…", "switch_branch"),
                 ("export", "Export a version as GFF3…", "export_pick"),
                 ("stats", "Contributions…", "contributions"),
@@ -1507,13 +1267,14 @@ class TeamMenu(TeamMore):
                 ("done_block", "Finished / not finished: my block in view", "finish_block"),
                 ("give_back", "Give back my block in view", "give_back_block"),
                 ("block_size", "Block size…", "set_block_size"),
-                ("names", "Curator names…", "curator_names"),
+                ("names", "Manage members…", "curator_names"),
                 ("progress", "Progress…", "progress_dialog"),
                 ("comment", "New comment…", "new_comment"),
                 ("next_mine", "Next unchecked gene in my region", "next_unchecked_gene"),
-                ("settings", "Team settings…", "team_settings"),
+                ("settings", "Team settings…", "settings_window"),
+                ("merging", "Merging and evidence…", "team_settings"),
                 ("bring", "Bring in my earlier work…", "bring_own_dialog"),
-                ("relink", "Change shared copy…", "relink"))
+                ("relink", "Change shared database…", "relink"))
 
     def __init__(self, editor) -> None:
         self.editor = editor
@@ -1706,7 +1467,7 @@ class TeamMenu(TeamMore):
         return rows
 
     def curator_names(self) -> None:
-        """Team ⋯ > Curator names: the list of names, roles and computers."""
+        """Team menu > Curator names: the list of names, roles and computers."""
         t, repo = self._ready()
         if repo is None:
             return
@@ -1772,10 +1533,11 @@ class TeamMenu(TeamMore):
         last = str(QSettings().value(_NAME_KEY, "") or "")
         if clean_name(last).lower() in taken:
             last = ""
-        label = "Your name (for the history):"
+        note = ""
         while True:
-            name, ok = QInputDialog.getText(self.owner, "Team", label, text=last)
-            name = name.strip() if ok else ""
+            name = ask_name_window(
+                self.owner, title="Your name in the team",
+                subtitle="Who makes the changes in this copy", last=last, note=note)
             if not name:
                 return ""
             if clean_name(name).lower() not in taken or self._is_me(name):
@@ -1783,7 +1545,8 @@ class TeamMenu(TeamMore):
                 return name
             self._say(f"Someone in this team already uses the name \"{name}\". Each "
                       "curator needs a name of their own (it names their branch).", True)
-            label, last = "Your name (one no one in the team uses yet):", ""
+            note, last = ("That name is taken in this team: choose one no one uses yet "
+                          "(it names your branch)."), ""
 
     def _is_me(self, name: str, computers: list[dict] | None = None) -> bool:
         box = QMessageBox(self.owner)
@@ -1812,13 +1575,18 @@ class TeamMenu(TeamMore):
             return ""
         last = str(QSettings().value(_NAME_KEY, "") or "")
         cid, _host = this_computer()
+        members = folder.members()
+        roles = {n: members[n].get("role", tf.CURATOR) for n in names}
+        where = {}
+        for n in names:
+            comps = folder.computers(n)
+            where[n] = ("works from " + ", ".join(c.get("host", "?") for c in comps)
+                        if comps else "has not joined yet")
         while True:
-            name, ok = QInputDialog.getItem(
-                self.owner, "Join a team",
-                "Who are you? (Not in the list: ask a manager to add your name with "
-                "Team ⋯ > Curator names…)",
-                names, names.index(last) if last in names else 0, False)
-            if not ok or not name:
+            name = ask_name_window(
+                self.owner, title="Join a team", subtitle="Which member are you?",
+                names=names, last=last, roles=roles, where=where)
+            if not name:
                 return ""
             others = [c for c in folder.computers(name) if c["id"] != cid]
             if not others or self._is_me(name, others):
@@ -1873,6 +1641,10 @@ class TeamMenu(TeamMore):
         enabled["make_team"] = on and not repo.remote
         enabled["photo"] = on and bool(repo.remote)
         enabled["add_name"] = boss
+        enabled["preview"] = on and bool(repo.remote)
+        enabled["undo_sync"] = on and bool(self.last_sync(repo))
+        enabled["name_version"] = boss
+        enabled["versions"] = on and bool(repo.remote)
         has_blocks = on and self.blocks(repo) is not None
         for key in ("take", "take_here", "done_block", "give_back"):
             enabled[key] = has_blocks
@@ -2146,15 +1918,17 @@ class TeamMenu(TeamMore):
         if folder is None:
             return None
         try:
-            size = folder.block_size()
+            size, layout = folder.block_setup()
         except OSError:
-            size = getattr(self, "_blocks_key", ("", 0))[1]
+            old = getattr(self, "_blocks_key", None) or ("", 0, "")
+            size, layout = old[1], getattr(self, "_blocks_layout", None)
         if not size:
             return None
-        key = (str(repo.path), size)
+        key = (str(repo.path), size, repr(layout))
         if getattr(self, "_blocks_key", None) != key:
-            self._blocks = tf.Blocks(repo.start_places(), size)
+            self._blocks = tf.Blocks(repo.start_places(), size, layout)
             self._blocks_key = key
+            self._blocks_layout = layout
         return self._blocks
 
     def claims(self, repo: Repository | None, fresh: bool = False) -> dict[int, dict]:
@@ -2166,6 +1940,12 @@ class TeamMenu(TeamMore):
         if fresh or getattr(self, "_claims_key", None) != key:
             try:
                 self._claims = folder.claims()
+                # a claim on a block that is gone (taken on a computer that had not
+                # seen a new block size yet) holds nothing
+                blocks = self.blocks(repo)
+                if blocks is not None and blocks.layout:
+                    self._claims = {k: c for k, c in self._claims.items()
+                                    if blocks.get(k) is not None}
             except OSError:
                 self._claims = getattr(self, "_claims", {}) if \
                     getattr(self, "_claims_key", None) == key else {}
@@ -2353,7 +2133,7 @@ class TeamMenu(TeamMore):
         folder = self.folder(repo)
         if blocks is None:
             self._say("This team has no blocks yet. A manager sets how many genes make a "
-                      "block with Team ⋯ > Block size…")
+                      "block with Team menu > Block size…")
             return None
         if not folder.reachable():
             self._say("The shared folder cannot be reached right now, and the blocks "
@@ -2453,7 +2233,8 @@ class TeamMenu(TeamMore):
         self.show_blocks(t, repo, blocks, self.claims(repo, fresh=True))
 
     def set_block_size(self) -> None:
-        """Managers: how many genes make a block (set once, when the team starts)."""
+        """Managers: how many genes make a block. With blocks taken already, those
+        keep their genes; only the free ones are cut again (qian 2026-11-23)."""
         t, repo = self._ready()
         if repo is None:
             return
@@ -2464,22 +2245,35 @@ class TeamMenu(TeamMore):
             return self._say("A manager sets the block size ("
                              + (", ".join(folder.managers()) or "none yet") + ").")
         now = folder.block_size()
-        if now and folder.claims():
-            return self._say(f"Blocks are {now} genes, and some are taken already. A new "
-                             "size would move every block, so it stays as it is.")
-        size = self._ask_block_size(now or 300)
+        taken = len(folder.claims()) if now else 0
+        size = self._ask_block_size(now or 300, taken)
         if size is None:
             return
-        folder.set_value("block_genes", size)
+        try:
+            kept, free = folder.resize_free_blocks(repo.start_places(), size)
+        except OSError:
+            return self._say("The shared copy cannot be reached right now.", True)
+        if kept:
+            self.last_result = (f"Free blocks now hold {size:,} genes ({free:,} free "
+                                f"blocks); the {kept:,} taken ones stay as they are.")
         self._blocks_key = None
+        self._claims_key = None
         self._blocks_sig = None
         self.refresh_claims()
 
-    def _ask_block_size(self, start: int = 300) -> int | None:
-        size, ok = QInputDialog.getInt(
-            self.owner, "Blocks",
-            "Curators take the genome one block at a time, so no two work on the same "
-            "genes.\nGenes in a block (0: no blocks):", start, 0, 100000, 50)
+    MIN_BLOCK_GENES = 200       # smaller blocks are not offered (qian 2026-11-23)
+
+    def _ask_block_size(self, start: int = 300, taken: int = 0) -> int | None:
+        low = self.MIN_BLOCK_GENES
+        if taken:
+            text = (f"{taken:,} block{' is' if taken == 1 else 's are'} taken already and "
+                    "stay as they are. The blocks nobody has taken are cut again.\n"
+                    f"Genes in a free block (at least {low}):")
+        else:
+            text = ("Curators take the genome one block at a time, so no two work on the "
+                    f"same genes.\nGenes in a block (at least {low}; Cancel: no blocks):")
+        size, ok = QInputDialog.getInt(self.owner, "Block size", text,
+                                       max(low, start), low, 100000, 50)
         return int(size) if ok else None
 
     def _outside_needs_note(self, t, repo: Repository) -> bool:
@@ -2739,7 +2533,8 @@ class TeamMenu(TeamMore):
 
         def work():
             state = repo.state(cid)
-            Path(path).write_text(ser.join_units({k: repo.blob(h) for k, h in state.items()}),
+            # the managers' confirmations ride along on the gene lines (team_safety)
+            Path(path).write_text(ser.join_units(self.with_confirmations(repo, state, cid)),
                                   encoding="utf-8")
             return len(state)
 
@@ -2769,9 +2564,12 @@ class TeamMenu(TeamMore):
             return
         if self.repo(t) is not None:
             return self._say("This annotation is in a team project already.")
-        name = self._ask_name()
+        last = str(QSettings().value(_NAME_KEY, "") or "")
+        name, size = ask_team_setup(self.owner, last=last)
         if not name:
             return
+        QSettings().setValue(_NAME_KEY, name)
+        self._setup_block = size            # used when the shared folder is chosen
         self.editor.save_track(t)
 
         def work():
@@ -2784,16 +2582,22 @@ class TeamMenu(TeamMore):
             return self._say(err, True)
         t._vcs = repo
         t.doc.curator = name
+        carried, _e = self._busy(lambda: self.carry_confirmations(t, repo))
+        if carried:
+            self._reload(t)                 # the two attributes left the file
         self._mark_clean(t)
         shared = self._choose_shared(repo)
+        self.__dict__.pop("_setup_block", None)   # not a team now: asked again later
         solo = self.solo_to_team(t, repo) if shared else ""
         if shared:
             self.live_start(repo)
         self._say(f"The team project is set up ({repo.path.name}, next to the annotation). "
                   f"You work on the branch {repo.head}.\n\n"
                   + (solo + "\n\n" if solo else "")
+                  + (f"{carried:,} gene{'' if carried == 1 else 's'} confirmed by the "
+                     "earlier team's managers stay confirmed.\n\n" if carried else "")
                   + (f"You are the team's manager. Add your curators' names with "
-                     f"Add a name… (Team tab, under People); they then join with "
+                     f"Add a member… (Team tab); they then join with "
                      f"Team > Join a team… and the shared file:\n{shared}"
                      if shared else "It is not a team yet (no shared folder chosen). "
                      "When you want one: Make it a team… on the Team tab."))
@@ -2814,7 +2618,7 @@ class TeamMenu(TeamMore):
         self._overview_key = None
         self._say(f"It is a team now, and you are its manager.\n\n"
                   + (solo + "\n\n" if solo else "")
-                  + "Add your curators' names with Add a name… (Team tab, under People). "
+                  + "Add your curators' names with Add a member… (Team tab). "
                   f"They join with Team > Join a team… and this shared file:\n{shared}")
 
     def _remote_ok(self, repo: Repository) -> bool:
@@ -2823,7 +2627,7 @@ class TeamMenu(TeamMore):
             return True
         self._say(f"The team's shared copy is missing:\n{repo.remote}\n\nIf its drive or "
                   "Dropbox folder is just not connected, connect it and try again. If the "
-                  "file is gone: Team ⋯ > Change shared copy… makes a new one from your "
+                  "file is gone: Team menu > Change shared copy… makes a new one from your "
                   "copy (with everyone's work you have synced), or points to one a "
                   "teammate made. Nothing in your own copy is lost.", True)
         return False
@@ -2848,7 +2652,7 @@ class TeamMenu(TeamMore):
                 self._overview_key = None
                 self._say(f"New shared copy: {got}\n\nIt holds your work and every "
                           "teammate's work as you last synced it. Tell your teammates to "
-                          "point to it: Team ⋯ > Change shared copy… > Use an existing one.")
+                          "point to it: Team menu > Change shared copy… > Use an existing one.")
         elif box.clickedButton() is use:
             path, _f = QFileDialog.getOpenFileName(
                 self.owner, "The team's shared copy", "", "Team projects (*.team.gvcs *.gvcs)")
@@ -2881,10 +2685,15 @@ class TeamMenu(TeamMore):
             return ""
         folder_ = tf.TeamFolder(got)
         try:
+            # a lost team folder: members, roles, blocks and comments come back from
+            # this computer's copy of them (team_safety)
+            self.restore_team_backup(repo, folder_)
             if not folder_.exists() and repo.user:
                 # whoever makes the shared copy is the team's first manager
                 folder_.add_member(repo.user, tf.MANAGER, by=repo.user)
-                size = self._ask_block_size()
+                size = self.__dict__.pop("_setup_block", None)
+                if size is None:            # Make it a team: the block size alone
+                    _n, size = ask_team_setup(self.owner, ask_name=False)
                 if size:
                     folder_.set_value("block_genes", size)
             self._seen(repo)
@@ -2926,7 +2735,7 @@ class TeamMenu(TeamMore):
         repo, err = self._busy(work)
         if err:
             return self._say(err, True)
-        brought = ("\n\nCurated this annotation on your own before? Team ⋯ > Bring in my "
+        brought = ("\n\nCurated this annotation on your own before? Team menu > Bring in my "
                    "earlier work… adds it to your branch, gene by gene.")
         path = repo.working
         genome = self.check_genome(path)
@@ -3046,7 +2855,7 @@ class TeamMenu(TeamMore):
 
     def sync(self, quiet: bool = False) -> bool:
         self.flush_confirms()
-        return self._sync(quiet)
+        return self.safe_sync(quiet)     # preview, lock, health check, undo (team_safety)
 
     def _sync(self, quiet: bool = False) -> bool:
         """Sync with team: a save point of your edits, every teammate's new work merged
@@ -3246,7 +3055,7 @@ class TeamMenu(TeamMore):
         return True
 
     def contributions(self) -> None:
-        """Team ⋯ > Contributions: who approved, modified, created and deleted what."""
+        """Team menu > Contributions: who approved, modified, created and deleted what."""
         t, repo = self._ready()
         if repo is None:
             return
@@ -3256,7 +3065,7 @@ class TeamMenu(TeamMore):
         ContributionsDialog(self, got, repo.start_units(), len(t.doc.genes)).exec()
 
     def export_pick(self) -> None:
-        """Team ⋯ > Export a version: yours, a teammate's, or the shared copy's."""
+        """Team menu > Export a version: yours, a teammate's, or the shared copy's."""
         t, repo = self._ready()
         if repo is None:
             return
@@ -3298,6 +3107,86 @@ class TeamMenu(TeamMore):
                   "were when the team started.")
         return True
 
+    def switch_member(self, name: str = "") -> bool:
+        """Work as another member of the team on this computer (qian 2026-11-23): your
+        unsaved edits become a save point under the name you leave, then the name, the
+        role that comes with it and the branch (curator/<name>) change together."""
+        from genomebrowser.widgets import team_panel as tp
+
+        t, repo = self._ready()
+        if repo is None:
+            return False
+        folder = self.folder(repo)
+        if folder is None:
+            self._say("Switching member needs a team: use Make it a team… first.")
+            return False
+        try:
+            members = folder.members()
+            people = folder.everyone()
+        except OSError:
+            self._say("The shared copy cannot be reached right now.", True)
+            return False
+        me = repo.user
+        rows = []
+        for n in sorted(members, key=lambda n: (members[n].get("role") != tf.MANAGER,
+                                                n.lower())):
+            comps = (people.get(n) or {}).get("computers") or {}
+            rows.append({"name": n, "role": members[n].get("role", tf.CURATOR),
+                         "me": clean_name(n).lower() == clean_name(me).lower(),
+                         "where": ", ".join(f"{c.get('host', '?')} ({_day(c.get('last', ''))})"
+                                            for c in comps.values()) or "has not joined yet"})
+        if not name:
+            name = tp.ask_member(self.owner, rows, me)
+        if not name or clean_name(name).lower() == clean_name(me).lower():
+            return False
+        if name not in members:
+            self._say(f"\"{name}\" is not a member of the team.", True)
+            return False
+        if repo.merging():
+            self._say("Two versions are still open (a merge is not finished). Settle "
+                      "them first, then switch member.", True)
+            return False
+        # trust-based (qian 2026-11-23): anyone may work as another name, after one
+        # click, and everyone sees it in Activity
+        role_word = "manager" if members[name].get("role") == tf.MANAGER else "curator"
+        if QMessageBox.question(
+                self.owner, "Switch member",
+                f"Work as {name} ({role_word}) on this computer?\n\nYour edits stay saved "
+                f"under {me}. Everyone sees in Activity that this computer now works as "
+                f"{name}.") != QMessageBox.StandardButton.Yes:
+            return False
+
+        def work():
+            self._commit_pending(t, repo)          # under the name that made the edits
+            repo.user = name
+            self._my_branch(repo)
+
+        _r, err = self._busy(work)
+        if err:
+            repo.user = me
+            self._say(err, True)
+            return False
+        t.doc.curator = name
+        t.doc.id_tag = clean_name(name)
+        QSettings().setValue(_NAME_KEY, name)
+        self._claims_key = None
+        self._blocks_sig = None
+        self._reload(t)
+        try:
+            self._seen(repo)
+        except OSError:
+            pass
+        role = role_word
+        try:
+            _cid, host = this_computer()
+            folder.add_event(me, f"this computer ({host}) now works as {name}", kind="role")
+            folder.add_event(name, f"works on {host} now (was {me} there)", kind="role")
+        except OSError:
+            pass
+        self.last_result = f"You now work as {name} ({role}), on the branch {repo.head}."
+        self.editor.refresh()
+        return True
+
     def switch_branch(self) -> None:
         t, repo = self._ready()
         if repo is None:
@@ -3333,6 +3222,18 @@ class TeamMenu(TeamMore):
 
     # the menu -----------------------------------------------------------------
 
+    def add_name(self) -> str:
+        """Add a member…: a name and a role (Curator or Manager), managers only."""
+        from genomebrowser.widgets.team_panel import add_user
+
+        return add_user(self)
+
+    def settings_window(self) -> None:
+        """Team settings: shared database, members, block size, branch, in one window."""
+        from genomebrowser.widgets.team_panel import open_settings
+
+        open_settings(self)
+
     def fill(self, menu: QMenu) -> None:
         menu.clear()
         state = self.state()
@@ -3356,3 +3257,7 @@ class TeamMenu(TeamMore):
             menu.addAction(text, getattr(self, slot)).setEnabled(state["enabled"][key])
             if key in ("join", "sync", "resolve", "gene"):
                 menu.addSeparator()
+
+
+# the Team page of the rail lives in its own module (it imports this one lazily)
+from genomebrowser.widgets.team_panel import TeamPanel  # noqa: E402,F401

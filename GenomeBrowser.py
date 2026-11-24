@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parent
 _HANDED_OVER = "GENOMEBROWSER_LAUNCHED"
 _BUNDLED = "GENOMEBROWSER_BUNDLED"           # set inside the app bundle: do not start it again
 _LIBS = "import numpy, PySide6.QtWidgets"
-_RUST_API = 2                            # rust/src/lib.rs "API": built again when older
+_RUST_API = 4                            # rust/src/lib.rs "API": built again when older
 _PROBE = _LIBS + f", genomebrowser_rs; assert genomebrowser_rs.API >= {_RUST_API}"
 _RUST_HELP = ("GenomeBrowser needs its Rust helpers and could not build them. Install Rust "
               "from https://rustup.rs, then run rust/build.sh in "

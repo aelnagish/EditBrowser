@@ -302,12 +302,49 @@ def test_approve_and_confirm_people_progress_and_comments(qapp, tmp_path, monkey
     a.go_to_transcript("t2")
     a.refresh()
     assert not a.panel.comment_btn.isHidden()
-    assert a.panel.comment_btn.text() == "💬 1 comment"
+    assert a.panel.comment_btn.text() == "💬 2 comments"      # the comment + reply
     assert a.panel.comment_note.text() == "Alice: Done"
+    # one conversation per gene (qian): Comment on a gene with comments opens it;
+    # the author edits her line, the reply goes under it
+    from PySide6.QtWidgets import QDialog
+
+    from genomebrowser.widgets import team_live as tl
+
+    seen = []
+
+    def run(dialog):
+        seen.append(dialog)
+        mine = next(e for e in [dialog.threads[0]] + dialog.threads[0]["replies"]
+                    if e["by"] == "Alice")
+        dialog.edits[mine["id"]] = "Done, moved the 3' end"
+        dialog.reply.setPlainText("And the 5' end too")
+        dialog.choice = "reply"
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(tl.ThreadDialog, "exec", run)
+    assert a.team.comment_on("gene", "g2", "c:1,000") is None
+    assert len(seen) == 1 and len(a.team.threads_about("gene", "g2")) == 1
+    a.team._threads_key = None
+    [h2] = a.team.threads_about("gene", "g2")
+    # (written in the same second: compared without their order)
+    assert sorted(r["text"] for r in h2["replies"]) == ["And the 5' end too",
+                                                        "Done, moved the 3' end"]
+    edited = next(r for r in h2["replies"] if r["text"].startswith("Done"))
+    assert edited.get("edited")
+    # someone else's edit of her line does not count
+    tf.TeamFolder(shared).edit_comment("Bob", edited["id"], "nope")
+    a.team._threads_key = None
+    assert "nope" not in [r["text"] for r in
+                          a.team.threads_about("gene", "g2")[0]["replies"]]
     a.go_to_transcript("t1")
     a.refresh()
-    assert a.panel.comment_btn.text() == "💬 Comment…"
+    assert a.panel.comment_btn.isHidden()        # no comments: no 💬 row (qian)
     assert a.panel.comment_note.isHidden()
+    from PySide6.QtWidgets import QMenu
+
+    menu = QMenu()
+    a.team.fill_comment_entries(menu, at, "g1")
+    assert [x.text() for x in menu.actions()] == ["Add comment…"]
     # the activity list has the lines of both
     texts = [e["text"] for e in tf.TeamFolder(shared).activity()]
     assert any(t.startswith("shared") for t in texts) and any("commented" in t for t in texts)
@@ -334,7 +371,21 @@ def test_my_region_and_the_arrival_strip(qapp, tmp_path, monkeypatch):
     lines, amber = b.team.arrival_lines(b.team.repo())
     assert any(x.startswith("Alice: took block 2") for x in lines) and not amber
     b.team._arrived_now([str(shared)])
-    assert b.team._strip.isVisible() and b.team._remote_new
+    # nothing new in the shared database yet (she only took a block): no "Get now"
+    # the news never floats over the tracks: the Team tab and panel hold it
+    assert b.team._strip is None and not b.team._remote_new
+    assert any(x.startswith("Alice: took block 2") for x in b.team.news())
+    assert not b.team._news_get                       # nothing to get yet
+    from PySide6.QtWidgets import QFrame
+
+    assert not [w for w in b.canvas.findChildren(QFrame) if w.objectName() == "arrivalStrip"]
+    b.team_panel.refresh()
+    rows = b.team_panel.waiting_lines()
+    assert any("new from teammates" in r for r in rows), rows
+    b.team.ack_arrivals()
+    assert b.team.news() == []
+    b.team_panel.refresh()
+    assert not any("new from teammates" in r for r in b.team_panel.waiting_lines())
     # an approval of hers makes her work go out by itself (no Sync click)
     a.go_to_transcript("t2")
     a.toggle_approve()
@@ -732,11 +783,28 @@ def test_problem_button_marks_by_hand_and_clears_the_checks(qapp, tmp_path,
     assert row[3] == "mark:approved_problem"         # ⊗: approved, but ✕
     shown = [k for _t, k in ge.SHOW]
     assert "weak" not in shown and "weak_new" not in shown and "evidence" not in shown
-    assert ge.SHOW[0] == ("With problem", "check")
+    assert ge.SHOW[:2] == (("All genes", "all"), ("With problem", "check"))
     g.toggle_weak()                                  # on again: cleared, nothing kept
     tr = t.doc.find("t2")[1]
     assert gm.curator_flag(tr) == "" and "curation_reason" not in tr.attrs
     assert not g.is_problem(tr)
+    # a gene an edit takes out of the list stays where it was, picked, until
+    # another gene is picked (qian: the row must not vanish under the click)
+    g.toggle_approve()                               # back to not approved
+    lst.set_mode("open")
+    lst.fill()
+    assert any(r[5] == "t2" for r in lst.model.rows)
+    g.go_to_transcript("t2")
+    lst.fill()
+    g.toggle_approve()                               # leaves Not approved
+    lst.fill()
+    assert any(r[5] == "t2" for r in lst.model.rows)
+    assert lst.model.rows[lst.view.currentIndex().row()][5] == "t2"
+    assert lst.model.rows[lst.view.currentIndex().row()][2].startswith("Approved")
+    g.go_to_transcript("t1")
+    lst.fill()
+    assert not any(r[5] == "t2" for r in lst.model.rows)
+    lst.set_mode("check")
     panel.close()
 
 
@@ -773,17 +841,52 @@ def test_old_needs_review_status_reads_as_not_reviewed(qapp, tmp_path):
 
 
 def test_unsure_dialog_reason_drop_down_and_note(qapp):
-    """The Unsure box: a drop-down of reasons (the transcript's warnings first, else
-    "RNA support is weak") and a note; the GFF gets both, joined by "; "."""
+    """The Mark as a problem box: one editable drop-down (qian 2026-11-23): the
+    transcript's warnings first (else "RNA support is weak"), or one's own text."""
     from genomebrowser.widgets import gene_editor as ge
 
     d = ge.UnsureDialog(None)
-    assert d.reason.currentText() == "RNA support is weak"
-    assert d.text() == "RNA support is weak"
-    d.note.setText("only 2 reads over intron 3")
-    assert d.text() == "RNA support is weak; only 2 reads over intron 3"
-    d.reason.setCurrentIndex(d.reason.count() - 1)          # Other (type below)
+    assert d.reason.isEditable() and d.text() == "RNA support is weak"
+    assert not hasattr(d, "note")
+    d.reason.setCurrentIndex(2)
+    assert d.text() == ge.UNSURE_REASONS[2]
+    d.reason.setEditText("only 2 reads over intron 3")
     assert d.text() == "only 2 reads over intron 3"
     w = ge.UnsureDialog(None, "Intron 2: no reads")
-    assert w.reason.currentText() == "Its warnings: Intron 2: no reads"
     assert w.text() == "Intron 2: no reads"
+
+
+def test_comment_windows_look_like_the_help_windows(qapp):
+    """Comment and thread windows: the rail's chevron combo, grey rounded buttons
+    (no blue), the lines as cards (qian 2026-11-23)."""
+    from PySide6.QtWidgets import QFrame, QPushButton
+
+    from genomebrowser.widgets import team_live as tl
+
+    d = tl.CommentDialog(None, "Comment", "On gene g1", ["Alice"], "Alice")
+    assert d.to.isHidden()                        # for everyone: no "To"
+    names = {b.text(): b.objectName() for b in d.findChildren(QPushButton)}
+    assert names == {"Cancel": "helpButton", "Add": "helpButton"}
+    d.text.setPlainText(" hi ")
+    assert d.values()[1] == "hi"
+    h = {"id": "a1", "by": "Bob", "at": "2026-11-23T10:00:00", "text": "check",
+         "to": "Alice", "replies": [{"id": "a2", "by": "Alice",
+                                     "at": "2026-11-23T11:00:00", "text": "done"}]}
+    t = tl.ThreadDialog(None, h, "On gene g1", me="Alice")
+    assert len([f for f in t.findChildren(QFrame) if f.objectName() == "threadCard"]) == 2
+    # only her own line has "Edit"
+    from PySide6.QtWidgets import QToolButton
+
+    assert [b.text() for b in t.findChildren(QToolButton)].count("Edit") == 1
+    t.reply.setPlainText("ok")
+    t.send.click()
+    assert t.choice == "reply" and t.text() == "ok"
+    # Close and Mark done end the window (a button named "done" hid QDialog.done)
+    t2 = tl.ThreadDialog(None, h, "On gene g1")
+    t2.show()
+    t2.done_btn.click()
+    assert t2.choice == "done" and t2.result() == 1 and not t2.isVisible()
+    t3 = tl.ThreadDialog(None, h, "On gene g1")
+    t3.show()
+    next(b for b in t3.findChildren(QPushButton) if b.text() == "Close").click()
+    assert not t3.isVisible()

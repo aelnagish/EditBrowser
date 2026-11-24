@@ -84,7 +84,7 @@ def test_help_menu_after_view(qapp, tmp_path):
         titles = [a.text() for a in win.menuBar().actions()]
         assert titles.index("&Help") == titles.index("&View") + 1
         items = [a.text() for a in win.help_menu.actions()]
-        assert items == ["Shortcuts", "Colour and symbol scheme"]
+        assert items == ["Shortcuts", "Colour and symbol scheme", "Gene checks", "Manual"]
         sc = win.show_shortcuts()
         assert sc.isVisible() and len(sc.sections) >= 6
         assert win.show_shortcuts() is sc            # brought forward, not a second one
@@ -96,7 +96,24 @@ def test_help_menu_after_view(qapp, tmp_path):
         sc.close()
         cw = win.show_colour_scheme()
         assert cw.isVisible()
+        # the checks are apart from the colours (qian 2026-11-24)
+        assert not {"Intron checks", "CDS checks"} & {s.title for s in cw.sections}
         cw.close()
+        gc = win.show_gene_checks()
+        assert [s.title for s in gc.sections] == ["Intron checks", "CDS checks",
+                                                  "Predicted isoforms"]
+        gc.search.setText("retains")
+        assert [s.title for s in gc.sections if not s.isHidden()] == ["Predicted isoforms"]
+        gc.close()
+        # Help › Manual: one topic per entry on the left, searched (qian 2026-11-24)
+        mw = win.show_manual()
+        assert mw.isVisible() and win.show_manual() is mw
+        assert [s.title for s in mw.sections] == ["Predict isoforms from reads",
+                                                  "How isoforms are predicted"]
+        mw.search.setText("pre-mRNA")
+        assert [s.title for s in mw.sections if not s.isHidden()] == [
+            "How isoforms are predicted"]
+        mw.close()
     finally:
         win.close()
         win.deleteLater()

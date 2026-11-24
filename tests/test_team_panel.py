@@ -1,0 +1,494 @@
+"""The Team page of the rail (team_panel.py): people and their progress, no ⋯ menu,
+no block list; what waits for you as rows that open with a click."""
+
+from pathlib import Path
+
+from genome_vcs import team_files as tf
+from tests.test_team_curation_v3 import _two
+
+
+def test_bar_pieces_and_the_piece_under_the_mouse(qapp):
+    from genomebrowser.widgets import team_panel as tp
+
+    bar = tp.ProgressBar(10)
+    bar.resize(200, 10)
+    bar.set_pieces([(0.25, "#3d7be0", False, "a"), (0.0, "#3d7be0", True, "none"),
+                    (0.001, "#1e9e5a", True, "b")], "rest")
+    assert [(round(x), round(w), tip) for x, w, tip in bar.spans()] == \
+        [(0, 50, "a"), (50, 2, "b")]              # nothing for 0; never thinner than 2 px
+    assert bar.tip_at(10) == "a" and bar.tip_at(51) == "b" and bar.tip_at(120) == "rest"
+    bar.set_pieces([(0.8, "#3d7be0", False, "a"), (0.8, "#1e9e5a", False, "b")])
+    assert sum(w for _x, w, _t in bar.spans()) == 200       # never past the end
+    assert not bar.grab().isNull()
+    assert tp.pct(1, 3) == 33 and tp.pct(5, 0) == 0 and tp.pct(9, 3) == 100
+
+
+def test_the_team_page_is_about_people(qapp, tmp_path, monkeypatch):
+    from genomebrowser.widgets import team_panel as tp
+    from genomebrowser.widgets import team_ui
+
+    assert team_ui.TeamPanel is tp.TeamPanel
+    bob, alice, said, shared = _two(qapp, tmp_path, monkeypatch)
+    b, a = bob.genes, alice.genes
+    bt = b.track()
+    p = b.team_panel
+    b.refresh()
+    # no ⋯ menu, no block list or block buttons, no branch / shared lines
+    assert p.more.isHidden() and p.more.width() == 0
+    for gone in ("blocks_text", "go_block", "next_gene", "branch", "where", "gene_line",
+                 "activity", "comments"):
+        assert not hasattr(p, gone), gone
+    assert p.buttons["take"].isHidden() and not p.buttons["sync"].isHidden()
+    assert p.buttons["sync"].objectName() == "railButton"          # grey, not blue
+    assert p.me.full_text() == "Bob" and p.role.full_text() == "Manager"
+    assert not p.add_name.isHidden() and not p.settings_btn.isHidden()
+    a.refresh()
+    assert a.team_panel.add_name.isHidden()                # Alice is no manager
+
+    # Alice takes a block and approves a gene; Bob sees her numbers without a Sync
+    a.team.take_block()
+    a.go_to_transcript("t1")
+    a.toggle_approve()
+    assert a.team.sync()
+    a.team._heartbeat(force=True)
+    b.team.claims(b.team.repo(bt), fresh=True)
+    b.refresh()
+    m = p.model
+    rows = {r["name"]: r for r in m["people"]}
+    assert m["total"] == 3 and m["done"] == 1 and m["confirmed"] == 0
+    assert rows["Alice"]["genes"] == 1 and rows["Alice"]["own"] == 1
+    assert rows["Alice"]["base"] == 1 and rows["Bob"]["base"] == 3   # no block: of all genes
+    assert rows["Bob"]["live"] and rows["Bob"]["line"].endswith("you")
+    assert p.percent.text() == "33%"
+    assert p.total.full_text() == "1 of 3 genes approved"
+    assert p.total2.full_text() == "0 confirmed · 1 waiting"
+    # members: photo, name and role; no bars and no numbers (qian 2026-11-23)
+    assert not hasattr(p, "person_rows") and not hasattr(tp, "PersonBar")
+    assert [(r.name, r.role.text()) for r in p.member_rows] == [("Bob", "Manager"),
+                                                               ("Alice", "Curator")]
+    assert p.members_head.text() == "Members · 2" and not p.members_head.isHidden()
+    assert not p.member_rows[1].findChildren(tp.ProgressBar)
+    assert "1 block taken" in p.member_rows[1].tip()[1]
+    # where the shared database is: file name and folder; a click shows it
+    assert not p.shared_box.isHidden() and p.shared_path() == str(shared)
+    assert p.shared_name.full_text() == Path(str(shared)).name
+    assert p.shared_dir.full_text() == tp.short_path(str(Path(str(shared)).parent))
+    assert tp.short_path(str(Path.home() / "Dropbox" / "team")) == "~/Dropbox/team"
+    shown = []
+    monkeypatch.setattr("genomebrowser.ui.platform.reveal_in_file_manager", shown.append)
+    p.reveal_shared()
+    assert shown == [Path(str(shared))]
+    assert any("Alice: 1 gene approved, waiting for a manager" == t
+               for _s, _c, _pale, t in p.team_bar.pieces)
+    pale = [x for x in p.team_bar.pieces if x[3].startswith("Alice") and x[0] > 0]
+    assert len(pale) == 1 and pale[0][2] is True and abs(pale[0][0] - 1 / 3) < 1e-9
+    assert not p.grab().isNull()
+    # unchanged numbers: nothing is built again
+    model, first = p.model, p.member_rows[0]
+    b.refresh()
+    assert p.model is model and p.member_rows[0] is first
+
+    # Bob gets her work: one row "1 checked gene to confirm"; a click opens Approval
+    assert b.team.sync()
+    b.refresh()
+    assert "1 checked gene to confirm" in p.waiting_lines()
+    opened = []
+    monkeypatch.setattr(team_ui.TeamMenu, "approval_dialog", lambda self: opened.append(1))
+    b.refresh()
+    row = next(r for r in p.todo_rows if "to confirm" in r.text)
+    row.slot()
+    assert opened == [1]
+    # he confirms it: full colour for Alice, nothing waits
+    b.team.review_genes(["g1"], "confirmed")
+    a.team.sync()
+    a.team._heartbeat(force=True)
+    b.refresh()
+    assert p.model["confirmed"] == 1
+    assert p.total2.full_text() == "1 confirmed · 0 waiting"
+    assert not any("to confirm" in x for x in p.waiting_lines())
+
+    # a comment for Bob: one row; with nothing waiting the box is not there at all
+    tf.TeamFolder(shared).add_comment("Alice", "Is exon 1 real?", to="Bob")
+    b.team._threads_key = None
+    b.refresh()
+    assert any(x.startswith("1 comment for you") for x in p.waiting_lines()), p.waiting_lines()
+
+
+def test_team_settings_window_and_menu(qapp, tmp_path, monkeypatch):
+    from genomebrowser.widgets import team_panel as tp
+    from genomebrowser.widgets import team_ui
+
+    bob, alice, said, shared = _two(qapp, tmp_path, monkeypatch)
+    b, a = bob.genes, alice.genes
+    d = tp.TeamSettingsDialog(b.team)
+    # four rows (qian 2026-11-23): no "Merging and evidence", no "Earlier work"
+    assert list(d.buttons) == ["relink", "curator_names", "set_block_size", "switch_member"]
+    assert d.values["switch_member"] == "Bob · Manager\nBranch curator/Bob"
+    assert d.buttons["switch_member"].text() == "Switch member…"
+    assert all(x.objectName() == "helpButton" for x in d.buttons.values())
+    assert d.close_btn.objectName() == "helpButton"
+    assert d.values["path"] == str(shared) and d.values["relink"].startswith(shared.name)
+    assert d.values["curator_names"].startswith("2 members, 1 manager")
+    keys = {k: s for k, _t, s in team_ui.TeamMenu.COMMANDS}
+    assert keys["merging"] == "team_settings" and keys["bring"] == "bring_own_dialog"
+    assert d.buttons["set_block_size"].isEnabled()                 # Bob is the manager
+    assert not tp.TeamSettingsDialog(a.team).buttons["set_block_size"].isEnabled()
+    # a button runs its command with the window still open, then shows the new values
+    ran = []
+    monkeypatch.setattr(team_ui.TeamMenu, "curator_names",
+                        lambda self: (ran.append(d.isHidden()),
+                                      tf.TeamFolder(shared).add_member("Carol", by="Bob")))
+    d.show()
+    d.buttons["curator_names"].click()
+    assert ran == [False] and not d.isHidden() and d.result() == 0
+    assert d.values["curator_names"].startswith("3 members, 1 manager")
+    d.close()
+    # the Team menu's "Team settings…" is this window
+    shown = []
+    monkeypatch.setattr(tp.TeamSettingsDialog, "exec", lambda self: shown.append(self))
+    slot = {k: s for k, _t, s in team_ui.TeamMenu.COMMANDS}["settings"]
+    getattr(b.team, slot)()
+    assert len(shown) == 1
+
+
+def test_add_a_user_with_a_role(qapp, tmp_path, monkeypatch):
+    """+ Add a member…: a name and Curator / Manager; a name in the team cannot be added."""
+    from genomebrowser.widgets import team_panel as tp
+    from genomebrowser.widgets import team_ui
+
+    bob, alice, said, shared = _two(qapp, tmp_path, monkeypatch)
+    b = bob.genes
+    b.refresh()
+    assert b.team_panel.add_name.text() == "+ Add a member…"
+    assert ("add_name", "Add a member…", "add_name") in team_ui.TeamMenu.COMMANDS
+    d = tp.AddUserDialog(bob, ["Bob", "Alice"])
+    assert [d.role.itemText(i) for i in range(d.role.count())] == ["Curator", "Manager"]
+    assert not d.add.isEnabled()                         # no name yet
+    d.name.setText("alice")
+    assert not d.add.isEnabled() and "in the team already" in d.hint.text()
+    assert not any("They pick this name" in x.text() for x in d.findChildren(tp.QLabel))
+    d.name.setText("Carol")
+    d.role.setCurrentIndex(1)
+    assert d.add.isEnabled() and "final confirmation" in d.hint.text()
+    assert d.values() == ("Carol", tf.MANAGER)
+    assert d.add.objectName() == "helpButton" and d.role.objectName() == "railCombo"
+    # the panel's button and the Team menu both add the user with that role
+    monkeypatch.setattr(tp, "ask_user", lambda *a, **k: ("Carol", tf.MANAGER))
+    assert b.team.add_name() == "Carol"
+    folder = tf.TeamFolder(shared)
+    assert folder.role("Carol") == tf.MANAGER
+    monkeypatch.setattr(tp, "ask_user", lambda *a, **k: ("Dan", tf.CURATOR))
+    b.team_panel.add_name.click()
+    assert folder.role("Dan") == tf.CURATOR
+    assert "Dan" in [r["name"] for r in b.team_panel.model["people"]]
+    monkeypatch.setattr(tp, "ask_user", lambda *a, **k: ("", ""))
+    assert b.team.add_name() == ""
+    assert alice.genes.team.add_name() == ""             # Alice is no manager
+
+
+def test_approval_window_in_the_comment_window_style(qapp, tmp_path, monkeypatch):
+    from genomebrowser.widgets import team_ui
+
+    bob, alice, said, shared = _two(qapp, tmp_path, monkeypatch)
+    b, a = bob.genes, alice.genes
+    d = team_ui.ReviewDialog(b.team, b.track(), b.team.repo())
+    assert d._subtitle() == "Confirm what the curators checked, or return a gene with a note."
+    assert d.view.objectName() == "railCombo" and d.who.objectName() == "railCombo"
+    for btn in (d.go, d.confirm, d.confirm_all, d.ret, d.back):
+        assert btn.objectName() == "helpButton" and not btn.isHidden()
+    assert not d.table.showGrid() and not hasattr(d, "note")
+    hers = team_ui.ReviewDialog(a.team, a.track(), a.team.repo())
+    assert "A manager (Bob) confirms" in hers._subtitle()
+    assert not hers.go.isHidden() and hers.confirm.isHidden() and hers.ret.isHidden()
+
+
+def test_report_and_the_block_size_lock(qapp, tmp_path, monkeypatch):
+    """Report: genes, confirmed, transcripts and length per person and for the team,
+    each with its share; a new block size leaves the taken blocks as they are."""
+    from genomebrowser.widgets import team_panel as tp
+
+    bob, alice, said, shared = _two(qapp, tmp_path, monkeypatch)
+    b, a = bob.genes, alice.genes
+    d = tp.TeamSettingsDialog(b.team)
+    assert d.buttons["set_block_size"].isEnabled()             # nothing taken yet
+    a.team.take_block()
+    b.team.claims(b.team.repo(), fresh=True)
+    d = tp.TeamSettingsDialog(b.team)
+    assert d.buttons["set_block_size"].isEnabled()             # also with a block taken
+    assert "1 taken. A new size changes only the free blocks" in d.values["set_block_size"]
+
+    a.go_to_transcript("t1")
+    a.toggle_approve()
+    assert a.team.sync() and b.team.sync()
+    b.team.review_genes(["g1"], "confirmed")
+    b.refresh()
+    m = tp.report_model(b.team, b.team.repo(), b.track())
+    assert (m["genes_all"], m["transcripts_all"]) == (3, 3)
+    assert m["bp_all"] == 301 + 401 + 601 and m["genome_bp"] == 4000
+    rows = {r["name"]: r for r in m["people"]}
+    assert rows["Alice"] == {"name": "Alice", "role": "curator", "genes": 1, "confirmed": 1,
+                             "transcripts": 1, "bp": 301}
+    assert rows["Bob"]["genes"] == 0 and rows["Bob"]["role"] == tf.MANAGER
+    assert m["team"]["genes"] == 1 and m["team"]["bp"] == 301
+    dlg = tp.ReportDialog(bob, m)
+    assert dlg.rows[-1][0] == "Team" and dlg.rows[-1][1] == "1  (33%)"
+    assert dlg.rows[-1][5] == "7.5%"                           # 301 of 4,000 bp
+    assert dlg.table.horizontalHeaderItem(1).toolTip().startswith("Genes whose every")
+    assert dlg.table_text().splitlines()[0].startswith("Person\tGenes approved")
+    assert tp._share(1, 3000) == "<0.1%" and tp._share(0, 5) == "0%" and tp._share(1, 0) == ""
+    assert b.team_panel.report_link.text() == "Report"
+    # without the team: a plain table; with it, a person's row opens their progress
+    assert dlg.show_person.isHidden() and dlg.person_at(0) is None
+
+
+def test_a_block_holds_at_least_200_genes(qapp, tmp_path, monkeypatch):
+    from genomebrowser.widgets import team_ui
+
+    bob, alice, said, shared = _two(qapp, tmp_path, monkeypatch)
+    asked = []
+    monkeypatch.setattr(team_ui.QInputDialog, "getInt",
+                        lambda *a, **k: (asked.append(a[3:6]), (250, True))[1])
+    assert bob.genes.team._ask_block_size(1) == 250
+    assert asked == [(200, 200, 100000)]            # starts at and never under 200
+    assert team_ui.TeamMenu.MIN_BLOCK_GENES == 200
+
+
+def test_a_click_on_a_person_shows_their_progress(qapp, tmp_path, monkeypatch):
+    """No jump to their region: a window with their numbers, blocks and last actions;
+    Go to block is a button inside it."""
+    from genomebrowser.widgets import team_panel as tp
+    from genomebrowser.widgets import team_ui
+
+    bob, alice, said, shared = _two(qapp, tmp_path, monkeypatch)
+    b, a = bob.genes, alice.genes
+    a.team.take_block()
+    arepo = a.team.repo()
+    [mine] = a.team.my_blocks(arepo)
+    [gid] = a.team.blocks(arepo).get(mine).genes           # blocks of one gene
+    a.go_to_transcript("t" + gid[1:])
+    a.toggle_approve()
+    assert a.team.sync() and b.team.sync()
+    a.team._heartbeat(force=True)
+    b.team.claims(b.team.repo(), fresh=True)
+    b.refresh()
+    went, opened = [], []
+    monkeypatch.setattr(team_ui.TeamMenu, "go_to_person", lambda self, n: went.append(n))
+    monkeypatch.setattr(tp.PersonDialog, "exec", lambda self: opened.append(self))
+    # a click on a member of the Team page opens their details
+    next(r for r in b.team_panel.member_rows if r.name == "Alice").on_click(None)
+    assert went == [] and len(opened) == 1 and opened[0].model["own"] == 1
+    opened.clear()
+    reports = []
+    monkeypatch.setattr(tp.ReportDialog, "exec", lambda self: reports.append(self))
+    tp.open_report(b.team)                                  # the panel's Report link
+    [rep] = reports
+    names = [r["name"] for r in rep.model["people"]]
+    assert not rep.show_person.isHidden() and not rep.show_person.isEnabled()
+    rep.table.selectRow(rep.table.rowCount() - 1)           # the Team row: no one
+    assert not rep.show_person.isEnabled()
+    rep.table.selectRow(names.index("Alice"))
+    assert rep.show_person.isEnabled()
+    rep.show_person.click()
+    assert went == [] and len(opened) == 1
+    rep.open_row(rep.table.rowCount() - 1)
+    assert len(opened) == 1
+    d = opened[0]
+    m = d.model
+    assert (m["genes"], m["confirmed"], m["waiting"], m["transcripts"]) == (1, 0, 1, 1)
+    assert m["own"] == 1 and m["left"] == 0 and m["bp"] > 0
+    [blk] = m["blocks"]
+    assert (blk["genes"], blk["approved"], blk["confirmed"]) == (1, 1, 0)
+    assert d.tiles["approved"] == "1" and d.tiles["waiting"] == "1"
+    assert d.table.rowCount() == 1 and d.table.item(0, 2).text() == "1 of 1  (100%)"
+    assert any("took block" in text for text, _ago in m["events"]), m["events"]
+    # Go to block: only with a block picked, and it is the one way to the genome
+    assert not d.go.isHidden() and not d.go.isEnabled()
+    blocks = []
+    monkeypatch.setattr(team_ui.TeamMenu, "_go_to_block", lambda self, x: blocks.append(x))
+    d.table.selectRow(0)
+    assert d.go.isEnabled()
+    d._go()
+    assert [x.number for x in blocks] == [blk["number"]]
+    # someone with no block: no table, no Go to
+    rep.table.cellDoubleClicked.emit(names.index("Bob"), 0)
+    d2 = opened[1]
+    assert d2.table.isHidden() and d2.go.isHidden() and d2.tiles["problem"] == "–"
+
+
+def test_history_window_in_the_comment_style(qapp, tmp_path, monkeypatch):
+    """qian 2026-11-23: title + grey line, table without grid and with dates one can
+    read, a light selection, small grey buttons."""
+    import datetime as dt
+
+    from genomebrowser.widgets import team_ui
+
+    now = dt.datetime.now(dt.timezone.utc)
+    assert team_ui._when(now.isoformat()).startswith("Today ")
+    y = (dt.datetime.now().astimezone() - dt.timedelta(days=1)).isoformat()
+    assert team_ui._when(y).startswith("Yesterday ")
+    assert team_ui._when("2020-03-05T10:20:00+00:00").count("2020") == 1
+    assert team_ui._when("nonsense") == "nonsense"
+
+    bob, alice, said, shared = _two(qapp, tmp_path, monkeypatch)
+    d = team_ui.HistoryDialog(bob.genes.team, bob.genes.team.repo())
+    assert d.rows and d.table.rowCount() == len(d.rows)
+    assert d.table.columnCount() == 3 and not d.table.showGrid()
+    assert d.table.item(0, 0).text().startswith("Today ")
+    assert "rgba(61,123,224,0.18)" in d.table.styleSheet()
+    for b in (d.revert, d.restore, d.export, d.close_btn):
+        assert b.objectName() == "helpButton"
+    assert d.revert.text() == "Undo this save point" and d.revert.isEnabled()
+    assert d.rows[0].short in d.details.toPlainText()
+    assert "T" not in d.details.toPlainText().split("\n")[1].split("·")[1]
+
+
+def test_a_new_block_size_keeps_the_taken_blocks(tmp_path):
+    """qian 2026-11-23: the size can change with blocks taken; those keep their genes
+    and number, the free genes between them are cut again and get new numbers."""
+    folder = tf.TeamFolder(tmp_path / "ann.team.gvcs")
+    folder.add_member("Bob", tf.MANAGER, by="Bob")
+    folder.add_member("Alice", tf.CURATOR, by="Bob")
+    places = {f"g{i:03d}": ("c", 100 * i, 100 * i + 50, "+") for i in range(1, 101)}
+    folder.set_value("block_genes", 10)
+    before = tf.Blocks(places, *folder.block_setup())
+    assert len(before) == 10 and not before.layout
+    assert folder.take("Alice", 3) and folder.take("Bob", 7)
+    kept, free = folder.resize_free_blocks(places, 25)
+    after = tf.Blocks(places, *folder.block_setup())
+    assert (kept, free) == (2, 3) and after.layout and folder.block_size() == 25
+    # in genome order: 20 free genes, block 3, 30 free (25 + 5 joined), block 7, 30 free
+    assert [(b.number, len(b.genes)) for b in after.blocks] == [
+        (11, 20), (3, 10), (12, 30), (7, 10), (13, 30)]
+    for k in (3, 7):
+        assert after.get(k).genes == before.get(k).genes
+    assert sorted(g for b in after.blocks for g in b.genes) == sorted(places)
+    assert after.get(1) is None and after.of("g001") == 11
+    assert set(folder.claims()) == {3, 7}
+    assert after.next_free("Alice", folder.claims()) in (11, 12, 13)
+    assert set(after.order_for("Alice")) == {3, 7, 11, 12, 13}
+    # again, later: numbers are never used twice
+    assert folder.take("Alice", 12)
+    folder.resize_free_blocks(places, 10)
+    again = tf.Blocks(places, *folder.block_setup())
+    assert [(b.number, len(b.genes)) for b in again.blocks] == [
+        (14, 10), (15, 10), (3, 10), (12, 30), (7, 10), (16, 10), (17, 10), (18, 10)]
+    # nothing taken: a plain new size, numbered from 1
+    for name, k in (("Alice", 3), ("Alice", 12), ("Bob", 7)):
+        folder.give_back(name, k)
+    assert folder.resize_free_blocks(places, 50) == (0, 2)
+    plain = tf.Blocks(places, *folder.block_setup())
+    assert [b.number for b in plain.blocks] == [1, 2] and not plain.layout
+    # a layout that does not fit the genes is not used
+    assert not tf.Blocks(places, 50, [[5, 0, 10]]).layout
+
+
+def test_remove_a_member_asks_and_can_be_undone(qapp, tmp_path, monkeypatch):
+    """qian 2026-11-23: Remove warns first, the removed name stays (grey) and Restore
+    brings it back; their work is kept; only a manager touches the members."""
+    import pytest
+
+    from genomebrowser.widgets import team_panel as tp
+    from genomebrowser.widgets import team_ui
+
+    bob, alice, said, shared = _two(qapp, tmp_path, monkeypatch)
+    b, a = bob.genes, alice.genes
+    folder = tf.TeamFolder(shared)
+    a.team.take_block()
+    a.go_to_transcript("t1")
+    a.toggle_approve()
+    assert a.team.sync() and b.team.sync()
+    [held] = [k for k, c in folder.claims().items() if c["name"] == "Alice"]
+    log = [(c.author, c.message) for c in b.team.repo().log()]
+
+    # a curator: the list, and nothing to press
+    hers = team_ui.MembersDialog(a.team, folder, "Alice")
+    for btn in (hers.add, hers.role, hers.remove, hers.restore):
+        assert btn.isHidden()
+    assert "Only managers (Bob)" in hers.note.text()
+    for call in (lambda: folder.remove_member("Bob", by="Alice"),
+                 lambda: folder.set_role("Alice", tf.MANAGER, by="Alice"),
+                 lambda: folder.restore_member("Bob", by="Alice")):
+        with pytest.raises(ValueError, match="Only a manager"):
+            call()
+
+    d = team_ui.MembersDialog(b.team, folder, "Bob")
+    d.table.selectRow(d.names().index("Alice"))
+    asked = []
+    monkeypatch.setattr(tp, "confirm", lambda *x: (asked.append(x[1:]), False)[1])
+    d._remove()                                              # Cancel: nothing happens
+    assert len(asked) == 1 and asked[0][0] == "Remove Alice?"
+    assert "kept" in asked[0][1] and "Restore" in asked[0][1]
+    assert folder.role("Alice") == tf.CURATOR
+    monkeypatch.setattr(tp, "confirm", lambda *x: True)
+    d._remove()
+    assert folder.role("Alice") == "" and d.names() == ["Bob"]
+    assert d.removed_names() == ["Alice"] and d.current() == "Alice"
+    assert d.table.item(1, 1).text() == "Removed"
+    assert not d.restore.isHidden() and d.remove.isHidden() and d.role.isHidden()
+    assert "kept" in d.note.text()
+    assert held not in folder.claims()                       # her block is free
+    # her work is all still there, under her name
+    assert [(c.author, c.message) for c in b.team.repo().log()] == log
+    assert any(who == "Alice" for who, _m in log)
+    assert b.track().doc.find("t1")[1].tag == "Approved"
+
+    import time
+
+    time.sleep(1.1)                                          # stamps are whole seconds
+    d._restore()
+    assert folder.role("Alice") == tf.CURATOR and d.names() == ["Bob", "Alice"]
+    assert d.removed_names() == [] and d.restore.isHidden() and not d.remove.isHidden()
+    assert held not in folder.claims()                       # the block stays free
+    time.sleep(1.1)
+    assert folder.take("Alice", held) and held in folder.claims()
+    # the question itself: Cancel and the action, small grey buttons
+    q = tp.ConfirmDialog(bob, "Remove Alice?", "text", "Remove Alice")
+    assert q.yes.text() == "Remove Alice" and q.yes.objectName() == "helpButton"
+
+
+def test_switch_member(qapp, tmp_path, monkeypatch):
+    """qian 2026-11-23: Team settings > Switch member… picks a member's name; the
+    role and the branch follow, and the edits made before stay under the old name."""
+    from genomebrowser.widgets import team_panel as tp
+    from genomebrowser.widgets import team_ui
+
+    bob, alice, said, shared = _two(qapp, tmp_path, monkeypatch)
+    b = bob.genes
+    folder = tf.TeamFolder(shared)
+    folder.add_member("Carol", tf.CURATOR, by="Bob")
+    repo = b.team.repo()
+    assert repo.user == "Bob" and b.team.is_manager(repo)
+    # the picker: every member, yourself marked and not to pick
+    asked = []
+    monkeypatch.setattr(tp, "ask_member", lambda parent, rows, me: (asked.append(rows), "")[1])
+    assert b.team.switch_member() is False                   # cancelled: nothing changes
+    assert [(r["name"], r["role"], r["me"]) for r in asked[0]] == [
+        ("Bob", tf.MANAGER, True), ("Alice", tf.CURATOR, False),
+        ("Carol", tf.CURATOR, False)]
+    d = tp.SwitchMemberDialog(bob, asked[0], "Bob")
+    assert not d.ok.isEnabled() and d.picked() == ""
+    d.table.selectRow(0)                                     # yourself: cannot be picked
+    assert d.picked() == "" and not d.ok.isEnabled()
+    d.table.selectRow(2)
+    assert d.picked() == "Carol" and d.ok.text() == "Work as Carol" and d.ok.isEnabled()
+    assert d.ok.objectName() == "helpButton"
+
+    # an edit of Bob's, then work as Carol (a curator who never worked yet)
+    b.go_to_transcript("t2")
+    b.toggle_approve()
+    monkeypatch.setattr(tp, "ask_member", lambda *a: "Carol")
+    assert b.team.switch_member() is True
+    repo = b.team.repo()
+    assert repo.user == "Carol" and repo.head == "curator/Carol"
+    assert not b.team.is_manager(repo) and b.track().doc.curator == "Carol"
+    assert "You now work as Carol (curator)" in b.team.last_result
+    assert repo.log()[0].author == "Bob"                     # his edit, under his name
+    assert b.track().doc.find("t2")[1].tag == "Approved"
+    b.refresh()
+    assert b.team_panel.me.full_text() == "Carol" and b.team_panel.role.text() == "Curator"
+    assert not tp.TeamSettingsDialog(b.team).buttons["set_block_size"].isEnabled()
+    # and back to the manager
+    assert b.team.switch_member("Bob") is True
+    repo = b.team.repo()
+    assert repo.user == "Bob" and repo.head == "curator/Bob" and b.team.is_manager(repo)
+    assert b.team.switch_member("Nobody") is False and repo.user == "Bob"

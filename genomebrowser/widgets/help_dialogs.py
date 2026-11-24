@@ -126,7 +126,8 @@ SHORTCUTS: list[tuple[str, str, list[tuple[str, tuple[str, ...]]]]] = [
         ("Split exon here", ("Alt+I",)),
         ("Improve intron", ("Alt+Shift+N",)),
         ("Predict CDS (longest ORF)", ("Alt+P",)),
-        ("Assemble isoforms from reads…", ("Alt+Shift+I",)),
+        ("Show ORFs", ("Alt+O",)),
+        ("Predict isoform from reads…", ("Alt+Shift+I",)),
         ("Move an exon edge", ("Alt+Drag", "Ctrl+Drag")),
         ("Move an edge freely (no snapping)", ("Alt+Shift+Drag",)),
     ]),
@@ -517,9 +518,17 @@ class HelpWindow(QDialog):
         close = QPushButton("Close", self)
         close.setObjectName("helpClose")
         close.setAutoDefault(False)
-        close.setFixedHeight(28)
-        close.setMinimumWidth(84)
-        close.setStyleSheet(_button_qss("helpClose", c))
+        # as low as the Comment window's and the side panel's Sessions New / Save /
+        # Load buttons (qian: 28 px was too tall)
+        from genomebrowser.widgets import rail_style as rs
+        from genomebrowser.widgets.genome_navigator import RAIL_FIELD_H
+
+        close.setFont(rs.small_font(self))
+        close.setFixedHeight(RAIL_FIELD_H + 2)
+        close.setMinimumWidth(72)
+        close.setCursor(Qt.CursorShape.PointingHandCursor)
+        close.setStyleSheet(_button_qss("helpClose", c).replace("border-radius: 6px",
+                                                                "border-radius: 5px"))
         close.clicked.connect(self.close)
         foot.addWidget(close)
         top_line = QFrame(self)
@@ -862,12 +871,14 @@ class ColourSchemeWindow(HelpWindow):
             b.setObjectName(f"seg{i}")
             b.setCheckable(True)
             b.setAutoDefault(False)
-            b.setFixedHeight(28)
+            from genomebrowser.widgets.genome_navigator import RAIL_FIELD_H
+
+            b.setFixedHeight(RAIL_FIELD_H + 2)     # as low as the Close button
             b.setProperty("scheme", key)
             fm = QFontMetrics(_px_font(self, 12, QFont.Weight.DemiBold))
             b.setMinimumWidth(fm.horizontalAdvance(f"{label}  ·  in use") + 40)
-            left = "6px" if i == 0 else "0px"
-            right = "6px" if i == n - 1 else "0px"
+            left = "5px" if i == 0 else "0px"
+            right = "5px" if i == n - 1 else "0px"
             b.setStyleSheet(
                 f"QPushButton#seg{i} {{ border: 1px solid {c['edge'].darker(110).name()};"
                 f" {'border-left: none;' if i else ''}"
@@ -1116,3 +1127,204 @@ def show_colour_scheme(owner: QWidget, gene_colors: tuple[str, str] | None = Non
     return w
 
 
+class GeneChecksWindow(HelpWindow):
+    """What every warning line and isoform row of the Curate card means (qian
+    2026-11-24: apart from the colours)."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__("Gene checks", "The warnings and predicted isoforms on the "
+                         "Curate card", parent)
+        self.setObjectName("GeneChecksWindow")
+        from genomebrowser.ui import palette
+
+        name = palette.current()
+        sec = self.add_section("Intron checks", "Warning lines on the Curate card; "
+                               "introns are numbered 5′ to 3′")
+        checks = [
+            ("problem", "Intron 2: CT-AC",
+             "Splice site not allowed: the intron does not start and end with an "
+             "allowed pair (GT…AG; GC…AG and AT…AC only when ticked in Genes › "
+             "Splice rules)."),
+            ("star", "Intron 2: GC-AG (alternative)",
+             "A rare but real splice site (GC…AG or AT…AC) not ticked in Genes › "
+             "Splice rules. Worth a look, not an error."),
+            ("problem", "Intron 2: no reads",
+             "RNA reads are loaded, but no read splices exactly this intron."),
+            ("problem", "Intron 2: reads splice elsewhere",
+             "A few reads splice exactly here, but a junction overlapping it has more "
+             "than five times as many (this one has under 20% of them)."),
+            ("problem", "Intron 2: reads splice elsewhere at 1,201–1,410 (24 reads, 92%)",
+             "The same, when the reads' intron lies within the two exons around it: "
+             "it says where they splice, with their reads and their share of all "
+             "reads splicing across the intron. A double click moves the intron there."),
+        ]
+        for kind, title, what in checks:
+            ColourSchemeWindow._row(self, sec, Swatch("mark", [], mark=kind, scheme=name),
+                                        title, what, None)
+        sec = self.add_section("CDS checks", "Need the genome sequence")
+        checks = [
+            ("problem", "Start codon: CTG", "The CDS does not start with ATG."),
+            ("problem", "No stop codon (ends ACA)",
+             "The CDS does not end with TAA, TAG or TGA."),
+            ("problem", "Early stop: codon 19", "A stop codon inside the CDS."),
+            ("problem", "CDS not in codons (1,000 bp)",
+             "The CDS length is not a multiple of 3."),
+            ("problem", "CDS off the exons", "The CDS runs outside the exons."),
+            ("problem", "mRNA without a CDS", "An mRNA that has no CDS."),
+            ("problem", "Problem: why",
+             "Marked a problem by hand with ✕ Problem (kept in the GFF3)."),
+        ]
+        for kind, title, what in checks:
+            ColourSchemeWindow._row(self, sec, Swatch("mark", [], mark=kind, scheme=name),
+                                        title, what, None)
+        sec = self.add_section("Predicted isoforms", "Isoform N: what differs (reads, share)")
+        rows = [
+            ("isoform", "skips exon 3",
+             "Exon 3 is spliced out: the reads join exon 2 to exon 4."),
+            ("isoform", "retains intron 2 (not spliced)",
+             "Intron 2 is not spliced: the reads run through it."),
+            ("isoform", "other splice site of intron 2",
+             "Intron 2 starts or ends elsewhere, so an exon next to it is longer or "
+             "shorter. Junctions that fit no kind here show as \"N new splice "
+             "junctions\"."),
+            ("isoform", "new exon in intron 2",
+             "An extra exon inside intron 2."),
+            ("isoform", "new intron in exon 3",
+             "A part of exon 3 is spliced out."),
+            ("isoform", "other start or end",
+             "Spliced the same inside, but it starts or ends elsewhere (also another "
+             "first or last exon)."),
+        ]
+        for kind, title, what in rows:
+            ColourSchemeWindow._row(self, sec, Swatch("mark", [], mark=kind, scheme=name),
+                                    title, what, None)
+        self.footer.setText("✕ a problem · □ worth a look · △ a predicted isoform "
+                            "(exons and introns counted 5′ to 3′ in the closest "
+                            "transcript; several changes joined by ;).")
+        self.finish()
+        self.resize(880, 680)
+
+
+def show_gene_checks(owner: QWidget) -> GeneChecksWindow:
+    """Open the Gene checks window (one at a time)."""
+    old = getattr(owner, "_checks_window", None)
+    try:
+        if old is not None and old.isVisible():
+            old.raise_()
+            old.activateWindow()
+            return old
+    except RuntimeError:                # already deleted
+        pass
+    w = GeneChecksWindow(owner)
+    owner._checks_window = w
+    w.show()
+    w.raise_()
+    w.activateWindow()
+    return w
+
+
+# ------------------------------------------------------------------------ manual
+
+# Manual topics: (title, note, [(step title, text), ...]). A new topic is one
+# more entry here; it gets its own place in the list on the left and is searched.
+MANUAL = [
+    ("Predict isoforms from reads", "Curate › a gene with RNA reads loaded", [
+        ("1. Load the reads",
+         "Open the RNA-seq BAM files (Tracks) and go to the gene, close enough that "
+         "the reads show. Right-click a BAM › Show splice junctions helps to see them."),
+        ("2. Select a transcript",
+         "Click a transcript of the gene on the editing track (Curate). Its card "
+         "lists the isoforms the reads carry, as △ rows: \"Isoform 1: new intron in "
+         "exon 2 (14 reads, 40%)\"."),
+        ("3. Look at one",
+         "Hover a △ row: the isoform shows on the track under the gene. A double "
+         "click adds it to the gene as a new transcript."),
+        ("4. Or open the window",
+         "Genes › Predict isoform from reads… (⌥⇧I), or right-click the transcript. "
+         "Tick the BAMs to read under Reads from; the list is worked out again."),
+        ("5. Read the table",
+         "Change says how each isoform differs from the closest transcript (Help › "
+         "Gene checks lists the kinds); Reads and Share say how many reads carry it; "
+         "Checks shows its splice-site and CDS warnings."),
+        ("6. Add",
+         "Hover a row to see it on the track. Double-click a row, or tick rows and "
+         "press Add, to add them. The new transcript gets its longest ORF as CDS; "
+         "Show ORFs (⌥O) compares the others. Undo takes it back."),
+    ]),
+    ("How isoforms are predicted", "StringTie's way, from the reads of the ticked tracks", [
+        ("1. Splice graph",
+         "The gene is cut at every splice site; the pieces are joined by the reads "
+         "that run on and by the junctions (a junction needs 3 reads and 3% of the "
+         "depth at its ends)."),
+        ("2. Candidate isoforms",
+         "The path whose weakest part has the most reads is taken, its reads are "
+         "taken off, and so on. Also the best path through every strong junction "
+         "(3 reads and 10% of the reads at its site), and the gene's own "
+         "transcripts."),
+        ("3. Read links",
+         "Two junctions go into one isoform only when the reads that reach both "
+         "(long reads, or junctions close together) show them together."),
+        ("4. Reads shared out",
+         "Each junction's reads and the unspliced depth are shared between the "
+         "isoforms at once. Reads = what an isoform gets; % = its share of all "
+         "the isoforms, the annotated ones included."),
+        ("5. Kept introns",
+         "An intron kept unspliced needs reads all along it: 20% of the reads that "
+         "splice it out, and twice the depth of the gene's quietest intron "
+         "(pre-mRNA). Splicing is preferred when the two are close."),
+        ("6. Left out",
+         "An isoform with nothing of its own (only reads left over) gives its "
+         "reads back to the annotated one; one with a transcript's introns is that "
+         "transcript; one that only moves an intron a little is that intron's fix. "
+         "Under 3 reads or 5% of the strongest: not shown. Ends the reads do not "
+         "reach come from the closest transcript."),
+    ]),
+]
+
+
+class ManualWindow(HelpWindow):
+    """Help › Manual: how to do things, one topic per entry of ``MANUAL`` (the
+    list on the left), searchable like the other Help windows."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__("Manual", "How to do things in GenomeBrowser", parent)
+        self.setObjectName("ManualWindow")
+        self.nav.setFixedWidth(250)         # topic names are longer than section names
+        c = _colors(self)
+        for title, note, steps in MANUAL:
+            sec = self.add_section(title, note)
+            for name, what in steps:
+                row = _Row(f"{name} {what}", sec.card)
+                rl = QVBoxLayout(row)
+                rl.setContentsMargins(16, 8, 16, 8)
+                rl.setSpacing(1)
+                t = QLabel(name, row)
+                t.setFont(_px_font(self, 13, QFont.Weight.Medium))
+                rl.addWidget(t)
+                d = QLabel(what, row)
+                d.setWordWrap(True)
+                d.setFont(_px_font(self, 11.5))
+                d.setStyleSheet(f"color: {c['muted'].name()};")
+                rl.addWidget(d)
+                sec.card.add(row)
+        self.footer.setText("Pick a topic on the left. Type to search.")
+        self.finish()
+        self.resize(880, 680)
+
+
+def show_manual(owner: QWidget) -> ManualWindow:
+    """Open the Manual (one at a time)."""
+    old = getattr(owner, "_manual_window", None)
+    try:
+        if old is not None and old.isVisible():
+            old.raise_()
+            old.activateWindow()
+            return old
+    except RuntimeError:                # already deleted
+        pass
+    w = ManualWindow(owner)
+    owner._manual_window = w
+    w.show()
+    w.raise_()
+    w.activateWindow()
+    return w

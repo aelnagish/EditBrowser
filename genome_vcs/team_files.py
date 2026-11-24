@@ -49,6 +49,43 @@ def _read(path: Path) -> dict:
     return got if isinstance(got, dict) else {}
 
 
+def _dead_here(holder: dict) -> bool:
+    """The lock's holder ran on this computer and is not running any more."""
+    import socket
+
+    pid = holder.get("pid")
+    if not pid or holder.get("machine") != socket.gethostname() or pid == os.getpid():
+        return False
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+    return False
+
+
+def conflicted_copies(shared: str | Path) -> list[Path]:
+    """Copies a synced folder made when two computers wrote the shared database at
+    once, e.g. "ann.team (Alice's conflicted copy 2026-11-24).gvcs" (Dropbox): files
+    that start with the database's own name and say "conflict" (or "Konflikt")."""
+    shared = Path(shared)
+    stem, suffix = shared.stem, shared.suffix
+    out = []
+    try:
+        names = list(shared.parent.iterdir())
+    except OSError:
+        return out
+    for p in names:
+        n = p.name
+        if p == shared or not n.startswith(stem) or not n.endswith(suffix):
+            continue
+        middle = n[len(stem):len(n) - len(suffix)].lower()
+        if "conflict" in middle or "konflikt" in middle:
+            out.append(p)
+    return sorted(out)
+
+
 def _write(path: Path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
@@ -78,6 +115,9 @@ class TeamFolder:
         return got
 
     def save_settings(self, data: dict) -> None:
+        for m in (data.get("members") or {}).values():
+            if isinstance(m, dict):
+                m.pop("pw", None)       # passwords were tried for a day (23 Nov 2026)
         _write(self.root / "team.json", data)
 
     def members(self) -> dict[str, dict]:
@@ -112,14 +152,47 @@ class TeamFolder:
         again (kept as "removed", so a claim in their own file no longer counts). The
         Team page never offers it for oneself, so a team keeps its last manager."""
         data = self.settings()
-        data["members"].pop(name, None)
-        data.setdefault("removed", {})[name] = {"at": now(), "by": by}
+        self._managers_only(data, by, "take a member off the team")
+        was = data["members"].pop(name, None) or {}
+        data.setdefault("removed", {})[name] = {
+            "at": now(), "by": by, "role": was.get("role", CURATOR),
+            "added": was.get("added", "")}
+        self.save_settings(data)
+
+    @staticmethod
+    def _managers_only(data: dict, by: str, what: str) -> None:
+        """Members are a manager's business (qian 2026-11-23). No ``by``: an internal
+        step; a team with no manager yet lets anyone."""
+        members = data.get("members") or {}
+        if by and any(m.get("role") == MANAGER for m in members.values()) \
+                and members.get(by, {}).get("role") != MANAGER:
+            raise ValueError(f"Only a manager can {what}.")
+
+    def removed_members(self) -> dict[str, dict]:
+        """Names taken off the team (and not added again): ``{name: {"at", "by",
+        "role"}}``. Their edits, save points, approvals and comments are all kept."""
+        data = self.settings()
+        got = data.get("removed") or {}
+        return {n: dict(v) for n, v in got.items() if n not in data["members"]}
+
+    def restore_member(self, name: str, by: str = "") -> None:
+        """Undo a removal: the name is back with the role it had. The blocks they held
+        were set free by the removal and stay free (``since``), so nobody who took one
+        meanwhile loses it; they take blocks again themselves."""
+        data = self.settings()
+        self._managers_only(data, by, "bring a member back")
+        was = (data.get("removed") or {}).pop(name, None)
+        if was is None or name in data["members"]:
+            raise ValueError(f"\"{name}\" was not removed.")
+        data["members"][name] = {"added": was.get("added") or now(), "by": by,
+                                 "role": was.get("role") or CURATOR, "since": now()}
         self.save_settings(data)
 
     def set_role(self, name: str, role: str, by: str = "") -> None:
         """Make someone a manager or a curator; the last manager cannot become a
         curator, so a team always has one."""
         data = self.settings()
+        self._managers_only(data, by, "change a role")
         if name not in data["members"]:
             raise ValueError(f"\"{name}\" is not in the team.")
         managers = [n for n, m in data["members"].items() if m.get("role") == MANAGER]
@@ -238,13 +311,83 @@ class TeamFolder:
         except (TypeError, ValueError):
             return 0
 
+    def block_layout(self) -> list | None:
+        """The blocks as a manager re-cut them (``[[number, first gene, genes], …]`` in
+        genome order), or None: plain blocks of ``block_size`` genes. See ``recut``."""
+        got = self.settings().get("block_layout")
+        return got if isinstance(got, list) and got else None
+
+    def block_setup(self) -> tuple[int, list | None]:
+        """(block size, layout) in one read of team.json."""
+        data = self.settings()
+        try:
+            size = max(0, int(data.get("block_genes") or 0))
+        except (TypeError, ValueError):
+            size = 0
+        got = data.get("block_layout")
+        return size, (got if isinstance(got, list) and got else None)
+
+    def resize_free_blocks(self, places: dict, size: int) -> tuple[int, int]:
+        """A new block size while blocks are taken (qian 2026-11-23): the blocks someone
+        holds keep their genes and their number; the genes of the free blocks between
+        them are cut again into blocks of ``size`` genes, which get new numbers (a
+        number is never used for other genes, so a claim made on an old free block by
+        someone who has not seen the change yet cannot land on the wrong genes).
+        With nothing taken it is a plain new size. Returns (blocks kept, free blocks)."""
+        size = max(1, int(size))
+        data = self.settings()
+        taken = set(self.claims())
+        old_size, old_layout = self.block_setup()
+        if not taken or not old_size:
+            data["block_genes"] = size
+            data.pop("block_layout", None)
+            self.save_settings(data)
+            return 0, len(Blocks(places, size))
+        blocks = Blocks(places, old_size, old_layout)
+        last = max([int(data.get("block_last") or 0)] + [b.number for b in blocks.blocks])
+        layout, run, at, kept = [], 0, 0, 0
+
+        def cut(first: int, n: int) -> None:
+            nonlocal last
+            parts = [size] * (n // size)
+            rest = n - size * len(parts)
+            if rest and parts and rest * 2 < size:
+                parts[-1] += rest             # a short tail joins the block before it
+            elif rest:
+                parts.append(rest)
+            for count in parts:
+                last += 1
+                layout.append([last, first, count])
+                first += count
+
+        for b in blocks.blocks:
+            n = len(b.genes)
+            if b.number in taken:
+                if run:
+                    cut(at - run, run)
+                    run = 0
+                layout.append([b.number, at, n])
+                kept += 1
+            else:
+                run += n
+            at += n
+        if run:
+            cut(at - run, run)
+        data["block_genes"] = size
+        data["block_layout"] = layout
+        data["block_last"] = last
+        self.save_settings(data)
+        return kept, len(layout) - kept
+
     def claims(self) -> dict[int, dict]:
         """``{block number: {"name", "taken", "done", "also": [names who lost it]}}``."""
         out: dict[int, dict] = {}
         gone = self.removed()
+        members = self.members()
         for name, data in self.everyone().items():
             if name in gone:
                 continue
+            since = str(members.get(name, {}).get("since", ""))   # removed, then restored
             for key, info in (data.get("blocks") or {}).items():
                 try:
                     k = int(key)
@@ -252,6 +395,8 @@ class TeamFolder:
                     continue
                 if not info.get("taken"):
                     continue             # only a finish mark on a block a manager gave
+                if since and str(info.get("taken", "")) < since:
+                    continue             # set free when they were removed
                 mine = {"name": name, "taken": str(info.get("taken", "")),
                         "done": str(info.get("done", "") or ""), "also": []}
                 have = out.get(k)
@@ -381,6 +526,11 @@ class TeamFolder:
         self._append(name, entry)
         return entry
 
+    def edit_comment(self, name: str, comment: str, text: str) -> None:
+        """New text for a comment or reply ``name`` wrote (only the author's edit
+        counts when the threads are read)."""
+        self._append(name, {"edit": comment, "by": name, "at": now(), "text": text})
+
     def mark_done(self, name: str, thread: str, done: bool = True) -> None:
         self._append(name, {"done": thread, "by": name, "at": now(), "on": bool(done)})
 
@@ -412,6 +562,17 @@ class TeamFolder:
                         lines.append(got)
         lines.sort(key=lambda e: (e.get("at", ""), e.get("id", "")))
         heads: dict[str, dict] = {}
+        # edits: the newest by the line's own author wins
+        edits: dict[str, dict] = {}
+        for e in lines:
+            if "edit" in e:
+                edits.setdefault(e["edit"], []).append(e)
+        lines = [e for e in lines if "edit" not in e]
+        for e in lines:
+            for x in edits.get(e.get("id", ""), ()):
+                if x.get("by") == e.get("by"):
+                    e["text"] = x.get("text", e.get("text", ""))
+                    e["edited"] = x.get("at", "")
         for e in lines:
             if "done" in e:
                 continue
@@ -451,6 +612,252 @@ class TeamFolder:
             out[str(p)] = (st.st_mtime_ns, st.st_size)
         return out
 
+    # Sync lock: one Sync at a time --------------------------------------------------
+
+    LOCK = "sync.lock"
+    LOCK_STALE_S = 180          # a lock older than this was left by a Sync that died
+
+    def lock_holder(self) -> dict | None:
+        """Who is syncing now: ``{"name", "host", "at", "token"}``, or None (none, or a
+        stale lock)."""
+        path = self.root / self.LOCK
+        try:
+            age = _dt.datetime.now().timestamp() - path.stat().st_mtime
+        except OSError:
+            return None
+        if age > self.LOCK_STALE_S:
+            return None
+        got = _read(path)
+        if got and _dead_here(got):
+            return None                  # left by a GenomeBrowser that crashed here
+        return got or {"name": "someone", "host": "", "at": "", "token": ""}
+
+    def try_lock(self, name: str, host: str = "") -> str:
+        """Take the Sync lock; its token, or "" when someone else holds it."""
+        import secrets
+
+        path = self.root / self.LOCK
+        path.parent.mkdir(parents=True, exist_ok=True)
+        token = secrets.token_hex(8)
+        import socket
+
+        data = json.dumps({"name": name, "host": host, "at": now(), "token": token,
+                           "pid": os.getpid(), "machine": socket.gethostname()})
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            if self.lock_holder() is not None:
+                return ""
+            # stale: take it over, then make sure it is ours (two may try at once)
+            _write(path, json.loads(data))
+            return token if _read(path).get("token") == token else ""
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(data)
+        return token
+
+    def unlock(self, token: str) -> None:
+        path = self.root / self.LOCK
+        if token and _read(path).get("token") == token:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+    # restore points: the whole team at one moment ----------------------------------
+    #
+    # points/<name>.jsonl   one line per point that name made (one writer per file)
+    # points/files/<id>/    team.json and people/*.json as they were then
+    # The genes of a point are a save point in the shared repository (``commit``).
+
+    POINTS = "points"
+    KEEP_SYNC_POINTS = 40       # per person; daily, named and before-restore stay
+
+    def _points_path(self, name: str) -> Path:
+        return self.root / self.POINTS / (file_name(name) + ".jsonl")
+
+    def point_dir(self, pid: str) -> Path:
+        return self.root / self.POINTS / "files" / file_name(pid)
+
+    def add_point(self, by: str, kind: str, commit: str, name: str = "",
+                  host: str = "") -> dict:
+        """A restore point: ``kind`` is "sync", "daily", "named" or "undo" (made
+        before a restore, so the restore can be taken back)."""
+        import secrets
+        import shutil
+
+        pid = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%d%H%M%S") + \
+            "-" + secrets.token_hex(3)
+        dest = self.point_dir(pid)
+        tmp = dest.with_name(f".{dest.name}.tmp")
+        if (self.root / "team.json").is_file():
+            tmp.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(self.root / "team.json", tmp / "team.json")
+            if (self.root / "people").is_dir():
+                shutil.copytree(self.root / "people", tmp / "people", dirs_exist_ok=True)
+            os.replace(tmp, dest)
+        entry = {"id": pid, "kind": kind, "name": name, "by": by, "host": host,
+                 "at": now(), "commit": commit}
+        self._append_point(by, entry)
+        self._prune_points(by)
+        return entry
+
+    def _append_point(self, by: str, entry: dict) -> None:
+        path = self._points_path(by)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, sort_keys=True) + "\n")
+
+    def _read_points(self, path: Path) -> list[dict]:
+        out = []
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return out
+        for ln in lines:
+            try:
+                got = json.loads(ln)
+            except ValueError:
+                continue
+            if isinstance(got, dict) and got.get("id") and got.get("commit"):
+                out.append(got)
+        return out
+
+    def _prune_points(self, by: str) -> None:
+        import shutil
+
+        path = self._points_path(by)
+        mine = self._read_points(path)
+        sync = [p for p in mine if p.get("kind") == "sync"]
+        drop = {p["id"] for p in sync[:-self.KEEP_SYNC_POINTS]} if \
+            len(sync) > self.KEEP_SYNC_POINTS else set()
+        if not drop:
+            return
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        tmp.write_text("".join(json.dumps(p, sort_keys=True) + "\n" for p in mine
+                               if p["id"] not in drop), encoding="utf-8")
+        os.replace(tmp, path)
+        for pid in drop:
+            shutil.rmtree(self.point_dir(pid), ignore_errors=True)
+
+    def points(self) -> list[dict]:
+        """Every restore point of the team, newest first (the versions managers named
+        before restore points existed are named points too)."""
+        out = []
+        folder = self.root / self.POINTS
+        if folder.is_dir():
+            for path in folder.glob("*.jsonl"):
+                out += self._read_points(path)
+        seen = {(p.get("kind"), p.get("name")) for p in out}
+        for who, data in self.everyone().items():
+            for name, v in (data.get("versions") or {}).items():
+                if ("named", name) not in seen and v.get("commit"):
+                    out.append({"id": "v-" + file_name(name), "kind": "named",
+                                "name": name, "by": v.get("by", who), "host": "",
+                                "at": v.get("at", ""), "commit": v["commit"]})
+        out.sort(key=lambda p: p.get("at", ""), reverse=True)
+        return out
+
+    def point_team(self, pid: str) -> tuple[dict, dict[str, dict]] | None:
+        """(team.json, {name: person file}) of a point; None when it kept none."""
+        d = self.point_dir(pid)
+        if not (d / "team.json").is_file():
+            return None
+        people = {}
+        for f in sorted((d / "people").glob("*.json")) if (d / "people").is_dir() else []:
+            got = _read(f)
+            people[str(got.get("name") or f.stem)] = got
+        return _read(d / "team.json"), people
+
+    PLACE_KEYS = ("blocks", "released", "assigned")   # what a restore puts back per person
+
+    def restore_point_files(self, pid: str) -> bool:
+        """Names, roles, settings and who holds which block as they were at the point.
+        Each person's computers, photos, activity and comments stay as they are."""
+        got = self.point_team(pid)
+        if got is None:
+            return False
+        team, people = got
+        team.setdefault("members", {})
+        self.save_settings(team)
+        names = set(people) | set(self.everyone())
+        for name in names:
+            cur = self.person(name)
+            old = people.get(name, {})
+            changed = False
+            for key in self.PLACE_KEYS:
+                if cur.get(key) != old.get(key):
+                    changed = True
+                    if key in old:
+                        cur[key] = old[key]
+                    else:
+                        cur.pop(key, None)
+            if changed:
+                self.save_person(name, cur)
+        return True
+
+    # a copy of the team files on each member's computer ----------------------------
+
+    BACKED_UP = ("team.json", "people", "comments", "photos", "points")
+
+    def backup_to(self, dest: str | Path, keep_days: int = 7) -> Path:
+        """Copy the team files (names, roles, blocks, comments, photos) to ``dest``
+        (a folder on this computer): ``dest/latest`` and one copy per day, the last
+        ``keep_days`` days kept. Returns the latest copy."""
+        import shutil
+
+        dest = Path(dest)
+        latest = dest / "latest"
+        tmp = dest / ".latest.tmp"
+        if tmp.exists():
+            shutil.rmtree(tmp, ignore_errors=True)
+        tmp.mkdir(parents=True)
+        for name in self.BACKED_UP:
+            src = self.root / name
+            if src.is_dir():
+                shutil.copytree(src, tmp / name)
+            elif src.is_file():
+                shutil.copy2(src, tmp / name)
+        (tmp / "backup.json").write_text(json.dumps(
+            {"shared": str(self.shared), "at": now()}), encoding="utf-8")
+        old = dest / ".latest.old"
+        if latest.exists():
+            if old.exists():
+                shutil.rmtree(old, ignore_errors=True)
+            latest.rename(old)
+        tmp.rename(latest)
+        shutil.rmtree(old, ignore_errors=True)
+        day = dest / "days" / now()[:10]
+        if day.exists():
+            shutil.rmtree(day, ignore_errors=True)
+        shutil.copytree(latest, day)
+        days = sorted(p for p in (dest / "days").iterdir() if p.is_dir())
+        for p in days[:-max(1, keep_days)]:
+            shutil.rmtree(p, ignore_errors=True)
+        return latest
+
+    def restore_from(self, src: str | Path) -> int:
+        """Put the team files of a backup (``backup_to``'s ``latest`` or a day) back
+        here; a file that is here already is kept (it is newer). Returns how many
+        files came back."""
+        import shutil
+
+        src = Path(src)
+        n = 0
+        for path in sorted(src.rglob("*")):
+            if not path.is_file() or path.name == "backup.json":
+                continue
+            rel = path.relative_to(src)
+            if rel.parts[0] not in self.BACKED_UP:
+                continue
+            target = self.root / rel
+            if target.exists():
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, target)
+            n += 1
+        return n
+
+
 
 class Block:
     """``size`` genes next to each other in the starting annotation."""
@@ -476,13 +883,32 @@ class Blocks:
     """The blocks of an annotation: ``places`` is ``{gene: (seqid, start, end, strand)}``
     of the version the team started from. Everyone computes the same blocks from it."""
 
-    def __init__(self, places: dict[str, tuple], size: int) -> None:
+    def __init__(self, places: dict[str, tuple], size: int,
+                 layout: list | None = None) -> None:
         self.size = max(1, int(size))
         self.blocks: list[Block] = []
         self.of_gene: dict[str, int] = {}
         order = sorted(places, key=lambda g: (_natural(places[g][0]), places[g][1], g))
+        # a manager's re-cut (TeamFolder.resize_free_blocks): each block's number and
+        # how many genes it holds, in genome order; used only when it fits the genes
+        starts: dict[int, int] = {}
+        try:
+            at = 0
+            for number, first, count in layout or []:
+                if int(first) != at or int(count) < 1 or int(number) in starts.values():
+                    raise ValueError
+                starts[at] = int(number)
+                at += int(count)
+            if at != len(order):
+                starts = {}
+        except (TypeError, ValueError):
+            starts = {}
+        self.layout = bool(starts)
         for i, gene in enumerate(order):
-            if i % self.size == 0:
+            if starts:
+                if i in starts:
+                    self.blocks.append(Block(starts[i]))
+            elif i % self.size == 0:
                 self.blocks.append(Block(len(self.blocks) + 1))
             b = self.blocks[-1]
             seqid, start, end = places[gene][:3]
@@ -498,12 +924,13 @@ class Blocks:
                 self._by_seqid.setdefault(seqid, []).append((start, end, b.number))
         for spans in self._by_seqid.values():
             spans.sort()
+        self._by_number = {b.number: b for b in self.blocks}
 
     def __len__(self) -> int:
         return len(self.blocks)
 
     def get(self, number: int) -> Block | None:
-        return self.blocks[number - 1] if 1 <= number <= len(self.blocks) else None
+        return self._by_number.get(number)
 
     def at(self, seqid: str, pos: int) -> int:
         """The block at a place (the nearest one on the sequence); 0 when none."""
@@ -531,7 +958,7 @@ class Blocks:
         import hashlib
 
         first = int(hashlib.sha1(name.lower().encode("utf-8")).hexdigest(), 16) % n
-        return [(first + i) % n + 1 for i in range(n)]
+        return [self.blocks[(first + i) % n].number for i in range(n)]
 
     def next_free(self, name: str, claims: dict[int, dict]) -> int:
         return next((k for k in self.order_for(name) if k not in claims), 0)

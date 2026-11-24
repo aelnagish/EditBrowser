@@ -117,8 +117,7 @@ def test_two_curators_in_genomebrowser(qapp, tmp_path, monkeypatch):
     assert two.unit == "g2" and {two.shown_by, two.kept_by} == {"Alice", "Bob"}
     assert "both versions are kept" in said[-1], said
     g.refresh()
-    assert "kept in two versions" in g.team_panel.conflict_text.text()
-    assert g.team_panel.buttons["resolve"].text() == "Settle 1 gene…"
+    assert "1 gene in two versions (with Alice)" in g.team_panel.waiting_lines()
     hover = dict(g.team.hover_rows(t, type("I", (), {"info": {"_gid": "g2"}})()))
     assert "settle in Team" in hover["Two versions"]
     # the dialog: Bob is one of the two, so he may settle; he takes hers
@@ -138,8 +137,8 @@ def test_two_curators_in_genomebrowser(qapp, tmp_path, monkeypatch):
     g.refresh()
     assert not g.team_section.holder.isHidden()
     assert g.team_panel.me.full_text() == "Bob"
-    assert g.team_panel.branch.full_text() == "curator/Bob"
-    assert g.team_panel.where.full_text() == shared.name
+    about = "\n".join(g.team_panel.me.tip_lines)      # branch and shared file: on hover
+    assert "Branch: curator/Bob" in about and shared.name in about
     assert g.team_panel.buttons["push"].isEnabled()
     assert not g.team_panel.buttons["setup"].isEnabled()
 
@@ -212,11 +211,8 @@ def test_sync_with_team_and_the_panel(qapp, tmp_path, monkeypatch):
     p = g.team_panel
     assert p.body.isVisibleTo(p) and not p.intro.isVisibleTo(p)
     assert p.me.full_text() == "Bob"
-    assert p.branch.full_text() == "curator/Bob"
-    assert p.where.full_text() == shared.name
-    lines = [p.waiting.itemAt(i).layout().itemAt(1).widget().text()
-             for i in range(p.waiting.count())]
-    assert any("not shared yet" in x for x in lines), lines
+    lines = p.waiting_lines()
+    assert any("not shared" in x for x in lines), lines
     assert any("New work from Alice" in x for x in lines), lines
     g.team.sync()
     assert t.doc.find("t2")[1].exons == [(999, 1500)]
@@ -224,10 +220,8 @@ def test_sync_with_team_and_the_panel(qapp, tmp_path, monkeypatch):
     assert t.doc.find("t1")[1].tag == "Approved"
     assert "got" in g.team.last_result and "Alice" in g.team.last_result, g.team.last_result
     g.refresh()
-    lines = [p.waiting.itemAt(i).layout().itemAt(1).widget().text()
-             for i in range(p.waiting.count())]
-    assert lines == ["Up to date with the shared copy",
-                     "2 checked genes to confirm (⋯ > Approval…)"], lines
+    lines = p.waiting_lines()
+    assert lines == ["Up to date", "2 checked genes to confirm"], lines
     # the history notes are written from what changed, under the author's name
     notes = [(c.author, c.message) for c in g.team.repo(t).log()]
     assert ("Alice", "Alice: 2 genes (g2, g3)") in notes, notes
@@ -250,13 +244,13 @@ def test_sync_with_team_and_the_panel(qapp, tmp_path, monkeypatch):
     assert not arepo.merging()
     [two] = arepo.two_versions()
     assert (two.shown_by, two.kept_by) == ("Alice", "Bob")   # the later edit is shown
-    assert at.doc.find("t2")[1].exons == [(999, 1480)]
+    assert at.doc.find("t2")[1].exons == [(999, 1300)]
     a.refresh()
-    assert a.team_panel.buttons["resolve"].text() == "Settle 1 gene…"
+    assert "1 gene in two versions (with Bob)" in a.team_panel.waiting_lines()
     # Bob's next Sync shows him the same; a third curator could look but not settle
     g.team.sync()
     assert [x.unit for x in g.team.repo(t).two_versions()] == ["g2"]
-    assert t.doc.find("t2")[1].exons == [(999, 1480)]
+    assert t.doc.find("t2")[1].exons == [(999, 1300)]
     assert not a.team.two_is_mine(arepo, type("X", (), {"shown_by": "Carol",
                                                         "kept_by": "Dave"})())
     # Alice asks a manager (Bob made the team: he is one); then takes Bob's version
@@ -520,7 +514,9 @@ def test_names_roles_and_the_hover_line(qapp, tmp_path, monkeypatch):
     # the manager's dialog: add a name
     dlg = team_ui.MembersDialog(g.team, team, "Bob")
     assert not dlg.add.isHidden() and dlg.names() == ["Bob"]
-    texts += ["Alice"]
+    from genomebrowser.widgets import team_panel
+
+    monkeypatch.setattr(team_panel, "ask_user", lambda *a, **k: ("Alice", "curator"))
     dlg._add()
     assert dlg.names() == ["Bob", "Alice"] and team.role("Alice") == "curator"
 
@@ -600,12 +596,13 @@ def test_blocks_who_works_where(qapp, tmp_path, monkeypatch):
     # bob takes a block: it is his at once, on the panel and on the Blocks track
     g.refresh()
     p = g.team_panel
-    assert "You hold no block yet" in p.blocks_text.text()
-    assert "0 of 3 blocks taken" in p.blocks_text.text()
+    assert not hasattr(p, "blocks_text")          # blocks are not listed in the Team page
+    assert "You hold no block yet" in g.team.block_info(repo)["text"]
+    assert "0 of 3 blocks taken" in g.team.block_info(repo)["text"]
     g.team.take_block()
     [mine] = g.team.my_blocks(repo)
     g.refresh()
-    assert f"Block {mine}: 1 genes" in p.blocks_text.text()
+    assert f"Block {mine}: 1 genes" in g.team.block_info(repo)["text"]
     # the blocks are a band inside the edited track: no separate Blocks track
     assert not any(getattr(x, "team_blocks", False) for x in bob.canvas.tracks)
     spans = t.overlay_spans["c"]
@@ -660,9 +657,12 @@ def test_blocks_who_works_where(qapp, tmp_path, monkeypatch):
     g.team._go_to_block(blocks.get(mine))
     g.team.give_back_block()
     assert g.team.my_blocks(repo) == [] and mine not in team.claims()
-    # only a manager sets the size, and not once blocks are taken
+    # a new size with a block taken: that block stays, the free ones are cut again
+    held = {k: list(blocks.get(k).genes) for k in team.claims()}
     g.team.set_block_size()
-    assert "stays as it is" in said[-1]
+    again = g.team.blocks(repo)
+    assert held and {k: list(again.get(k).genes) for k in team.claims()} == held
+    assert "taken ones stay as they are" in g.team.last_result
     bob.close()
 
 
@@ -721,8 +721,7 @@ def test_a_manager_confirms_and_returns(qapp, tmp_path, monkeypatch):
     # bob (the manager) gets her work: two genes wait for him
     g.team.sync()
     g.refresh()
-    lines = [g.team_panel.waiting.itemAt(i).layout().itemAt(1).widget().text()
-             for i in range(g.team_panel.waiting.count())]
+    lines = g.team_panel.waiting_lines()
     assert any("2 checked genes to confirm" in x for x in lines), lines
     dlg = team_ui.ReviewDialog(g.team, t, repo)
     assert dlg.rows == ["g1", "g2"] and dlg.confirm_all.isEnabled()
@@ -744,8 +743,7 @@ def test_a_manager_confirms_and_returns(qapp, tmp_path, monkeypatch):
     # alice sees the returned gene with the note, fixes it; it waits for bob again
     a.team.sync()
     a.refresh()
-    lines = [a.team_panel.waiting.itemAt(i).layout().itemAt(1).widget().text()
-             for i in range(a.team_panel.waiting.count())]
+    lines = a.team_panel.waiting_lines()
     assert any("1 gene returned to you" in x for x in lines), lines
     hover = dict(a.team.hover_rows(at, type("I", (), {"info": {"_gid": "g2"}})()))
     assert "no read support" in hover["Approval"]

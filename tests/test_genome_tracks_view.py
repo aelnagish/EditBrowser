@@ -1592,39 +1592,11 @@ def test_a_frozen_track_looks_as_it_does_unfrozen(qapp, genome):
     panel.close()
 
 
-def test_reads_are_repacked_once_the_view_rests(qapp, genome, monkeypatch):
-    """After a scroll, read tracks pack their rows again in IGV order, but only once
-    the view has rested (never while it moves)."""
-    _session, panel = _browser(qapp, genome)
-    c = panel.canvas
-    calls = []
-    monkeypatch.setattr(type(c.tracks[0]), "repack_rows",
-                        lambda self, *a: calls.append(self) or True,
-                        raising=False)
-    monkeypatch.setattr(c, "REPACK_REST_MS", 30)
-    c.begin_view_interaction()
-    c._repack_now()                       # still moving: nothing
-    assert calls == []
-    c._end_view_interaction()
-    assert calls == []                    # not at once: after a short rest
-    end = time.time() + 2
-    while not calls and time.time() < end:
-        qapp.processEvents()
-    assert calls and calls[0] is c.tracks[0]
-    # reads coming in beside the rows with the view still (a place just opened, read
-    # ahead): packed again too, once they stop coming
-    calls.clear()
-    c._on_tile_ready()
-    end = time.time() + 2
-    while not calls and time.time() < end:
-        qapp.processEvents()
-    assert calls
-    panel.close()
-
-
-def test_after_a_scroll_the_reads_rest_in_igv_rows(qapp, tmp_path):
-    """A real BAM of short and long reads: scrolled left (tiles packed onto the rows
-    as they are, long reads at the bottom), then at rest the rows are IGV's pack."""
+def test_scrolling_long_reads_never_moves_a_read(qapp, tmp_path):
+    """qian: long reads on top as in IGV, no flash. A real BAM of short and long
+    reads, scrolled left and right frame by frame: once the rows of the sequence are
+    in, no read ever changes row (they come from all reads of the sequence, not from
+    the edge of the view)."""
     import random
 
     pysam = pytest.importorskip("pysam")
@@ -1645,14 +1617,7 @@ def test_after_a_scroll_the_reads_rest_in_igv_rows(qapp, tmp_path):
     _session, panel = _open_bam(qapp, fa, bam)
     panel.resize(1200, 800)
     c = panel.canvas
-
-    def until(cond, sec=6.0):
-        end = time.time() + sec
-        while time.time() < end:
-            if cond():
-                return True
-            spin(0.1)
-        return cond()
+    t = next(x for x in c.tracks if x.kind == gt.KIND_ALIGNMENT)
 
     def spin(sec):
         end = time.time() + sec
@@ -1660,52 +1625,24 @@ def test_after_a_scroll_the_reads_rest_in_igv_rows(qapp, tmp_path):
             qapp.processEvents()
             c.viewport().repaint()
 
-    def igv_rows():
-        """The rows are IGV's pack from the left edge of the view."""
-        r = next(x for x in c.tracks if x.kind == gt.KIND_ALIGNMENT)._region
-        span = c.visible_span()
-        if r.in_place or r.origin is None or abs(r.origin - span[0]) > 2:
-            return False
-        import copy
-
-        tiles = [r.chunks[k] for k in range(r.lo, r.hi) if k in r.chunks]
-        have = [lane for ix in tiles for lane in ix._lanes]
-        fresh = gt._BamRegion(r.key, 0, r.tile, None, r.pairs)      # not touching r
-        fresh.chunks = {k: copy.copy(ix) for k, ix in r.chunks.items()}
-        fresh.lo, fresh.hi = r.lo, r.hi
-        fresh._repack_all(r.origin)
-        mine = [fresh.chunks[k] for k in range(r.lo, r.hi) if k in fresh.chunks]
-        return have == [lane for ix in mine for lane in ix._lanes]
-
     c.show_range(250_000, 290_000)
-    spin(2.5)
+    end = time.time() + 10
+    while time.time() < end and (t._region is None or t._region.fixed is None):
+        spin(0.05)
+    assert t._region is not None and t._region.fixed is not None
+    seen: dict = {}
+    moved = []
     h = c.horizontalScrollBar()
-    for _ in range(20):
+    for step in [-60] * 40 + [80] * 40:
         c.begin_view_interaction()
-        h.setValue(h.value() - 60)
-        spin(0.03)
-    assert until(igv_rows)              # at rest: IGV's rows
-    # while moving, new reads arriving beside the view sort the rows from its edge
-    # at once (qian: the order is right during the scroll too)
-    r = next(x for x in c.tracks if x.kind == gt.KIND_ALIGNMENT)._region
-    base = r.base
-    moved = False
-    for _ in range(200):
-        h.setValue(h.value() - 30)
+        h.setValue(h.value() + step)
         spin(0.02)
-        cur = next(x for x in c.tracks if x.kind == gt.KIND_ALIGNMENT)._region
-        if cur is not r or r.base != base:
-            moved = True
-            break
-    assert moved
-    assert until(igv_rows)
-    # a trackpad swipe sideways (no "moving" mark, reads already loaded): sorted
-    # again once it stops, too
-    for _ in range(5):
-        h.setValue(h.value() - 40)
-        spin(0.03)
-    spin(0.6)
-    assert until(igv_rows)
+        span = c.visible_span()
+        for it, row in t.fetch_loaded("chr1", int(span[0]), int(span[1])):
+            k = (it.name, it.start)
+            if seen.setdefault(k, row) != row:
+                moved.append(k)
+    assert seen and not moved
     panel.close()
 
 
@@ -4500,7 +4437,10 @@ def test_gap_lines_are_drawn_only_in_the_gaps(qapp, genome, tmp_path):
             return fill(p_, fx, fy, fw, fh, fc)
 
         it._nst = frozenset({150})                   # 150-170 is a splice (N)
+        it._gp = None                                # drawn already: from its record
+        # made-up blocks: the read's own marks (worked out from its record) are not used
         with um.patch.object(type(it), "ref_blocks", blocks), \
+                um.patch.object(gtv, "_prime_marks", lambda *a, **k: None), \
                 um.patch.object(c, "_placed", lambda *a, **k: [(it, 0)]), \
                 um.patch.object(gtv, "_fill_rects_fast", blocks_of), \
                 um.patch.object(QPainter, "drawLines", grab):
@@ -4879,6 +4819,7 @@ def test_collapsed_reads_always_show_every_gap_as_a_blue_block(qapp, genome, tmp
     _wait_reads(qapp, c)
     it = c._placed(t, 100, 221, shown_only=True)[0][0]
     blocks = ((100, 120, 0), (122, 150, 20), (170, 190, 30))     # a 2 bp deletion
+    it._gp = None                                # drawn already: from its record
     t.settings["mode"] = gtv.MODE_COLLAPSED
     t.settings["show_gaps"] = False
     c.gap_over = 50
@@ -4892,6 +4833,7 @@ def test_collapsed_reads_always_show_every_gap_as_a_blue_block(qapp, genome, tmp
     img = QImage(1000, 600, QImage.Format.Format_ARGB32_Premultiplied)
     p = QPainter(img)
     with um.patch.object(type(it), "ref_blocks", blocks), \
+            um.patch.object(gtv, "_prime_marks", lambda *a, **k: None), \
             um.patch.object(c, "_placed", lambda *a, **k: [(it, 0)]), \
             um.patch.object(gtv, "_fill_rects_fast", spy):
         c._paint_alignment_rows(p, t, 0, 100, 220)

@@ -20,7 +20,6 @@ from pathlib import Path
 from PySide6.QtCore import QEvent, QFileSystemWatcher, QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
-    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFrame,
@@ -214,43 +213,57 @@ def progress_line(p: dict) -> str:
 # ----------------------------------------------------------------------------- widgets
 
 class ArrivalStrip(QFrame):
-    """The strip over the top of the tracks: what teammates just did. It stays until
-    acted on or closed."""
+    """A slim one-line note over the top of the tracks: what teammates just did
+    (qian 2026-11-23: the old box was tall and hid the genes). It goes by itself after
+    a while (a note about your own region stays), or with ×; the Team page keeps the
+    list."""
+
+    STAY_MS = 12_000
 
     def __init__(self, host: QWidget) -> None:
         super().__init__(host)
+        from PySide6.QtCore import QTimer
+
         self.setObjectName("arrivalStrip")
         self.host = host
         self.setStyleSheet(
             "QFrame#arrivalStrip { background: palette(base); border: 1px solid #c9ced6;"
-            " border-radius: 8px; }")
+            " border-radius: 13px; }"
+            "QPushButton#stripClose { border: none; color: #8a8f98; font-size: 15px; }"
+            "QPushButton#stripClose:hover { color: #303540; }")
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(10, 5, 6, 5)
+        lay.setContentsMargins(10, 2, 4, 2)
         lay.setSpacing(6)
         self.dot = rs.dot(rs.VIOLET, self)
         lay.addWidget(self.dot, 0, Qt.AlignmentFlag.AlignVCenter)
         self.text = QLabel("", self)
         self.text.setFont(rs.small_font(self, 0.5))
-        self.text.setTextFormat(Qt.TextFormat.RichText)
-        self.text.setWordWrap(True)
-        self.text.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        lay.addWidget(self.text, 1)
+        self.text.setTextFormat(Qt.TextFormat.PlainText)
+        self.text.setWordWrap(False)
+        self.text.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        lay.addWidget(self.text, 1, Qt.AlignmentFlag.AlignVCenter)
         self.get = rs.button("Get now", self)
         self.show_btn = rs.button("Show", self)
         self.close_btn = QPushButton("×", self)
+        self.close_btn.setObjectName("stripClose")
         self.close_btn.setFlat(True)
         self.close_btn.setFixedSize(20, 20)
         self.close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.close_btn.setToolTip("Close (the Team page keeps the list)")
         for b in (self.get, self.show_btn):
             b.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-            w = max(64, b.fontMetrics().horizontalAdvance(b.text()) + 24)
-            b.setMinimumWidth(w)
+            w = max(56, b.fontMetrics().horizontalAdvance(b.text()) + 20)
             b.setFixedWidth(w)
-            lay.addWidget(b, 0)
-        lay.addWidget(self.close_btn)
+            b.setFixedHeight(20)
+            lay.addWidget(b, 0, Qt.AlignmentFlag.AlignVCenter)
+        lay.addWidget(self.close_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         self.close_btn.clicked.connect(self.hide)
+        self.setFixedHeight(28)
         self.lines: list[str] = []
+        self._full = ""
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self._time_up)
         self.hide()
         host.installEventFilter(self)
 
@@ -259,29 +272,45 @@ class ArrivalStrip(QFrame):
             self.place()
         return False
 
+    def _time_up(self) -> None:
+        if self.underMouse():
+            self._timer.start(3000)             # read on: wait while the pointer is on it
+        else:
+            self.hide()
+
     def place(self) -> None:
-        w = min(620, max(240, self.host.width() - 40))
+        w = min(560, max(240, self.host.width() - 40))
         self.setFixedWidth(w)
-        self.adjustSize()
         self.move((self.host.width() - w) // 2, 34)        # under the ruler
         self.raise_()
+        self._elide()
+
+    def _elide(self) -> None:
+        room = max(40, self.text.width())
+        self.text.setText(self.text.fontMetrics().elidedText(
+            self._full, Qt.TextElideMode.ElideRight, room))
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._elide()
 
     def set_lines(self, lines: list[str], amber: bool = False, *, can_get: bool = True) -> None:
         self.lines = list(lines)
         if not lines:
             self.hide()
             return
-        from html import escape
-
-        shown = lines[:3]
-        more = len(lines) - len(shown)
-        self.text.setText("<br>".join(escape(x) for x in shown)
-                          + (f"<br><i>and {more} more on the Team page</i>" if more else ""))
+        more = len(lines) - 1
+        self._full = lines[0] + (f"  (+{more} more)" if more else "")
+        self.setToolTip("\n".join(lines))
         self.dot.setStyleSheet(self.dot.styleSheet().replace(rs.VIOLET, rs.AMBER)
                                if amber else self.dot.styleSheet().replace(rs.AMBER, rs.VIOLET))
         self.get.setVisible(can_get)
         self.show()
         self.place()
+        if amber:
+            self._timer.stop()                  # about your own region: stays
+        else:
+            self._timer.start(self.STAY_MS)
 
 
 class PersonRow(QFrame):
@@ -376,38 +405,113 @@ class ProgressDialog(QDialog):
         box.addWidget(bb)
 
 
+def _help_frame(dlg: QDialog, title: str, subtitle: str):
+    """The Help windows' look for a small dialog (qian 2026-11-23): a title with a
+    grey line under it, a hairline, the body, a hairline and a footer of light grey
+    rounded buttons (no blue). Returns (body layout, footer layout, colours)."""
+    from genomebrowser.widgets.help_dialogs import _colors, _px_font
+
+    c = _colors(dlg)
+    dlg.setStyleSheet(rs.RAIL_QSS)        # the rail's rounded fields and combo
+    outer = QVBoxLayout(dlg)
+    outer.setContentsMargins(0, 0, 0, 0)
+    outer.setSpacing(0)
+    head = QVBoxLayout()
+    head.setContentsMargins(22, 16, 22, 12)
+    head.setSpacing(2)
+    t = QLabel(title, dlg)
+    t.setFont(_px_font(dlg, 18, QFont.Weight.DemiBold))
+    head.addWidget(t)
+    if subtitle:
+        sub = QLabel(subtitle, dlg)
+        sub.setWordWrap(True)
+        sub.setFont(_px_font(dlg, 12))
+        sub.setStyleSheet(f"color: {c['muted'].name()};")
+        sub.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        head.addWidget(sub)
+    outer.addLayout(head)
+
+    def line() -> None:
+        ln = QFrame(dlg)
+        ln.setFixedHeight(1)
+        ln.setStyleSheet(f"background: {c['edge'].name()};")
+        outer.addWidget(ln)
+
+    line()
+    body = QVBoxLayout()
+    body.setContentsMargins(22, 14, 22, 14)
+    body.setSpacing(10)
+    outer.addLayout(body, 1)
+    line()
+    foot = QHBoxLayout()
+    foot.setContentsMargins(22, 10, 16, 12)
+    foot.setSpacing(8)
+    outer.addLayout(foot)
+    return body, foot, c
+
+
+def _help_button(text: str, dlg: QDialog, c: dict) -> QPushButton:
+    """A footer button as the Help windows' Close: light grey, grey edge, rounded."""
+    from genomebrowser.widgets.help_dialogs import _button_qss
+
+    b = QPushButton(text, dlg)
+    b.setObjectName("helpButton")
+    b.setAutoDefault(False)
+    b.setDefault(False)
+    # as low as the side panel's Sessions New / Save / Load (qian: 28 px too tall)
+    from genomebrowser.widgets.genome_navigator import RAIL_FIELD_H
+
+    b.setFont(rs.small_font(dlg))
+    b.setFixedHeight(RAIL_FIELD_H + 2)
+    b.setMinimumWidth(72)
+    b.setCursor(Qt.CursorShape.PointingHandCursor)
+    b.setStyleSheet(_button_qss("helpButton", c).replace("border-radius: 6px",
+                                                         "border-radius: 5px"))
+    return b
+
+
+def _text_box_qss(c: dict) -> str:
+    return (f"QPlainTextEdit {{ border: 1px solid {c['edge'].darker(110).name()};"
+            f" border-radius: 8px; padding: 6px; background: {c['base'].name()}; }}"
+            f"QPlainTextEdit:focus {{ border-color: {rs.ACCENT}; }}")
+
+
 class CommentDialog(QDialog):
-    """Write a comment (or a reply): to whom, and what."""
+    """Write a comment (or a reply): to whom, and what. Looks like the Help
+    windows: title and where on top, the rail's chevron combo, grey buttons."""
 
     def __init__(self, parent, title: str, about: str, names: list[str], to: str = "",
-                 *, reply: bool = False) -> None:
+                 *, reply: bool = False, text: str = "", button: str = "") -> None:
         super().__init__(parent)
         self.setWindowTitle(title)
-        self.resize(460, 240)
-        box = QVBoxLayout(self)
-        if about:
-            box.addWidget(rs.note(about, self))
-        row = QHBoxLayout()
-        self.to = QComboBox(self)
+        self.resize(500, 320)
+        body, foot, c = _help_frame(self, title, about)
+        self.to = rs.combo(self)
         self.to.addItems(["Managers", "Everyone"] + [n for n in names
                                                      if n not in ("Managers", "Everyone")])
         if to:
             i = self.to.findText(to)
             if i >= 0:
                 self.to.setCurrentIndex(i)
-        if not reply:
-            row.addWidget(QLabel("To:", self))
-            row.addWidget(self.to, 1)
-            box.addLayout(row)
+        # a comment is for everyone in the team: no "To" to choose (qian 2026-11-23)
+        self.to.hide()
         self.text = QPlainTextEdit(self)
         self.text.setPlaceholderText("Your comment…")
-        box.addWidget(self.text, 1)
-        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
-                              | QDialogButtonBox.StandardButton.Cancel, self)
-        bb.button(QDialogButtonBox.StandardButton.Ok).setText("Send" if not reply else "Reply")
-        bb.accepted.connect(self.accept)
-        bb.rejected.connect(self.reject)
-        box.addWidget(bb)
+        self.text.setStyleSheet(_text_box_qss(c))
+        if text:
+            self.text.setPlainText(text)
+        body.addWidget(self.text, 1)
+        hint = QLabel("Everyone in the team sees it.", self)
+        hint.setFont(rs.small_font(self))
+        hint.setStyleSheet(f"color: {c['muted'].name()};")
+        foot.addWidget(hint, 1)
+        cancel = _help_button("Cancel", self, c)
+        cancel.clicked.connect(self.reject)
+        self.send = _help_button(button or ("Reply" if reply else "Add"), self, c)
+        self.send.clicked.connect(self.accept)
+        foot.addWidget(cancel)
+        foot.addWidget(self.send)
+        self.text.setFocus()
 
     def values(self) -> tuple[str, str]:
         return self.to.currentText(), self.text.toPlainText().strip()
@@ -430,43 +534,120 @@ def thread_html(h: dict) -> str:
 
 
 class ThreadDialog(QDialog):
-    """One comment thread: read it, reply, mark it done, or go to its gene."""
+    """The conversation on a gene (or one thread): every comment and reply in
+    time order as rounded cards, a reply box and Mark done (no Go there: qian 2026-11-23). The author
+    of a line can edit it ("Edit" on its card; kept in ``edits``: {id: text}).
+    qian 2026-11-23: one conversation per gene, a reply shows under it."""
 
-    def __init__(self, parent, h: dict, where: str) -> None:
+    def __init__(self, parent, h: dict, where: str, me: str = "",
+                 threads: list[dict] | None = None) -> None:
         super().__init__(parent)
+        from genome_vcs.repository import clean_name
+
         self.thread = h
-        self.setWindowTitle("Comment")
-        self.resize(480, 360)
-        box = QVBoxLayout(self)
-        top = rs.note(where, self)
-        box.addWidget(top)
-        view = QLabel(thread_html(h), self)
-        view.setWordWrap(True)
-        view.setTextFormat(Qt.TextFormat.RichText)
-        view.setAlignment(Qt.AlignmentFlag.AlignTop)
-        view.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        box.addWidget(view, 1)
+        self.threads = list(threads or [h])
+        self.edits: dict[str, str] = {}
+        self._me = clean_name(me).lower() if me else ""
+        self.setWindowTitle("Comments")
+        self.resize(520, 460)
+        body, foot, c = _help_frame(self, "Comments", where)
+        self._c = c
+        from PySide6.QtWidgets import QScrollArea
+
+        area = QScrollArea(self)
+        area.setWidgetResizable(True)
+        area.setFrameShape(QFrame.Shape.NoFrame)
+        area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        inner = QWidget(area)
+        inner.setObjectName("threadPage")
+        inner.setStyleSheet("QWidget#threadPage { background: transparent; }")
+        lay = QVBoxLayout(inner)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(8)
+        lines = sorted((e for x in self.threads for e in [x] + list(x.get("replies", []))),
+                       key=lambda e: (e.get("at", ""), e.get("id", "")))
+        self.cards: dict[str, QLabel] = {}
+        for e in lines:
+            lay.addWidget(self._card(inner, e))
+        all_done = all(x.get("done") for x in self.threads)
+        if all_done:
+            done = QLabel(f"Marked done by {self.threads[0].get('done_by', '?')}", inner)
+            done.setStyleSheet(f"color: {c['muted'].name()};")
+            lay.addWidget(done)
+        lay.addStretch(1)
+        area.setWidget(inner)
+        body.addWidget(area, 1)
         self.reply = QPlainTextEdit(self)
         self.reply.setPlaceholderText("Reply…")
-        self.reply.setFixedHeight(70)
-        box.addWidget(self.reply)
-        row = QHBoxLayout()
-        self.go = rs.button("Go there", self)
-        self.done = rs.button("Open again" if h.get("done") else "Mark done", self)
-        self.send = rs.button("Reply", self)
-        close = rs.button("Close", self)
+        self.reply.setFixedHeight(76)
+        self.reply.setStyleSheet(_text_box_qss(c))
+        body.addWidget(self.reply)
+        # not "self.done": that would hide QDialog.done(), which Close and Mark
+        # done go through (the app printed "QPushButton is not callable" and quit)
+        self.done_btn = _help_button("Open again" if all_done else "Mark done", self, c)
+        self.send = _help_button("Reply", self, c)
+        close = _help_button("Close", self, c)
         close.clicked.connect(self.reject)
-        for b in (self.go, self.done):
-            row.addWidget(b)
-        row.addStretch(1)
-        row.addWidget(self.send)
-        row.addWidget(close)
-        box.addLayout(row)
-        self.go.setVisible(bool(where))
+        foot.addWidget(self.done_btn)
+        foot.addStretch(1)
+        foot.addWidget(close)
+        foot.addWidget(self.send)
         self.choice = ""
-        self.go.clicked.connect(lambda: self._end("go"))
-        self.done.clicked.connect(lambda: self._end("done"))
+        self.done_btn.clicked.connect(lambda: self._end("done"))
         self.send.clicked.connect(lambda: self._end("reply") if self.text() else None)
+        self.reply.setFocus()
+
+    def _card(self, parent: QWidget, e: dict) -> QFrame:
+        from html import escape
+
+        from genome_vcs.repository import clean_name
+        from genomebrowser.widgets.team_ui import _ago
+
+        c = self._c
+        card = QFrame(parent)
+        card.setObjectName("threadCard")
+        card.setStyleSheet(
+            f"QFrame#threadCard {{ background: {c['base'].name()};"
+            f" border: 1px solid {c['edge'].name()}; border-radius: 10px; }}")
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(12, 8, 12, 10)
+        cl.setSpacing(3)
+        top = QHBoxLayout()
+        top.setSpacing(6)
+        when = _ago(e.get("at", "")) + (" · edited" if e.get("edited") else "")
+        who = QLabel(f"<b>{escape(e.get('by', '?'))}</b>&nbsp;&nbsp;<span style="
+                     f"'color:{c['muted'].name()}'>{escape(when)}</span>", card)
+        who.setTextFormat(Qt.TextFormat.RichText)
+        top.addWidget(who, 1)
+        if self._me and clean_name(e.get("by", "")).lower() == self._me and e.get("id"):
+            edit = rs.link("Edit", card, 18)
+            edit.setFont(rs.small_font(card))
+            edit.clicked.connect(lambda _c=False, e=e: self._edit(e))
+            top.addWidget(edit, 0)
+        cl.addLayout(top)
+        text = QLabel(card)
+        text.setWordWrap(True)
+        text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        text.setText(e.get("text", ""))
+        cl.addWidget(text)
+        self.cards[e.get("id", "")] = text
+        return card
+
+    def _edit(self, e: dict) -> None:
+        """Change the text of one's own comment (saved when the window closes)."""
+        try:
+            cid = e.get("id", "")
+            now = self.edits.get(cid, e.get("text", ""))
+            d = CommentDialog(self, "Edit comment", "", [], reply=True, text=now,
+                              button="Save")
+            if d.exec() != QDialog.DialogCode.Accepted:
+                return
+            new = d.values()[1]
+            if new and new != e.get("text", ""):
+                self.edits[cid] = new
+                self.cards[cid].setText(new)
+        except Exception:                  # noqa: BLE001 - a Qt handler must not raise
+            return
 
     def text(self) -> str:
         return self.reply.toPlainText().strip()

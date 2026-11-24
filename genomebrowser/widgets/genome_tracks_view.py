@@ -247,6 +247,8 @@ def _bar_arrays(it, gap_over):
     """A read's bars (see _gap_plan) as arrays (starts, ends) plus its gap arrays,
     kept on the read: a tile draws every bar of its reads in one go."""
     got = getattr(it, "_gp", None)
+    if got is not None and got[4] is _FROM_RECORD and got[0] == gap_over:
+        return got[3], got[2]            # worked out by ``_prime_marks``
     parts = it.ref_blocks
     if got is not None and got[0] == gap_over and got[3] is not None and (
             got[4] is parts or (len(parts) == 1 and got[4] == parts)):
@@ -262,6 +264,51 @@ def _bar_arrays(it, gap_over):
         bs = be = np.zeros(0, dtype=np.int64)
     _keep_on(it, "_gp", (gap_over, bars, gaps, (bs, be), parts))
     return (bs, be), gaps
+
+
+_FROM_RECORD = object()     # ``_gp`` of a read whose marks came from ``_prime_marks``
+
+
+def _prime_marks(items, ref: str, gap_over, by_quality: bool) -> None:
+    """Bars, gaps, mismatches, insertions and clips of many BAM reads in one compiled
+    call (worked out read by read in Python, a first draw of a long-read tile took
+    over 100 ms). Same arrays as ``_bar_arrays``, ``_mismatch_arrays``,
+    ``_insertion_arrays`` and ``alignment_style.clips``, kept on each read."""
+    marks = getattr(gt._RS, "read_marks", None)
+    if marks is None:
+        return
+    rec_type = gt._RS.Record
+    todo = []
+    for it in items:
+        if type(it) is not gt.BamItem or type(it.seg) is not rec_type:
+            continue
+        gp, mk = getattr(it, "_gp", None), getattr(it, "_mk", None)
+        if (gp is None or gp[4] is not _FROM_RECORD or gp[0] != gap_over
+                or (ref and (mk is None or mk[0] is not ref or mk[1] != by_quality))):
+            todo.append(it)
+    if not todo:
+        return
+    d = marks([it.seg for it in todo], gt._reference_codes(ref) if ref else None,
+              -1 if gap_over is None else int(gap_over), bool(by_quality))
+    bo, bs, be = d["bar_off"].tolist(), d["bs"], d["be"]
+    go, gs, ge, gk = d["gap_off"].tolist(), d["gs"], d["ge"], d["gk"]
+    mo, mp, mc, ms = d["mm_off"].tolist(), d["mp"], d["mc"], d["ms"]
+    io, ip, il = d["ins_off"].tolist(), d["ip"], d["il"]
+    cl, cr = d["clip_l"].tolist(), d["clip_r"].tolist()
+    for i, it in enumerate(todo):
+        g0, g1 = go[i], go[i + 1]
+        gaps = (gs[g0:g1], ge[g0:g1], gk[g0:g1]) if g1 > g0 else None
+        it._gp = (gap_over, None, gaps, (bs[bo[i]:bo[i + 1]], be[bo[i]:bo[i + 1]]),
+                  _FROM_RECORD)
+        if ref:
+            m0, m1 = mo[i], mo[i + 1]
+            it._mk = (ref, by_quality, (mp[m0:m1], mc[m0:m1], ms[m0:m1]) if m1 > m0
+                      else None)
+        if getattr(it, "_ia", None) is None:
+            i0, i1 = io[i], io[i + 1]
+            it._ia = ((ip[i0:i1], il[i0:i1]) if i1 > i0 else None,)
+        if getattr(it, "_clip", None) is None:
+            it._clip = (cl[i], cr[i])
 
 
 def _fill_rects_fast(p, x, y, w, h, colors) -> bool:
@@ -2153,30 +2200,14 @@ class GenomeTracksMixin:
             # new reads: what was worked out from the reads (introns, depth steps) is old
             self._reads_epoch = getattr(self, "_reads_epoch", 0) + 1
             self._tracks_changed_light()
-            # reads that came in beside the rows (read ahead, or the tiles of a
-            # place just opened) are packed IGV-style once they stop coming
-            import time as _time
-
-            moving = self._view_busy() or (
-                _time.monotonic() - getattr(self, "_hscroll_at", -1e9) < 0.3)
-            if not moving:
-                self._repack_when_still()
-            elif (self.REPACK_WHILE_MOVING and _time.monotonic()
-                  - getattr(self, "_moving_repack_at", -1e9) >= self.REPACK_MOVING_GAP_S):
-                # at most a couple of times a second: each one redraws the whole view
-                self._moving_repack_at = _time.monotonic()
-                # qian: the order is IGV's while scrolling too: new reads came in
-                # beside the view, so sort the rows from its edge now (they move
-                # here, as new reads arrive, not on every frame)
-                self._repack_now(moving=True)
 
         QTimer.singleShot(15, go)
 
     def _swap_resorted_rows(self) -> None:
-        """The reads were sorted again (``repack_rows``): every read in view may have
-        moved. Draw all the tiles in view with the new rows now, before the frame, so
-        the picture changes at once. Drawn tile by tile, the old rows stayed beside the
-        new ones for a few frames (the flash)."""
+        """The fixed rows of the sequence came in (``IndexedBamTrack.fixed_rows``):
+        every read in view may have moved, once. Draw all the tiles in view with the
+        new rows now, before the frame, so the picture changes at once. Drawn tile by
+        tile, the old rows stayed beside the new ones for a few frames (a flash)."""
         try:
             cache = getattr(self, "_tile_cache", None)
             keys = getattr(self, "_col_keys", {})
@@ -2189,7 +2220,7 @@ class GenomeTracksMixin:
             k0 = max(0, int(hval // tw))
             k1 = int((hval + self._data_w()) // tw)
             for t in list(self.tracks):
-                if getattr(t, "repack_rows", None) is None:
+                if getattr(t, "fixed_rows", None) is None:
                     continue
                 old, g = keys.get(id(t)), geom.get(id(t))
                 if old is None or g is None:
@@ -3126,13 +3157,7 @@ class GenomeTracksMixin:
         base = getattr(t, "layout_base", None)
         if base is None:
             return t.layout_version(self.model.ref_id, start, end)
-        v = base(self.model.ref_id, start, end)
-        if v != getattr(self, "_dbg_layout_v", None):        # TEMPORARY debug log
-            self._dbg_layout_v = v
-            from genomebrowser.backends.genome_tracks import _repack_debug
-
-            _repack_debug(f"paint uses rows version {v}")
-        return v
+        return base(self.model.ref_id, start, end)
 
     def _tile_rows_version(self, t, a: int, b: int):
         if getattr(t, "layout_base", None) is None or self.model is None:
@@ -3333,7 +3358,6 @@ class GenomeTracksMixin:
         self._zoom_live = False
         self._view_live = False
         self.viewport().update()
-        self._repack_when_still()          # a zoom brings new reads in at the sides
 
     def begin_view_interaction(self) -> None:
         """Pan / scroll in progress: keep the frame light (LOD / stretch), refine
@@ -3351,56 +3375,6 @@ class GenomeTracksMixin:
     def _end_view_interaction(self) -> None:
         self._view_live = False
         self.viewport().update()
-        self._repack_when_still()
-
-    REPACK_REST_MS = 150         # still this long after a scroll: sorted (qian: sooner)
-    REPACK_WHILE_MOVING = True
-    REPACK_MOVING_GAP_S = 0.5
-
-    def _repack_when_still(self) -> None:
-        """Once the view has rested a moment, read tracks pack their rows again in
-        IGV order (see ``IndexedBamTrack.repack_rows``): reads move once, after the
-        scroll, never during it."""
-        from PySide6.QtCore import QTimer
-
-        timer = getattr(self, "_repack_timer", None)
-        if timer is None:
-            timer = self._repack_timer = QTimer(self)
-            timer.setSingleShot(True)
-            timer.timeout.connect(self._repack_now)
-        timer.start(self.REPACK_REST_MS)
-
-    def _repack_now(self, moving: bool = False) -> None:
-        try:
-            from PySide6.QtWidgets import QApplication
-            from genomebrowser.backends.genome_tracks import _repack_debug
-
-            _repack_debug(f"_repack_now busy={self._view_busy()} "
-                          f"buttons={QApplication.mouseButtons() != Qt.MouseButton.NoButton}"
-                          f" span={self.visible_span() if self.model is not None else None}")
-
-            if self._view_busy() and not moving:
-                self._repack_when_still()          # still moving: ask again later
-                return
-            if not moving and QApplication.mouseButtons() != Qt.MouseButton.NoButton:
-                self._repack_when_still()          # a drag held still: wait for it
-                return
-            span = self.visible_span() if self.model is not None else None
-            for t in list(self.tracks):
-                fn = getattr(t, "repack_rows", None)
-                if fn is None:
-                    continue
-                if span is None:
-                    fn()
-                else:
-                    fn(self.model.ref_id, int(span[0]), int(span[1]))
-        except Exception as e:  # noqa: BLE001 - a Qt handler must never raise
-            try:
-                from genomebrowser.backends.genome_tracks import _repack_debug
-
-                _repack_debug(f"_repack_now error {e!r}")
-            except Exception:  # noqa: BLE001, S110
-                pass
 
     def _queue_tile_refine(self) -> None:
         """Next event-loop turn: continue rasterizing deferred tiles."""
@@ -3820,6 +3794,8 @@ class GenomeTracksMixin:
                 k = it.info.get("_preview")
                 if k is not None and k not in getattr(t, "preview_on", ()):
                     color = PREVIEW_GREY        # predicted, not ticked: grey
+                if it.info.get("_orf"):
+                    color = QColor("#27ae60")   # an ORF: green, as in RepeatViewer
             if shapes:
                 self._draw_feature(p, it, x0, x1, y, body_h, color, squished,
                                    ticks=bool(st["arrows"]), x_of=x_of,
@@ -5263,9 +5239,10 @@ class GenomeTracksMixin:
         n_here = count_fn(m.ref_id, a, b + 1) if count_fn is not None else 0
         shown_only = alleles is None or n_here > MAX_DRAWN
         placed = self._placed(t, a, b + 1, shown_only=shown_only)
-        if (show_mism or alleles is not None) and ref:
-            gt.prime_mismatches([it for it, y_ in placed
-                                 if alleles is not None or y_ is not None], ref)
+        _prime_marks([it for it, y_ in placed if y_ is not None],
+                     ref if show_mism else "", gap_over, by_quality)
+        if alleles is not None and ref:
+            gt.prime_mismatches([it for it, _y in placed], ref)
         for it, yoff in placed:
             # cs (PAF / long-read tags): always expand blocks before gaps / marks so
             # Highlight gap matches BAM (CIGAR) behaviour, not only when mismatches show

@@ -5,6 +5,7 @@ use std::io;
 use std::sync::Arc;
 
 use crate::bgzf::Stream;
+use crate::fixed;
 use crate::index::Index;
 
 fn bad(msg: &str) -> io::Error {
@@ -255,6 +256,54 @@ impl<'a> Iterator for AuxIter<'a> {
     }
 }
 
+/// Which reads of a tile are kept: all up to `limit`, beyond that at most `cap`
+/// starting in each `step` bases (those kept so far are thinned the same way).
+struct Sampler {
+    s: i64,
+    step: i64,
+    cap: u32,
+    limit: usize,
+    counts: Vec<u32>,
+    truncated: bool,
+}
+
+impl Sampler {
+    fn new(s: i64, e: i64, step: i64, cap: u32, limit: usize) -> Sampler {
+        let step = step.max(1);
+        Sampler { s, step, cap, limit, counts: vec![0u32; ((e - s) / step + 1) as usize],
+                  truncated: false }
+    }
+
+    /// Whether the read starting at `rs` is kept (then the caller pushes it).
+    fn take<K>(&mut self, rs: i64, kept: &mut Vec<K>, start: impl Fn(&K) -> i64) -> bool {
+        let b = (((rs - self.s) / self.step) as usize).min(self.counts.len() - 1);
+        if self.truncated {
+            if self.counts[b] >= self.cap {
+                return false;
+            }
+        } else if kept.len() >= self.limit {
+            self.truncated = true;
+            for c in self.counts.iter_mut() {
+                *c = 0;
+            }
+            let old = std::mem::take(kept);
+            for k in old {
+                let bb = (((start(&k) - self.s) / self.step) as usize)
+                    .min(self.counts.len() - 1);
+                if self.counts[bb] < self.cap {
+                    self.counts[bb] += 1;
+                    kept.push(k);
+                }
+            }
+            if self.counts[b] >= self.cap {
+                return false;
+            }
+        }
+        self.counts[b] += 1;
+        true
+    }
+}
+
 /// What a tile decode keeps of one read.
 pub struct Kept {
     pub start: i64,
@@ -368,10 +417,8 @@ impl Reader {
     /// `cap` reads starting in each `step` bases (the Python ``_decode_tile`` rule).
     pub fn decode_tile(&mut self, tid: usize, s: i64, e: i64, step: i64, cap: u32,
                        limit: usize) -> io::Result<Tile> {
-        let nb = ((e - s) / step + 1) as usize;
-        let mut counts = vec![0u32; nb];
+        let mut pick = Sampler::new(s, e, step, cap, limit);
         let mut kept: Vec<Kept> = Vec::new();
-        let mut truncated = false;
         let mut scanned = 0u64;
         self.scan(tid, s, e, |rec| {
             let flag = rec.flag();
@@ -383,34 +430,86 @@ impl Reader {
                 return true;
             }
             scanned += 1;
-            let b = ((rs - s) / step) as usize;
-            if truncated {
-                if counts[b] >= cap {
-                    return true;
-                }
-            } else if kept.len() >= limit {
-                truncated = true;
-                for c in counts.iter_mut() {
-                    *c = 0;
-                }
-                let old = std::mem::take(&mut kept);
-                for k in old {
-                    let bb = ((k.start - s) / step) as usize;
-                    if counts[bb] < cap {
-                        counts[bb] += 1;
-                        kept.push(k);
-                    }
-                }
-                if counts[b] >= cap {
-                    return true;
-                }
+            if pick.take(rs, &mut kept, |k| k.start) {
+                kept.push(Kept { start: rs, end: rec.end(), flag, mapq: rec.mapq(),
+                                 data: rec.0.into() });
             }
-            counts[b] += 1;
-            kept.push(Kept { start: rs, end: rec.end(), flag, mapq: rec.mapq(),
-                             data: rec.0.into() });
             true
         })?;
-        Ok(Tile { kept, scanned, truncated })
+        Ok(Tile { kept, scanned, truncated: pick.truncated })
+    }
+
+    /// The reads of the whole sequence `tid` that tiles of `tile` bases show: each
+    /// tile picked like ``decode_tile``, then filtered (`skip` flags, `min_mapq`), in
+    /// the Python tile's order (by start, then longer first). Returns them, the
+    /// mates of "view as pairs" (when `pairs`) and, per tile, the index of its first read.
+    #[allow(clippy::too_many_arguments)]
+    pub fn shown_reads(&mut self, tid: usize, tile: i64, step: i64, cap: u32, limit: usize,
+                       skip: u16, min_mapq: u8, pairs: bool)
+                       -> io::Result<(Vec<fixed::Shown>, Vec<fixed::Mate>, Vec<i64>)> {
+        let length = self.header.lengths.get(tid).copied().unwrap_or(0).max(0);
+        let n_tiles = (length / tile + 1) as usize;
+        let mut offs: Vec<i64> = Vec::with_capacity(n_tiles + 1);
+        let mut out: Vec<fixed::Shown> = Vec::new();
+        let mut mates: Vec<fixed::Mate> = Vec::new();
+        // one tile's picks: (start, end, flag, mapq, mate start (-1: none), name hash)
+        type Pick = (i64, i64, u16, u8, i64, u64);
+        let mut cur: Vec<Pick> = Vec::new();
+        let mut t_cur = 0i64;
+        let mut pick = Sampler::new(0, tile, step, cap, limit);
+        let flush = |cur: &mut Vec<Pick>, out: &mut Vec<fixed::Shown>,
+                     mates: &mut Vec<fixed::Mate>| {
+            cur.sort_by_key(|k| (k.0, std::cmp::Reverse(k.1)));
+            for &(s, e, f, q, mpos, key) in cur.iter() {
+                if f & skip != 0 || (min_mapq > 0 && q < min_mapq) {
+                    continue;
+                }
+                if mpos >= 0 {
+                    mates.push((out.len() as u32, mpos as i32, key));
+                }
+                out.push((s as i32, e as i32));
+            }
+            cur.clear();
+        };
+        offs.push(0);
+        self.scan(tid, 0, length.max(1), |rec| {
+            let flag = rec.flag();
+            if flag & 4 != 0 {
+                return true;
+            }
+            let rs = rec.pos();
+            if rs < 0 {
+                return true;
+            }
+            let t = rs / tile;
+            while t > t_cur {
+                flush(&mut cur, &mut out, &mut mates);
+                offs.push(out.len() as i64);
+                t_cur += 1;
+                pick = Sampler::new(t_cur * tile, (t_cur + 1) * tile, step, cap, limit);
+            }
+            if pick.take(rs, &mut cur, |k| k.0) {
+                let paired = pairs && flag & 1 != 0 && flag & (8 | 0x900) == 0
+                    && rec.next_pos() >= 0
+                    && (rec.next_tid() < 0 || rec.next_tid() == tid as i32);
+                let (mpos, key) = if paired {
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    rec.name().hash(&mut h);
+                    (rec.next_pos(), h.finish())
+                } else {
+                    (-1, 0)
+                };
+                cur.push((rs, rec.end(), flag, rec.mapq(), mpos, key));
+            }
+            true
+        })?;
+        flush(&mut cur, &mut out, &mut mates);
+        offs.push(out.len() as i64);
+        while offs.len() < n_tiles + 1 {
+            offs.push(out.len() as i64);
+        }
+        Ok((out, mates, offs))
     }
 
     /// Reads starting in [s, e) counted up to `stop`: (n, first start, last start).

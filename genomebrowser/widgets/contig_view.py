@@ -2502,16 +2502,6 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         from PySide6.QtCore import QRect
         from PySide6.QtGui import QRegion
 
-        # A trackpad swipe sideways does not mark the view as moving (that blanked the
-        # read tracks), so its end never came: the reads were sorted again only when
-        # new ones arrived. Every step re-arms the rest timer instead; the reads are
-        # sorted once the scroll has been still for a moment (momentum included).
-        import time as _time
-
-        self._hscroll_at = _time.monotonic()      # moving sideways (see _on_tile_ready)
-        rest = getattr(self, "_repack_when_still", None)
-        if rest is not None:
-            rest()
         value = value * getattr(self, "_hunit", 1)   # scrollbar units -> pixels
         if self._hold_for_reads(value):
             return

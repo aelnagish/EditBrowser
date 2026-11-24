@@ -44,6 +44,7 @@ from genome_vcs import team_files as tf
 from genome_vcs.repository import clean_name
 from genomebrowser.widgets import rail_style as rs
 from genomebrowser.widgets import team_live as tl
+from genomebrowser.widgets.team_safety import TeamSafety
 
 # the Gene editor list's team entries: (menu text, key, noun after "N genes")
 TEAM_SHOW = (("My region", "mine", "in my region"),
@@ -63,14 +64,17 @@ def _now() -> str:
     return tf.now()
 
 
-class TeamMore:
+class TeamMore(TeamSafety):
     """Mixin of ``TeamMenu``: see the module."""
 
     # ------------------------------------------------------------------ set up
 
     def more_init(self) -> None:
         self._live = None              # (key, FolderWatcher)
-        self._strip = None
+        self._strip = None             # (old floating note; news never covers the tracks)
+        self._news: list[str] = []     # teammates' news, shown by the Team tab + panel
+        self._news_amber = False       # some of it is in my region
+        self._news_get = False         # new work in the shared copy to get
         self._seen_at = _now()
         self._remote_new = False
         self._last_rev = None
@@ -153,11 +157,6 @@ class TeamMore:
         w = tl.FolderWatcher(folder, self.owner, ignore=ignore)
         w.changed.connect(self._arrived)
         self._live = (key, w)
-        if self._strip is None:
-            self._strip = tl.ArrivalStrip(self.editor.canvas)
-            self._strip.get.clicked.connect(self.get_now)
-            self._strip.show_btn.clicked.connect(self.show_team_page)
-            self._strip.close_btn.clicked.connect(self.ack_arrivals)
         if not self._timers_on:
             self._timers_on = True
             beat = QTimer(self.owner)
@@ -216,16 +215,15 @@ class TeamMore:
         folder = self.folder(repo)
         if folder is None:
             return
-        if str(folder.shared) in paths:
-            self._remote_new = True
+        if str(folder.shared) in paths and self.shared_has_news(repo):
+            self._remote_new = True             # not when it was only our own push
             self._overview_key = None
         self.claims(repo, fresh=True)
         self._threads_key = None
         lines, amber = self.arrival_lines(repo)
-        if self._strip is not None:
-            if lines or self._remote_new:
-                self._strip.set_lines(lines or ["New work in the shared copy"], amber,
-                                      can_get=self._remote_new)
+        if lines or self._remote_new:
+            self.set_news(lines or ["New work in the shared copy"], amber,
+                          can_get=self._remote_new, refresh=False)
         self.refresh_claims()
         self._update_badge()
         panel = getattr(self.editor, "team_panel", None)
@@ -259,8 +257,47 @@ class TeamMore:
                          + f" · {_ago(evs[0]['at'])}")
         return lines, amber
 
+    def set_news(self, lines: list[str], amber: bool = False, can_get: bool = False,
+                 refresh: bool = True) -> None:
+        """Teammates' news, kept out of the track area (qian 2026-11-24: a note over
+        the tracks stopped her curating). The Team tab counts it; the Team panel
+        shows a "New from teammates" row that opens the list."""
+        self._news = list(lines)
+        self._news_amber = bool(amber)
+        self._news_get = bool(can_get)
+        self._update_badge()
+        panel = getattr(self.editor, "team_panel", None)
+        if refresh and panel is not None and panel.isVisible():
+            panel.refresh()
+
+    def news(self) -> list[str]:
+        return list(self._news)
+
+    def news_dialog(self) -> None:
+        """The news list, with Get now when there is new work in the shared copy."""
+        if not self._news:
+            return
+        box = QMessageBox(self.owner)
+        box.setWindowTitle("New from teammates")
+        box.setText("New from teammates" + (" (some in your region)"
+                                            if self._news_amber else ""))
+        box.setInformativeText("\n".join("\u2022 " + x for x in self._news[:12])
+                               + (f"\n… and {len(self._news) - 12} more"
+                                  if len(self._news) > 12 else ""))
+        get = box.addButton("Get now", QMessageBox.ButtonRole.AcceptRole) \
+            if self._news_get else None
+        ok = box.addButton("OK", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(ok)
+        box.exec()
+        if get is not None and box.clickedButton() is get:
+            self.get_now()
+        else:
+            self.ack_arrivals()
+
     def ack_arrivals(self) -> None:
         self._seen_at = _now()
+        self._news = []
+        self._news_amber = self._news_get = False
         if self._strip is not None:
             self._strip.hide()
         self._update_badge()
@@ -287,8 +324,7 @@ class TeamMore:
         except ValueError:
             return
         n = self.unread_count()
-        if self._strip is not None and self._strip.isVisible():
-            n += len(self._strip.lines)
+        n += len(self._news)
         name = "Team" + (f" · {n}" if n else "")
         if tabs.names[i] != name:
             tabs.names[i] = name
@@ -339,16 +375,21 @@ class TeamMore:
             self._last_edit = now
             self._edited = True
             return
-        if not self._remote_new or not self.auto_merge():
+        if not self._remote_new or not self.auto_merge() or getattr(self, "_hold_auto", False):
             return
         if now - self._last_edit < IDLE_S or t.doc.unsaved or \
                 QApplication.activeModalWidget() is not None:
             return
+        repo = self.repo(t)
+        before = repo.head_commit() if repo is not None else None
         if self.sync(quiet=True):
             self._remote_new = False
-            if self._strip is not None and self._strip.isVisible():
-                self._strip.set_lines(self._strip.lines + ["Merged into your copy"],
-                                      can_get=False)
+            got = repo is not None and repo.head_commit() != before
+            if got:
+                self.set_news(self._news + ["Teammates' new work is merged into your copy"],
+                              self._news_amber, can_get=False)
+            elif self._news_get:
+                self.set_news(self._news, self._news_amber, can_get=False)
 
     @staticmethod
     def auto_merge() -> bool:
@@ -376,8 +417,10 @@ class TeamMore:
             made = repo.commit(note)
             if not made and not self._maybe_dirty(t, repo):
                 pass
-            repo.push()
-        except VCSError:
+            if not self.share_locked(repo, repo.push):
+                self._share_due = True       # someone is syncing, or a confirmed gene would go
+                return False
+        except (VCSError, OSError):
             self._remote_new = True      # the shared copy moved on: Sync brings it in
             return False
         self._mark_clean(t)
@@ -398,6 +441,7 @@ class TeamMore:
         self.event(text, where, "share", ks)
 
     def _on_quit(self) -> None:
+        self.release_edits()
         if self.team_on():
             self.flush_confirms()
             self.quiet_share()
@@ -561,7 +605,7 @@ class TeamMore:
                            lambda: self.set_role(name, tf.CURATOR if boss else tf.MANAGER))
             if not p["me"]:
                 menu.addAction(f"Remove {name} from the team…", lambda: self.remove_name(name))
-            menu.addAction("Add a name…", self.add_name)
+            menu.addAction("Add a member…", self.add_name)
         menu.exec(pos)
 
     PHOTO_PX = 160          # photos are kept small: a 160 px square PNG
@@ -638,7 +682,7 @@ class TeamMore:
         folder = self.folder(repo)
         if folder is None or not self.is_manager(repo):
             return ""
-        name, ok = QInputDialog.getText(self.owner, "Add a name", "The curator's name:")
+        name, ok = QInputDialog.getText(self.owner, "Add a member", "The curator's name:")
         name = name.strip() if ok else ""
         if not name:
             return ""
@@ -893,9 +937,7 @@ class TeamMore:
         return True
 
     def dress_owner(self, panel, g) -> None:
-        """Under the gene's name: its curator (with their photo or letter), or Not
-        assigned."""
-        from genomebrowser.widgets.team_ui import _avatar
+        """Under the gene's name: its curator's name (small), or Not assigned."""
 
         row = getattr(panel, "owner_row", None)
         if row is None:
@@ -912,7 +954,7 @@ class TeamMore:
                 w.setParent(None)
                 w.deleteLater()
         if who:
-            lay.addWidget(_avatar(who, panel.owner_row, 16, self.color_of(who)))
+            # the name only, no letter circle (qian 2026-11-23)
             panel.owner_label.setText(who)
             panel.owner_label.setStyleSheet("")
         else:
@@ -1120,13 +1162,20 @@ class TeamMore:
         about = {"gene": f"On gene {ident}" + (f" ({where})" if where else ""),
                  "block": f"On block {ident}" + (f" ({where})" if where else ""),
                  }.get(kind, "")
+        if text is None and kind in ("gene", "block"):
+            old = self.threads_about(kind, str(ident))
+            if old:                       # one conversation: reply there instead
+                self.open_thread(old[0])
+                return None
         if text is None:
             if not to and kind in ("gene", "block"):
                 to = self._curator_of(kind, ident, repo) or "Managers"
             d = tl.CommentDialog(self.owner, "Comment", about, self.names(repo), to)
             if d.exec() != QDialog.DialogCode.Accepted:
                 return None
-            to, text = d.values()
+            _to, text = d.values()
+            # a comment on a gene or a block is for everyone (qian 2026-11-23)
+            to = "Everyone" if kind in ("gene", "block") else _to
         if not text:
             return None
         try:
@@ -1191,18 +1240,59 @@ class TeamMore:
         self._threads_key = None
         self._absorb()
 
+    @staticmethod
+    def _later(fn) -> None:
+        """Run a window opened from a menu once the menu has closed: a modal
+        window run inside a macOS menu's action lost its clicks (Close did
+        nothing) and Mark done took the app down (qian 2026-11-23)."""
+        from PySide6.QtCore import QTimer
+
+        QTimer.singleShot(0, fn)
+
     def open_thread(self, h: dict) -> None:
-        d = tl.ThreadDialog(self.owner, h, tl.comment_where(h))
-        if d.exec() != QDialog.DialogCode.Accepted:
-            return
-        if d.choice == "reply":
-            self.reply(h, d.text())
-        elif d.choice == "done":
-            self.mark_thread(h, not h.get("done"))
-        elif d.choice == "go":
-            self.go_to_comment(h)
-        self.comments_seen()
-        self.editor.refresh()
+        """The conversation in its window: on a gene, every comment on it as one
+        conversation (qian 2026-11-23); reply (to the newest), mark done, go there,
+        and one's own lines edited. A Qt handler must never raise (PySide 6.12 ends
+        the app), so a failure is said."""
+        try:
+            a = h.get("about") or {}
+            hs = self.threads_about(a.get("kind", ""), str(a.get("id", ""))) \
+                if a.get("kind") in ("gene", "block") else []
+            hs = hs or [h]
+            repo = self.repo()
+            d = tl.ThreadDialog(self.owner, hs[0], tl.comment_where(hs[0]),
+                                repo.user if repo is not None else "", hs)
+            ok = d.exec() == QDialog.DialogCode.Accepted
+            changed = self.edit_comments(d.edits)
+            if ok and d.choice == "reply":
+                self.reply(hs[0], d.text())        # the newest: they come newest first
+            elif ok and d.choice == "done":
+                done = not all(x.get("done") for x in hs)
+                for x in hs:
+                    if bool(x.get("done")) != done:
+                        self.mark_thread(x, done)
+            elif ok and d.choice == "go":
+                self.go_to_comment(hs[0])
+            if ok or changed:
+                self.comments_seen()
+                self.editor.refresh()
+        except Exception as exc:          # noqa: BLE001
+            self._say(f"The comment could not be changed: {exc}", True)
+
+    def edit_comments(self, edits: dict) -> bool:
+        """Save new texts of one's own comments ({id: text})."""
+        repo = self.repo()
+        folder = self.folder(repo)
+        if folder is None or not edits:
+            return False
+        try:
+            for cid, text in edits.items():
+                folder.edit_comment(repo.user, cid, text)
+        except OSError:
+            return False
+        self._threads_key = None
+        self._absorb()
+        return True
 
     def go_to_comment(self, h: dict) -> None:
         a = h.get("about") or {}
@@ -1225,12 +1315,15 @@ class TeamMore:
             return
         g = t.doc.genes.get(gid)
         where = f"{g.seqid}:{g.start + 1:,}" if g is not None else ""
-        menu.addAction("Comment on this gene…", lambda: self.comment_on("gene", gid, where))
-        for h in self.threads_about("gene", gid)[:5]:
-            text = h.get("text", "").replace("\n", " ")
-            menu.addAction(f"{h.get('by', '?')}: {text[:40]}{'…' if len(text) > 40 else ''}"
-                           + (" (done)" if h.get("done") else ""),
-                           lambda h=h: self.open_thread(h))
+        threads = self.threads_about("gene", gid)
+        # "Add comment…" (qian 2026-11-23); with comments it opens the gene's one
+        # conversation, the new line going under them
+        if threads:
+            menu.addAction("Add comment…", lambda: self._later(
+                lambda: self.open_thread(threads[0])))
+        else:
+            menu.addAction("Add comment…", lambda: self._later(
+                lambda: self.comment_on("gene", gid, where)))
 
     def dress_comments(self, panel, g, tr) -> None:
         """The card's 💬 row in a team: "Comment…" with none, else "N comments"
@@ -1238,24 +1331,29 @@ class TeamMore:
         try:
             t = self.editor.track()
             on = t is not None and self.team_on(t)
-            panel.comment_btn.setVisible(on)
+            panel.comment_btn.setVisible(False)
             panel.comment_note.setVisible(False)
             panel._comment_gene = (g.id, tr.name) if on else None
             if not on:
                 return
             threads = self.threads_about("gene", g.id)
+            # no comments: no 💬 row (qian 2026-11-23: Add comment… is in the
+            # right-click menus)
+            panel.comment_btn.setVisible(bool(threads))
             open_ = [h for h in threads if not h.get("done")]
-            n = len(open_)
+            # the conversation's lines: comments and their replies
+            n = sum(1 + len(h.get("replies") or []) for h in open_)
+            n_all = sum(1 + len(h.get("replies") or []) for h in threads)
             panel.comment_btn.setText(
                 f"💬 {n} comment{'s' if n != 1 else ''}" if n else
-                f"💬 Comments ({len(threads)})" if threads else "💬 Comment…")
+                f"💬 Comments ({n_all})" if threads else "💬 Comment…")
             panel.comment_btn.setToolTip(
                 "Comments on this gene, to the manager or its curator: click to read, "
                 "reply or write a new one" if threads else
                 "Write a comment on this gene to the manager or its curator; it "
                 "reaches them through the team folder")
             if open_:
-                h = open_[-1]
+                h = open_[0]                       # newest activity first
                 last = (h.get("replies") or [h])[-1]
                 text = last.get("text", "").replace("\n", " ")
                 panel.comment_note.setText(
@@ -1276,25 +1374,9 @@ class TeamMore:
             g = t.doc.genes.get(gid)
             where = (f"{tname}, {g.seqid}:{g.start + 1:,}" if g is not None else tname)
             threads = self.threads_about("gene", gid)
-            if not threads:
-                self.comment_on("gene", gid, where)
-                return
-            from PySide6.QtGui import QCursor
-            from PySide6.QtWidgets import QMenu
-
-            menu = QMenu(panel)
-            for h in threads[-8:]:
-                text = h.get("text", "").replace("\n", " ")
-                k = len(h.get("replies") or [])
-                menu.addAction(f"{h.get('by', '?')}: {text[:50]}"
-                               f"{'…' if len(text) > 50 else ''}"
-                               + (f"  ({k} repl{'ies' if k != 1 else 'y'})" if k else "")
-                               + ("  ✓ done" if h.get("done") else ""),
-                               lambda h=h: self.open_thread(h))
-            menu.addSeparator()
-            menu.addAction("New comment…", lambda: self.comment_on("gene", gid, where))
-            panel._comment_menu = menu
-            menu.popup(QCursor.pos())
+            # one conversation per gene: with comments, open it (reply there)
+            self._later(lambda: self.open_thread(threads[0]) if threads else
+                        self.comment_on("gene", gid, where))
         except Exception:          # noqa: BLE001 - a Qt handler must not raise
             return
 

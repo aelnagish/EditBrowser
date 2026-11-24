@@ -12,7 +12,10 @@ from __future__ import annotations
 import datetime as _dt
 import hashlib
 import json
+import os
+import shutil
 import sqlite3
+import tempfile
 import zlib
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -134,6 +137,71 @@ class TwoVersions:
     @property
     def place(self) -> tuple[str, int, int, str]:
         return ser.unit_place(self.shown or self.kept or self.base or "")
+
+
+def check_file(path: Path) -> str:
+    """"" when ``path`` is a sound genome_vcs repository file, else what is wrong with
+    it (missing, not a repository, or damaged). Read only."""
+    path = Path(path)
+    if not path.is_file():
+        return f"{path.name} is missing."
+    try:
+        db = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=10)
+        try:
+            ok = db.execute("PRAGMA quick_check").fetchone()
+            if not ok or ok[0] != "ok":
+                return f"{path.name} is damaged ({ok[0] if ok else 'no answer'})."
+            tables = {r[0] for r in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+            if not {"meta", "refs"} <= tables:
+                return f"{path.name} is not a genome_vcs repository."
+            row = db.execute("SELECT value FROM meta WHERE key='format'").fetchone()
+            if not row or row[0] != FORMAT:
+                return f"{path.name} is not a genome_vcs repository."
+            db.execute("SELECT count(*) FROM refs").fetchone()
+        finally:
+            db.close()
+    except sqlite3.Error as exc:
+        return f"{path.name} cannot be read: {exc}."
+    return ""
+
+
+def write_whole(remote: Path, work, tries: int = 3) -> None:
+    """Change the repository file ``remote`` (in a shared folder) without ever writing
+    into it in place: a copy is made on this computer, ``work(copy_path)`` changes the
+    copy, the copy is checked, and it replaces ``remote`` in one step. No half-written
+    file and no journal file appear in the shared folder (Dropbox and the like). When
+    ``remote`` changed meanwhile (someone else wrote), it starts again."""
+    remote = Path(remote)
+    for _ in range(max(1, tries)):
+        st = remote.stat()
+        before = (st.st_mtime_ns, st.st_size)
+        bad = check_file(remote)
+        if bad:
+            raise VCSError(f"The shared database {bad} Nothing was written to it.")
+        with tempfile.TemporaryDirectory(prefix="gvcs-") as td:
+            copy = Path(td) / remote.name
+            src = sqlite3.connect(f"file:{remote.as_posix()}?mode=ro", uri=True, timeout=30)
+            dst = sqlite3.connect(str(copy))
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
+                src.close()
+            work(copy)
+            bad = check_file(copy)
+            if bad:
+                raise VCSError(f"Writing the shared database went wrong ({bad}); "
+                               "it was left as it was.")
+            st = remote.stat()
+            if (st.st_mtime_ns, st.st_size) != before:
+                continue                      # someone wrote meanwhile: again, from theirs
+            side = remote.with_name(f".{remote.name}.{os.getpid()}.tmp")
+            shutil.copyfile(copy, side)
+            os.replace(side, remote)
+            return
+    raise VCSError("The shared database kept changing while sharing (someone else was "
+                   "syncing): try again in a moment.")
 
 
 def _now() -> str:
@@ -412,6 +480,11 @@ class Repository:
         body = json.dumps([parent, parent2, author, when, message,
                            sorted(changes.items(), key=lambda kv: kv[0])])
         cid = hashlib.sha1(body.encode("utf-8")).hexdigest()
+        if self.db.execute("SELECT 1 FROM commits WHERE id=?", (cid,)).fetchone():
+            # the very same save point exists already (made again within the same
+            # second, e.g. a Sync redone right after Undo last Sync): just point to it
+            self._set_ref(self.head, cid)
+            return cid
         self.db.execute("BEGIN")
         try:
             self.db.execute("INSERT INTO commits VALUES (?,?,?,?,?,?,?)",
@@ -899,36 +972,64 @@ class Repository:
         cid = self.ref(branch)
         if cid is None:
             raise VCSError(f"The branch {branch} has no commits.")
-        other = Repository.open(remote)
-        try:
-            there = other.ref(branch)
-            if there and there != cid and there not in self.ancestors(cid):
-                raise VCSError(f"The shared copy has newer work on {branch}: "
-                               "get it first (merge it), then share again.")
-            other.close()
-            self._copy_to(remote, self.ancestors(cid))
-            other = Repository.open(remote)
-            other._set_ref(branch, cid)
-        finally:
-            other.close()
-        self._set_ref(SHARED + branch, cid)
+        self.set_shared_ref(remote, branch, cid)
         return branch
+
+    def set_shared_ref(self, remote: str | Path, branch: str, cid: str, *,
+                       force: bool = False) -> None:
+        """Put ``branch`` at ``cid`` in the shared copy (with the commits it needs),
+        written whole (``write_whole``). Refused when the shared copy has newer work on
+        that branch, unless ``force`` (taking one's own branch back, Undo last Sync)."""
+        def work(path: Path) -> None:
+            other = Repository.open(path)
+            try:
+                there = other.ref(branch)
+                if not force and there and there != cid and \
+                        there not in self.ancestors(cid):
+                    raise VCSError(f"The shared copy has newer work on {branch}: "
+                                   "get it first (merge it), then share again.")
+            finally:
+                other.close()
+            self._copy_to(path, self.ancestors(cid))
+            other = Repository.open(path)
+            try:
+                other._set_ref(branch, cid)
+            finally:
+                other.close()
+        write_whole(Path(remote), work)
+        self._set_ref(SHARED + branch, cid)
 
     def fetch(self, remote: str | Path | None = None) -> list[str]:
         """Bring every branch of the shared copy here (as ``shared/<name>``)."""
         remote = Path(remote or self.remote or "")
         if not str(remote) or str(remote) == ".":
             raise VCSError("There is no shared copy yet.")
-        other = Repository.open(remote)
-        try:
-            refs = dict(other.db.execute("SELECT name, commit_id FROM refs"))
-            refs = {k: v for k, v in refs.items() if not k.startswith(SHARED)}
-            need: set[str] = set()
-            for cid in refs.values():
-                need |= other.ancestors(cid)
-            other._copy_to(self.path, need)
-        finally:
-            other.close()
+        bad = check_file(remote)
+        if bad:
+            raise VCSError(f"The shared database {bad} Your own copy is fine; a manager "
+                           "can rebuild the shared one from theirs (Change shared "
+                           "database… > Make a new one).")
+        # read from a snapshot made on this computer: the shared file is never opened
+        # for writing, and a file Dropbox is still bringing in is not read half-way
+        with tempfile.TemporaryDirectory(prefix="gvcs-") as td:
+            copy = Path(td) / remote.name
+            src = sqlite3.connect(f"file:{remote.as_posix()}?mode=ro", uri=True, timeout=30)
+            dst = sqlite3.connect(str(copy))
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
+                src.close()
+            other = Repository.open(copy)
+            try:
+                refs = dict(other.db.execute("SELECT name, commit_id FROM refs"))
+                refs = {k: v for k, v in refs.items() if not k.startswith(SHARED)}
+                need: set[str] = set()
+                for cid in refs.values():
+                    need |= other.ancestors(cid)
+                other._copy_to(self.path, need)
+            finally:
+                other.close()
         for name, cid in refs.items():
             self._set_ref(SHARED + name, cid)
         return sorted(refs)

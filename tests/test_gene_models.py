@@ -854,3 +854,31 @@ def test_an_intron_most_reads_splice_elsewhere_is_not_supported():
     # a minor junction beside a strong exact one: still supported
     assert gm.intron_supported({(200, 252): 16, (197, 252): 2}, 200, 252) == 16
     assert ev.suggestions[0].text.startswith("Improve intron 1: reads splice 198–252")
+    # its share counts every read splicing across the intron: 16 of 18
+    assert ev.suggestions[0].share == pytest.approx(16 / 18)
+    assert ev.suggestions[0].text.endswith("(16 reads, 89%)")
+
+
+@pytest.mark.parametrize("strand", ["+", "-"])
+def test_isoform_change_names_every_kind(strand):
+    """Each kind of change a predicted isoform can have is named by itself (exons
+    and introns counted 5' to 3' of the closest transcript)."""
+    t = gm.Transcript("t1", strand, exons=[(0, 100), (200, 300), (400, 500), (600, 700)])
+    g = gm.Gene("g", "chr1", strand, transcripts=[t])
+    rest = [(400, 500), (600, 700)]
+    n1, n2 = (1, 2) if strand == "+" else (3, 3)      # intron 1 / exon 2 of the + gene
+    cases = {
+        "skips exon": [(0, 100)] + rest,
+        "retains intron": [(0, 300)] + rest,
+        f"other splice site of intron {n1}": [(0, 100), (220, 300)] + rest,
+        f"other splice site of intron {n1} ": [(0, 80), (200, 300)] + rest,
+        f"new exon in intron {n1}": [(0, 100), (130, 160), (200, 300)] + rest,
+        f"new intron in exon {n2}": [(0, 100), (200, 250), (270, 300)] + rest,
+        "other start or end": [(-300, -200), (200, 300)] + rest,
+        "other start or end ": [(50, 100), (200, 300), (400, 500), (600, 650)],
+    }
+    for want, ex in cases.items():
+        introns = tuple((a[1], b[0]) for a, b in zip(ex, ex[1:]))
+        got, closest = gm._against_annotation(g, ex, introns)
+        assert want.strip() in got and closest == "t1", (want, got)
+        assert "new splice junction" not in got

@@ -137,6 +137,12 @@ def _fields(it):
             [row for row in style.details(it, chrom="chrA") if row[0] != "ZI"])
 
 
+def _tile_order(items):
+    """The order a tile keeps its reads in (``ChromIndex``: by start, then longer
+    first); the compiled reader hands them over in it already."""
+    return sorted(items, key=lambda it: (it.start, -it.end))
+
+
 def test_records_read_like_pysam(data):
     _d, _ref, bam = data
     t_rs, t_py = gt.IndexedBamTrack(bam), _python_track(bam)
@@ -146,6 +152,7 @@ def test_records_read_like_pysam(data):
         for tile in range(3 if key == "chrA" else 1):
             a, cut_a = t_rs._decode_tile(t_rs._bam, key, tile)
             b, cut_b = t_py._decode_tile(t_py._bam, key, tile)
+            b = _tile_order(b)
             assert type(a[0].seg) is rs.Record and type(b[0].seg) is not rs.Record
             assert cut_a == cut_b and len(a) == len(b)
             assert t_rs._density == t_py._density
@@ -165,6 +172,7 @@ def test_a_csi_index_reads_the_same(data, tmp_path):
     t_rs, t_py = gt.IndexedBamTrack(other), _python_track(bam)
     a, _ = t_rs._decode_tile(t_rs._bam, "chrA", 1)
     b, _ = t_py._decode_tile(t_py._bam, "chrA", 1)
+    b = _tile_order(b)
     assert t_rs._rs_ok and type(a[0].seg) is rs.Record
     assert [(x.start, x.end, x.name) for x in a] == [(y.start, y.end, y.name) for y in b]
 
@@ -176,6 +184,7 @@ def test_deep_tiles_are_sampled_the_same(tmp_path, monkeypatch):
     t_rs, t_py = gt.IndexedBamTrack(bam), _python_track(bam)
     a, cut_a = t_rs._decode_tile(t_rs._bam, "chrA", 1)
     b, cut_b = t_py._decode_tile(t_py._bam, "chrA", 1)
+    b = _tile_order(b)
     assert cut_a and cut_b and len(a) == len(b) < 60_000
     assert t_rs._density == t_py._density
     assert [(x.start, x.end, x.name) for x in a] == [(y.start, y.end, y.name) for y in b]
@@ -363,6 +372,7 @@ def test_mismatches_are_the_same(data, monkeypatch):
     t_rs, t_py = gt.IndexedBamTrack(bam), _python_track(bam)
     a, _ = t_rs._decode_tile(t_rs._bam, "chrA", 1)
     b, _ = t_py._decode_tile(t_py._bam, "chrA", 1)
+    b = _tile_order(b)
     gt.prime_mismatches(a, ref)
     _python(monkeypatch, gt.prime_mismatches, b, ref)
     assert all(x._mm is not None for x in a)
@@ -517,3 +527,134 @@ def test_insertion_marks_merge_the_same_compiled_or_not(monkeypatch):
     slow = v._collapse_overlapping_ins(ip, il, iy, ix, widths)
     for a, b in zip(fast, slow):
         assert list(a) == list(b)
+
+
+def test_read_marks_match_the_python_ones_read_by_read(tmp_path):
+    """One compiled call works out every read's bars, gaps, mismatches, insertions
+    and clips for a tile; they must be exactly what the per-read Python gives (the
+    picture is drawn from them)."""
+    import random
+
+    import numpy as np
+
+    pysam = pytest.importorskip("pysam")
+    from genomebrowser.backends import alignment_style as style
+    from genomebrowser.backends import genome_tracks as gt
+    from genomebrowser.widgets import genome_tracks_view as gv
+
+    rnd = random.Random(7)
+    L = 20_000
+    ref = "".join(rnd.choice("ACGTN" if rnd.random() < 0.01 else "ACGT") for _ in range(L))
+    lines = [f"@SQ\tSN:c1\tLN:{L}"]
+    for n in range(300):
+        ops, q_len = [], 0
+        if rnd.random() < 0.3:
+            k = rnd.randrange(1, 40)
+            ops.append(f"{k}S")
+            q_len += k
+        for _ in range(rnd.randrange(1, 12)):
+            k = rnd.randrange(1, 300)
+            ops.append(f"{k}M")
+            q_len += k
+            r = rnd.random()
+            if r < 0.2:
+                ops.append(f"{rnd.randrange(1, 60)}D")
+            elif r < 0.35:
+                ops.append(f"{rnd.choice([30, 400, 3000])}N")
+            elif r < 0.5:
+                k = rnd.randrange(1, 30)
+                ops.append(f"{k}I")
+                q_len += k
+            elif r < 0.55:
+                ops.append(f"{rnd.randrange(1, 9)}M")     # M right after M
+                q_len += int(ops[-1][:-1])
+        if rnd.random() < 0.3:
+            k = rnd.randrange(1, 40)
+            ops.append(f"{k}S")
+            q_len += k
+        if not ops[-1].endswith(("M", "S")):
+            ops.append("5M")
+            q_len += 5
+        seq = "".join(rnd.choice("ACGTN" if rnd.random() < 0.02 else "ACGT")
+                      for _ in range(q_len))
+        qual = "".join(chr(33 + rnd.randrange(0, 41)) for _ in range(q_len)) \
+            if n % 5 else "*"
+        flag = 16 if n % 2 else 0
+        lines.append(f"r{n}\t{flag}\tc1\t{rnd.randrange(1, 9000)}\t60\t{''.join(ops)}\t*\t0\t0"
+                     f"\t{seq}\t{qual}")
+    (tmp_path / "m.sam").write_text("\n".join(lines) + "\n")
+    bam = tmp_path / "m.bam"
+    pysam.sort("-o", str(bam), str(tmp_path / "m.sam"))
+    pysam.index(str(bam))
+    t = gt.IndexedBamTrack(bam)
+    items = [it for it, _r in t.fetch("c1", 0, L)]
+    assert len(items) == 300
+
+    def fresh():
+        return [gt._rs_item(it.seg, it.start, it.end, it.seg.flag, it.mapq) for it in items]
+
+    seen = {"m": 0, "g": 0, "c": 0}
+    for gap_over in (None, 0, 10, 100):
+        for by_quality in (True, False):
+            py, rs = fresh(), fresh()
+            gv._prime_marks(rs, ref, gap_over, by_quality)
+            for a, b in zip(py, rs):
+                (bs0, be0), g0 = gv._bar_arrays(a, gap_over)
+                (bs1, be1), g1 = gv._bar_arrays(b, gap_over)
+                assert np.array_equal(bs0, bs1) and np.array_equal(be0, be1)
+                assert (g0 is None) == (g1 is None)
+                if g0 is not None:
+                    assert all(np.array_equal(x, y) and x.dtype == y.dtype
+                               for x, y in zip(g0, g1))
+                m0 = gv._mismatch_arrays(a, ref, by_quality)
+                m1 = gv._mismatch_arrays(b, ref, by_quality)
+                assert (m0 is None) == (m1 is None), a.name
+                if m0 is not None:
+                    assert all(np.array_equal(x, y) and x.dtype == y.dtype
+                               for x, y in zip(m0, m1)), a.name
+                i0, i1 = gv._insertion_arrays(a), gv._insertion_arrays(b)
+                assert (i0 is None) == (i1 is None)
+                if i0 is not None:
+                    assert all(np.array_equal(x, y) for x, y in zip(i0, i1))
+                assert style.clips(a) == style.clips(b)
+                seen["m"] += m0 is not None
+                seen["g"] += g0 is not None and bool((g0[2] == 1).any() or (g0[2] == 3).any())
+                seen["c"] += style.clips(a) != (0, 0)
+    assert seen["m"] and seen["g"] and seen["c"]
+
+
+def test_tile_reads_become_objects_only_when_asked_and_give_junctions(tmp_path):
+    """A deep tile's reads stay in the compiled reader: only the reads asked for
+    become Python objects (each once), and RNA junctions come straight from the
+    records (the same as ``item_junctions`` read by read)."""
+    import numpy as np
+
+    from genomebrowser.backends import genome_tracks as gt
+
+    lines = ["@SQ\tSN:c1\tLN:60000"]
+    for n in range(400):
+        p = 100 + n * 50
+        tag = ["\tXS:A:+", "\tXS:A:-", "\tTS:A:+", "\tTS:A:-", ""][n % 5]
+        flag = 16 if n % 3 == 0 else 0
+        cig = "30M500N40M" if n % 2 else "20M5D30M"
+        lines.append(f"r{n}\t{flag}\tc1\t{p}\t60\t{cig}\t*\t0\t0\t*\t*{tag}")
+    (tmp_path / "j.sam").write_text("\n".join(lines) + "\n")
+    bam = tmp_path / "j.bam"
+    pysam.sort("-o", str(bam), str(tmp_path / "j.sam"))
+    pysam.index(str(bam))
+    t = gt.IndexedBamTrack(bam)
+    items, _cut = t._decode_tile(None, "c1", 0)
+    assert isinstance(items, gt._LazyReads) and len(items) == 400
+    assert not items._memo                          # none made yet
+    one = items[7]
+    assert items[7] is one and len(items._memo) == 1
+    ix = gt.ChromIndex(items)
+    fast = gt._chunk_junctions(ix)
+    slow = np.array([j for it in list(items) for j in gt.item_junctions(it)],
+                    dtype=np.int64).reshape(-1, 3)
+    assert fast.tolist() == slow.tolist() and len(fast) == 200
+    assert set(fast[:, 2].tolist()) == {0, 1, 2}
+    kept = items.subset(np.arange(400) % 2 == 0)
+    assert kept[0] is items[0] and len(kept) == 200
+    bs, be = kept.block_arrays()
+    assert len(bs) == 400                           # two blocks per read (a deletion)

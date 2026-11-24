@@ -3,6 +3,7 @@ edge, the commands, and a session reopening where it stopped."""
 
 from __future__ import annotations
 
+import re
 import time
 
 import pytest
@@ -538,12 +539,14 @@ def test_suggested_fix_from_reads(qapp, browser, tmp_path):
     c.show_range(1000, 1700)
     t.select("t1")
     browser.genes.refresh()
-    fixes = browser.genes.panel.fixes
-    assert fixes.count() == 1 and "1,191–1,410" in fixes.item(0).text()
-    # moving an intron is not an isoform: no △, and the hint says how far it moves
-    assert fixes.item(0).data(gene_editor._DOT) != "mark:isoform"
-    assert "start 10 bp earlier and end 10 bp later" in fixes.item(0).toolTip()
-    browser.genes.panel._apply_fix(fixes.item(0))
+    p = browser.genes.panel
+    # the fix is on the intron's own ✕ line, no second blue-dot line (qian)
+    assert p.fixes.count() == 0
+    rows = [p.issues.item(i) for i in range(p.issues.count())]
+    row = next(r for r in rows if "1,191–1,410" in r.text())
+    assert row.text().startswith("Intron 1: reads splice elsewhere at 1,191–1,410 (4 reads, 100%)")
+    assert "start 10 bp earlier and end 10 bp later" in row.toolTip()
+    p._fix_issue(row)
     assert t.doc.find("t1")[1].exons == [(1000, 1190), (1410, 1600)]
     assert "0/1" not in browser.genes.panel.evidence.text()
 
@@ -1067,7 +1070,8 @@ def test_a_duplicate_isoform_is_never_hidden_and_is_on_the_menu(qapp, browser):
     c = browser.canvas
     t = _track(browser)
     i = c.tracks.index(t)
-    c.set_track_height(i, 28)                  # room for the gene and one transcript
+    # room for the gene and one transcript (the row height is measured, not assumed)
+    c.set_track_height(i, 2 * c._row_h(t) + 8)
     c.show_range(900, 1700)
     qapp.processEvents()
     pos = QPointF(c.x_of(1100), _row_y(browser, t))
@@ -1771,8 +1775,10 @@ def test_isoform_dialog_shift_click_ticks_a_range(qapp):
                                  "+", (10, 50)) for k in range(5)]
     d = ge.IsoformDialog(gm.Gene("g", "c"), found)
     # the number each isoform has on the track ("1. exon skipping (5)")
-    assert d.table.horizontalHeaderItem(1).text() == "#"
-    assert [d.table.item(r, 1).text() for r in range(5)] == ["1", "2", "3", "4", "5"]
+    assert d.table.horizontalHeaderItem(1).text() == "Isoform"
+    assert [d.table.item(r, 1).text() for r in range(5)] == [f"Isoform {k}" for k in
+                                                             range(1, 6)]
+    assert not d.add_button.isEnabled()               # nothing ticked: nothing to add
     for b in d.ticks:
         b.setChecked(False)
     d._toggle(1, 1, shift=False)
@@ -1780,6 +1786,7 @@ def test_isoform_dialog_shift_click_ticks_a_range(qapp):
     assert d.ticked_rows() == {1, 2, 3}
     d._toggle(0, 1, shift=True)                 # from 3 back to 0: all off like row 0's flip
     assert d.ticked_rows() == {0, 1, 2, 3}
+    assert d.add_button.isEnabled() and d.add_button.text() == "Add 4 isoforms"
 
 
 def test_isoform_dialog_checks_column(qapp):
@@ -1800,11 +1807,11 @@ def test_isoform_dialog_checks_column(qapp):
     texts = [i.text for i in bad.issues if "Intron" in i.text]
     assert any("GC…AC" in t for t in texts) and any("no read support" in t for t in texts)
     d = ge.IsoformDialog(gm.Gene("g", "c"), [good, bad])
-    assert d.table.horizontalHeaderItem(7).text() == "Checks"
+    assert d.table.horizontalHeaderItem(6).text() == "Checks"
     good.issues = []
     d._fill([good, bad])
-    assert d.table.item(0, 7).text() == "✓"
-    cell = d.table.item(1, 7)
+    assert d.table.item(0, 6).text() == "✓"
+    cell = d.table.item(1, 6)
     assert cell.text().startswith("✕ Intron 2: GC-AC") and "(+" in cell.text()
     assert "Introns seen in the reads: 1 / 2" in cell.toolTip()
     assert "no reads" in cell.toolTip()
@@ -1845,7 +1852,10 @@ def test_assemble_isoforms_from_the_gene_bar(qapp, browser, tmp_path, monkeypatc
     monkeypatch.setattr(ge.IsoformDialog, "exec", lambda self: (seen.append(self.found), 0)[1])
     browser.genes.assemble_isoforms()
     [cand] = seen[0]
-    assert cand.kind == "read-based" and cand.exons[1] == (1440, 1600)
+    ex = gm.merge_intervals(cand.exons)
+    # assembled from the reads (StringTie's way), its ends from the transcript
+    assert cand.source == "assembled" and (1200, 1440) in list(zip([x[1] for x in ex],
+                                                              [y[0] for y in ex[1:]]))
 
 
 def test_to_check_list_and_stepping(qapp, browser):
@@ -1922,7 +1932,11 @@ def test_short_issue_texts():
     assert s("mRNA without a CDS") == "No CDS"
 
 
-def test_isoform_suggestion_click_previews_double_click_adds(qapp, browser, tmp_path):
+def test_card_lists_the_isoforms_the_window_shows(qapp, browser, tmp_path, monkeypatch):
+    """The isoforms are rows right on the card (qian 2026-11-23): the same list as
+    the Isoforms window, a click shows one on the track, Add adds it."""
+    from PySide6.QtWidgets import QDialog
+
     c = browser.canvas
     t = _track(browser)
     sam = tmp_path / "r.sam"
@@ -1936,30 +1950,79 @@ def test_isoform_suggestion_click_previews_double_click_adds(qapp, browser, tmp_
     browser.genes.refresh()
     p = browser.genes.panel
     items = [p.fixes.item(i) for i in range(p.fixes.count())]
-    iso = [it for it in items if it.data(Qt.ItemDataRole.UserRole + 1).kind != "move"]
-    assert iso, [it.text() for it in items]
-    p._preview_fix(iso[0])
-    [cand] = t.previews["g1"]
-    assert cand.exons == [(1000, 1200), (1400, 1450), (1550, 1600)]
-    assert cand.cds                      # drawn with its coding part, like the dialog's
-    assert iso[0].data(gene_editor._SHOWN)            # its row is tinted
-    grey = [it for it, _r in t.fetch("chr1", 1000, 1700) if "_preview" in it.info]
-    assert grey[0].info["_new_introns"] == [(1450, 1550)]   # the new intron, marked
-    assert grey[0].name.endswith("(4)")                     # with its reads
-    browser.grab()
-    p._preview_fix(iso[0])                            # clicked again: hidden
-    assert not t.previews and not iso[0].data(gene_editor._SHOWN)
-    p._preview_fix(iso[0])
-    t.select("t2")                                    # another model: hidden too
-    browser.genes.refresh()
+    iso = [it for it in items if it.data(gene_editor._ISO_IDX) is not None]
+    assert iso and len(iso) == len(p._card_isos)
+    k = next(i for i, x in enumerate(p._card_isos)
+             if gm.merge_intervals(x.exons) == [(1000, 1200), (1400, 1450), (1550, 1600)])
+    row = iso[k]
+    assert row.text().startswith(f"Isoform {k + 1}: ") and "reads" in row.text()
+    # "(8 reads, 23%)" at the end, no "·" (qian 2026-11-24)
+    assert "·" not in row.text()
+    assert re.search(r" \([\d,]+ reads, \d+%\)$", row.text())
+    # no ✓ / Add at its end: the text has the whole width (qian 2026-11-24)
+    assert not row.data(gene_editor._ADD) and not row.data(gene_editor._TAIL)
+    # the window lists the same ones, in the same order
+    seen = []
+
+    def run(dialog):
+        seen.append([gm.merge_intervals(x.exons) for x in dialog.found])
+        return QDialog.DialogCode.Rejected
+
+    monkeypatch.setattr(gene_editor.IsoformDialog, "exec", run)
+    browser.genes.assemble_isoforms()
+    assert seen[0] == [gm.merge_intervals(x.exons) for x in p._card_isos]
+    # hovering shows it on the track, leaving the rows hides it (qian 2026-11-24)
+    p._hover_fix(row)
+    assert t.previews and t.preview_on == {0} and row.data(gene_editor._SHOWN)
+    shown = [x for xs in t.previews.values() for x in xs]
+    assert len(shown) == 1 and shown[0] is p._card_isos[k]       # only the hovered one
+    p._hover_left()
     assert not t.previews
+    p._add_hit = False
+    p._preview_fix(row)                     # a click (not on Add) shows it too
+    assert t.previews
+    p._hover_left()
+    # a double click (or Add) adds it
+    p._apply_fix(row)
+    assert len(t.doc.genes["g1"].transcripts) == 2
+
+
+def test_card_isoform_row_counts_as_the_window_does(qapp, browser, tmp_path):
+    """A junction below the window's floor (5% of the gene's strongest) gives no
+    card row: the row and the window always agree (qian 2026-11-23)."""
+    c = browser.canvas
+    t = _track(browser)
+    sam = tmp_path / "r.sam"
+    rows = ["@SQ\tSN:chr1\tLN:6000"]
+    for k in range(80):       # the model's own intron, well supported
+        rows.append(f"a{k}\t0\tchr1\t1151\t60\t50M200N50M\t*\t0\t0\t{'A' * 100}\t*")
+    for k in range(3):        # 3 reads, under 5% of 80: not an isoform
+        rows.append(f"r{k}\t0\tchr1\t1401\t60\t50M100N50M\t*\t0\t0\t{'A' * 100}\t*")
+    sam.write_text("\n".join(rows) + "\n")
+    _add_reads(qapp, c, sam)
+    c.show_range(1000, 1700)
     t.select("t1")
     browser.genes.refresh()
-    iso = [p.fixes.item(i) for i in range(p.fixes.count())
-           if p.fixes.item(i).data(Qt.ItemDataRole.UserRole + 1).kind != "move"]
-    p._apply_fix(iso[0])
-    assert not t.previews
-    assert len(t.doc.genes["g1"].transcripts) == 2
+    p = browser.genes.panel
+    assert not any(p.fixes.item(i).data(gene_editor._ISO_IDX) is not None
+                   for i in range(p.fixes.count()))
+
+
+def test_combined_isoforms_marks_the_source():
+    import numpy as np
+
+    from genomebrowser.widgets import gene_editor as ge
+
+    tr = gm.Transcript("t", "+", exons=[(0, 100), (200, 300), (400, 500)])
+    g = gm.Gene("g", "c", transcripts=[tr])
+    cov = np.full(500, 20.0)
+    cov[100:200] = 0
+    cov[300:400] = 0
+    junctions = {(100, 200): 30, (300, 400): 30, (100, 400): 12}   # skips exon 2
+    found = ge.combined_isoforms(g, junctions, cov, 0, tr)
+    skip = [x for x in found if [(a, b) for a, b in gm.merge_intervals(x.exons)]
+            == [(0, 100), (400, 500)]]
+    assert skip and skip[0].source == "both" and skip[0].kind == "exon skipping"
 
 
 def test_short_issue_for_reads_splicing_elsewhere():
@@ -2114,3 +2177,92 @@ def test_a_long_name_takes_two_lines_at_most_with_the_middle_hidden(qapp):
     w.set_name("t1")
     assert "<b>t1</b>" in w.text()
     w.close()
+
+
+def test_predicted_isoforms_are_drawn_in_their_number_order(qapp, browser):
+    """Previews 1., 2., 3. … go down in that order, whatever their starts (qian:
+    "why 5 is above 3")."""
+    t = _track(browser)
+    g = t.doc.genes["g1"]
+    tr = g.transcripts[0]
+    cands = []
+    for k, s0 in enumerate((1100, 1000, 1050)):    # starts not in number order
+        ex = [(s0, 1200)] + [e for e in tr.exons if e[0] >= 1200]
+        if len(ex) < 2:
+            ex = [(s0, 1150), (1300, 1400)]
+        cands.append(gm.IsoformCandidate("read-based", f"c{k}", ex, 5, tr.id, tr.strand))
+    t.set_previews("g1", cands)
+    rows = {it.info["_preview"]: r for it, r in t.fetch("chr1", 0, 6000)
+            if "_preview" in it.info}
+    assert rows[0] < rows[1] < rows[2]
+
+
+def test_show_orfs_draws_them_hides_on_a_click_and_a_double_click_sets_the_cds(
+        qapp, browser, monkeypatch):
+    """Right-click › Show ORFs: the transcript's ORFs drawn under it (longest first,
+    the ORF thick), gone after a click elsewhere; a double click on one makes it
+    the CDS (one undoable edit)."""
+    from PySide6.QtWidgets import QApplication
+
+    from genomebrowser.backends import gene_models as gm
+
+    c = browser.canvas
+    t = _track(browser)
+    c.show_range(900, 3600)
+    qapp.processEvents()
+    t.select("t1")
+    monkeypatch.setattr(gm, "ORF_MIN_AA", 5)
+    tr = t.doc.find("t1")[1]
+    want = gm.transcript_orfs(tr, c._reference_bases(), 5)
+    assert want, "the test reference needs an ORF in t1"
+    browser.genes.show_orfs()
+    shown = [it for it, _r in t.fetch("chr1", 0, 6000) if it.info.get("_preview") is not None]
+    assert [it.name.split(" ·")[0] for it in shown] == [f"ORF{k + 1}" for k in range(len(want))]
+    assert shown[0].thick and t.preview_on == set(range(len(want)))
+    # each bar only as long as its ORF (RepeatViewer's look), green
+    assert [(it.start, it.end) for it in shown] == [
+        (min(a for a, _b in w[1]), max(b for _a, b in w[1])) for w in want]
+    assert all(it.info.get("_orf") for it in shown)
+
+    def row_y(pred):
+        c.grab()
+        i = c.tracks.index(t)
+        top, _h = c._extra_spans[i]
+        row = next(r for it, r in t.fetch("chr1", 0, 6000) if pred(it))
+        goal = top + row * c._row_h(t) + 3
+        for y in range(0, 900):
+            p = QPointF(c.label_w + 5, y)
+            hit = c._header_y(p)
+            if hit is not None and c.in_header(p) and c.track_at_y(hit) == i and hit >= goal:
+                return float(y)
+        raise AssertionError("row not on screen")
+
+    # a click elsewhere hides them
+    empty = QPointF(c.x_of(3500), row_y(lambda it: it.info.get("_tid") == "t1"))
+    QApplication.sendEvent(c.viewport(), _mouse(c, QEvent.Type.MouseButtonPress, empty))
+    QApplication.sendEvent(c.viewport(), _mouse(c, QEvent.Type.MouseButtonRelease, empty))
+    assert not t.previews and browser.genes._orfs is None
+    # shown again: a double click on ORF 1 makes it the CDS
+    t.selected = []
+    t.select("t1")
+    browser.genes.show_orfs()
+    s, cds, _aa, _done, _f = want[0]
+    a, b = cds[0]
+    pos = QPointF(c.x_of((a + b) / 2), row_y(lambda it: it.info.get("_preview") == 0))
+    for kind in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease,
+                 QEvent.Type.MouseButtonDblClick, QEvent.Type.MouseButtonRelease):
+        QApplication.sendEvent(c.viewport(), _mouse(c, kind, pos))
+    tr = t.doc.find("t1")[1]
+    assert gm.merge_intervals(tr.cds) == gm.merge_intervals(cds) and tr.strand == s
+    assert t.doc.done[-1].label == "Set CDS from ORF" and not t.previews
+
+
+def test_find_orfs_one_per_stop_longest_first():
+    from genomebrowser.backends import gene_models as gm
+
+    seq = "CC" + "ATG" + "AAA" * 3 + "ATG" + "CCC" * 2 + "TAA" + "G" + "ATG" + "GGG" * 6
+    got = gm.find_orfs(seq, 2)
+    # the stopped ORF from its first ATG (not the inner one), the open one cut to codons
+    assert (2, 26, True) in got and not any(a == 14 for a, _b, _d in got)
+    assert any(not done for _a, _b, done in got)
+    assert got == sorted(got, key=lambda o: -(o[1] - o[0]))

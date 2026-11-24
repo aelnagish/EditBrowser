@@ -1672,6 +1672,63 @@ def longest_orf(seq: str) -> tuple[int, int] | None:
     return None if best is None else (-best[2], best[3])
 
 
+ORF_MIN_AA = 50         # an ORF shown needs this many codons (stop not counted)
+ORF_MAX = 10            # ORFs shown at most, longest first
+
+
+def find_orfs(seq: str, min_aa: int = ORF_MIN_AA) -> list[tuple[int, int, bool]]:
+    """The ORFs of ``seq`` read 5' to 3': (a, b, complete) for ATG … stop, the stop
+    included, longest first. Per stop codon only the longest (from its first ATG),
+    as orfipy reports them; one that runs off the 3' end without a stop counts,
+    cut to whole codons (complete False). orfipy is used when it is installed (the
+    package RepeatViewer uses), else the same search in Python."""
+    seq = seq.upper()
+    min_nt = max(3, int(min_aa) * 3)
+    out: list[tuple[int, int, bool]] = []
+    try:
+        import orfipy_core
+
+        for a, b, _strand, desc in orfipy_core.orfs(
+                seq, minlen=min_nt, maxlen=10 ** 9, strand="f", starts=["ATG"],
+                stops=sorted(STOPS), include_stop=True, partial3=True):
+            done = "ORF_type=complete" in desc
+            b = b if done else a + (b - a) // 3 * 3
+            if (b - a) - (3 if done else 0) >= min_nt:
+                out.append((int(a), int(b), done))
+    except Exception:       # not installed, or another version: the same search here
+        out = []
+        for frame in range(3):
+            start = None
+            for i in range(frame, len(seq) - 2, 3):
+                codon = seq[i:i + 3]
+                if start is None and codon == "ATG":
+                    start = i
+                elif start is not None and codon in STOPS:
+                    if i - start >= min_nt:
+                        out.append((start, i + 3, True))
+                    start = None
+            if start is not None:
+                end = start + (len(seq) - start) // 3 * 3
+                if end - start >= min_nt:
+                    out.append((start, end, False))
+    out.sort(key=lambda o: (-(o[1] - o[0]), not o[2], o[0]))
+    return out
+
+
+def transcript_orfs(t, fetch, min_aa: int = ORF_MIN_AA, limit: int = ORF_MAX) -> list:
+    """The ORFs of a transcript's spliced sequence on its strand (both strands when
+    it has none), longest first: (strand, CDS parts on the genome, codons, complete,
+    frame 1-3 counted from the transcript's 5' end)."""
+    found = []
+    for s in ([t.strand] if t.strand in ("+", "-") else ["+", "-"]):
+        probe = Transcript("", s, exons=list(t.exons))
+        for a, b, done in find_orfs(probe.sequence(fetch), min_aa):
+            aa = (b - a) // 3 - (1 if done else 0)
+            found.append((s, spliced_to_genome(probe, a, b), aa, done, a % 3 + 1))
+    found.sort(key=lambda o: -o[2])
+    return found[:limit]
+
+
 def best_orf(exons, strand: str, fetch, min_len: int = 0):
     """(strand, CDS parts) of the longest ORF of these exons, trying both strands when
     ``strand`` is not + or -; None when there is none (or none of ``min_len`` bp)."""
@@ -1970,6 +2027,7 @@ class Suggestion:
     end: int
     k: int = -1
     reads: int = 0
+    share: float = 0.0        # "move": its reads / all reads splicing across the intron
 
 
 @dataclass
@@ -1991,6 +2049,11 @@ class Evidence:
         return " · ".join(parts) or "No evidence loaded here"
 
 
+def _pct(n: int, total: int) -> str:
+    """n of total as a whole percent ("92%")."""
+    return f"{round(100 * n / total) if total else 0}%"
+
+
 MIN_SUGGEST_READS = 3          # a read intron needs this many reads to be suggested
 
 
@@ -2010,15 +2073,19 @@ def review(t: Transcript, others: list[Transcript], junctions: dict | None,
             supported += 1
             continue
         left, right = t.exons[k], t.exons[k + 1]
-        near = [(n, a, b) for (a, b), n in junctions.items()
-                if a < e and b > s and left[0] < a and b < right[1] and n >= MIN_SUGGEST_READS]
+        across = [(n, a, b) for (a, b), n in junctions.items()
+                  if a < e and b > s and left[0] < a and b < right[1]]
+        near = [x for x in across if x[0] >= MIN_SUGGEST_READS]
         if near:
             n, a, b = max(near)
+            # its share of every read splicing across this intron (the model's own too)
+            total = sum(x[0] for x in across) or n
             # numbered 5' to 3' like the warnings above it ("Intron 2: …")
             no = len(introns) - k if t.strand == "-" else k + 1
             sugg.append(Suggestion("move", f"Improve intron {no}: reads splice "
                                    f"{a + 1:,}–{b:,} "
-                                   f"({n:,} reads)", a, b, k, n))
+                                   f"({n:,} reads, {_pct(n, total)})", a, b, k, n,
+                                   n / total))
     used = {i for x in [t, *others] for i in x.introns()}
     used |= {(x.start, x.end) for x in sugg}          # already offered as a move
     for (a, b), n in sorted(junctions.items(), key=lambda kv: -kv[1]):
@@ -2149,7 +2216,7 @@ def predict_isoforms(gene: Gene, junctions: dict, depth=None, *,
                         t.exons[k + 2:]
                     num = len(introns) - k if rev else k + 1
                     offer(IsoformCandidate(
-                        "intron retention", f"intron retention: keeps intron {num}",
+                        "intron retention", f"intron retention: retains intron {num} (not spliced)",
                         exons, int(round(d)), t.id, t.strand, share=d / max(1e-9, d + n)),
                           ("retention", s, e))
     # the relatively strongest first (a share of what is spliced there), then the reads
@@ -2177,23 +2244,83 @@ def _against_annotation(gene: Gene, exons, introns) -> tuple[str, str]:
     def num(k: int, n: int) -> int:
         return n - k if rev else k + 1
 
+    def nums(word: str, xs) -> str:
+        xs = sorted(set(xs))
+        return f"{word}{'s' if len(xs) > 1 else ''} " + ", ".join(map(str, xs))
+
     parts = []
     kept = [num(k, len(its)) for k, (s, e) in enumerate(its)
             if any(a <= s and e <= b for a, b in exons)]
-    skipped = [num(k, n_ex) for k, (s, e) in enumerate(t.exons)
-               if any(a <= s and e <= b for a, b in introns)]
     known = {i for x in gene.transcripts for i in x.introns()}
-    moved = [k for k in introns if k not in known]
+    new = [k for k in introns if k not in known]
+    done: set = set()
+    t_ex = sorted(t.exons)
+
+    def in_intron(a: int, b: int):
+        """The number of t's intron that holds [a, b) whole, or None."""
+        for k, (s, e) in enumerate(its):
+            if s <= a and b <= e:
+                return num(k, len(its))
+        return None
+
+    # a new exon: one that lies inside an intron of the transcript
+    new_exon = []
+    for k in range(1, len(exons) - 1):
+        a, b = exons[k]
+        n = in_intron(a, b)
+        if n is not None and (introns[k - 1] in new or introns[k] in new):
+            new_exon.append(n)
+            done.update((introns[k - 1], introns[k]))
+    # another first / last exon: the end exon lies outside the transcript's exons
+    ends = []
+    if len(exons) > 1 and introns[0] in new and \
+            not any(a < exons[0][1] and exons[0][0] < b for a, b in t_ex):
+        ends.append("other last exon" if rev else "other first exon")
+        done.add(introns[0])
+    if len(exons) > 1 and introns[-1] in new and \
+            not any(a < exons[-1][1] and exons[-1][0] < b for a, b in t_ex):
+        ends.append("other first exon" if rev else "other last exon")
+        done.add(introns[-1])
+    # exons spliced out (not those an other first / last exon stands in for)
+    skipped = [num(k, n_ex) for k, (s, e) in enumerate(t.exons)
+               if any(a <= s and e <= b for a, b in introns if (a, b) not in done)]
+    # one end of a known intron kept, the other elsewhere: another splice site
+    alt5, alt3, in_exon, other = [], [], [], []
+    for s, e in new:
+        if (s, e) in done:
+            continue
+        k_s = [k for k, (x, _y) in enumerate(its) if x == s]
+        k_e = [k for k, (_x, y) in enumerate(its) if y == e]
+        if k_s and k_e:
+            continue                 # joins two known sites: the exons it skips
+        if k_s:      # same start: the other end (3' on +, 5' on -) moved
+            (alt5 if rev else alt3).append(num(k_s[0], len(its)))
+        elif k_e:
+            (alt3 if rev else alt5).append(num(k_e[0], len(its)))
+        else:
+            k_x = [k for k, (x, y) in enumerate(t_ex) if x < s and e < y]
+            if k_x:                  # spliced out of the middle of an exon
+                in_exon.append(num(k_x[0], n_ex))
+            else:
+                other.append((s, e))
     if skipped:
-        parts.append(f"skips exon{'s' if len(skipped) > 1 else ''} "
-                     + ", ".join(map(str, sorted(skipped))))
+        parts.append(nums("skips exon", skipped))
     if kept:
-        parts.append(f"keeps intron{'s' if len(kept) > 1 else ''} "
-                     + ", ".join(map(str, sorted(kept))))
-    if moved:
-        parts.append(f"{len(moved)} new splice junction{'s' if len(moved) > 1 else ''}")
+        parts.append(nums("retains intron", kept) + " (not spliced)")
+    if alt5 or alt3:
+        parts.append("other splice site of " + nums("intron", alt5 + alt3))
+    if new_exon:
+        parts.append(("new exons in " if len(new_exon) > 1 else "new exon in ")
+                     + nums("intron", new_exon))
+    if in_exon:
+        parts.append(("new introns in " if len(in_exon) > 1 else "new intron in ")
+                     + nums("exon", in_exon))
+    if ends:
+        parts.append("other start or end")
+    if other:
+        parts.append(f"{len(other)} new splice junction{'s' if len(other) > 1 else ''}")
     if not parts:
-        parts.append("the same introns, other ends")
+        parts.append("other start or end")
     return "; ".join(parts), t.id
 
 
@@ -2576,10 +2703,16 @@ class GeneEditTrack(gt.Track):
                 have = set(base.introns()) if base is not None else set()
                 new = [(a[1], b[0]) for a, b in zip(exons, exons[1:])
                        if (a[1], b[0]) not in have]
+                # its number in the list it came from (the card shows one of them)
+                no = getattr(c, "number", None) or k + 1
                 items.append(gt.TrackItem(
-                    exons[0][0], exons[-1][1], c.strand, f"{k + 1}. {c.kind} ({c.reads:,})",
+                    exons[0][0], exons[-1][1], c.strand,
+                    getattr(c, "title", None) or (
+                        f"Isoform {no}: {c.label}" if getattr(c, "label", None)
+                        else f"{no}. {c.kind} ({c.reads:,})"),
                     "predicted", info={"ID": f"prediction {k + 1}", "Parent": g.id,
-                                       "_preview": k, "_new_introns": new},
+                                       "_preview": k, "_new_introns": new,
+                                       "_orf": c.kind == "ORF"},
                     blocks=[(s, e, 0) for s, e in exons], thick=list(c.cds)))
             # earlier versions of the gene (Show history models), under all of that
             items += self.__dict__.get("history_models", {}).get(g.id, ())
@@ -2667,6 +2800,25 @@ class GeneEditTrack(gt.Track):
         old_row = {id(it): k for its in old.values()
                    for k, it in enumerate(sorted(its, key=lambda x: (x.info["_history"],
                                                                       x.start, x.end)))}
+        # within a gene: the transcripts by name (natural: .2 before .10), then the
+        # predicted isoforms by their number (1., 2., 3. …). The index keeps its
+        # items by start, so that order is not the drawing order (qian 2026-11-23:
+        # "5 above 3")
+        import re
+
+        def natural(text: str) -> list:
+            return [(0, int(x), "") if x.isdigit() else (1, 0, x.lower())
+                    for x in re.split(r"(\d+)", text)]
+
+        kids: dict[str, list] = {}
+        for it in ix.items:
+            if "_gid" not in it.info and "_history" not in it.info:
+                kids.setdefault(it.info["Parent"], []).append(it)
+        for gid, its in kids.items():
+            its.sort(key=lambda x: ((1, x.info["_preview"], []) if "_preview" in x.info
+                                    else (0, 0, natural(x.name or ""))))
+            for k, it in enumerate(its):
+                order[id(it)] = k
         for it in ix.items:
             if "_gid" in it.info:
                 rows.append(base[it.info["_gid"]])
@@ -2675,9 +2827,7 @@ class GeneEditTrack(gt.Track):
                 rows.append(base.get(gid, 0) + 1 + plain.get(gid, 0) + old_row[id(it)])
             else:
                 gid = it.info["Parent"]
-                k = order.get(gid, 0)
-                order[gid] = k + 1
-                rows.append(base.get(gid, 0) + 1 + k)
+                rows.append(base.get(gid, 0) + 1 + order.get(id(it), 0))
         if top:
             rows = [r + top for r in rows]
         got = cache[(id(ix), top)] = (rows, len(taken) + top)

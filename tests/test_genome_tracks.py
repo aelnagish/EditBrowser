@@ -1042,9 +1042,9 @@ def test_bam_rows_stay_put_when_tiles_come_in_at_the_edges():
     r = gt._BamRegion("chr1", 1, T)
     for t in range(5, 9):
         r.add_right(t, tile(t))
-    r.settled = True
     rows = {id(it): row for it, row in r.query(0, 20 * T)}
     v_mid = r.version_for(6 * T, 7 * T)
+    v_gap = r.version_for(7600, 8900)
     r.add_right(9, tile(9))
     r.add_left(4, tile(4))
     after = {id(it): row for it, row in r.query(0, 20 * T)}
@@ -1058,108 +1058,162 @@ def test_bam_rows_stay_put_when_tiles_come_in_at_the_edges():
         assert all(a[1] <= b[0] for a, b in zip(spans, spans[1:]))
     # between what the new tiles' reads reach (tile 4's end by 7.5 kb, tile 9's start
     # at 9 kb): unchanged, so the drawn picture there is kept
-    assert r.version_for(7600, 8900) == v_mid
+    assert r.version_for(7600, 8900) == v_gap
     assert r.version_for(9 * T, 10 * T) > v_mid
     assert r.version_for(5 * T, 6 * T) > v_mid
     r.drop_left(6)
     assert all(row == rows.get(id(it), row) for it, row in r.query(0, 20 * T))
 
 
-def test_long_reads_scrolled_in_from_the_left_go_back_on_top_once_at_rest():
-    """Scrolling left, a long read starting in the new tile reaches into reads placed
-    already: packed onto the rows as they are it can only get a new row at the
-    bottom (under all the short ones). Repacked once the view rests, it is on top,
-    as IGV has it."""
-    T = 1000
-    r = gt._BamRegion("chr1", 1, T)
-    r.add_right(5, [_item(5000 + 30 * i, 5400 + 30 * i) for i in range(20)])
-    r.settled = True
-    long_read = _item(4100, 5900)
-    r.add_left(4, [long_read, _item(4000, 4050)])
-    rows = {id(it): row for it, row in r.query(0, 10 * T)}
-    assert r.in_place
-    assert rows[id(long_read)] == max(rows.values())         # at the bottom
+def _long_and_short_bam(tmp_path, length=400_000, n=1500, pairs=False):
+    """Sorted, indexed BAM of short reads and long ones (every fourth: 15-40 kb)."""
+    import random
+
+    pysam = pytest.importorskip("pysam")
+    rnd = random.Random(1)
+    lines = [f"@SQ\tSN:chr1\tLN:{length}"]
+    for n_ in range(n):
+        ln = rnd.randrange(15000, 40000) if n_ % 4 == 0 else rnd.randrange(500, 3000)
+        p = rnd.randrange(0, length - ln)
+        lines.append(f"r{n_}\t0\tchr1\t{p + 1}\t60\t{ln}M\t*\t0\t0\t*\t*")
+    (tmp_path / "s.sam").write_text("\n".join(lines) + "\n")
+    bam = tmp_path / "s.bam"
+    pysam.sort("-o", str(bam), str(tmp_path / "s.sam"))
+    pysam.index(str(bam))
+    return bam
+
+
+def _rows_at(t, s, e):
+    """{read: row} of [s, e) once its reads are all in."""
+    import time
+
+    t._view_req = ("chr1", s, e)
+    for _ in range(500):
+        got = t.fetch("chr1", s, e)
+        r = t._region
+        if r is not None and r.covers(s, e, t._lengths["chr1"]):
+            return {(it.name, it.start): row for it, row in got}
+        time.sleep(0.01)
+    raise AssertionError("reads never came in")
+
+
+def _fixed_track(bam, pairs=False):
+    import time
+
+    from genomebrowser.backends import alignment_style as style
+
+    t = gt.IndexedBamTrack(bam)
+    t.set_pairs(pairs)
+    t.set_filter(*style.read_filter({}))
+    t.request_reads("chr1", 100_000, 250_000)
+    end = time.time() + 20
+    while t.fixed_rows("chr1") is None and time.time() < end:
+        time.sleep(0.02)
+    assert t.fixed_rows("chr1") is not None
+    return t
+
+
+@pytest.mark.parametrize("pairs", [False, True])
+def test_read_rows_are_fixed_long_reads_on_top_the_same_scrolled_or_jumped_to(tmp_path,
+                                                                               pairs):
+    """qian: long reads on top like IGV, and no read ever moves. Every read gets its
+    row once, from all reads of the sequence (longest first, each in the lowest row
+    free over its whole span): scrolling either way, stopping and jumping there all
+    show the same rows."""
+    bam = _long_and_short_bam(tmp_path)
+    t = _fixed_track(bam, pairs)
+    fx = t.fixed_rows("chr1")
+    assert fx.longest_first
+    seen: dict = {}
+    view = 60_000
+    for s in [*range(100_000, 300_000, 7_000), *range(300_000, 60_000, -9_000)]:
+        for k, row in _rows_at(t, s, s + view).items():
+            assert seen.setdefault(k, row) == row, f"{k} moved"
+    assert t._region.fixed is fx
+    for s in (70_000, 180_000, 290_000):                # jumped to from elsewhere
+        j = _fixed_track(bam, pairs)
+        for k, row in _rows_at(j, s, s + view).items():
+            assert seen.get(k, row) == row
+    # no two reads in one row overlap; a long read is never under a much shorter
+    # one that overlaps it in more than a few rare places (IGV: about a third)
+    got = list(t.fetch("chr1", 150_000, 210_000))
+    by_row: dict = {}
+    for it, row in got:
+        by_row.setdefault(row, []).append((it.start, it.end))
+    for spans in by_row.values():
+        spans.sort()
+        assert all(a[1] + 2 <= b[0] for a, b in zip(spans, spans[1:]))
+    # a long read under a shorter one overlapping it: rarer than in IGV's rows of
+    # the same view (IGV packs from the view's left edge)
+    import numpy as np
+
+    st = np.array([max(150_000, it.start) for it, _ in got])
+    en = np.array([it.end for it, _ in got])
+    order = np.lexsort((-(en - st), st))
+    igv = np.empty(len(got), dtype=int)
+    igv[order] = gt.pack_rows(st[order], en[order])[0]
+
+    def under(rows):
+        n = 0
+        for i, (a, _) in enumerate(got):
+            for j, (b, _) in enumerate(got):
+                if (b.end - b.start) * 2 < a.end - a.start and b.start < a.end \
+                        and b.end > a.start and rows[j] < rows[i]:
+                    n += 1
+        return n
+
+    assert under([row for _, row in got]) < under(igv)
+
+
+def test_reads_shown_before_the_fixed_rows_change_once_when_they_come(tmp_path,
+                                                                      monkeypatch):
+    """Until the rows of the sequence are worked out, tiles are packed onto the rows
+    as they are (nothing drawn moves); then every read takes its fixed row, once."""
+    import threading
+    import time
+
+    bam = _long_and_short_bam(tmp_path)
+    t = gt.IndexedBamTrack(bam)
+    gate = threading.Event()
+    real = t._fixed_job
+    monkeypatch.setattr(t, "_fixed_job", lambda p: (gate.wait(10), real(p)))
+    told = threading.Event()
+    t.on_tile_ready = told.set
+    before = _rows_at(t, 150_000, 210_000)
+    r = t._region
+    assert r.fixed is None
     base = r.base
-
-    class _T:                     # just what repack_rows uses of the track
-        _region, _layout_busy, _layout_pool = r, None, None
-        _region_lock = __import__("threading").RLock()
-        told = 0
-
-        def _tell_view(self):
-            self.told += 1
-
-    tr = _T()
-    assert gt.IndexedBamTrack.repack_rows(tr)
-    tr._layout_busy.result(timeout=10)
-    rows = {id(it): row for it, row in r.query(0, 10 * T)}
-    assert rows[id(long_read)] == 0 and not r.in_place and r.base != base
-    assert tr.told == 1
-    by_row: dict = {}
-    for it, row in r.query(0, 10 * T):
-        by_row.setdefault(row, []).append((it.start, it.end))
-    for spans in by_row.values():
-        spans.sort()
-        assert all(a[1] <= b[0] for a, b in zip(spans, spans[1:]))
-    # nothing packed in place since: nothing to do
-    assert not gt.IndexedBamTrack.repack_rows(tr)
-    # with a view: packed from its left edge, as IGV does (once)
-    tr.resolve = lambda ref: ref
-    assert gt.IndexedBamTrack.repack_rows(tr, "chr1", 4000, 5800)
-    tr._layout_busy.result(timeout=10)
-    assert r.origin == 4000
-    assert not gt.IndexedBamTrack.repack_rows(tr, "chr1", 4000, 5800)
-    # packed in place, but nowhere near the view: the rows on screen are kept
-    r.add_right(6, [_item(6000, 6100)])
-    assert r.in_place
-    assert not gt.IndexedBamTrack.repack_rows(tr, "chr1", 4000, 5800)
-    assert gt.IndexedBamTrack.repack_rows(tr, "chr1", 5800, 6500)
-    tr._layout_busy.result(timeout=10)
-    # scrolled (no new reads): at rest packed from the new edge, as on a jump there
-    assert gt.IndexedBamTrack.repack_rows(tr, "chr1", 5200, 5900)
-    tr._layout_busy.result(timeout=10)
-    assert r.origin == 5200
-    tr._layout_pool.shutdown()
+    more = _rows_at(t, 160_000, 220_000)                # a tile in: the others stay
+    assert all(more[k] == v for k, v in before.items() if k in more)
+    told.clear()
+    gate.set()
+    end = time.time() + 10
+    while r.fixed is None and time.time() < end:
+        time.sleep(0.02)
+    assert told.is_set()
+    assert t._region is r and r.fixed is not None and r.base != base
+    fx = t.fixed_rows("chr1")
+    after = _rows_at(t, 160_000, 220_000)
+    for ix_t, ix in r.chunks.items():
+        assert list(ix._lanes) == fx.rows_for(ix_t, ix)
+    assert after
 
 
-def test_view_as_pairs_rows_are_sorted_again_too():
-    """With "view as pairs" on (long reads have no mates) the rows were never sorted
-    again after a scroll: long reads stayed at the bottom."""
-    T = 1000
-    r = gt._BamRegion("chr1", 1, T, pairs=True)
-    r.add_right(5, [_item(5000 + 30 * i, 5400 + 30 * i) for i in range(20)])
-    r.settled = True
-    long_read = _item(4100, 5900)
-    r.add_left(4, [long_read, _item(4000, 4050)])
-    assert r.in_place
-    r._repack_all(origin=4000)
-    rows = {id(it): row for it, row in r.query(0, 10 * T)}
-    assert rows[id(long_read)] <= 1 and r.origin == 4000
-
-
-def test_rows_are_packed_from_the_left_edge_of_the_view_like_igv():
-    """IGV packs the reads of what it shows: a read starting left of the edge counts
-    as starting there, so the reads running in from the left take the top rows
-    (longest first) and the rest follow; reads ending before the edge keep rows of
-    their own that no read overlaps."""
+def test_a_tile_is_never_in_the_rows_without_its_rows():
+    """A thread drawing while a tile was added found the tile before its rows were
+    set (TypeError, swallowed: a picture tile went missing)."""
     T = 1000
     r = gt._BamRegion("chr1", 1, T)
-    short_before = _item(4000, 4900)          # ends before the edge (5000)
-    early = [_item(4100 + 10 * i, 4950 + 10 * i) for i in range(8)]   # cross the edge
-    long_in = _item(4500, 9000)               # runs far in from the left
-    inside = [_item(5100 + 50 * i, 5600 + 50 * i) for i in range(10)]
-    r.add_right(4, [short_before, *early, long_in])
-    r.add_right(5, inside)
-    r._repack_all(origin=5000)
-    rows = {id(it): row for it, row in r.query(0, 20 * T)}
-    assert rows[id(long_in)] == 0             # longest of those at the edge: on top
-    assert sorted(rows[id(it)] for it in early) == list(range(1, 9))
-    by_row: dict = {}
-    for it, row in r.query(0, 20 * T):
-        by_row.setdefault(row, []).append((it.start, it.end))
-    for spans in by_row.values():
-        spans.sort()
-        assert all(a[1] <= b[0] for a, b in zip(spans, spans[1:]))
+
+    class _Chunks(dict):
+        def __setitem__(self, k, ix):
+            assert ix._lanes is not None
+            super().__setitem__(k, ix)
+
+    r.chunks = _Chunks()
+    r.add_right(5, [_item(5000 + 30 * i, 5400 + 30 * i) for i in range(20)])
+    r.add_left(4, [_item(4100, 5900), _item(4000, 4050)])
+    assert len(r.query(0, 10 * T)) == 22
 
 
 def test_decoded_reads_of_all_bam_tracks_share_one_memory_budget():
