@@ -83,9 +83,37 @@ def open_dot_plot(window) -> None:
     dlg.plot_view()
 
 
+def open_region_stats(window) -> None:
+    """Tools > Statistics of the view…: bases, annotation cover, methylation."""
+    from genomebrowser.backends.region_stats import MAX_SEQUENCE
+    from genomebrowser.widgets.region_stats_view import RegionStatsDialog, region_rows
+
+    if window.panel is None:
+        return
+
+    def source():
+        panel = window.panel
+        region = view_region(panel)
+        if region is None:
+            return None
+        _name, a, b = region
+        seq = region_sequence(panel, a, b) if b - a <= MAX_SEQUENCE else None
+        return region_rows(panel, region, seq)
+
+    dlg = getattr(window, "_region_stats", None)
+    if dlg is None:
+        dlg = window._region_stats = RegionStatsDialog(source, window)
+    dlg.show()
+    dlg.raise_()
+    dlg.update_from_view()
+
+
 def add_tool_actions(window, menu) -> None:
     """The region tools, after what the Tools menu already has."""
     menu.addSeparator()
     act = menu.addAction("Dot plot of the view…", lambda: open_dot_plot(window))
     act.setToolTip("The selected region (or the view) against itself: tandem repeats "
                    "are ladders of diagonals, inverted repeats run the other way")
+    act = menu.addAction("Statistics of the view…", lambda: open_region_stats(window))
+    act.setToolTip("GC content, what each annotation covers and how methylated the "
+                   "selected region (or the view) is")
