@@ -113,6 +113,58 @@ def open_tandem(window) -> None:
     dlg.analyse_view()
 
 
+def open_overview(window) -> None:
+    """Tools > Genome overview…: the main sequences to scale, shaded by tracks."""
+    from genomebrowser.widgets.overview_view import OverviewDialog
+
+    if window.panel is None:
+        return
+
+    def tracks():
+        out = []
+        for t in window.panel._density_tracks():
+            color = t.settings.get("color") if t.kind == gt.KIND_SIGNAL else None
+            out.append((id(t), t.name, color))
+        return out
+
+    def density(key, name: str, length: int, bins: int):
+        panel = window.panel
+        t = next((x for x in panel._density_tracks() if id(x) == key), None)
+        if t is None:
+            return None
+        try:
+            return panel._density_row(t, name, length, bins)
+        except (OSError, ValueError):
+            return None
+
+    def go(name: str, bp: int) -> None:
+        panel = window.panel
+        if panel._nav_select_chrom(name):
+            panel._show_view()
+            _go_to_base(panel, bp)
+            dlg.canvas.view = view_region(panel)
+            dlg.canvas.update()
+
+    dlg = getattr(window, "_overview", None)
+    if dlg is None:
+        dlg = window._overview = OverviewDialog(
+            lambda: window.panel._nav_chroms(), tracks, density,
+            lambda: _visible(window.panel), go, window)
+    dlg.show()
+    dlg.raise_()
+    dlg.reload()
+
+
+def _visible(panel) -> tuple[str, int, int] | None:
+    """What the genome view shows (the selection is not asked for here)."""
+    canvas = getattr(panel, "canvas", None)
+    m = getattr(canvas, "model", None)
+    span = canvas.visible_span() if m is not None else None
+    if m is None or span is None:
+        return None
+    return str(m.ref_id), int(span[0]), int(min(span[1], m.length))
+
+
 def open_region_stats(window) -> None:
     """Tools > Statistics of the view…: bases, annotation cover, methylation."""
     from genomebrowser.backends.region_stats import MAX_SEQUENCE
@@ -150,3 +202,6 @@ def add_tool_actions(window, menu) -> None:
     act = menu.addAction("Statistics of the view…", lambda: open_region_stats(window))
     act.setToolTip("GC content, what each annotation covers and how methylated the "
                    "selected region (or the view) is")
+    act = menu.addAction("Genome overview…", lambda: open_overview(window))
+    act.setToolTip("Every main sequence to scale, shaded by the tracks you choose; "
+                   "click a place to go there")
