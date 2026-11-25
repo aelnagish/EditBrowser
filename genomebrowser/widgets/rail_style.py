@@ -72,10 +72,40 @@ def subhead(text: str, parent: QWidget) -> QLabel:
     return lab
 
 
+class ElidedButton(QPushButton):
+    """A button that may be narrower than its text: the text starts at its beginning
+    and its middle gives way to "…" (so a file name keeps its start and its ending),
+    instead of being centred and cut on both sides. ``full_text()`` is the whole text."""
+
+    PAD = 12          # the stylesheet's padding and border on both sides, and a little air
+
+    def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._full = ""
+        self.setText(text)
+
+    def setText(self, text: str) -> None:          # noqa: N802 (Qt name)
+        self._full = text
+        self._elide()
+
+    def full_text(self) -> str:
+        return self._full
+
+    def resizeEvent(self, event) -> None:          # noqa: N802 (Qt name)
+        super().resizeEvent(event)
+        self._elide()
+
+    def _elide(self) -> None:
+        room = max(10, self.width() - self.PAD)
+        QPushButton.setText(self, self.fontMetrics().elidedText(
+            self._full, Qt.TextElideMode.ElideMiddle, room))
+
+
 def button(text: str, parent: QWidget, *, primary: bool = False,
-           expand: bool = True) -> QPushButton:
-    """A rail button: field height, rounded, the field font. ``primary``: blue."""
-    b = QPushButton(text, parent)
+           expand: bool = True, elide: bool = False) -> QPushButton:
+    """A rail button: field height, rounded, the field font. ``primary``: blue.
+    ``elide``: a text longer than the button is shortened in the middle ("…")."""
+    b = ElidedButton(text, parent) if elide else QPushButton(text, parent)
     b.setObjectName("railPrimary" if primary else "railButton")
     b.setAutoDefault(False)
     b.setDefault(False)
