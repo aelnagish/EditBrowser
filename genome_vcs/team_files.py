@@ -557,15 +557,22 @@ class TeamFolder:
                 out[got["name"]] = got
         return out
 
-    def seen(self, name: str, computer: str, host: str, share: bool = False) -> list[dict]:
+    def seen(self, name: str, computer: str, host: str, share: bool = False,
+             login: str = "", local: str = "") -> list[dict]:
         """Note that ``name`` works from this computer now; the *other* computers
-        that use the same name are returned (``[{"id", "host", "first", "last"}]``).
-        ``share``: into the shared database at once (joining, switching name)."""
+        that use the same name are returned (``[{"id", "host", "first", "last"}]``,
+        with "login" and "folder" when known: the computer's account and the member's
+        own folder there). ``share``: into the shared database at once (joining,
+        switching name)."""
         data = self.person(name)
         stamp = now()
         mine = data["computers"].setdefault(computer, {"host": host, "first": stamp})
         mine["host"] = host
         mine["last"] = stamp
+        if login:
+            mine["login"] = login
+        if local:
+            mine["folder"] = local
         self.save_person(name, data, share)
         return [dict(v, id=k) for k, v in sorted(data["computers"].items())
                 if k != computer]

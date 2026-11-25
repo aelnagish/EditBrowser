@@ -552,6 +552,27 @@ class TeamSettingsDialog(QDialog):
              f"Branch {repo.head}" if repo is not None else "",
              "Switch…", "switch_member", shared and len(members) > 1),
         ]
+        # history and going back (qian 2026-11-25): your own save points, and the
+        # whole team's restore points
+        try:
+            log = repo.log() if repo is not None else []
+        except Exception:                 # noqa: BLE001 - a settings row never fails
+            log = []
+        from genomebrowser.widgets.team_ui import _when
+
+        try:
+            points = team.restore_points(repo) if shared else []
+        except Exception:                 # noqa: BLE001
+            points = []
+        # one row, one window: save points and the team's restore points together
+        # (qian 2026-11-25)
+        now = (f"{_n(len(log), 'save point')}, last {_when(log[0].time)}"
+               if log else "No save points yet")
+        if points:
+            now += f" · {_n(len(points), 'team restore point')}"
+        rows.append(("History", now,
+                     "Your save points and the whole team's restore points; restore "
+                     "any of them", "Open…", "history", bool(log or points)))
         dirs = team.member_dirs(repo) if shared and hasattr(team, "member_dirs") else {}
         if here is not None and repo is not None and repo.user:
             dirs[repo.user] = str(here.parent)
@@ -626,6 +647,50 @@ class ConfirmDialog(QDialog):
 
 def confirm(parent, title: str, text: str, yes: str) -> bool:
     return ConfirmDialog(parent, title, text, yes).exec() == QDialog.DialogCode.Accepted
+
+
+class DangerDialog(QDialog):
+    """A big warning before a step that changes the whole team (qian 2026-11-25): a
+    red headline, what happens, and a box to tick before the action can be clicked."""
+
+    def __init__(self, parent, title: str, headline: str, text: str, tick: str,
+                 yes: str) -> None:
+        from PySide6.QtWidgets import QCheckBox
+
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        body, foot, c = tl._help_frame(self, title, "")
+        self.headline = QLabel(f"⚠  {headline}", self)
+        self.headline.setWordWrap(True)
+        f = QFont(self.headline.font())
+        f.setBold(True)
+        f.setPointSizeF(f.pointSizeF() + 3)
+        self.headline.setFont(f)
+        self.headline.setStyleSheet(f"color: {rs.RED};")
+        body.addWidget(self.headline)
+        self.text = QLabel(text, self)
+        self.text.setWordWrap(True)
+        body.addWidget(self.text)
+        self.tick = QCheckBox(tick, self)
+        body.addWidget(self.tick)
+        body.addStretch(1)
+        foot.addStretch(1)
+        self.cancel = tl._help_button("Cancel", self, c)
+        self.cancel.clicked.connect(self.reject)
+        self.yes = tl._help_button(yes, self, c)
+        self.yes.setStyleSheet(self.yes.styleSheet() + f" QPushButton {{ color: {rs.RED}; }}")
+        self.yes.setEnabled(False)
+        self.tick.toggled.connect(self.yes.setEnabled)
+        self.yes.clicked.connect(self.accept)
+        foot.addWidget(self.cancel)
+        foot.addWidget(self.yes)
+        self.resize(500, self.sizeHint().height())
+        self.cancel.setFocus()
+
+
+def danger(parent, title: str, headline: str, text: str, tick: str, yes: str) -> bool:
+    return DangerDialog(parent, title, headline, text, tick, yes).exec() == \
+        QDialog.DialogCode.Accepted
 
 
 class SwitchMemberDialog(QDialog):
@@ -1322,7 +1387,7 @@ class TeamPanel(QWidget):
         self.status.setFont(rs.small_font(self))
         self.status.setStyleSheet(f"color: {rs.muted(self)};")
         self.status.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.status.mousePressEvent = lambda _e: (self.team.changes(), self.refresh())
+        self.status.mousePressEvent = lambda _e: self._status_click()
         srow.addWidget(self.status, 1)
         self.history_link = QLabel("History", self)
         self.history_link.setFont(rs.small_font(self))
@@ -1560,12 +1625,9 @@ QFrame#todoLine { background: palette(midlight); border: none; }
             name_.setToolTip(" ")
             dir_.setToolTip(" ")
             self.hints.bind(box_, "Your local annotation" if key == "gff" else "Your local database",
-                            f"{path}\n{tips[key]}",
-                            "Click to show it in the file manager. Right-click to copy its path.")
+                            f"{path}\n{tips[key]}")    # no click hints (qian 2026-11-25)
 
     def _fill_shared(self, repo, solo: bool) -> None:
-        import platform as _platform
-
         self._fill_local(repo)
         self.shared_box.setVisible(not solo)
         if solo:
@@ -1577,15 +1639,11 @@ QFrame#todoLine { background: palette(midlight); border: none; }
         self.shared_state.setVisible(not there)
         self.shared_dir.setToolTip(" ")       # the card below, not the plain tooltip
         self.shared_name.setToolTip(" ")
-        where = {"Darwin": "Finder", "Windows": "Explorer"}.get(_platform.system(),
-                                                                "the file manager")
         self.hints.bind(self.shared_box, "Shared team database",
                         f"{path}\nThe team's shared file. Every Sync reads from and "
                         "writes to it." + ("" if there else "\nIt cannot be reached at "
                                            "the moment. Check that the drive is "
-                                           "connected."),
-                        f"Click to show it in {where}. Right-click to copy its path. "
-                        "To move it, use Team settings.")
+                                           "connected."))
 
     def _fill_members(self) -> None:
         team = self.team
@@ -1702,10 +1760,7 @@ QFrame#todoLine { background: palette(midlight); border: none; }
             out.append((f"{'gene' if rest == 1 else 'genes'} in two versions, for their "
                         "curators", rest, rs.VIOLET, act(team.resolve)))
         ap = team.approval(team._track(), repo)
-        if ap["returned_mine"]:
-            k = len(ap["returned_mine"])
-            out.append((f"{'gene' if k == 1 else 'genes'} returned to you by a manager",
-                        k, rs.AMBER, act(team.approval_dialog)))
+        # genes returned to you are on the status line under Sync (qian 2026-11-25)
         if ap["waiting"] and repo.remote and team.is_manager(repo):
             # each member's count is under their name (qian 2026-11-24); only genes
             # whose curator is not a member stay here
@@ -1753,17 +1808,39 @@ QFrame#todoLine { background: palette(midlight); border: none; }
             x.setFixedWidth(wide)
         self.todo_box.setVisible(bool(items))
 
+    def _returned_mine(self, repo) -> list[str]:
+        t = self.team._track()
+        try:
+            return list(self.team.approval(t, repo)["returned_mine"]) if t else []
+        except Exception:                 # noqa: BLE001 - the status line never fails
+            return []
+
+    def _status_click(self) -> None:
+        repo = self.team.repo()
+        if repo is not None and self._returned_mine(repo):
+            self.team.returned_dialog()
+        else:
+            self.team.changes()
+        self.refresh()
+
     def _fill_status(self, info: dict, repo) -> None:
         bits, color = [], rs.GREEN
+        # a manager's return comes first, in red: it asks for work (qian 2026-11-25)
+        back = self._returned_mine(repo)
+        if back:
+            k = len(back)
+            bits.append(f"{k} approved gene{'' if k == 1 else 's'} returned to you")
+            color = rs.RED
+        amber = rs.RED if back else rs.AMBER
         if info["unsaved"]:
             bits.append(f"{_n(info['unsaved'], 'edit')} not shared")
-            color = rs.AMBER
+            color = amber
         elif info["maybe_dirty"]:
             bits.append("Saved edits not shared")
-            color = rs.AMBER
+            color = amber
         elif info["unshared"]:
             bits.append("Your work is not shared yet")
-            color = rs.AMBER
+            color = amber
         names = [m["name"] for m in info["mates"] if m["new"]]
         if names:
             bits.append("New work from " + ", ".join(names))
@@ -1777,8 +1854,9 @@ QFrame#todoLine { background: palette(midlight); border: none; }
             more.append(f"Shared file checked {info['fetched']}")
         if self.team.last_result:
             more.append(self.team.last_result)
-        self.hints.bind(self.status, text,
-                        "\n".join(more + ["Click to see what you changed since your last Sync."]))
+        self.hints.bind(self.status, text, "\n".join(more))
+        # the words themselves turn red with a return, so it is not missed
+        self.status.setStyleSheet(f"color: {rs.RED if back else rs.muted(self)};")
         self.hints.bind(self.buttons["sync"], "Sync with team",
                         "Saves a restore point of your edits, merges new changes from "
                         "other members gene by gene, and uploads your changes to the "

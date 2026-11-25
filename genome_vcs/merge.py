@@ -179,7 +179,7 @@ def merge_transcripts(base: str, ours: str, theirs: str) -> str | None:
 # ---- the same model, the ends a little apart ---------------------------------------
 
 UTR_TOLERANCE = 30          # bp the 5' / 3' end of a transcript may differ (team default)
-_TAG_ATTRS = ("curation_status", "approved_by", "approved_at", "Note")
+_TAG_ATTRS = ("curation_status", "approved_by", "approved_at", "edited_by", "Note")
 
 
 def _exons(lines: list[ser.Feature]) -> list[tuple[int, int]]:

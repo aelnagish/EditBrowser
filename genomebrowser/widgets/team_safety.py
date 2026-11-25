@@ -713,7 +713,8 @@ class TeamSafety:
                   if k.startswith(vser.TWO) and now.get(k) != old.get(k))
         team: list[str] = []
         folder = self.folder(repo)
-        got = folder.point_team(p["id"]) if folder is not None else None
+        got = (folder.point_team(p["id"]) if folder is not None and p.get("id")
+               else None)
         if got is not None:
             was, people = got
             cur = folder.members()
@@ -778,7 +779,8 @@ class TeamSafety:
                                     f"Before restore to {label}", this_computer()[1])
             repo.restore(p["commit"], None, repo.user)
             repo.push()
-            folder.restore_point_files(p["id"])
+            if p.get("id"):                 # a synced save point has no team files
+                folder.restore_point_files(p["id"])
             folder.add_event(repo.user, f"restored the team to {label}", kind="restore")
             repo.share_rows()
             return undo

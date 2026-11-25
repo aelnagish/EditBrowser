@@ -9,6 +9,8 @@ no server, no account."""
 
 from __future__ import annotations
 
+import functools
+import os
 import sqlite3
 from pathlib import Path
 
@@ -55,15 +57,57 @@ DONE_TAGS = ("Approved", "Finished", "Confirmed")
 
 def this_computer() -> tuple[str, str]:
     """(a lasting id of this computer, its name as people know it)."""
-    import socket
     import uuid
 
     cid = str(QSettings().value(_COMPUTER_KEY, "") or "")
     if not cid:
         cid = uuid.uuid4().hex[:12]
         QSettings().setValue(_COMPUTER_KEY, cid)
-    host = socket.gethostname().split(".")[0] or "this computer"
-    return cid, host
+    return cid, computer_name()
+
+
+@functools.lru_cache(maxsize=1)
+def computer_name() -> str:
+    """The computer's own name as people see it (macOS: "Qian's MacBook Pro", from
+    System Settings > General > Sharing), not the network host name, which macOS
+    often leaves at just "Mac" (qian 2026-11-25)."""
+    import platform
+    import socket
+    import subprocess
+
+    if platform.system() == "Darwin":
+        try:
+            got = subprocess.run(["/usr/sbin/scutil", "--get", "ComputerName"],
+                                 capture_output=True, text=True, timeout=2).stdout.strip()
+            if got:
+                return got
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return (os.environ.get("COMPUTERNAME") or socket.gethostname().split(".")[0]
+            or platform.node() or "this computer")
+
+
+def login_name() -> str:
+    """The account signed in to this computer ("" when unknown)."""
+    import getpass
+
+    try:
+        return getpass.getuser()
+    except Exception:                     # noqa: BLE001 - no account name is fine
+        return ""
+
+
+def works_from(c: dict, when: str = "last") -> str:
+    """One computer of a member, for the Members tables: computer · account · the
+    member's own folder, and the day ("Qian's MacBook Pro · qian · Anna_work, 24 Nov").
+    Older records have only the host."""
+    parts = [c.get("host") or "?"]
+    if c.get("login"):
+        parts.append(c["login"])
+    if c.get("folder"):
+        parts.append(Path(c["folder"]).name or c["folder"])
+    day = _day(c.get(when, "")) if c.get(when) else ""
+    return " · ".join(parts) + (f", {day}" if day else "")
 
 
 def _day(stamp: str) -> str:
@@ -365,7 +409,7 @@ class NameDialog(QDialog):
                  last: str = "", roles: dict | None = None, where: dict | None = None,
                  note: str = "", ask_name: bool = True, blocks: bool = False,
                  shared_stem: str | None = None, own_dir: str = "",
-                 own_folder: str | None = None) -> None:
+                 own_folder: str | None = None, made_from: str = "") -> None:
         super().__init__(parent)
         from PySide6.QtWidgets import QLineEdit, QListWidget, QListWidgetItem
 
@@ -486,7 +530,16 @@ class NameDialog(QDialog):
                           "in this folder. The folder must already exist, be empty, and be "
                           "accessible to all members (for example Dropbox or a network "
                           "drive). The file can also be created in a private folder and "
-                          "moved to a shared location later.", self)
+                          "moved to a shared location later." + (
+                              f"\n\nThe new file is made from your local database "
+                              f"({made_from}), not from the annotation alone. It holds the "
+                              "members, roles, blocks, approvals, confirms, comments and "
+                              "save points, with your work and the other members' work as "
+                              "you received it at your last Sync. Work they have not "
+                              "synced yet is not in it: they send it with their next Sync "
+                              "to the new file. Each member then points to the new file "
+                              "(Team settings > Shared team database > Change > Use an "
+                              "existing one)." if made_from else ""), self)
             expl.setWordWrap(True)
             expl.setStyleSheet(f"color: {muted}; font-size: 12px;")
             body.addWidget(expl)
@@ -819,7 +872,8 @@ def ask_join_paths(owner) -> tuple[str, str]:
 
 def ask_team_setup(owner, *, last: str = "", ask_name: bool = True, blocks: bool = True,
                    file_stem: str = "annotation", own_dir: str = "",
-                   title: str = "", own_folder: str | None = None) -> tuple:
+                   title: str = "", own_folder: str | None = None,
+                   made_from: str = "") -> tuple:
     """Start a team: your name, the block size, the shared folder and (``own_folder``
     not None) your own empty local folder, in one window.
     (name, size, folder) or, with ``own_folder``, (name, size, folder, own);
@@ -827,7 +881,8 @@ def ask_team_setup(owner, *, last: str = "", ask_name: bool = True, blocks: bool
     # no subtitle under the heading (qian 2026-11-24: "remove this")
     d = NameDialog(owner, title or ("Start a team project" if ask_name else "Make it a team"),
                    "", last=last, ask_name=ask_name, blocks=blocks,
-                   shared_stem=file_stem, own_dir=own_dir, own_folder=own_folder)
+                   shared_stem=file_stem, own_dir=own_dir, own_folder=own_folder,
+                   made_from=made_from)
     if d.exec() != QDialog.DialogCode.Accepted:
         return ("", None, "", "") if own_folder is not None else ("", None, "")
     QSettings().setValue(_SHARED_KEY, d.shared_folder)
@@ -930,8 +985,7 @@ class MembersDialog(QDialog):
                 self.table.selectRow(r)
         for r, name in enumerate(names):
             comps = people.get(name, {}).get("computers", {})
-            where = ", ".join(f"{c.get('host', '?')} ({_day(c.get('last', ''))})"
-                              for c in comps.values()) or "has not joined yet"
+            where = "; ".join(works_from(c) for c in comps.values()) or "has not joined yet"
             role = "Manager" if members[name].get("role") == tf.MANAGER else "Curator"
             for col, text in enumerate((name, role, where)):
                 self.table.setItem(r, col, QTableWidgetItem(text))
@@ -1371,6 +1425,84 @@ class ReviewDialog(QDialog):
             self.fill()
 
 
+class ReturnedDialog(QDialog):
+    """Genes a manager returned to you (qian 2026-11-25: a return is an important
+    message, not only a comment): each gene, who returned it, when, and the note."""
+
+    def __init__(self, team_menu: "TeamMenu", t, repo: Repository):
+        super().__init__(team_menu.owner)
+        self.team, self.t, self.repo = team_menu, t, repo
+        self.setWindowTitle("Returned genes")
+        self.resize(820, 400)
+        body, foot, c = tl._help_frame(self, "Returned genes", "")
+        self.table = QTableWidget(0, 5, self)
+        self.table.setHorizontalHeaderLabels(["Gene", "Where", "Returned by", "When",
+                                              "Note"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        rs.flat_table(self.table, 24)
+        self.table.setStyleSheet(self.table.styleSheet().replace(
+            "border-radius: 6px", "border-radius: 8px")
+            + "QTableWidget { selection-background-color: rgba(61,123,224,0.18);"
+              " selection-color: palette(text); }")
+        head = self.table.horizontalHeader()
+        head.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        head.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        self.table.itemSelectionChanged.connect(self._update)
+        self.table.itemDoubleClicked.connect(lambda _i: self._go())
+        body.addWidget(self.table, 1)
+        self.note = QLabel("Correct each gene and approve it again. At your next Sync it "
+                           "goes back to the manager for confirmation.", self)
+        self.note.setWordWrap(True)
+        self.note.setFont(rs.small_font(self))
+        self.note.setStyleSheet(f"color: {c['muted'].name()};")
+        body.addWidget(self.note)
+        self.go = tl._help_button("Go to", self, c)
+        self.go.clicked.connect(self._go)
+        close = tl._help_button("Close", self, c)
+        close.clicked.connect(self.accept)
+        foot.addWidget(self.go)
+        foot.addStretch(1)
+        foot.addWidget(close)
+        self.rows: list[str] = []
+        self.fill()
+
+    def fill(self) -> None:
+        data = self.team.approval(self.t, self.repo)
+        self.rows = list(data["returned_mine"])
+        self.table.setRowCount(len(self.rows))
+        for r, u in enumerate(self.rows):
+            g = self.t.doc.genes.get(u)
+            rv = data["reviews"].get(u)
+            where = f"{g.seqid}:{g.start + 1:,}-{g.end:,}" if g is not None else "deleted"
+            cells = ((g.name or u) if g is not None else u, where,
+                     rv.by if rv else "", _day(rv.at) if rv else "",
+                     (rv.note if rv else "") or "No note")
+            for col, text in enumerate(cells):
+                item = QTableWidgetItem(text)
+                item.setToolTip(text)
+                item.setData(Qt.ItemDataRole.UserRole, u)
+                self.table.setItem(r, col, item)
+        if self.rows:
+            self.table.selectRow(0)
+        self._update()
+
+    def picked(self) -> str:
+        r = self.table.currentRow()
+        return self.rows[r] if 0 <= r < len(self.rows) else ""
+
+    def _update(self) -> None:
+        self.go.setEnabled(bool(self.picked()))
+
+    def _go(self) -> None:
+        g = self.t.doc.genes.get(self.picked())
+        if g is not None:
+            self.team._go_to(f"{g.seqid}:{g.start + 1}-{g.end}")
+
+
 class ContributionsDialog(QDialog):
     """Who did what since the team started, from this copy (Sync first to count
     everyone's latest work): a row per curator, and the genes of the row selected."""
@@ -1476,17 +1608,42 @@ class HistoryDialog(QDialog):
             tip = (repo.ref(SHARED + ref) or ref) if ref else None
             self.rows = repo.log(tip)
         n = len(self.rows)
+        # the team's restore points in the same list (qian 2026-11-25: one window)
+        self.points: list[dict] = []
+        self.boss = False
+        if not gene and not ref and repo.remote:
+            try:
+                self.points = list(team_menu.restore_points(repo))
+                self.boss = team_menu.is_manager(repo)
+            except Exception:             # noqa: BLE001 - the history shows anyway
+                self.points = []
+        if self.points:
+            self.rows = sorted(self.rows + self.points, key=_entry_time, reverse=True)
+        # two kinds of going back (qian 2026-11-25): a save point not synced yet only
+        # changes your copy; a synced one is the whole team's, for a manager only
+        self.synced: set[str] = set()
+        if not gene and not ref and repo.remote:
+            try:
+                tip_ = repo.ref(SHARED + repo.head)
+                self.synced = repo.ancestors(tip_) if tip_ else set()
+            except Exception:             # noqa: BLE001
+                self.synced = set()
+        k = len(self.points)
         count = "No save points yet" if not n else f"{n:,} save point" + ("s" if n != 1 else "")
+        if k:
+            count += f" and {k:,} team restore point" + ("s" if k != 1 else "")
         sub = (f"{count} that changed this gene. Pick one to see what it changed."
                if gene else
                f"{count}, the newest first. Pick one to see what it changed." if ref else
-               f"{count}, the newest first. Pick one to see what it changed, "
-               "undo it, or go back to it.")
+               f"{count}, the newest first. Violet rows are other members' changes "
+               "brought in by Sync; ◆ rows are restore points of the whole team.")
         # the Comment window's look (qian 2026-11-23): title + a grey line, a table
         # without grid, a rounded box for the details, small grey buttons
         body, foot, c = tl._help_frame(self, title, sub)
-        self.table = QTableWidget(n, 3, self)
-        self.table.setHorizontalHeaderLabels(["When", "Who", "What"])
+        self._team_mode = not gene and not ref and bool(repo.remote)
+        heads = ["When", "Who", "What"] + (["Shared"] if self._team_mode else [])
+        self.table = QTableWidget(len(self.rows), len(heads), self)
+        self.table.setHorizontalHeaderLabels(heads)
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
@@ -1499,15 +1656,50 @@ class HistoryDialog(QDialog):
               " selection-color: palette(text); }")
         self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         grey = QColor(rs.muted(self))
+        me = clean_name(repo.user or "").lower()
+        violet = QColor(rs.VIOLET)
+        tint = QColor(violet)
+        tint.setAlpha(34)
         for r, cm in enumerate(self.rows):
-            for col, text in enumerate((_when(cm.time), cm.author, cm.message)):
+            if isinstance(cm, dict):           # a team restore point
+                label = "◆ Team restore point · " + team_menu.point_label(cm)
+                cells = (_when(cm.get("at", "")), cm.get("by", ""), label)
+                tip = (f"{team_menu.point_label(cm)} · {cm.get('by', '')}"
+                       + (f" on {cm['host']}" if cm.get("host") else "")
+                       + f" · save point {str(cm.get('commit', ''))[:8]}")
+            else:
+                cells = (_when(cm.time), cm.author, _commit_words(cm))
+                tip = cm.message
+            # other members' work, brought in by a Sync: their save points, and the
+            # Sync that merged them (qian 2026-11-25)
+            synced_in = not isinstance(cm, dict) and bool(
+                cm.parent2 or clean_name(cm.author).lower() != me)
+            for col, text in enumerate(cells):
                 item = QTableWidgetItem(text)
                 if col == 0:
                     item.setForeground(grey)
-                    item.setToolTip(f"{_when(cm.time, full=True)}  ·  save point {cm.short}")
-                elif col == 2:
-                    item.setToolTip(cm.message)
+                    item.setToolTip(_when(cm.get("at", ""), full=True) if isinstance(cm, dict)
+                                    else f"{_when(cm.time, full=True)}  ·  save point {cm.short}")
+                else:
+                    item.setToolTip(tip + ("\nBrought in by a Sync" if synced_in else ""))
+                if isinstance(cm, dict):
+                    f = item.font()
+                    f.setBold(True)
+                    item.setFont(f)
+                elif synced_in:
+                    # a Sync that brought in other members' changes (qian 2026-11-25)
+                    item.setBackground(tint)
+                    if col == 2:
+                        item.setForeground(violet)
                 self.table.setItem(r, col, item)
+            if self._team_mode:
+                on = isinstance(cm, dict) or cm.id in self.synced
+                item = QTableWidgetItem("Synced" if on else "Not synced")
+                item.setForeground(grey if on else QColor(rs.AMBER))
+                item.setToolTip("Shared with the team: only a manager can bring the whole "
+                                "team back to it" if on else
+                                "Only on your copy so far: you can restore your copy to it")
+                self.table.setItem(r, 3, item)
         self.table.itemSelectionChanged.connect(self._show)
         body.addWidget(self.table, 3)
         self.details = QPlainTextEdit(self)
@@ -1517,22 +1709,24 @@ class HistoryDialog(QDialog):
         self.details.setStyleSheet(tl._text_box_qss(c).split("QPlainTextEdit:focus")[0])
         self.details.setPlaceholderText("Pick a save point to see what it changed.")
         body.addWidget(self.details, 2)
-        self.revert = tl._help_button("Undo this save point", self, c)
-        self.revert.clicked.connect(self._revert)
-        self.restore = tl._help_button(f"Restore {gene} as it was here" if gene
-                                       else "Restore everything as it was here", self, c)
-        self.restore.clicked.connect(self._restore)
+        # no "Undo this save point" (qian 2026-11-25): undoing one save point out of
+        # order could break approvals and confirms; restoring a whole point is safe
+        # one Restore button (qian 2026-11-25): a save point not synced yet restores
+        # your copy; a synced point brings the whole team back (managers, big warning)
+        self.restore = tl._help_button(f"Restore {gene} to this save point" if gene
+                                       else "Restore…", self, c)
+        self.restore.clicked.connect(self._restore_any)
         self.export = tl._help_button("Export as GFF3…", self, c)
         self.export.clicked.connect(self._export)
         self.close_btn = tl._help_button("Close", self, c)
         self.close_btn.clicked.connect(self.accept)
-        for btn in (self.revert, self.restore, self.export):
+        for btn in (self.restore, self.export):
             foot.addWidget(btn)
         foot.addStretch(1)
         foot.addWidget(self.close_btn)
-        for btn in (self.revert, self.restore):
-            btn.setEnabled(ref is None and n > 0)   # going back is for your own branch
-        self.export.setEnabled(n > 0)
+        self._own = ref is None                    # going back: your own branch
+        self.restore.setEnabled(self._own and bool(self.rows))
+        self.export.setEnabled(bool(self.rows))
         if self.rows:
             self.table.selectRow(0)
 
@@ -1544,28 +1738,128 @@ class HistoryDialog(QDialog):
         c = self.current()
         if c is None:
             return
+        shared = self.is_synced(c)
+        self.restore.setEnabled(self._own and (self.boss or not shared))
+        self.restore.setToolTip(
+            "" if not self._team_mode else
+            "Synced: brings the whole team back to this point" if shared and self.boss else
+            "Synced: only a manager can bring the whole team back to it" if shared else
+            "Not synced yet: restores your copy only")
+        if isinstance(c, dict):
+            self.details.setPlainText(
+                f"Team restore point · {self.team.point_label(c)}\n"
+                f"{c.get('by', '')}" + (f" on {c['host']}" if c.get("host") else "")
+                + f" · {_when(c.get('at', ''), full=True)}"
+                + f" · save point {str(c.get('commit', ''))[:8]}\n\n"
+                "The whole team as it was then: every gene, the managers' confirmations, "
+                "the members, roles and blocks. "
+                + ("Restoring it brings every member back to this point at their next "
+                   "Sync." if self.boss else
+                   "Only a manager restores the team; you can export it as GFF3."))
+            return
         changes = self.repo.diff(c.parent, c.id) if c.parent else []
         if self.gene:
             changes = [x for x in changes if x.unit == self.gene]
-        head = f"{c.message}\n{c.author} · {_when(c.time, full=True)} · save point {c.short}\n\n"
+        head = (f"{_commit_words(c)}\n{c.author} · {_when(c.time, full=True)} · "
+                f"save point {c.short}"
+                + ((" · synced" if shared else " · not synced yet") if self._team_mode
+                   else "") + "\n\n")
         self.details.setPlainText(head + ("\n".join(str(x) for x in changes)
                                           or "First version." if not c.parent else
                                           "\n".join(str(x) for x in changes) or "-"))
 
     def _export(self) -> None:
         c = self.current()
-        if c is not None:
+        if isinstance(c, dict):
+            self.team.export_point(c)
+        elif c is not None:
             self.team.export_version(c.id, f"{c.author}, {c.time[:16].replace('T', ' ')}")
 
-    def _revert(self) -> None:
+    def is_synced(self, c) -> bool:
+        """Shared with the team already (a team restore point, or a save point the
+        last Sync carried)."""
+        return isinstance(c, dict) or (c is not None and c.id in self.synced)
+
+    def _restore_any(self) -> None:
         c = self.current()
-        if c is not None and self.team.revert(c.id):
-            self.accept()
+        if c is not None and self.is_synced(c):
+            self._restore_team()
+        else:
+            self._restore()
 
     def _restore(self) -> None:
+        """Your copy only: a save point made since your last Sync."""
         c = self.current()
-        if c is not None and self.team.restore(c.id, [self.gene] if self.gene else None):
+        if c is None or isinstance(c, dict) or self.is_synced(c):
+            return
+        if self.gene:
+            text = (f"Restore {self.gene} to the save point of "
+                    f"{_when(c.time, full=True)} ({c.author})?\n\nThe restore is kept as a "
+                    "new save point; later save points stay in History.")
+        else:
+            text = (f"Restore your copy to the save point of {_when(c.time, full=True)}?"
+                    "\n\nOnly your copy changes: the edits you made after that point and "
+                    "have not synced are set aside. Nothing is deleted: the restore is a "
+                    "new save point, and the later ones stay in History.")
+        if not self.team.ask_yes("Restore my copy", text):
+            return
+        if self.team.restore(c.id, [self.gene] if self.gene else None):
             self.accept()
+
+    def _restore_team(self) -> None:
+        """The whole team back to a synced point: a manager only, after a serious
+        mistake, with a strong warning first (qian 2026-11-25)."""
+        from genomebrowser.widgets import team_panel as tp
+
+        c = self.current()
+        if c is None or not self.boss or not self.is_synced(c):
+            return
+        p = c if isinstance(c, dict) else {
+            "commit": c.id, "kind": "sync", "by": c.author, "at": c.time}
+        when = _when(p.get("at", ""), full=True)
+        if not tp.danger(
+                self, "Restore the whole team",
+                "This changes the work of every member",
+                f"This point is synced, so it belongs to the whole team. Every member goes "
+                f"back to the team as it was on {when}: all genes, approvals, "
+                "confirmations, members and blocks. Everything anyone did after that "
+                "point is undone for the whole team at their next Sync.\n\nUse this only "
+                "after a serious mistake, when the whole team has to start again from "
+                "one point. Tell the team before you do it. A restore point is made "
+                "first, so it can be taken back.",
+                "I understand that every member goes back to this point",
+                "Restore the whole team"):
+            return
+        if self.team.restore_point(p):
+            self.accept()
+
+
+def _entry_time(x) -> float:
+    """A save point or a team restore point, for sorting by time."""
+    import datetime as _dt
+
+    iso = x.get("at", "") if isinstance(x, dict) else x.time
+    try:
+        when = _dt.datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return 0.0
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=_dt.timezone.utc)
+    return when.timestamp()
+
+
+def _commit_words(cm) -> str:
+    """A save point's line: a Sync that merged a teammate's work says so ("Sync:
+    brought in Anna's changes") instead of "Merge curator/Anna"."""
+    msg = cm.message or ""
+    if cm.parent2 and msg.startswith("Merge "):
+        branch = msg[len("Merge "):].split(" (")[0]
+        rest = msg[len("Merge ") + len(branch):].strip()
+        who = branch.split("/")[-1] or "another member"
+        return f"Sync: brought in {who}'s changes" + (f" {rest}" if rest else "")
+    if cm.parent2:
+        return f"Sync: {msg}" if msg else "Sync"
+    return msg
 
 
 def _who(branch: str) -> str:
@@ -1850,7 +2144,8 @@ class TeamMenu(TeamMore):
             return ""
         cid, host = this_computer()
         try:
-            others = folder.seen(repo.user, cid, host, share=True)
+            others = folder.seen(repo.user, cid, host, share=True, login=login_name(),
+                                 local=str(Path(repo.path).parent))
         except OSError:
             return ""
         key = f"team/known_computers/{repo.path}"
@@ -1860,7 +2155,7 @@ class TeamMenu(TeamMore):
         if not new:
             return ""
         return (f" {repo.user} also works from "
-                + ", ".join(f"{o.get('host', '?')} (since {_day(o.get('first', ''))})"
+                + ", ".join(f"{works_from(o, '')} (since {_day(o.get('first', ''))})"
                             for o in new)
                 + ". If that is not you, tell a manager.")
 
@@ -1966,8 +2261,12 @@ class TeamMenu(TeamMore):
                 rows.append(("Approval" if rv is None else "", word[0]))
             if tr is not None and tr.attrs.get(tl.APPROVED_BY):
                 used = tl.unescape(tr.attrs.get(tl.APPROVED_WITH, ""))
-                rows.append(("", f"Approved by {tl.unescape(tr.attrs[tl.APPROVED_BY])}"
-                                 + (f" with {used.replace(',', ', ')}" if used else "")))
+                first = tl.unescape(tr.attrs[tl.APPROVED_BY])
+                if tr.tag in tl.DONE_TAGS:
+                    rows.append(("", f"Approved by {first}"
+                                     + (f" with {used.replace(',', ', ')}" if used else "")))
+                else:
+                    rows.append(("", f"First approved by {first}"))
             rows += self.comment_rows(t, g.id)
         for k, d in enumerate(details[:4]):
             rows.append(("What" if k == 0 else "", d))
@@ -2062,7 +2361,7 @@ class TeamMenu(TeamMore):
         box.setWindowTitle("Team")
         box.setIcon(QMessageBox.Icon.Question)
         box.setText(f"\"{name}\" is already in this team.")
-        used = "".join(f"{name} works from {c.get('host', '?')}, last on "
+        used = "".join(f"{name} works from {works_from(c, '')}, last on "
                        f"{_day(c.get('last', ''))}.\n" for c in computers or [])
         box.setInformativeText(
             used + ("\n" if used else "") +
@@ -2089,7 +2388,7 @@ class TeamMenu(TeamMore):
         where = {}
         for n in names:
             comps = folder.computers(n)
-            where[n] = ("works from " + ", ".join(c.get("host", "?") for c in comps)
+            where[n] = ("works from " + "; ".join(works_from(c, "") for c in comps)
                         if comps else "has not joined yet")
         while True:
             name = ask_name_window(
@@ -2410,6 +2709,15 @@ class TeamMenu(TeamMore):
         t = self._track()
         if t is not None:
             self.review_genes(self._picked_genes(t), vser.RETURNED)
+
+    def returned_dialog(self) -> None:
+        """The genes a manager returned to you, with each note."""
+        t, repo = self._ready()
+        if repo is None:
+            return
+        ReturnedDialog(self, t, repo).exec()
+        self._overview_key = None
+        self.editor.refresh()
 
     def approval_dialog(self, curator: str = "") -> None:
         """Approval; ``curator``: only that curator's checked genes at first."""
@@ -3419,6 +3727,10 @@ class TeamMenu(TeamMore):
         box.addButton(QMessageBox.StandardButton.Cancel)
         box.exec()
         if box.clickedButton() is make:
+            # unsaved edits go in too: a save point first, as Sync does
+            _r, err = self._busy(lambda: self._commit_pending(t, repo))
+            if err:
+                return self._say(err, True)
             got = self._choose_shared(repo)
             if got:
                 self._overview_key = None
@@ -3437,7 +3749,8 @@ class TeamMenu(TeamMore):
             _n, size, folder = ask_team_setup(
                 self.owner, ask_name=False, blocks=new_team, file_stem=stem,
                 own_dir=str(Path(repo.path).parent),
-                title="Make it a team" if new_team else "New shared file")
+                title="Make it a team" if new_team else "New shared file",
+                made_from="" if new_team else Path(repo.path).name)
             if not folder:
                 return ""
             if size is not None:
@@ -3805,7 +4118,8 @@ class TeamMenu(TeamMore):
             self._say(err, True)
             return False
         self._reload(t)
-        self._say("Restored, as a new commit." if new else "It is like that already.")
+        self._say("Restored. The restore is kept as a new save point." if new else
+                  "Nothing to restore: it is already as it was at that save point.")
         return True
 
     def contributions(self) -> None:
@@ -3887,8 +4201,8 @@ class TeamMenu(TeamMore):
             comps = (people.get(n) or {}).get("computers") or {}
             rows.append({"name": n, "role": members[n].get("role", tf.CURATOR),
                          "me": clean_name(n).lower() == clean_name(me).lower(),
-                         "where": ", ".join(f"{c.get('host', '?')} ({_day(c.get('last', ''))})"
-                                            for c in comps.values()) or "has not joined yet"})
+                         "where": "; ".join(works_from(c) for c in comps.values())
+                         or "has not joined yet"})
         No = QMessageBox.StandardButton.No
         if not name:
             # warned twice (qian 2026-11-24): before choosing, and on the name chosen
@@ -4142,6 +4456,75 @@ class TeamMenu(TeamMore):
             menu.addAction(text, getattr(self, slot)).setEnabled(state["enabled"][key])
             if key in ("join", "sync", "resolve", "gene"):
                 menu.addSeparator()
+
+    def fill_curation(self, menu: QMenu) -> None:
+        """The Curation menu of the window, after Bookmarks (qian 2026-11-25): every
+        Curate and Team command in one place. The gene's status and stepping first,
+        then Sync, history and progress, then blocks, members and the rest."""
+        e = self.editor
+        menu.clear()
+        e._update_actions()
+        state = self.state()
+        on = state["repo"] is not None
+        en = state["enabled"]
+        cmd = {k: (text, slot) for k, text, slot in self.COMMANDS}
+
+        def add(m: QMenu, key: str, text: str = "") -> None:
+            label, slot = cmd[key]
+            if key == "resolve" and state["conflicts"]:
+                label = f"Resolve conflicts ({state['conflicts']})…"
+            m.addAction(text or label, getattr(self, slot)).setEnabled(en[key])
+
+        # the selected gene
+        e._add(menu, "approve", "weak", "confirm", "return")
+        menu.addAction("Clear status", lambda: e.set_tag(""))
+        menu.addSeparator()
+        if on:
+            add(menu, "comment", "Comment on this gene…")
+        add(menu, "gene")
+        menu.addSeparator()
+        e._add(menu, "next", "prev", "problem")
+        if on:
+            add(menu, "next_mine")
+        menu.addSeparator()
+        if not on:
+            add(menu, "setup")
+            add(menu, "join")
+            add(menu, "make_team")
+            return
+        # the team
+        who = menu.addAction(state["repo"].user or "?")
+        who.setEnabled(False)
+        add(menu, "sync")
+        add(menu, "preview")
+        add(menu, "undo_sync")
+        add(menu, "resolve")
+        menu.addSeparator()
+        add(menu, "history")
+        add(menu, "changes")
+        add(menu, "commit")
+        add(menu, "versions")
+        add(menu, "name_version")
+        menu.addSeparator()
+        add(menu, "review")
+        add(menu, "progress")
+        from genomebrowser.widgets.team_panel import open_report
+
+        menu.addAction("Progress report…", lambda: open_report(self))
+        add(menu, "stats")
+        menu.addSeparator()
+        blocks = menu.addMenu("Blocks")
+        for key in ("take", "take_here", "done_block", "give_back", "", "block_size"):
+            blocks.addSeparator() if not key else add(blocks, key)
+        people = menu.addMenu("Members")
+        for key in ("add_name", "names", "member", "photo"):
+            add(people, key)
+        more = menu.addMenu("More")
+        for key in ("push", "get", "branch", "export", "", "bring", "merging", "relink",
+                    "", "join", "make_team"):
+            more.addSeparator() if not key else add(more, key)
+        menu.addSeparator()
+        add(menu, "settings")
 
 
 # the Team page of the rail lives in its own module (it imports this one lazily)

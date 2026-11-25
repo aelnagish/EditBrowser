@@ -589,6 +589,36 @@ class Edit:
 # --------------------------------------------------------------------------
 
 
+EDITED_BY = "edited_by"            # who changed a transcript someone else had approved
+_APPROVED_TAGS = ("Approved", "Finished", "Confirmed")
+
+
+def _shape(tr: "Transcript") -> tuple:
+    return tr.strand, tuple(tr.exons), tuple(tr.cds), tr.cds_phase
+
+
+def _edited_after_approval(old: "Gene | None", new: "Gene", who: str) -> None:
+    """A transcript approved by one person and changed by another is no longer
+    approved (qian 2026-11-25): its status goes and ``edited_by`` names who changed
+    it. ``approved_by`` stays, so whoever approves it again, the first approver keeps
+    the credit. The approver's own change takes the approval away too, without
+    "Edited by" (qian 2026-11-25); an approval that names no one is kept."""
+    if old is None or not who:
+        return
+    was = {t.id: t for t in old.transcripts}
+    me = who.strip().lower()
+    for tr in new.transcripts:
+        o = was.get(tr.id)
+        if o is None or o.tag not in _APPROVED_TAGS or _shape(o) == _shape(tr):
+            continue
+        by = unescape(o.attrs.get("approved_by", "")).strip().lower()
+        if not by:
+            continue                      # an approval that names no one (older files)
+        tr.attrs.pop(TAG_KEY, None)       # approve it again, whoever changed it
+        if by != me:
+            tr.attrs[EDITED_BY] = escape(who)
+
+
 class GeneDocument:
     """The genes of one annotation file, their edits, and the way back."""
 
@@ -743,6 +773,7 @@ class GeneDocument:
             if self.curator:
                 g.attrs["last_curator"] = escape(self.curator)
                 g.attrs["last_edited"] = stamp
+                _edited_after_approval(before.get(gid), g, self.curator)
             g.raw = None
             g.transcripts.sort(key=lambda t: (t.start, t.end))
             after[gid] = g

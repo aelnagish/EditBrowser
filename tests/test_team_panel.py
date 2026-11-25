@@ -134,7 +134,7 @@ def test_team_settings_window_and_menu(qapp, tmp_path, monkeypatch):
     # annotation and database under the shared one (qian 2026-11-24)
     # the database row only tells (it moves with the annotation): no button
     assert list(d.buttons) == ["relink", "change_local", "curator_names",
-                               "set_block_size", "switch_member"]
+                               "set_block_size", "switch_member", "history"]
     assert d.values["change_local"].startswith(b.track().path.name)
     assert d.values["local_db"].startswith(b.track().path.name + ".gvcs")
     assert d.values["switch_member"] == "Bob · Manager\nBranch curator/Bob"
@@ -346,12 +346,14 @@ def test_history_window_in_the_comment_style(qapp, tmp_path, monkeypatch):
     bob, alice, said, shared = _two(qapp, tmp_path, monkeypatch)
     d = team_ui.HistoryDialog(bob.genes.team, bob.genes.team.repo())
     assert d.rows and d.table.rowCount() == len(d.rows)
-    assert d.table.columnCount() == 3 and not d.table.showGrid()
+    assert d.table.columnCount() == 4 and not d.table.showGrid()    # + Shared
     assert d.table.item(0, 0).text().startswith("Today ")
     assert "rgba(61,123,224,0.18)" in d.table.styleSheet()
-    for b in (d.revert, d.restore, d.export, d.close_btn):
+    for b in (d.restore, d.export, d.close_btn):
         assert b.objectName() == "helpButton"
-    assert d.revert.text() == "Undo this save point" and d.revert.isEnabled()
+    # qian 2026-11-25: no Undo this save point; one clear Restore button
+    assert not hasattr(d, "revert")
+    assert d.restore.text() == "Restore…"
     assert d.rows[0].short in d.details.toPlainText()
     assert "T" not in d.details.toPlainText().split("\n")[1].split("·")[1]
 
@@ -695,3 +697,226 @@ def test_member_file_names():
         "bgh_dh14_v4.Jiangzhao.curated.gff3"
     assert member_file_name("ann.gff3", "Anna") == "ann.Anna.gff3"
     assert member_file_name("ann.Anna.gff3", "Anna") == "ann.Anna.gff3"
+
+
+def test_another_persons_change_takes_the_approval_away(qapp, tmp_path, monkeypatch):
+    """qian 2026-11-25: Alice approved; Bob changes the model: not approved any more,
+    "Edited by Bob". Approved again (by anyone): Alice keeps the credit. Alice's own
+    changes need a new approval too, without "Edited by"."""
+    bob, alice, _said, _shared = _two(qapp, tmp_path, monkeypatch)
+    b, a = bob.genes, alice.genes
+    bt, at = b.track(), a.track()
+
+    def nudge(t, tid):
+        def change(tr):
+            (s, e), rest = tr.exons[0], tr.exons[1:]
+            tr.exons = [(s + 3, e)] + rest
+        t.doc._in_transcript("Move start", tid, change)
+
+    a.go_to_transcript("t1")
+    a.toggle_approve()
+    nudge(at, "t1")              # her own change: approve again, no "Edited by"
+    tr = at.doc.find("t1")[1]
+    assert tr.tag == "" and "edited_by" not in tr.attrs
+    assert tr.attrs.get("approved_by") == "Alice"
+    assert a.team.gene_word(at, at.doc.genes["g1"], tr) is None
+    a.toggle_approve()
+    assert at.doc.find("t1")[1].tag == "Approved"
+    assert a.team.sync() and b.team.sync()
+    assert bt.doc.find("t1")[1].attrs.get("approved_by") == "Alice"
+    assert bt.doc.curator == "Bob"
+    nudge(bt, "t1")
+    tr = bt.doc.find("t1")[1]
+    g = bt.doc.genes["g1"]
+    assert tr.tag == "" and tr.attrs.get("edited_by") == "Bob"
+    assert b.team.gene_word(bt, g, tr)[0] == "Edited by Bob"
+    b.go_to_transcript("t1")
+    b.refresh()
+    # qian 2026-11-25: Approved by Alice stays on the card, the edit below it
+    assert b.panel.state_chip.text() == "Approved  Alice"
+    assert b.panel.state_chip2.text() == "Edited by Bob"
+    # a tag change is not an edit of the model
+    b.toggle_approve()                    # Bob approves it again (and confirms)
+    tr = bt.doc.find("t1")[1]
+    assert tr.tag == "Approved" and "edited_by" not in tr.attrs
+    assert b.team.approved_by(g, tr) == "Alice"
+    assert b.panel.state_chip.text() == "Approved  Alice"
+    # a click that takes the approval back clears the credit as before
+    b.team.set_tag(bt, "t1", "")
+    tr = bt.doc.find("t1")[1]
+    assert "approved_by" not in tr.attrs and "edited_by" not in tr.attrs
+
+
+def test_works_from_names_the_computer_account_and_folder(tmp_path):
+    from genomebrowser.widgets import team_ui
+
+    team = tf.TeamFolder(tmp_path / "ann.team.gvcs")
+    team.add_member("Anna")
+    team.seen("Anna", "pc1", "Qian's MacBook Pro", login="qian",
+              local=str(tmp_path / "Anna_work"))
+    [c] = team.computers("Anna")
+    assert c["login"] == "qian" and c["folder"].endswith("Anna_work")
+    text = team_ui.works_from(c)
+    assert text.startswith("Qian's MacBook Pro · qian · Anna_work, ")
+    assert team_ui.works_from({"host": "Mac"}, "") == "Mac"
+    assert team_ui.computer_name()
+
+
+def test_the_new_shared_file_window_says_what_it_is_made_from(qapp):
+    from PySide6.QtWidgets import QLabel
+
+    from genomebrowser.widgets import team_ui
+
+    d = team_ui.NameDialog(None, "New shared file", "", ask_name=False,
+                           shared_stem="bgh", made_from="bgh.Kallex.curated.gff3.gvcs")
+    text = " ".join(x.text() for x in d.findChildren(QLabel))
+    assert "made from your local database (bgh.Kallex.curated.gff3.gvcs)" in text
+    assert "members, roles, blocks, approvals" in text
+    d2 = team_ui.NameDialog(None, "Make it a team", "", ask_name=False, shared_stem="bgh")
+    assert "local database" not in " ".join(x.text() for x in d2.findChildren(QLabel))
+
+
+def test_the_curation_menu_lists_curate_and_team_commands(qapp, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QMenu
+
+    bob, _alice, _said, _shared = _two(qapp, tmp_path, monkeypatch)
+    m = QMenu()
+    bob.genes.team.fill_curation(m)
+    top = [a.text() for a in m.actions() if a.text()]
+    for want in ("Approve", "Confirm", "Comment on this gene…", "History of this gene…",
+                 "Next gene", "Bob", "Sync with team", "Preview Sync…", "History…",
+                 "Approval…", "Progress report…", "Blocks", "Members", "More",
+                 "Team settings…"):
+        assert want in top, (want, top)
+    subs = {a.text(): [x.text() for x in a.menu().actions() if x.text()]
+            for a in m.actions() if a.menu() is not None}
+    assert "Take next block" in subs["Blocks"]
+    assert "Switch member…" in subs["Members"] and "Add a member…" in subs["Members"]
+    assert "Change shared database…" in subs["More"]
+
+
+def test_a_long_name_on_the_card_is_shortened_in_the_middle(qapp):
+    """qian 2026-11-25: one line; a long name loses its middle, never wraps."""
+    from PySide6.QtWidgets import QWidget
+
+    from genomebrowser.widgets import rail_style as rs
+    from genomebrowser.widgets.team_more import _named_chip
+
+    card = QWidget()
+    card.resize(220, 60)
+    chip = rs.chip(card)
+    assert _named_chip(chip, "Approved", "Anna", "  ") == "Approved  Anna"
+    long = "Jiangzhao Qian-Panstruga-Longname"
+    text = _named_chip(chip, "Approved", long, "  ")
+    assert text.startswith("Approved  Jia") and "…" in text and text.endswith("me")
+    assert "\n" not in text and chip.toolTip() == f"Approved {long}"
+
+
+def test_team_settings_has_history_and_team_restore_points(qapp, tmp_path, monkeypatch):
+    """qian 2026-11-25: history and going back to a point from Team settings."""
+    from genomebrowser.widgets import team_panel as tp
+
+    bob, _alice, _said, _shared = _two(qapp, tmp_path, monkeypatch)
+    assert bob.genes.team.sync(quiet=True)
+    d = tp.TeamSettingsDialog(bob.genes.team)
+    assert "history" in d.buttons and "restore_points_dialog" not in d.buttons
+    assert "team restore point" in d.values["history"]
+    assert d.buttons["history"].text() == "Open…" and d.buttons["history"].isEnabled()
+    assert "save point" in d.values["history"]
+    opened = []
+    monkeypatch.setattr(type(bob.genes.team), "history", lambda self: opened.append(1))
+    d._pick("history")
+    assert opened == [1]
+
+
+def test_history_shows_team_points_and_syncs_that_brought_work(qapp, tmp_path, monkeypatch):
+    """qian 2026-11-25: one History window with the team's restore points, and the
+    Syncs that brought in others' changes highlighted."""
+    from genomebrowser.widgets import team_ui
+
+    bob, alice, _said, _shared = _two(qapp, tmp_path, monkeypatch)
+    b, a = bob.genes, alice.genes
+    a.go_to_transcript("t2")
+    a.toggle_approve()
+    assert a.team.sync(quiet=True) and b.team.sync(quiet=True)
+    d = team_ui.HistoryDialog(b.team, b.team.repo())
+    points = [r for r in d.rows if isinstance(r, dict)]
+    assert points and "team restore point" in d.windowTitle() + " " + \
+        " ".join(x.text() for x in d.findChildren(team_ui.QLabel))
+    texts = [d.table.item(r, 2).text() for r in range(d.table.rowCount())]
+    assert any(t.startswith("◆ Team restore point") for t in texts), texts
+    synced = [r for r in range(d.table.rowCount()) if texts[r].startswith("Alice: ")]
+    assert synced, texts
+    assert d.table.item(synced[0], 2).background().color().alpha() > 0
+    # qian 2026-11-25: two kinds of going back. Synced points: the whole team, for
+    # a manager; save points not synced yet: your copy alone
+    row = next(r for r in range(d.table.rowCount()) if texts[r].startswith("◆"))
+    d.table.selectRow(row)
+    assert d.table.item(row, 3).text() == "Synced"
+    assert d.restore.isEnabled() and "whole team" in d.restore.toolTip()
+    d.table.selectRow(synced[0])
+    assert d.restore.isEnabled() and "whole team" in d.restore.toolTip()
+    # a save point made after the Sync: your copy only
+    bt = b.track()
+    b.go_to_transcript("t3")
+    b.toggle_approve()
+    b.save_all()
+    repo = b.team.repo()
+    assert repo.commit("local work", "Bob")
+    d = team_ui.HistoryDialog(b.team, repo)
+    assert d.table.item(0, 3).text() == "Not synced"
+    d.table.selectRow(0)
+    # one button (qian 2026-11-25): the selected row decides what it restores
+    assert d.restore.text() == "Restore…" and d.restore.isEnabled()
+    assert "your copy only" in d.restore.toolTip()
+    asked = []
+    monkeypatch.setattr(type(b.team), "ask_yes", lambda self, t, x: asked.append(x))
+    d._restore_any()
+    assert "Only your copy changes" in asked[0]
+    # a curator cannot restore a synced point
+    da = team_ui.HistoryDialog(a.team, a.team.repo())
+    row = next(r for r, x in enumerate(da.rows) if da.is_synced(x))
+    da.table.selectRow(row)
+    assert not da.restore.isEnabled() and "only a manager" in da.restore.toolTip()
+    assert bt is not None
+
+
+def test_a_manager_restores_the_team_to_a_synced_save_point(qapp, tmp_path, monkeypatch):
+    """A synced save point (not a team restore point) restores the whole team, after
+    the strong warning."""
+    from PySide6.QtWidgets import QDialog
+
+    from genomebrowser.widgets import team_panel as tp
+    from genomebrowser.widgets import team_safety as ts
+    from genomebrowser.widgets import team_ui
+
+    bob, alice, _said, _shared = _two(qapp, tmp_path, monkeypatch)
+    b, a = bob.genes, alice.genes
+    assert b.team.sync(quiet=True)
+    repo = b.team.repo()
+    first = repo.head_commit()
+    a.go_to_transcript("t2")
+    a.toggle_approve()
+    assert a.team.sync(quiet=True) and b.team.sync(quiet=True)
+    assert b.track().doc.find("t2")[1].tag == "Approved"
+    d = team_ui.HistoryDialog(b.team, repo)
+    row = next(r for r, x in enumerate(d.rows)
+               if not isinstance(x, dict) and x.id == first)
+    d.table.selectRow(row)
+    # the big warning: Restore stays grey until the box is ticked
+    w = tp.DangerDialog(None, "Restore the whole team", "Every member", "text",
+                        "I understand", "Restore the whole team")
+    assert not w.yes.isEnabled()
+    w.tick.setChecked(True)
+    assert w.yes.isEnabled()
+    warned = []
+    monkeypatch.setattr(tp, "danger", lambda _p, title, head, text, tick, yes:
+                        warned.append((title, head, text)) or True)
+    monkeypatch.setattr(ts.RestorePreviewDialog, "exec",
+                        lambda self: QDialog.DialogCode.Accepted)
+    d._restore_any()
+    assert warned and warned[0][1] == "This changes the work of every member"
+    assert "serious mistake" in warned[0][2]
+    assert b.track().doc.find("t2")[1].tag == ""
+    assert a.team.sync(quiet=True)
+    assert a.track().doc.find("t2")[1].tag == ""

@@ -4865,7 +4865,9 @@ class GeneEditor(QObject):
         menu.clear()
         self._add(menu, "undo", "redo", "")
         self._fill_commands(menu)
-        self._add(menu, "", "next", "prev", "problem", "", "save", "save_as", "export", "")
+        # Next / Previous gene and Next gene to look at moved to Curation (qian
+        # 2026-11-25)
+        self._add(menu, "", "save", "save_as", "export", "")
         self.panel.fill_menu_entries(menu)
         self._add(menu, "", "split", "merge")
 
