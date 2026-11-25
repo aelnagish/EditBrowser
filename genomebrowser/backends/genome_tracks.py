@@ -3886,8 +3886,8 @@ class BamItem:
     when the tile is decoded; blocks, identity, bases and tags come from the record
     when first needed, so a tile of 10,000 reads decodes in a few milliseconds."""
 
-    __slots__ = ("_clip", "_gp", "_ia", "_ins", "_layout", "_mk", "_mm", "_nst", "_rb", "end",
-                 "mapq", "secondary",
+    __slots__ = ("_clip", "_gp", "_ia", "_ins", "_layout", "_mk", "_mm", "_mod", "_nst",
+                 "_rb", "end", "mapq", "secondary",
                  "seg", "start", "strand")
     kind = "alignment"
     cs = ""
@@ -3907,6 +3907,7 @@ class BamItem:
         self._mm = None
         self._clip = None       # alignment_style.clips / insertions, kept once read
         self._ins = None
+        self._mod = None        # base modifications (MM / ML), kept once read
 
     def _lay(self):
         if self._layout is None:
@@ -3968,7 +3969,7 @@ def _rs_item(rec, start: int, end: int, flag: int, mapq: int) -> BamItem:
     it.strand = "-" if flag & 16 else "+"
     it.mapq = mapq
     it.secondary = bool(flag & 0x900)
-    it._layout = it._rb = it._mm = it._clip = it._ins = None
+    it._layout = it._rb = it._mm = it._clip = it._ins = it._mod = None
     return it
 
 

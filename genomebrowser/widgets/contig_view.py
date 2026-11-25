@@ -6012,6 +6012,7 @@ class ContigViewPanel(QWidget):
             marks = menu.addMenu("Marks on reads")
             for label, key in (("Show mismatches", "show_mismatches"),
                                ("Show insertions", "show_insertions"),
+                               ("Show base modifications (5mC…)", "show_mods"),
                                ("Highlight gap", "show_gaps"),
                                ("Shade MAPQ 0 reads", "shade_mapq"),
                                ("Shade secondary alignments", "shade_secondary"),
