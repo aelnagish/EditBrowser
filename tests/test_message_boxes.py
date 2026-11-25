@@ -1,36 +1,111 @@
-"""Message boxes: a bold headline, the explanation in normal weight."""
+"""Message and input boxes in the one dialog look (widgets/dialogs.py)."""
 
+import pytest
 from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QLabel, QMessageBox
+from PySide6.QtWidgets import QInputDialog, QLabel, QMessageBox, QPushButton
 
 
-def test_long_message_splits_into_headline_and_normal_text(qapp):
-    from genomeflow.ui.message_boxes import install_message_box_style, split_message
+@pytest.fixture
+def styled(qapp, monkeypatch):
+    from genomebrowser.widgets import dialogs
+
+    # conftest answers QMessageBox statics at once: take Qt's own back first
+    for name in ("question", "warning", "information", "critical"):
+        monkeypatch.delattr(QMessageBox, name, raising=False)
+    dialogs.uninstall()
+    dialogs.install(qapp)
+    yield dialogs
+    dialogs.uninstall()
+
+
+def _look(qapp, seen, press=None):
+    def go():
+        from genomebrowser.widgets.dialogs import MessageDialog, InputDialog
+
+        w = qapp.activeModalWidget()
+        seen["kind"] = type(w).__name__
+        seen["title"] = w.findChild(QLabel, "dialogTitle").text()
+        seen["texts"] = [x.text() for x in w.findChildren(QLabel)
+                         if x.objectName() != "dialogTitle" and x.text()]
+        seen["buttons"] = [b.text() for b in w.findChildren(QPushButton)]
+        if press is None:
+            w.reject()
+        else:
+            next(b for b in w.findChildren(QPushButton) if b.text() == press).click()
+        assert isinstance(w, (MessageDialog, InputDialog))
+    QTimer.singleShot(150, go)
+
+
+def test_split_message():
+    from genomebrowser.ui.message_boxes import split_message
 
     assert split_message("One line") == ("One line", "")
     assert split_message("Question?\n\nWhy.\n\nMore.") == ("Question?", "Why.\n\nMore.")
-    install_message_box_style(qapp)
+
+
+def test_question_is_styled_and_answers_like_qt(qapp, styled):
+    seen = {}
+    _look(qapp, seen, press="Yes")
+    got = QMessageBox.question(None, "Remove track", "Remove the track x.gtf?\n\n"
+                               "The file itself stays.")
+    assert got == QMessageBox.StandardButton.Yes
+    assert seen["title"] == "Remove the track x.gtf?"
+    assert seen["texts"] == ["The file itself stays."]
+    assert seen["buttons"] == ["No", "Yes"]          # the action last, at the right
+    seen.clear()
+    _look(qapp, seen)                                  # Esc: No
+    assert QMessageBox.question(None, "T", "Sure?") == QMessageBox.StandardButton.No
+
+
+def test_box_with_own_buttons(qapp, styled):
+    box = QMessageBox()
+    box.setWindowTitle("Edit gene models")
+    box.setText("Only one track can be edited at a time.")
+    box.setInformativeText("Close a.gff3 and edit b.gtf?")
+    ok = box.addButton("Edit b.gtf", QMessageBox.ButtonRole.AcceptRole)
+    box.addButton(QMessageBox.StandardButton.Cancel)
+    seen = {}
+    _look(qapp, seen, press="Edit b.gtf")
+    box.exec()
+    assert box.clickedButton() is ok
+    assert seen["buttons"] == ["Cancel", "Edit b.gtf"]
+    assert seen["title"] == "Only one track can be edited at a time."
+
+
+def test_one_line_message_keeps_the_window_name_on_top(qapp, styled):
+    seen = {}
+    _look(qapp, seen)
+    QMessageBox.information(None, "Insertions", "No insertions in the selection.")
+    assert seen["title"] == "Insertions"
+    assert seen["texts"] == ["No insertions in the selection."]
+
+
+def test_input_boxes(qapp, styled):
+    seen = {}
+    _look(qapp, seen, press="OK")
+    assert QInputDialog.getText(None, "Rename", "New name:", text="abc") == ("abc", True)
+    assert seen["kind"] == "InputDialog" and seen["title"] == "Rename"
+    _look(qapp, seen, press="OK")
+    assert QInputDialog.getInt(None, "Size", "Size:", 5, 1, 9, 1) == (5, True)
+    _look(qapp, seen, press="Cancel")
+    assert QInputDialog.getItem(None, "Pick", "Name:", ["a", "b"], 1, False) == ("b", False)
+
+
+def test_the_window_title_survives_macos(qapp, styled, monkeypatch):
+    """Qt drops a QMessageBox's title on macOS; the styled window keeps the one asked for."""
     seen = {}
 
     def look():
-        box = qapp.activeModalWidget()
-        if isinstance(box, QMessageBox):
-            seen["text"] = box.text()
-            seen["info"] = box.informativeText()
-            info = box.findChild(QLabel, "qt_msgbox_informativelabel")
-            seen["bold"] = info.font().bold() if info is not None else None
-            box.accept()
-
-    QTimer.singleShot(200, look)
-    QMessageBox.warning(None, "Sort and index", "Could not sort x.bam\n\nThe disk is full.")
-    assert seen == {"text": "Could not sort x.bam", "info": "The disk is full.",
-                    "bold": False}
+        w = qapp.activeModalWidget()
+        seen["window"] = w.windowTitle()
+        w.reject()
+    from genomebrowser.widgets import dialogs
 
     box = QMessageBox()
-    box.setText("Sort and index it before opening?")
-    box.setInformativeText("GenomeFlow needs a sorted BAM.")
-    QTimer.singleShot(200, lambda: (look(), None))
-    seen.clear()
+    box.setWindowTitle("Shared team file not found")
+    monkeypatch.setattr(QMessageBox, "windowTitle", lambda self: "")   # as on macOS
+    box.setText("Find it?")
+    QTimer.singleShot(150, look)
     box.exec()
-    assert seen["text"] == "Sort and index it before opening?"
-    assert seen["bold"] is False
+    assert seen["window"] == "Shared team file not found"
+    assert dialogs._title_of(box) == "Shared team file not found"

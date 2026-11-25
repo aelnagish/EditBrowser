@@ -3,9 +3,9 @@ requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "genomeflow"
+name = "genomebrowser"
 version = "0.1.0"
-description = "GenomeFlow: a desktop genome browser for annotations, alignments and coverage"
+description = "GenomeBrowser: a desktop genome browser for annotations, alignments and coverage"
 readme = "README.md"
 requires-python = ">=3.10"
 authors = [
@@ -22,14 +22,14 @@ dependencies = [
 dev = ["pytest>=7.0"]
 
 [project.scripts]
-genomeflow = "genomeflow.cli:main"
+genomebrowser = "genomebrowser.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["genomeflow*", "genome_vcs*"]
+include = ["genomebrowser*", "genome_vcs*"]
 
 [tool.setuptools.package-data]
-genomeflow = [
+genomebrowser = [
   "assets/icons/*",
   "assets/samtools/**",
   "ui/shaders/*",

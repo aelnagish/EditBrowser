@@ -1,14 +1,18 @@
-//! genomeflow_rs: compiled hot paths of GenomeFlow. The Python code keeps its
+//! genomebrowser_rs: compiled hot paths of GenomeBrowser. The Python code keeps its
 //! own implementation of everything here and uses this module when it is built.
 
 mod bam;
 mod bgzf;
+mod fixed;
+mod marks;
 mod index;
 mod pack;
+mod paint;
 
 use std::sync::{Arc, Mutex};
 
-use numpy::{IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1};
+use numpy::{IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1,
+            PyReadwriteArray1};
 use pyo3::exceptions::{PyKeyError, PyOSError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyList, PyString, PyTuple};
@@ -20,7 +24,7 @@ fn io_err(e: std::io::Error) -> PyErr {
 }
 
 /// Run file work without the GIL. A panic (a damaged file the checks did not catch)
-/// comes back as an ordinary OSError, so GenomeFlow reads the file with pysam instead.
+/// comes back as an ordinary OSError, so GenomeBrowser reads the file with pysam instead.
 fn off_gil<T: Send>(py: Python<'_>, reader: &Mutex<bam::Reader>,
                     f: impl FnOnce(&mut bam::Reader) -> std::io::Result<T> + Send)
                     -> PyResult<T> {
@@ -34,10 +38,10 @@ fn off_gil<T: Send>(py: Python<'_>, reader: &Mutex<bam::Reader>,
     }).map_err(io_err)
 }
 
-/// One BAM record with the part of pysam's ``AlignedSegment`` that GenomeFlow reads.
-#[pyclass(frozen, module = "genomeflow_rs")]
+/// One BAM record with the part of pysam's ``AlignedSegment`` that GenomeBrowser reads.
+#[pyclass(frozen, module = "genomebrowser_rs")]
 pub struct Record {
-    data: Box<[u8]>,
+    data: Arc<[u8]>,
     header: Arc<Header>,
 }
 
@@ -192,8 +196,108 @@ impl Record {
     }
 }
 
+/// A decoded tile's reads, kept as records here; a ``Record`` is made only for the
+/// reads asked for (``record``), and the aligned blocks of any of them come as arrays.
+#[pyclass(frozen, module = "genomebrowser_rs")]
+pub struct TileReads {
+    data: Vec<Arc<[u8]>>,
+    header: Arc<Header>,
+}
+
+#[pymethods]
+impl TileReads {
+    fn __len__(&self) -> usize { self.data.len() }
+
+    /// Read `i` as a ``Record`` (sharing its bytes).
+    fn record(&self, i: usize) -> PyResult<Record> {
+        let d = self.data.get(i).ok_or_else(|| PyValueError::new_err("no such read"))?;
+        Ok(Record { data: d.clone(), header: self.header.clone() })
+    }
+
+    /// Splice junctions (intron start, end, strand 0 + / 1 - / 2 unknown from XS or TS)
+    /// of the reads `idx`, as an (n, 3) int64 array: ``item_junctions`` of each read.
+    fn junctions<'py>(&self, py: Python<'py>, idx: PyReadonlyArray1<i64>)
+                      -> PyResult<Bound<'py, PyArray2<i64>>> {
+        let pick: Vec<usize> = idx.as_slice()?.iter().map(|&i| i as usize).collect();
+        if pick.iter().any(|&i| i >= self.data.len()) {
+            return Err(PyValueError::new_err("no such read"));
+        }
+        let mut flat: Vec<i64> = Vec::new();
+        for &i in &pick {
+            let rec = Rec(&self.data[i]);
+            let cig = rec.cigar();
+            if !cig.iter().any(|c| c.0 == 3) {
+                continue;
+            }
+            let pm = |v: &Aux| match v {
+                Aux::Char(b'+') => 0i64,
+                Aux::Char(b'-') => 1,
+                Aux::Str(s) if *s == b"+" => 0,
+                Aux::Str(s) if *s == b"-" => 1,
+                _ => 2,
+            };
+            let strand = if let Some(v) = rec.aux_find(b"XS") {
+                pm(&v)
+            } else if let Some(v) = rec.aux_find(b"TS") {
+                let st = pm(&v);
+                if rec.flag() & 16 != 0 && st < 2 { 1 - st } else { st }
+            } else {
+                2
+            };
+            let mut r = rec.pos();
+            for (op, l) in cig {
+                let l = l as i64;
+                if op == 3 {
+                    flat.extend_from_slice(&[r, r + l, strand]);
+                }
+                if matches!(op, 0 | 2 | 3 | 7 | 8) {
+                    r += l;
+                }
+            }
+        }
+        let n = flat.len() / 3;
+        Ok(flat.into_pyarray(py).reshape([n, 3])?)
+    }
+
+    /// Starts and ends (int64 arrays) of the aligned blocks of the reads `idx` (all
+    /// when None), in order: what the depth of the tile is worked out from.
+    #[pyo3(signature = (idx = None))]
+    fn block_arrays<'py>(&self, py: Python<'py>, idx: Option<PyReadonlyArray1<i64>>)
+                         -> PyResult<(Bound<'py, PyArray1<i64>>, Bound<'py, PyArray1<i64>>)> {
+        let all: Vec<usize>;
+        let pick: Vec<usize> = match &idx {
+            Some(a) => a.as_slice()?.iter().map(|&i| i as usize).collect(),
+            None => {
+                all = (0..self.data.len()).collect();
+                all
+            }
+        };
+        if pick.iter().any(|&i| i >= self.data.len()) {
+            return Err(PyValueError::new_err("no such read"));
+        }
+        let data = &self.data;
+        let (bs, be) = py.detach(|| {
+            let mut out: Vec<(i64, i64)> = Vec::new();
+            let mut blk: Vec<(i64, i64)> = Vec::new();
+            for &i in &pick {
+                let rec = Rec(&data[i]);
+                blk.clear();
+                rec.blocks(&mut blk);
+                if blk.is_empty() {
+                    out.push((rec.pos(), rec.end()));
+                } else {
+                    out.extend_from_slice(&blk);
+                }
+            }
+            (out.iter().map(|x| x.0).collect::<Vec<i64>>(),
+             out.iter().map(|x| x.1).collect::<Vec<i64>>())
+        });
+        Ok((bs.into_pyarray(py), be.into_pyarray(py)))
+    }
+}
+
 /// An indexed BAM file. One handle is used by one thread at a time.
-#[pyclass(module = "genomeflow_rs")]
+#[pyclass(module = "genomebrowser_rs")]
 pub struct BamFile {
     inner: Mutex<bam::Reader>,
     header: Arc<Header>,
@@ -239,10 +343,77 @@ impl BamFile {
             ends.push(k.end);
             flags.push(k.flag as i64);
             mapqs.push(k.mapq as i64);
-            recs.append(Py::new(py, Record { data: k.data, header: self.header.clone() })?)?;
+            recs.append(Py::new(py, Record { data: k.data.into(), header: self.header.clone() })?)?;
         }
         PyTuple::new(py, [
             recs.into_any(),
+            starts.into_pyarray(py).into_any(),
+            ends.into_pyarray(py).into_any(),
+            flags.into_pyarray(py).into_any(),
+            mapqs.into_pyarray(py).into_any(),
+            tile.scanned.into_pyobject(py)?.into_any(),
+            pyo3::types::PyBool::new(py, tile.truncated).to_owned().into_any(),
+        ])
+    }
+
+    /// Fixed rows of every read the view shows on sequence `name` (tiles of `tile`
+    /// bases picked like ``decode_tile``, then filtered): (first read index per tile,
+    /// read starts, read ends, rows (int32), number of rows, longest first used). `mode` 0 =
+    /// choose, 1 = file order, 2 = longest first. Read without holding the GIL.
+    #[pyo3(signature = (name, tile, step, cap, limit, skip_flags, min_mapq, pairs, gap = 2,
+                        mode = 0))]
+    #[allow(clippy::too_many_arguments)]
+    fn fixed_rows<'py>(&self, py: Python<'py>, name: &str, tile: i64, step: i64, cap: u32,
+                       limit: usize, skip_flags: u16, min_mapq: u8, pairs: bool, gap: i64,
+                       mode: u8) -> PyResult<Bound<'py, PyTuple>> {
+        let tid = self.tid(name)?;
+        let tile = tile.max(1);
+        let (offs, starts, ends, rows, n, long) = off_gil(py, &self.inner, |r| {
+            let (reads, mates, offs) = r.shown_reads(tid, tile, step, cap, limit,
+                                                     skip_flags, min_mapq, pairs)?;
+            let (rows, n, long) = fixed::layout(&reads, &mates, gap, mode);
+            drop(mates);
+            let starts: Vec<i32> = reads.iter().map(|x| x.0).collect();
+            let ends: Vec<i32> = reads.iter().map(|x| x.1).collect();
+            Ok((offs, starts, ends, rows, n, long))
+        })?;
+        PyTuple::new(py, [
+            offs.into_pyarray(py).into_any(),
+            starts.into_pyarray(py).into_any(),
+            ends.into_pyarray(py).into_any(),
+            rows.into_pyarray(py).into_any(),
+            n.into_pyobject(py)?.into_any(),
+            pyo3::types::PyBool::new(py, long).to_owned().into_any(),
+        ])
+    }
+
+    /// Like ``decode_tile``, but the reads stay here (``TileReads``): a deep tile's
+    /// 50,000 reads no longer become Python objects at once (only those asked for).
+    /// Reads in the order the Python tile keeps them (by start, then longer first).
+    /// (reads, starts, ends, flags, mapqs, reads scanned, truncated).
+    #[pyo3(signature = (name, s, e, step, cap, limit))]
+    fn decode_tile_reads<'py>(&self, py: Python<'py>, name: &str, s: i64, e: i64, step: i64,
+                              cap: u32, limit: usize) -> PyResult<Bound<'py, PyTuple>> {
+        let tid = self.tid(name)?;
+        let mut tile = off_gil(py, &self.inner,
+                               |r| r.decode_tile(tid, s, e, step.max(1), cap, limit))?;
+        tile.kept.sort_by_key(|k| (k.start, std::cmp::Reverse(k.end)));
+        let n = tile.kept.len();
+        let mut starts = Vec::with_capacity(n);
+        let mut ends = Vec::with_capacity(n);
+        let mut flags = Vec::with_capacity(n);
+        let mut mapqs = Vec::with_capacity(n);
+        let mut data: Vec<Arc<[u8]>> = Vec::with_capacity(n);
+        for k in tile.kept {
+            starts.push(k.start);
+            ends.push(k.end);
+            flags.push(k.flag as i64);
+            mapqs.push(k.mapq as i64);
+            data.push(k.data.into());
+        }
+        let reads = Py::new(py, TileReads { data, header: self.header.clone() })?;
+        PyTuple::new(py, [
+            reads.into_bound(py).into_any(),
             starts.into_pyarray(py).into_any(),
             ends.into_pyarray(py).into_any(),
             flags.into_pyarray(py).into_any(),
@@ -355,6 +526,45 @@ fn mismatches<'py>(py: Python<'py>, records: Vec<PyRef<'py, Record>>,
     Ok(out)
 }
 
+/// What a tile draws of each record, for all records at once (flat int arrays with
+/// per-record offsets): bars (aligned blocks, short deletions joined in, as the
+/// Python ``_gap_plan``), gaps (start, end, kind 0 deletion / 1 splice highlighted,
+/// 2 short splice, 3 short deletion), mismatches against `reference` (position, base
+/// code ACGTN = 0-4 else 5, opacity step 0-8 from the base quality), insertions
+/// (position, length) and soft clips (left, right). `gap_over` < 0: no gap
+/// highlighted. Returns a dict of numpy arrays.
+#[pyfunction]
+#[pyo3(signature = (records, reference, gap_over, by_quality))]
+fn read_marks<'py>(py: Python<'py>, records: Vec<PyRef<'py, Record>>,
+                   reference: Option<PyReadonlyArray1<u8>>, gap_over: i64, by_quality: bool)
+                   -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+    let refb: &[u8] = match &reference {
+        Some(r) => r.as_slice()?,
+        None => &[],
+    };
+    let datas: Vec<&[u8]> = records.iter().map(|r| &r.data[..]).collect();
+    let with_ref = reference.is_some();
+    let m = py.detach(|| marks::read_marks(&datas, refb, with_ref, gap_over, by_quality));
+    let d = pyo3::types::PyDict::new(py);
+    d.set_item("bar_off", m.bar_off.into_pyarray(py))?;
+    d.set_item("bs", m.bs.into_pyarray(py))?;
+    d.set_item("be", m.be.into_pyarray(py))?;
+    d.set_item("gap_off", m.gap_off.into_pyarray(py))?;
+    d.set_item("gs", m.gs.into_pyarray(py))?;
+    d.set_item("ge", m.ge.into_pyarray(py))?;
+    d.set_item("gk", m.gk.into_pyarray(py))?;
+    d.set_item("mm_off", m.mm_off.into_pyarray(py))?;
+    d.set_item("mp", m.mp.into_pyarray(py))?;
+    d.set_item("mc", m.mc.into_pyarray(py))?;
+    d.set_item("ms", m.ms.into_pyarray(py))?;
+    d.set_item("ins_off", m.ins_off.into_pyarray(py))?;
+    d.set_item("ip", m.ip.into_pyarray(py))?;
+    d.set_item("il", m.il.into_pyarray(py))?;
+    d.set_item("clip_l", m.clip_l.into_pyarray(py))?;
+    d.set_item("clip_r", m.clip_r.into_pyarray(py))?;
+    Ok(d)
+}
+
 /// Block starts and ends (int64 arrays) of the records, in order: the arrays
 /// ``ChromIndex.block_arrays`` builds from ``ref_blocks``.
 #[pyfunction]
@@ -380,16 +590,55 @@ fn block_arrays<'py>(py: Python<'py>, records: Vec<PyRef<'py, Record>>)
     (bs.into_pyarray(py), be.into_pyarray(py))
 }
 
+/// Fill rectangles into a layer (premultiplied ARGB32 pixels as uint32, ``stride``
+/// pixels per row, top left at device pixel ``ox``, ``oy``) as Qt's aliased painter
+/// would on a device whose drawable part is ``clip`` (left, top, right, bottom,
+/// inclusive) under the transform ``sx``, ``sy``, ``dx``, ``dy``; see paint.rs.
+/// Colours are unpremultiplied 0xAARRGGBB, one per rectangle.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn fill_rects(py: Python<'_>, mut buf: PyReadwriteArray1<u32>, width: usize, height: usize,
+              stride: usize, ox: i64, oy: i64, clip: (i64, i64, i64, i64),
+              sx: f64, sy: f64, dx: f64, dy: f64,
+              x: PyReadonlyArray1<f64>, y: PyReadonlyArray1<f64>,
+              w: PyReadonlyArray1<f64>, h: PyReadonlyArray1<f64>,
+              color: PyReadonlyArray1<u32>) -> PyResult<()> {
+    let b = buf.as_slice_mut()?;
+    if stride < width || b.len() < stride * height {
+        return Err(PyValueError::new_err("image buffer smaller than its size"));
+    }
+    let (x, y, w, h, c) = (x.as_slice()?, y.as_slice()?, w.as_slice()?, h.as_slice()?,
+                           color.as_slice()?);
+    py.detach(|| paint::fill_rects(b, width, height, stride, ox, oy, clip, sx, sy, dx, dy,
+                                   x, y, w, h, c));
+    Ok(())
+}
+
+/// Which insertion marks to keep (sorted by row, then x); see paint.rs.
+#[pyfunction]
+#[pyo3(signature = (x, y, lengths, widths, pad = 1.0))]
+fn collapse_ins<'py>(py: Python<'py>, x: PyReadonlyArray1<f64>, y: PyReadonlyArray1<f64>,
+                     lengths: PyReadonlyArray1<i64>, widths: PyReadonlyArray1<f64>, pad: f64)
+                     -> PyResult<Bound<'py, PyArray1<bool>>> {
+    let keep = paint::collapse_ins(x.as_slice()?, y.as_slice()?, lengths.as_slice()?,
+                                   widths.as_slice()?, pad);
+    Ok(keep.into_pyarray(py))
+}
+
 #[pymodule]
-fn genomeflow_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
+fn genomebrowser_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
-    m.add("API", 1)?;
+    m.add("API", 4)?;
     m.add_class::<BamFile>()?;
     m.add_class::<Record>()?;
+    m.add_class::<TileReads>()?;
     m.add_function(wrap_pyfunction!(pack_rows, m)?)?;
     m.add_function(wrap_pyfunction!(pack_right, m)?)?;
     m.add_function(wrap_pyfunction!(pack_left, m)?)?;
     m.add_function(wrap_pyfunction!(mismatches, m)?)?;
+    m.add_function(wrap_pyfunction!(read_marks, m)?)?;
     m.add_function(wrap_pyfunction!(block_arrays, m)?)?;
+    m.add_function(wrap_pyfunction!(fill_rects, m)?)?;
+    m.add_function(wrap_pyfunction!(collapse_ins, m)?)?;
     Ok(())
 }

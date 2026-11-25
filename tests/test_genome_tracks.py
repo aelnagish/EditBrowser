@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from genomeflow.backends import genome_tracks as gt
+from genomebrowser.backends import genome_tracks as gt
 
 
 def _item(s, e, **kw):
@@ -61,26 +61,69 @@ def test_parse_locus():
     assert gt.parse_locus("hello") is None
 
 
+def test_gff_exons_under_gene_become_implied_transcript(tmp_path):
+    """NCBI-style exons parented to the gene must not draw as green exon ticks."""
+    gff = tmp_path / "implied.gff3"
+    gff.write_text(
+        "##gff-version 3\n"
+        "c1\t.\tgene\t101\t1000\t.\t+\t.\tID=g1;Name=GeneA\n"
+        "c1\t.\texon\t101\t300\t.\t+\t.\tParent=g1\n"
+        "c1\t.\texon\t701\t1000\t.\t+\t.\tParent=g1\n"
+        "c1\t.\tCDS\t201\t300\t.\t+\t0\tParent=g1\n"
+        "c1\t.\tCDS\t701\t800\t.\t+\t2\tParent=g1\n")
+    t = gt.open_track(gff)
+    got = {it.name: it for it, _row in t.fetch("c1", 0, 10_000)}
+    assert "GeneA" in got
+    assert not any((it.kind or "").lower() == "exon" for it, _ in t.fetch("c1", 0, 10_000))
+    tx = next(it for it, _ in t.fetch("c1", 0, 10_000) if it.blocks)
+    assert tx.blocks == [(100, 300, 0), (700, 1000, 0)]
+    assert tx.thick == [(200, 300), (700, 800)]
+    assert tx.info.get("Parent") == "g1"
+
+
+def test_gff_open_reports_progress(tmp_path):
+    gff = tmp_path / "prog.gff3"
+    lines = ["##gff-version 3\n"]
+    for i in range(200):
+        lines.append(f"c1\t.\tgene\t{i * 10 + 1}\t{i * 10 + 8}\t.\t+\t.\tID=g{i};Name=G{i}\n")
+    gff.write_text("".join(lines))
+    seen: list[tuple[str, float]] = []
+    t = gt.open_track(gff, progress=lambda status, frac: seen.append((status, frac)))
+    assert t.kind == gt.KIND_ANNOTATION
+    assert seen[0][0] == "Opening…"
+    assert any(s == "Reading…" for s, _ in seen)
+    assert seen[-1] == ("Done", 1.0)
+    assert max(f for _s, f in seen) == 1.0
+
+
 def test_gff_gene_models(tmp_path):
     gff = tmp_path / "a.gff3"
     gff.write_text(
         "##gff-version 3\n"
+        "c1\t.\tregion\t1\t999999\t.\t.\t.\tID=c1\n"
         "c1\t.\tgene\t101\t1000\t.\t+\t.\tID=g1;Name=GeneA\n"
         "c1\t.\tmRNA\t101\t1000\t.\t+\t.\tID=t1;Parent=g1;Name=GeneA.1\n"
         "c1\t.\texon\t101\t300\t.\t+\t.\tParent=t1\n"
         "c1\t.\texon\t701\t1000\t.\t+\t.\tParent=t1\n"
         "c1\t.\tCDS\t201\t300\t.\t+\t0\tParent=t1\n"
         "c1\t.\tCDS\t701\t800\t.\t+\t2\tParent=t1\n"
-        "c1\t.\tLTR_retrotransposon\t2001\t7000\t.\t-\t.\tID=te1;Name=Gypsy-1\n")
+        "c1\t.\tLTR_retrotransposon\t2001\t7000\t.\t-\t.\tID=te1;Name=Gypsy-1\n"
+        "c1\t.\tmatch\t50\t9000\t.\t+\t.\tID=aln1\n")
     t = gt.open_track(gff)
     assert t.kind == gt.KIND_ANNOTATION
     got = {it.name: it for it, _row in t.fetch("c1", 0, 10_000)}
+    # region / match dropped like the editing track; genes + TE kept
     assert set(got) == {"GeneA", "GeneA.1", "Gypsy-1"}
+    assert got["GeneA"].info.get("_gid") == "g1"
     tx = got["GeneA.1"]
     assert tx.blocks == [(100, 300, 0), (700, 1000, 0)]
     assert tx.thick == [(200, 300), (700, 800)]
     assert got["Gypsy-1"].strand == "-"
     assert t.find("gypsy")[0][1].name == "Gypsy-1"
+    # gene block packing: gene on a row, its transcript on the next
+    rows = {name: row for name, (_it, row) in
+            ((it.name, (it, row)) for it, row in t.fetch("c1", 0, 10_000))}
+    assert rows["GeneA.1"] == rows["GeneA"] + 1
 
 
 def test_gtf_without_transcript_lines(tmp_path):
@@ -105,16 +148,22 @@ def test_paf_track_and_cs(tmp_path):
     paf = tmp_path / "a.paf"
     paf.write_text(
         "r1\t30\t0\t30\t+\tc1\t1000\t100\t130\t27\t30\t60\ttp:A:P\tcs:Z::10*ag:5-tt:5+c:8\n"
-        "r2\t50\t0\t50\t-\tc1\t1000\t500\t550\t50\t50\t0\ttp:A:S\n")
+        "r2\t50\t0\t50\t-\tc1\t1000\t500\t550\t50\t50\t0\ttp:A:S\n"
+        "r3\t40\t0\t40\t+\tc1\t1000\t200\t320\t40\t40\t60\ttp:A:P\t"
+        "cs:Z::10~gt100ac:10-aaaa:10\n")
     t = gt.open_track(paf)
-    items = [i for i, _r in t.fetch("c1", 0, 1000)]
-    r1 = items[0]
+    by_name = {i.name: i for i, _r in t.fetch("c1", 0, 1000)}
+    r1, r2, r3 = by_name["r1"], by_name["r2"], by_name["r3"]
     assert r1.score == pytest.approx(0.9) and r1.mapq == 60 and not r1.secondary
-    assert items[1].secondary and items[1].strand == "-"
+    assert r2.secondary and r2.strand == "-"
     gt.cs_details(r1)
     assert r1.mism == [(110, "G")]
     assert r1.ins == [123]
     assert r1.blocks == [(100, 116, 0), (118, 131, 0)]
+    assert r1._nst == frozenset()                 # only a deletion (-), not a splice
+    gt.cs_details(r3)
+    assert r3._nst == frozenset({210})            # ~ intron start; - deletion is not
+    assert r3.blocks == [(200, 210, 0), (310, 320, 0), (324, 334, 0)]
     cov = t.coverage("c1", 0, 1000, 1000)
     assert cov[105] == 1 and cov[300] == 0 and cov[520] == 1
 
@@ -254,6 +303,30 @@ def test_session_roundtrip(tmp_path):
     data = gt.read_session(path)
     assert data["reference"] == str(ref) and data["tracks"][0]["path"] == str(bed)
     assert gt.session_path_for(ref).name == "g.fa_browser_2.rvgb"
+
+
+def test_fasta_index_reports_progress_and_can_cancel(tmp_path):
+    fa = tmp_path / "g.fa"
+    fa.write_text(">c1\n" + "ACGT" * 4000 + "\n")
+    seen = []
+    gt.fasta_index(fa, progress=lambda done, total: seen.append((done, total)))
+    assert seen and seen[-1][0] == seen[-1][1] == fa.stat().st_size
+    # a current index is read as-is and does not build again
+    again = []
+    idx = gt.fasta_index(fa, progress=lambda done, total: again.append(done))
+    assert again == [] and idx["c1"].length == 16000
+
+    def cancel():
+        return True
+
+    (tmp_path / "g.fa.fai").unlink()
+    try:
+        gt.fasta_index(fa, cancel=cancel)
+    except gt.IndexCancelled:
+        pass
+    else:
+        raise AssertionError("cancel should stop the index")
+    assert not (tmp_path / "g.fa.fai").is_file()
 
 
 def test_fasta_index_and_fetch(tmp_path):
@@ -750,7 +823,7 @@ def test_bam_junctions_of_a_window_match_a_fresh_count(tmp_path):
 def test_quiet_gc_leaves_full_collections_to_idle_moments():
     import gc
 
-    from genomeflow.ui import gc_tuning
+    from genomebrowser.ui import gc_tuning
 
     old = gc.get_threshold()
     try:
@@ -791,7 +864,7 @@ def test_coverage_bigwig_matches_the_reads_and_opens_as_a_track(tmp_path):
 
 
 def test_coverage_bigwig_written_without_pybigwig_is_the_same(tmp_path, monkeypatch):
-    from genomeflow.backends import bigwig_io
+    from genomebrowser.backends import bigwig_io
 
     bam = _spliced_bam(tmp_path)
     gt.build_bam_coverage(bam, bin_size=100)
@@ -823,7 +896,7 @@ def test_old_rvcov_cache_is_still_read(tmp_path):
 def test_bigwig_io_reads_files_from_pybigwig(tmp_path):
     """The built-in reader gives the same maxima as the stored values."""
     pbw = pytest.importorskip("pyBigWig")
-    from genomeflow.backends.bigwig_io import open_bigwig
+    from genomebrowser.backends.bigwig_io import open_bigwig
 
     p = tmp_path / "x.bw"
     w = pbw.open(str(p), "w")
@@ -874,7 +947,7 @@ def test_read_track_without_coverage_or_junctions_still_loads(tmp_path):
 
 
 def test_bigwig_track_reads_without_pybigwig_and_keeps_negative_values(tmp_path):
-    from genomeflow.backends.bigwig_io import write_bigwig
+    from genomebrowser.backends.bigwig_io import write_bigwig
 
     p = tmp_path / "x_rv.bw"
     write_bigwig(p, [("chr1", 1000)], {"chr1": np.array([0, 2, -3, 0] * 25, dtype=np.float32)}, 10)
@@ -909,3 +982,256 @@ def test_reads_are_limited_by_their_number_not_the_width(tmp_path, monkeypatch):
     monkeypatch.setattr(t, "_density_near", lambda s, e: None)       # not known yet
     assert t.reads_visible(0, gt.READS_UNKNOWN_DEPTH_SPAN)
     assert not t.reads_visible(0, gt.READS_UNKNOWN_DEPTH_SPAN + 1)
+    # zoom note uses the Display limit (not the 100 kb unknown-depth gate)
+    assert t.read_span_here(0, W) == W
+
+
+def test_zoom_note_span_stays_put_while_density_probes_catch_up(tmp_path, monkeypatch):
+    """Zooming a wide view used to flip 'Zoom in below 100 kb' ↔ depth limit while
+    probes for tiles across the view were still pending."""
+    t = gt.IndexedBamTrack(_many_reads_bam(tmp_path, n=2000, length=100_000))
+    t._view_key = "c1"
+    deep = 40.0
+    span = int(t.VIEW_READ_BUDGET / deep)
+    monkeypatch.setattr(t, "_density_near", lambda s, e: deep)
+    assert t.read_span_here(0, 500_000) == span
+    assert t.reads_limited_by_depth(0, 500_000)
+    # probes not ready on the next frame: keep the same note, never 100 kb
+    monkeypatch.setattr(t, "_density_near", lambda s, e: None)
+    assert t.read_span_here(0, 500_000) == span
+    assert t.reads_limited_by_depth(0, 500_000)
+    assert t.read_span_here(0, 500_000) != gt.READS_UNKNOWN_DEPTH_SPAN
+
+
+def test_density_near_uses_partial_probes_on_a_wide_view(tmp_path, monkeypatch):
+    """A view spanning many tiles must not forget known depth just because one
+    probe across it is still pending (that made the zoom note flicker)."""
+    t = gt.IndexedBamTrack(_many_reads_bam(tmp_path, n=2000, length=500_000))
+    t._view_key = "c1"
+    T = t.TILE
+    # one tile already measured; others would need probes
+    t._density[("c1", 0)] = 5.0
+    calls = []
+
+    def probe(key, tt):
+        calls.append(tt)
+        return None  # still pending
+
+    monkeypatch.setattr(t, "_probe_density", probe)
+    # > 4 tiles wide so the multi-probe branch runs
+    assert t._density_near(0, 6 * T) == 5.0
+    assert calls  # missing spots were queued
+
+
+def test_bam_rows_stay_put_when_tiles_come_in_at_the_edges():
+    """Scrolling a wide view of long reads: once the rows fill the view, tiles added
+    at either edge never move a read already drawn, and only the base pairs the new
+    reads reach count as changed (the rest of the picture is kept)."""
+    import random
+    T = 1000
+    rnd = random.Random(3)
+
+    def tile(t):
+        out = []
+        for _ in range(30):
+            s = t * T + rnd.randrange(T)
+            out.append(_item(s, s + rnd.randrange(200, 2500)))
+        out.sort(key=lambda it: it.start)
+        return out
+
+    r = gt._BamRegion("chr1", 1, T)
+    for t in range(5, 9):
+        r.add_right(t, tile(t))
+    rows = {id(it): row for it, row in r.query(0, 20 * T)}
+    v_mid = r.version_for(6 * T, 7 * T)
+    v_gap = r.version_for(7600, 8900)
+    r.add_right(9, tile(9))
+    r.add_left(4, tile(4))
+    after = {id(it): row for it, row in r.query(0, 20 * T)}
+    assert all(after[k] == v for k, v in rows.items())
+    # no two reads in one row overlap
+    by_row: dict = {}
+    for it, row in r.query(0, 20 * T):
+        by_row.setdefault(row, []).append((it.start, it.end))
+    for spans in by_row.values():
+        spans.sort()
+        assert all(a[1] <= b[0] for a, b in zip(spans, spans[1:]))
+    # between what the new tiles' reads reach (tile 4's end by 7.5 kb, tile 9's start
+    # at 9 kb): unchanged, so the drawn picture there is kept
+    assert r.version_for(7600, 8900) == v_gap
+    assert r.version_for(9 * T, 10 * T) > v_mid
+    assert r.version_for(5 * T, 6 * T) > v_mid
+    r.drop_left(6)
+    assert all(row == rows.get(id(it), row) for it, row in r.query(0, 20 * T))
+
+
+def _long_and_short_bam(tmp_path, length=400_000, n=1500, pairs=False):
+    """Sorted, indexed BAM of short reads and long ones (every fourth: 15-40 kb)."""
+    import random
+
+    pysam = pytest.importorskip("pysam")
+    rnd = random.Random(1)
+    lines = [f"@SQ\tSN:chr1\tLN:{length}"]
+    for n_ in range(n):
+        ln = rnd.randrange(15000, 40000) if n_ % 4 == 0 else rnd.randrange(500, 3000)
+        p = rnd.randrange(0, length - ln)
+        lines.append(f"r{n_}\t0\tchr1\t{p + 1}\t60\t{ln}M\t*\t0\t0\t*\t*")
+    (tmp_path / "s.sam").write_text("\n".join(lines) + "\n")
+    bam = tmp_path / "s.bam"
+    pysam.sort("-o", str(bam), str(tmp_path / "s.sam"))
+    pysam.index(str(bam))
+    return bam
+
+
+def _rows_at(t, s, e):
+    """{read: row} of [s, e) once its reads are all in."""
+    import time
+
+    t._view_req = ("chr1", s, e)
+    for _ in range(500):
+        got = t.fetch("chr1", s, e)
+        r = t._region
+        if r is not None and r.covers(s, e, t._lengths["chr1"]):
+            return {(it.name, it.start): row for it, row in got}
+        time.sleep(0.01)
+    raise AssertionError("reads never came in")
+
+
+def _fixed_track(bam, pairs=False):
+    import time
+
+    from genomebrowser.backends import alignment_style as style
+
+    t = gt.IndexedBamTrack(bam)
+    t.set_pairs(pairs)
+    t.set_filter(*style.read_filter({}))
+    t.request_reads("chr1", 100_000, 250_000)
+    end = time.time() + 20
+    while t.fixed_rows("chr1") is None and time.time() < end:
+        time.sleep(0.02)
+    assert t.fixed_rows("chr1") is not None
+    return t
+
+
+@pytest.mark.parametrize("pairs", [False, True])
+def test_read_rows_are_fixed_long_reads_on_top_the_same_scrolled_or_jumped_to(tmp_path,
+                                                                               pairs):
+    """qian: long reads on top like IGV, and no read ever moves. Every read gets its
+    row once, from all reads of the sequence (longest first, each in the lowest row
+    free over its whole span): scrolling either way, stopping and jumping there all
+    show the same rows."""
+    bam = _long_and_short_bam(tmp_path)
+    t = _fixed_track(bam, pairs)
+    fx = t.fixed_rows("chr1")
+    assert fx.longest_first
+    seen: dict = {}
+    view = 60_000
+    for s in [*range(100_000, 300_000, 7_000), *range(300_000, 60_000, -9_000)]:
+        for k, row in _rows_at(t, s, s + view).items():
+            assert seen.setdefault(k, row) == row, f"{k} moved"
+    assert t._region.fixed is fx
+    for s in (70_000, 180_000, 290_000):                # jumped to from elsewhere
+        j = _fixed_track(bam, pairs)
+        for k, row in _rows_at(j, s, s + view).items():
+            assert seen.get(k, row) == row
+    # no two reads in one row overlap; a long read is never under a much shorter
+    # one that overlaps it in more than a few rare places (IGV: about a third)
+    got = list(t.fetch("chr1", 150_000, 210_000))
+    by_row: dict = {}
+    for it, row in got:
+        by_row.setdefault(row, []).append((it.start, it.end))
+    for spans in by_row.values():
+        spans.sort()
+        assert all(a[1] + 2 <= b[0] for a, b in zip(spans, spans[1:]))
+    # a long read under a shorter one overlapping it: rarer than in IGV's rows of
+    # the same view (IGV packs from the view's left edge)
+    import numpy as np
+
+    st = np.array([max(150_000, it.start) for it, _ in got])
+    en = np.array([it.end for it, _ in got])
+    order = np.lexsort((-(en - st), st))
+    igv = np.empty(len(got), dtype=int)
+    igv[order] = gt.pack_rows(st[order], en[order])[0]
+
+    def under(rows):
+        n = 0
+        for i, (a, _) in enumerate(got):
+            for j, (b, _) in enumerate(got):
+                if (b.end - b.start) * 2 < a.end - a.start and b.start < a.end \
+                        and b.end > a.start and rows[j] < rows[i]:
+                    n += 1
+        return n
+
+    assert under([row for _, row in got]) < under(igv)
+
+
+def test_reads_shown_before_the_fixed_rows_change_once_when_they_come(tmp_path,
+                                                                      monkeypatch):
+    """Until the rows of the sequence are worked out, tiles are packed onto the rows
+    as they are (nothing drawn moves); then every read takes its fixed row, once."""
+    import threading
+    import time
+
+    bam = _long_and_short_bam(tmp_path)
+    t = gt.IndexedBamTrack(bam)
+    gate = threading.Event()
+    real = t._fixed_job
+    monkeypatch.setattr(t, "_fixed_job", lambda p: (gate.wait(10), real(p)))
+    told = threading.Event()
+    t.on_tile_ready = told.set
+    before = _rows_at(t, 150_000, 210_000)
+    r = t._region
+    assert r.fixed is None
+    base = r.base
+    more = _rows_at(t, 160_000, 220_000)                # a tile in: the others stay
+    assert all(more[k] == v for k, v in before.items() if k in more)
+    told.clear()
+    gate.set()
+    end = time.time() + 10
+    while r.fixed is None and time.time() < end:
+        time.sleep(0.02)
+    assert told.is_set()
+    assert t._region is r and r.fixed is not None and r.base != base
+    fx = t.fixed_rows("chr1")
+    after = _rows_at(t, 160_000, 220_000)
+    for ix_t, ix in r.chunks.items():
+        assert list(ix._lanes) == fx.rows_for(ix_t, ix)
+    assert after
+
+
+def test_a_tile_is_never_in_the_rows_without_its_rows():
+    """A thread drawing while a tile was added found the tile before its rows were
+    set (TypeError, swallowed: a picture tile went missing)."""
+    T = 1000
+    r = gt._BamRegion("chr1", 1, T)
+
+    class _Chunks(dict):
+        def __setitem__(self, k, ix):
+            assert ix._lanes is not None
+            super().__setitem__(k, ix)
+
+    r.chunks = _Chunks()
+    r.add_right(5, [_item(5000 + 30 * i, 5400 + 30 * i) for i in range(20)])
+    r.add_left(4, [_item(4100, 5900), _item(4000, 4050)])
+    assert len(r.query(0, 10 * T)) == 22
+
+
+def test_decoded_reads_of_all_bam_tracks_share_one_memory_budget():
+    """Each BAM track kept up to 800,000 decoded reads (six deep tracks: gigabytes).
+    Now every track's cache shares one budget: the tile used longest ago, in any
+    track, goes first, and the newest tile is always kept."""
+    pool = gt._ReadMemory(budget=10 * gt._reads_bytes(list(range(100))))   # ten tiles
+    a = gt._WindowCache(size=100, pool=pool)
+    b = gt._WindowCache(size=100, pool=pool)
+    tile = lambda: [_item(i, i) for i in range(100)]   # noqa: E731 - no aligned bases
+    for k in range(6):
+        a.put(("a", k), (tile(), False))
+    a.get(("a", 0))                                    # used again: kept longer
+    for k in range(6):
+        b.put(("b", k), (tile(), False))
+    assert pool.total <= pool.budget
+    assert a.get(("a", 0)) is not None and a.get(("a", 1)) is None
+    assert b.get(("b", 5)) is not None
+    a.clear()
+    b.clear()
+    assert pool.total == 0

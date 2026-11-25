@@ -7,8 +7,10 @@ import json
 from pathlib import Path
 
 import pytest
+from PySide6.QtCore import QPoint, Qt
+from PySide6.QtTest import QTest
 
-from genomeflow.backends import genome_tracks as gt
+from genomebrowser.backends import genome_tracks as gt
 
 
 def _fasta(folder: Path, name: str, seq: str = "ACGT" * 2000) -> Path:
@@ -55,7 +57,7 @@ def genomes(tmp_path):
 
 @pytest.fixture
 def manager(qapp, isolated_settings):
-    from genomeflow.app import WindowManager
+    from genomebrowser.app import WindowManager
 
     m = WindowManager()
     yield m
@@ -78,7 +80,7 @@ def test_another_genome_opens_as_a_tab_of_the_same_window(qapp, manager, genomes
     win.genomeRequested.emit(b)
     assert len(manager._visible()) == 1
     assert _names(win) == ["Csat_v2.fa", "Ccart_v1.fa"]
-    assert win.windowTitle() == "GenomeFlow — Ccart_v1.fa"
+    assert win.windowTitle() == "GenomeBrowser — Ccart_v1.fa"
     assert win.reference == b and win.session == _session(b)
     assert _wait(qapp, lambda: win._tab().loaded and win.panel.canvas.model is not None)
     # a genome that is open comes forward instead of opening twice
@@ -94,9 +96,9 @@ def test_closing_tabs(qapp, manager, genomes):
     manager.open_path(a)
     win = manager.windows[0]
     bar = win.tab_widget.tabBar()
-    plus = win.tab_widget.cornerWidget()
+    plus = win._new_tab_button(win.tab_widget)
     # one genome: no tab bar (nor its +); a second genome brings it back
-    assert bar.isHidden() and plus.isHidden()
+    assert bar.isHidden() and plus is not None and plus.isHidden()
     win.genomeRequested.emit(b)
     assert not bar.isHidden() and not plus.isHidden()
     win.close_tab(1)
@@ -105,6 +107,137 @@ def test_closing_tabs(qapp, manager, genomes):
     win.close_tab(0)
     qapp.processEvents()
     assert not manager._visible()
+
+
+def test_new_tab_plus_lines_up_with_the_tab_row(qapp, manager, genomes):
+    """The + used to sit above the tab baseline (QTabWidget corner widget). Hosted
+    in the tab bar it must share the tab row's vertical center."""
+    a, b, _c = genomes
+    manager.open_path(a)
+    win = manager.windows[0]
+    win.genomeRequested.emit(b)
+    win.show()
+    qapp.processEvents()
+    pane = win.tab_widget
+    bar = pane.tabBar()
+    plus = win._new_tab_button(pane)
+    assert plus is not None and not plus.isHidden()
+    bar._place_plus()
+    qapp.processEvents()
+    tab_cy = bar.tabRect(0).center().y()
+    plus_cy = plus.geometry().center().y()
+    assert abs(tab_cy - plus_cy) <= 1
+    assert plus.geometry().right() <= bar.width()
+
+
+def test_many_tabs_keep_the_plus_after_the_last_tab(qapp, manager, genomes, tmp_path):
+    """With more genomes than fit, the tabs used to run under the + and the scroll
+    arrows. Tabs now share the width (names shortened) and the + stays after the last."""
+    a, _b, _c = genomes
+    manager.open_path(a)
+    win = manager.windows[0]
+    for i in range(9):
+        win.genomeRequested.emit(_fasta(tmp_path, f"Genome_with_a_long_name_{i}.fa"))
+    win.resize(900, 600)
+    win.show()
+    qapp.processEvents()
+    pane = win.tab_widget
+    bar = pane.tabBar()
+    plus = win._new_tab_button(pane)
+    assert bar.count() == 10 and not plus.isHidden()
+    bar._place_plus()
+    qapp.processEvents()
+    last = bar.tabRect(bar.count() - 1)
+    assert last.right() < plus.geometry().left()
+    assert plus.geometry().right() <= bar.width()
+    assert abs(last.center().y() - plus.geometry().center().y()) <= 1
+    # a wider window gives the names their room back
+    win.resize(2600, 600)
+    qapp.processEvents()
+    bar._place_plus()
+    assert bar.tabRect(0).width() > last.width()
+    assert bar.tabRect(bar.count() - 1).right() < plus.geometry().left()
+
+
+def test_closing_a_tab_of_a_split_window_goes_back_to_one_side(qapp, manager, genomes):
+    """Split: × on a tab of either side closes it and the window is one side again
+    (the side's other tabs join the other side). Open to split window is grey then."""
+    a, b, c = genomes
+    manager.open_path(a)
+    win = manager.windows[0]
+    for f in (b, c):
+        win.genomeRequested.emit(f)
+    win.show()
+    qapp.processEvents()
+    assert win.move_to_other_side() and win.split          # [a, b] | [c]
+    rail = win.panel.sessions_panel
+    gt.write_session(_session(b), b, [])
+    side = next(x for x in rail.session_menu(_session(b)).actions()
+                if x.text() == "Open to split window")
+    assert not side.isEnabled()
+    from PySide6.QtWidgets import QTabBar
+
+    left = win._panes[0]
+    i = left.indexOf(win._tab(0, left).holder)                     # a, left keeps b
+    left.tabBar().tabButton(i, QTabBar.ButtonPosition.RightSide).click()   # its ×
+    assert not win.split and sorted(_names(win)) == ["Ccart_v1.fa", "Cpall_v1.fa"]
+    side = next(x for x in rail.session_menu(_session(b)).actions()
+                if x.text() == "Open to split window")
+    assert side.isEnabled()
+
+
+def test_tabs_go_up_into_the_title_bar_with_more_than_one_genome(qapp, manager, genomes,
+                                                                 monkeypatch):
+    """macOS: one genome keeps the normal title bar; two genomes (or two sides) put the
+    tabs in the title bar after the window buttons, and the empty tab row moves the
+    window. Elsewhere nothing changes."""
+    from genomebrowser.widgets.genome_browser_window import GenomeBrowserWindow
+
+    a, b, _c = genomes
+    manager.open_path(a)
+    win = manager.windows[0]
+    win.show()
+    qapp.processEvents()
+    win._update_tab_bars()
+    assert not win._title_tabs                         # not macOS here: no-op
+    monkeypatch.setattr(GenomeBrowserWindow, "_title_tabs_supported",
+                        staticmethod(lambda: True))
+    win._update_tab_bars()
+    assert not win._title_tabs                         # one genome: normal title bar
+    win.genomeRequested.emit(b)
+    qapp.processEvents()
+    assert win._title_tabs
+    assert win.windowHandle().flags() & Qt.WindowType.ExpandedClientAreaHint
+    bar = win._panes[0].tabBar()
+    lead = GenomeBrowserWindow.TRAFFIC_LIGHTS_W
+    assert bar.x() == lead                             # clear of the window buttons
+    assert bar.geometry().right() <= win._panes[0].width() - 1
+    win.resize(win.width() - 40, win.height())         # a new layout keeps the room
+    qapp.processEvents()
+    assert bar.x() == lead
+    moved = []
+    monkeypatch.setattr(type(win.windowHandle()), "startSystemMove",
+                        lambda self: moved.append(1) or True)
+    empty = QPoint(bar.width() - 3, bar.height() // 2)
+    assert bar.tabAt(empty) < 0
+    QTest.mousePress(bar, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, empty)
+    assert moved == [1]
+    tab0 = bar.tabRect(0).center()
+    QTest.mousePress(bar, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, tab0)
+    assert moved == [1]                                # a tab is not a drag area
+    QTest.mousePress(win._panes[0], Qt.MouseButton.LeftButton,
+                     Qt.KeyboardModifier.NoModifier, QPoint(20, bar.height() // 2))
+    assert moved == [1, 1]                             # under the window buttons
+    win.showFullScreen()                               # in and out of full screen: the
+    qapp.processEvents()                               # room stays (no late flash)
+    assert win._title_tabs and bar.x() == lead
+    win.showNormal()
+    qapp.processEvents()
+    assert win._title_tabs and bar.x() == lead
+    win.close_tab(1, win._panes[0])
+    qapp.processEvents()
+    assert not win._title_tabs and bar.lead == 0
+    assert not win.windowHandle().flags() & Qt.WindowType.ExpandedClientAreaHint
 
 
 def test_sessions_rail_opens_in_place_in_a_new_tab_or_to_the_side(qapp, manager, genomes):
@@ -120,7 +253,7 @@ def test_sessions_rail_opens_in_place_in_a_new_tab_or_to_the_side(qapp, manager,
     # a click (Open) takes the place of the genome in front
     win.panel.sessions_panel.loadRequested.emit(_session(c))
     assert _names(win) == ["Csat_v2.fa", "Cpall_v1.fa"] and win.reference == c
-    # Open to the side: the window splits, the genome opens on the right
+    # Open to split window: the window splits, the genome opens on the right
     win.panel.sessions_panel.openInRequested.emit(_session(b), "side")
     assert win.split
     assert _names(win, win._panes[0]) == ["Csat_v2.fa", "Cpall_v1.fa"]
@@ -137,7 +270,7 @@ def test_the_session_menu_offers_the_three_places(qapp, manager, genomes):
     rail = win.panel.sessions_panel
     menu = rail.session_menu(_session(b))
     assert [x.text() for x in menu.actions()] == [
-        "Open", "Open in new tab", "Open to the side"]
+        "Open", "Open in new tab", "Open to split window"]
     menu.actions()[1].trigger()
     assert _names(win) == ["Csat_v2.fa", "Ccart_v1.fa"]
 
@@ -193,7 +326,7 @@ def test_linked_sides_follow_each_other(qapp, manager, genomes):
 
 
 def test_hidden_tabs_unload_and_load_again(qapp, manager, genomes, monkeypatch):
-    from genomeflow.widgets import genome_browser_window as gbw
+    from genomebrowser.widgets import genome_browser_window as gbw
 
     a, b, _c = genomes
     manager.open_path(a)
@@ -219,7 +352,7 @@ def test_hidden_tabs_unload_and_load_again(qapp, manager, genomes, monkeypatch):
 
 
 def test_a_busy_tab_is_not_unloaded(qapp, manager, genomes, monkeypatch):
-    from genomeflow.widgets import genome_browser_window as gbw
+    from genomebrowser.widgets import genome_browser_window as gbw
 
     a, b, _c = genomes
     manager.open_path(a)
@@ -232,7 +365,7 @@ def test_a_busy_tab_is_not_unloaded(qapp, manager, genomes, monkeypatch):
 
 
 def test_tabs_and_sides_come_back_next_time(qapp, manager, genomes):
-    from genomeflow.app import WindowManager
+    from genomebrowser.app import WindowManager
 
     a, b, c = genomes
     manager.open_path(a)
@@ -252,3 +385,54 @@ def test_tabs_and_sides_come_back_next_time(qapp, manager, genomes):
     assert hidden and all(t.asleep for t in hidden)
     win2.close()
     qapp.processEvents()
+
+
+def test_start_shows_the_browser_with_no_genome_first(qapp, isolated_settings, genomes):
+    """Nothing to reopen: the browser window comes up with no genome (rail, toolbar,
+    menus, an empty track area with a hint), not a bare file dialog; the genome chosen
+    from it takes the empty tab's place."""
+    from genomebrowser.app import WindowManager
+
+    manager = WindowManager()
+    assert manager.open_last()
+    assert len(manager.windows) == 1
+    win = manager.windows[0]
+    qapp.processEvents()
+    assert win.isVisible() and win.blank and win.windowTitle() == "GenomeBrowser"
+    assert "No genome open" in win.panel.canvas.empty_text
+    for fill in (win._fill_file_menu, win._fill_bookmarks_menu, win._fill_genome_menu,
+                 lambda: win.panel.fill_tracks_menu(win.tracks_menu)):
+        fill()                                  # the menus work with no genome
+    assert win.save_session_as("/nonexistent/x.rvgb") is None
+    assert not win.panel.sessions_panel.store.isEnabled()
+    win.genomeRequested.emit(genomes[0])
+    qapp.processEvents()
+    assert not win.blank and _names(win) == [genomes[0].name]
+    assert not win._panes[0].tabBar().isVisible()          # one genome: no tab bar
+    assert win._layout()["sides"] == [[str(win.session)]]
+    win.close()
+
+
+def test_a_fasta_opens_on_its_own_without_old_tracks(qapp, isolated_settings, genomes):
+    """Opening a FASTA loads just the genome: the tracks of an earlier visit (kept in
+    its own <fasta>_browser.rvgb) do not come back, and that working file is not
+    listed under Sessions (a session loads only when one is chosen)."""
+    from genomebrowser.widgets import genome_browser_window as gbw
+
+    a = genomes[0]
+    bed = a.parent / "CroSat.bed"
+    session = a.with_name(a.name + "_browser" + gt.SESSION_SUFFIX)
+    gt.write_session(session, a, [{"path": str(bed)}])
+    assert gbw.is_working_session(session)
+    got, ref = gbw.session_for(a)
+    assert (got, ref) == (session, a) and gt.read_session(session).get("tracks") == []
+    saved = a.with_name("mine.rvgb")
+    gt.write_session(saved, a, [])
+    assert not gbw.is_working_session(saved)
+    gbw.remember_session(session)
+    gbw.remember_session(saved)
+    from genomebrowser.widgets.sessions_panel import SessionsPanel
+
+    panel = SessionsPanel()
+    panel.refresh(session)
+    assert panel._paths == [saved]

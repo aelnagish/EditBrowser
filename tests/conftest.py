@@ -1,4 +1,4 @@
-"""Shared pytest fixtures for GenomeFlow tests."""
+"""Shared pytest fixtures for GenomeBrowser tests."""
 
 from __future__ import annotations
 
@@ -27,8 +27,78 @@ def _rail_starts_on_browse():
     front is remembered between runs of the app)."""
     from PySide6.QtCore import QSettings
 
-    from genomeflow.widgets.genome_navigator import RAIL_FOLDED_KEY, RAIL_PAGE_KEY
+    from genomebrowser.widgets.genome_navigator import RAIL_FOLDED_KEY, RAIL_PAGE_KEY
 
     for key in (RAIL_PAGE_KEY, RAIL_FOLDED_KEY):
         QSettings().remove(key)
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _message_boxes_never_wait(monkeypatch):
+    """A message box would wait for a click nobody makes (offscreen): the test then
+    hung with no output. Instead its text goes to stderr (pytest shows it with the
+    failure) and it answers Ok (Yes to a question). Tests that check a box patch
+    QMessageBox themselves; theirs wins."""
+    import sys
+
+    from PySide6.QtWidgets import QMessageBox
+
+    def box(kind):
+        def show(_parent, title, text, *args, **kwargs):
+            print(f"[QMessageBox.{kind}] {title}: {text}", file=sys.stderr)
+            if kind == "question":
+                return QMessageBox.StandardButton.Yes
+            return QMessageBox.StandardButton.Ok
+        return staticmethod(show)
+
+    for kind in ("warning", "critical", "information", "question"):
+        monkeypatch.setattr(QMessageBox, kind, box(kind))
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _team_windows_never_wait(monkeypatch):
+    """The Sync preview and the name window would wait for a click offscreen: Sync
+    goes ahead, and the name comes from QInputDialog (which tests patch)."""
+    from genomebrowser.widgets import team_safety as ts
+
+    monkeypatch.setattr(ts.TeamSafety, "ask_sync_preview", lambda self, info: True)
+
+    # the name window goes through QInputDialog here, which tests patch
+    from genomebrowser.widgets import team_ui
+
+    def name_window(owner, *, title="", subtitle="", names=None, last="", **_k):
+        if names:
+            name, ok = team_ui.QInputDialog.getItem(owner, title, subtitle, names,
+                                                    names.index(last) if last in names
+                                                    else 0, False)
+        else:
+            name, ok = team_ui.QInputDialog.getText(owner, title, subtitle, text=last)
+        return name.strip() if ok and name else ""
+
+    monkeypatch.setattr(team_ui, "ask_name_window", name_window)
+
+    def team_setup(owner, *, last="", ask_name=True, blocks=True, **_k):
+        name = name_window(owner, title="Team", subtitle="", last=last) if ask_name else "-"
+        if not name:
+            return "", None, ""
+        size = None
+        if blocks:
+            size, ok = team_ui.QInputDialog.getInt(owner, "Block size", "", 300, 200,
+                                                   100000, 50)
+            size = int(size) if ok else 0
+        folder = team_ui.QFileDialog.getExistingDirectory(owner, "")
+        return ("" if name == "-" else name), size, folder or ""
+
+    monkeypatch.setattr(team_ui, "ask_team_setup", team_setup)
+
+    def join_paths(owner):
+        shared, _f = team_ui.QFileDialog.getOpenFileName(owner, "", "", "")
+        if not shared:
+            return "", ""
+        folder = team_ui.QFileDialog.getExistingDirectory(owner, "")
+        return (shared, folder) if folder else ("", "")
+
+    monkeypatch.setattr(team_ui, "ask_join_paths", join_paths)
     yield

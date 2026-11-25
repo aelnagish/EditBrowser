@@ -3,8 +3,8 @@
 from PySide6.QtCore import QPoint, QPointF
 from PySide6.QtWidgets import QLabel
 
-from genomeflow.backends import genome_tracks as gt
-from genomeflow.widgets.track_item_popup import HoverCard
+from genomebrowser.backends import genome_tracks as gt
+from genomebrowser.widgets.track_item_popup import HoverCard
 from tests.test_genome_tracks_view import _open_bam, _snp_bam
 
 
@@ -29,7 +29,7 @@ def test_hover_flags_wrap_with_line_cap(qapp):
     """Long Flags wrap onto a few lines; the rest is cut with … (no overlap onto Mate)."""
     from PySide6.QtGui import QFont
 
-    from genomeflow.widgets.track_item_popup import (
+    from genomebrowser.widgets.track_item_popup import (
         HOVER_VALUE_MAX_LINES,
         HoverCard,
         limit_hover_value,
@@ -66,7 +66,7 @@ def test_junction_hover_shrinks_and_left_aligns(qapp):
     """Junction tip: "Strand:" / "Reads:" right-aligned; width fits content, capped at HOVER_JUNCTION_W."""
     from PySide6.QtCore import Qt
 
-    from genomeflow.widgets.track_item_popup import HOVER_JUNCTION_W, HoverCard
+    from genomebrowser.widgets.track_item_popup import HOVER_JUNCTION_W, HoverCard
 
     tip = HoverCard(
         [("Position", "3,170,339–3,170,392 (54 bp)"),
@@ -143,7 +143,7 @@ def test_compact_long_hint_wraps_instead_of_clipping(qapp):
     """Display/rail help longer than the locus sample wraps; full text stays visible."""
     from PySide6.QtWidgets import QLabel
 
-    from genomeflow.widgets.track_item_popup import HOVER_DETAIL_W, HoverCard
+    from genomebrowser.widgets.track_item_popup import HOVER_DETAIL_W, HoverCard
 
     text = ("Deletions and splice junctions longer than this are highlighted: a "
             "deletion as a dark line with its length, a splice as a thin blue line. "
@@ -163,7 +163,7 @@ def test_compact_bookmark_tip_width_follows_locus_not_name(qapp):
     """Width is the longest line capped at figure-2 locus; chrom/position stay one line."""
     from PySide6.QtWidgets import QLabel
 
-    from genomeflow.widgets.track_item_popup import HOVER_LOCUS_SAMPLE, HoverCard
+    from genomebrowser.widgets.track_item_popup import HOVER_LOCUS_SAMPLE, HoverCard
 
     tip = HoverCard(lines=["bgh", "scaffold_6", "1,358,014-1,359,823"], compact=True)
     tip.show_at(QPoint(20, 20))
@@ -183,7 +183,7 @@ def test_hover_tip_binder_replaces_qt_tooltip(qapp, monkeypatch):
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication, QLabel, QToolButton, QWidget
 
-    from genomeflow.widgets.track_item_popup import HOVER_HINT_DELAY_MS, HoverTipBinder
+    from genomebrowser.widgets.track_item_popup import HOVER_HINT_DELAY_MS, HoverTipBinder
 
     host = QWidget()
     host.resize(400, 200)
@@ -210,8 +210,8 @@ def test_elided_subtitle_uses_track_hover_card(qapp):
     """A cut-off position · file name opens a track-style card, not a system tooltip."""
     from PySide6.QtCore import QEvent
 
-    from genomeflow.backends.genome_tracks import TrackItem
-    from genomeflow.widgets.track_item_popup import TrackItemPopup
+    from genomebrowser.backends.genome_tracks import TrackItem
+    from genomebrowser.widgets.track_item_popup import TrackItemPopup
 
     bam = "X204SC20113153_18_strand_unique_max_intron_1000_filte_mapped4.bam"
     it = TrackItem(1042995, 1043145, strand="-", name="read1", kind="alignment")
@@ -295,7 +295,7 @@ def test_coverage_hover_depth_follows_the_pointer(qapp, tmp_path):
 def test_track_hover_card_for_label(qapp, tmp_path):
     from PySide6.QtTest import QTest
 
-    from genomeflow.widgets.genome_navigator import TRACK_HOVER_DELAY_MS
+    from genomebrowser.widgets.genome_navigator import TRACK_HOVER_DELAY_MS
 
     fa = tmp_path / "g.fa"
     fa.write_text(">chr1\n" + "ACGT" * 2500 + "\n")
@@ -332,7 +332,7 @@ def test_every_tooltip_shows_as_the_hover_card(qapp):
     from PySide6.QtGui import QHelpEvent
     from PySide6.QtWidgets import QApplication, QPushButton, QWidget
 
-    from genomeflow.widgets.track_item_popup import HoverCard, install_tooltip_cards
+    from genomebrowser.widgets.track_item_popup import HoverCard, install_tooltip_cards
 
     cards = install_tooltip_cards(qapp)
     w = QWidget(); w.resize(300, 200); w.show()
@@ -344,3 +344,34 @@ def test_every_tooltip_shows_as_the_hover_card(qapp):
     QApplication.sendEvent(b, QEvent(QEvent.Type.Leave))
     assert cards._tip is None
     w.close()
+
+
+def test_no_track_hover_card_over_another_window(qapp, tmp_path):
+    """qian 2026-11-20: a read's card must not open over the Help colour window (or any
+    other window), and closes when another window becomes the active one."""
+    from PySide6.QtWidgets import QWidget
+
+    fa = tmp_path / "g.fa"
+    fa.write_text(">chr1\n" + "ACGT" * 2500 + "\n")
+    bam = _snp_bam(tmp_path)
+    gt.build_bam_coverage(bam, bin_size=10)
+    _session, panel = _open_bam(qapp, fa, bam)
+    c = panel.canvas
+    c.show_range(100, 220)
+    c.viewport().grab()
+    top, _h = c._extra_spans[0]
+    local = QPointF(c.x_of(150), top + 4)
+    card = c.track_hover_card(local)
+    pos = c.viewport().mapToGlobal(local.toPoint())
+    c._request_track_hover(pos, card)
+    assert c._hover_card is not None
+    other = QWidget()
+    other.setGeometry(c.window().geometry())     # a window right over the browser
+    other.show()
+    other.activateWindow()
+    qapp.processEvents()
+    assert c._hover_card is None                 # closed when the other window came up
+    c._request_track_hover(pos, card)
+    assert c._hover_card is None                 # and none opens over it
+    other.close()
+    panel.close()

@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
-import json
-
 from PySide6.QtCore import QLoggingCategory
 from PySide6.QtWidgets import QMessageBox
 
-from genomeflow.app import WindowManager
-from genomeflow.backends import genome_tracks as gt
-from genomeflow.backends import rvmap as mr
+from genomebrowser.app import WindowManager
+from genomebrowser.backends import genome_tracks as gt
 
 
 def _fasta(tmp_path):
@@ -22,15 +19,15 @@ def test_fasta_opens_a_window_and_writes_a_session(qapp, tmp_path):
     manager = WindowManager()
     assert manager.open_path(_fasta(tmp_path))
     win = manager.windows[0]
-    assert win.windowTitle() == "GenomeFlow — g.fa"
+    assert win.windowTitle() == "GenomeBrowser — g.fa"
     assert (tmp_path / "g.fa_browser.rvgb").is_file()
     assert manager.open_path(win.session) and len(manager.windows) == 1    # same window
     win.close()
 
 
 def test_closing_the_last_window_shuts_down_the_gpu_widget(qapp, tmp_path, monkeypatch):
-    """A shown parentless GPU widget would otherwise leave GenomeFlow in the dock."""
-    from genomeflow.ui import gpu_rects
+    """A shown parentless GPU widget would otherwise leave GenomeBrowser in the dock."""
+    from genomebrowser.ui import gpu_rects
 
     stopped = []
     monkeypatch.setattr(gpu_rects, "shutdown", lambda: stopped.append(True))
@@ -40,17 +37,6 @@ def test_closing_the_last_window_shuts_down_the_gpu_widget(qapp, tmp_path, monke
     win.close()
     qapp.processEvents()
     assert stopped
-
-
-def test_rvmap_opens_in_a_window(qapp, tmp_path):
-    path = tmp_path / "x.rvmap"
-    path.write_text(json.dumps({"format": mr.RVMAP_FORMAT, "version": 1, "title": "x to ref",
-                                "summary": {}, "contigs": [], "unused": []}))
-    manager = WindowManager()
-    assert manager.show_mapping(path)
-    win = manager.windows[0]
-    assert win.windowTitle() == "GenomeFlow — x.rvmap"
-    win.close()
 
 
 def test_session_without_its_reference_says_so(qapp, tmp_path, monkeypatch):
@@ -72,7 +58,7 @@ def test_pointer_messages_stay_out_of_the_terminal(qapp):
 def test_submenus_open_quickly(qapp):
     from PySide6.QtWidgets import QStyle
 
-    from genomeflow.ui.theme_mode import apply_theme
+    from genomebrowser.ui.theme_mode import apply_theme
 
     apply_theme("light")
     delay = qapp.style().styleHint(QStyle.StyleHint.SH_Menu_SubMenuPopupDelay)

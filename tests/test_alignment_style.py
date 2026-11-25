@@ -7,8 +7,8 @@ import random
 
 import pytest
 
-from genomeflow.backends import alignment_style as style
-from genomeflow.backends import genome_tracks as gt
+from genomebrowser.backends import alignment_style as style
+from genomebrowser.backends import genome_tracks as gt
 
 
 def _paired_sam(n_pairs: int = 60) -> str:
@@ -77,9 +77,10 @@ def test_insert_size_and_orientation_colours(sam_track):
 
 def test_strand_group_and_tag_colours(sam_track):
     first, second = _by_name(sam_track, "p2")
-    # first-of-pair strand: both mates get the colour of the first read's strand
+    # first-of-pair strand (dUTP): both mates take the transcript's strand colour,
+    # the opposite of the first read's strand (first read forward = − strand RNA)
     assert style.read_color(first, style.COLOR_FIRST_STRAND) == \
-        style.read_color(second, style.COLOR_FIRST_STRAND) == style.FWD
+        style.read_color(second, style.COLOR_FIRST_STRAND) == style.REV
     assert style.read_color(second, style.COLOR_STRAND) == style.REV
     groups = sam_track.read_groups
     a, b = _by_name(sam_track, "p1")[0], _by_name(sam_track, "p2")[0]
@@ -331,3 +332,11 @@ def test_feature_sequences_from_the_reference(tmp_path):
     assert style.feature_sequence(it, fetch, "spliced") == \
         style.reverse_complement("AAAA" + "GGGGTTTT")
     assert style.feature_sequence(it, fetch, "cds") == style.reverse_complement("AA" + "GGGG")
+
+
+def test_mapq_and_identity_legends_are_one_ramp():
+    """qian 2026-11-20: a range, not three stops; identity looks like MAPQ."""
+    for mode in (style.COLOR_MAPQ, style.COLOR_IDENTITY):
+        (color, text), = style.legend(mode)
+        assert color.startswith(style.RAMP) and text.count("|") == 2
+    assert style.legend(style.COLOR_MAPQ)[0][0] == style.legend(style.COLOR_IDENTITY)[0][0]

@@ -1,8 +1,8 @@
 """Sideways scrolling on contigs wider than a 32-bit scrollbar can hold."""
 from __future__ import annotations
 
-from genomeflow.backends import genome_tracks as gt
-from genomeflow.widgets import contig_view as cv
+from genomebrowser.backends import genome_tracks as gt
+from genomebrowser.widgets import contig_view as cv
 from tests.test_genome_tracks_view import _wait_tracks, genome  # noqa: F401
 
 

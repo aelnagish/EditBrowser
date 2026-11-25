@@ -3,17 +3,18 @@ edge, the commands, and a session reopening where it stopped."""
 
 from __future__ import annotations
 
+import re
 import time
 
 import pytest
 from PySide6.QtCore import QEvent, QPointF, Qt
-from PySide6.QtGui import QGuiApplication, QMouseEvent
-from PySide6.QtWidgets import QMenu
+from PySide6.QtGui import QColor, QGuiApplication, QMouseEvent, QPainter
+from PySide6.QtWidgets import QInputDialog, QMenu, QPushButton
 
-from genomeflow.backends import gene_models as gm
-from genomeflow.backends import genome_tracks as gt
-from genomeflow.widgets import contig_view as cv
-from genomeflow.widgets import gene_editor
+from genomebrowser.backends import gene_models as gm
+from genomebrowser.backends import genome_tracks as gt
+from genomebrowser.widgets import contig_view as cv
+from genomebrowser.widgets import gene_editor
 
 
 def _wait(qapp, panel, n, timeout=10.0):
@@ -121,6 +122,59 @@ def test_track_menu_offers_editing_only_for_gene_files(browser, tmp_path):
     assert "Edit gene models" not in [a.text() for a in menu.actions()]
 
 
+def test_normal_gff_context_menu_has_no_new_gene_from(browser):
+    """Right-click on the source GFF must not offer New gene from …."""
+    c = browser.canvas
+    src = next(x for x in c.tracks if x.kind == gt.KIND_ANNOTATION
+               and not getattr(x, "editable", False))
+    i = c.tracks.index(src)
+    top, _h = c._extra_spans[i]
+    it, row = next(iter(src.fetch(c.model.ref_id, 1000, 1600)))
+    rh = c._row_h(src)
+    y = top + row * rh + 3
+    # map page y to viewport y
+    for vy in range(0, 600):
+        hit = c._header_y(QPointF(c.label_w + 5, vy))
+        if hit is not None and c.track_at_y(hit) == i and abs(hit - y) < rh:
+            y = float(vy)
+            break
+    c.track_menu_bp = (it.start + it.end) // 2
+    c.track_menu_pos = QPointF(c.x_of(c.track_menu_bp), y)
+    menu = QMenu()
+    browser.genes.fill_context_menu(menu, i)
+    labels = [a.text() for a in menu.actions()]
+    assert not any(t.startswith("New gene from ") for t in labels)
+
+
+def test_normal_gff_offers_get_sequence(browser, monkeypatch):
+    c = browser.canvas
+    src = next(x for x in c.tracks if x.kind == gt.KIND_ANNOTATION
+               and not getattr(x, "editable", False))
+    i = c.tracks.index(src)
+    # prefer a transcript with exons if present
+    it = next((x for x, _r in src.fetch(c.model.ref_id, 1000, 1600) if x.blocks), None)
+    if it is None:
+        it, _r = next(iter(src.fetch(c.model.ref_id, 1000, 1600)))
+    c.track_menu_bp = (it.start + it.end) // 2
+    c.track_menu_pos = QPointF(c.x_of(c.track_menu_bp), _row_y(browser, src) if False else 40)
+    # position only needed for hits; stub track_items_at
+    monkeypatch.setattr(c, "track_items_at", lambda _pos: (i, [it], None))
+    menu = QMenu()
+    browser.genes.fill_context_menu(menu, i)
+    titles = [a.text() for a in menu.actions() if a.text()]
+    assert "Copy sequence" in titles
+    got = []
+    monkeypatch.setattr(browser.genes, "copy_track_item_sequence",
+                        lambda item, kind: got.append((item.name, kind)))
+    sub = next(a.menu() for a in menu.actions() if a.text() == "Copy sequence")
+    labels = [a.text() for a in sub.actions()]
+    assert labels[0] == "Genomic"
+    if it.blocks or it.thick:
+        assert labels == ["Genomic", "cDNA (spliced)", "CDS", "Protein"]
+    sub.actions()[0].trigger()
+    assert got and got[0][1] == "genomic"
+
+
 def test_click_selects_and_fills_the_panel(browser):
     c = browser.canvas
     t = _track(browser)
@@ -134,7 +188,7 @@ def test_click_selects_and_fills_the_panel(browser):
     assert "t1" in browser.genes.panel.title.text()
     # no CDS yet: it says so
     assert [browser.genes.panel.issues.item(i).text()
-            for i in range(browser.genes.panel.issues.count())] == ["mRNA without a CDS"]
+            for i in range(browser.genes.panel.issues.count())] == ["No CDS"]
     browser.grab()
     empty = QPointF(c.x_of(2000), y)
     c.mousePressEvent(_mouse(c, QEvent.Type.MouseButtonPress, empty))
@@ -217,13 +271,13 @@ def test_rename_keeps_the_selection_and_a_refused_one_changes_nothing(browser, m
     g = browser.genes
     t = _track(browser)
     t.select("t1")
-    monkeypatch.setattr(gene_editor.QInputDialog, "getText", lambda *a, **k: ("A 1", True))
+    monkeypatch.setattr(gene_editor, "_ask_text", lambda *a, **k: ("A 1", True))
     g.rename_transcript()
     assert t.selected == ["A_1"] and "A_1" in t.doc.tx_gene
     shown = []
     monkeypatch.setattr(gene_editor.QMessageBox, "information",
                         lambda *a: shown.append(a[2]))
-    monkeypatch.setattr(gene_editor.QInputDialog, "getText", lambda *a, **k: ("t2", True))
+    monkeypatch.setattr(gene_editor, "_ask_text", lambda *a, **k: ("t2", True))
     g.rename_transcript()
     assert shown and t.selected == ["A_1"]
 
@@ -279,7 +333,7 @@ def test_right_click_menu(qapp, browser):
     assert browser.genes.fill_context_menu(menu, c.tracks.index(t))
     assert t.selected == ["t1"]
     titles = [a.text() for a in menu.actions()]
-    assert {"Exon", "CDS", "Status", "Get sequence", "Track"} <= set(titles)
+    assert {"Exon", "CDS", "Status", "Copy sequence", "Track"} <= set(titles)
     assert titles[0] == "Details…"
     assert not any(x.startswith("Information editor") for x in titles)   # in Genes menu
 
@@ -308,7 +362,9 @@ def test_removing_the_track_saves_it(browser):
     t.doc.delete_exon("t1", 0)
     browser._remove_track(browser.canvas.tracks.index(t))
     assert not t.doc.unsaved
-    assert browser.genes.track() is None and browser.genes.section.holder.isHidden()
+    assert browser.genes.track() is None
+    # the page then says how to start, not blank (qian 2026-11-24)
+    assert browser.genes.panel.isHidden() and not browser.genes.empty.isHidden()
 
 
 def test_marks_show_a_bad_splice_site_and_a_missing_read(qapp, browser, tmp_path):
@@ -336,12 +392,20 @@ def test_shortcut_keys_are_set(browser):
 
 
 def test_window_has_a_genes_menu(qapp, browser, tmp_path):
-    from genomeflow.widgets.genome_browser_window import GenomeBrowserWindow
+    from genomebrowser.widgets.genome_browser_window import GenomeBrowserWindow
 
     win = GenomeBrowserWindow(tmp_path / "g.fa_browser.rvgb", tmp_path / "g.fa")
     win.panel.genes.fill_menu(win.genes_menu)
     titles = [a.text() for a in win.genes_menu.actions()]
-    assert "Exon" in titles and "Next gene" in titles
+    assert "Exon" in titles and "Next gene" not in titles      # in Curation now
+    # Curation, right after Bookmarks (qian 2026-11-25): every Curate and Team command
+    bar = [a.text() for a in win.menuBar().actions()]
+    assert bar.index("&Curation") == bar.index("&Bookmarks") + 1 and "T&eam" not in bar
+    win.panel.genes.team.fill_curation(win.curation_menu)
+    titles = [a.text() for a in win.curation_menu.actions()]
+    for want in ("Approve", "Problem…", "Confirm", "Return to the curator…",
+                 "Next gene", "Previous gene", "Next gene to look at", "Join a team…"):
+        assert want in titles, (want, titles)
     win.close()
 
 
@@ -353,11 +417,17 @@ def test_adding_an_annotation_offers_editing(qapp, browser, tmp_path, monkeypatc
     plain.write_text("chr1\t2\t12\tTE1\n")
     asked = []
     monkeypatch.setattr(browser.genes, "ask_mode", lambda p: asked.append(p.name) or True)
+    # only one track is edited (qian 2026-11-22): asked, and the one before stops
+    before = [t.name for t in browser.genes.tracks()]
+    monkeypatch.setattr(type(browser.genes.team), "ask_choice",
+                        lambda self, *a: asked.append("one") or True)
     browser.genes.add_files([other, plain])
-    _wait(qapp, browser, 5)
-    assert asked == ["other.gff3"]
+    _wait(qapp, browser, 4)
+    assert asked == ["other.gff3", "one"]
     names = [t.name for t in browser.canvas.tracks]
     assert "other.gff3" in names and "other (editing)" in names and "plain.bed" in names
+    assert [t.name for t in browser.genes.tracks()] == ["other (editing)"]
+    assert not set(before) & set(names)
 
 
 def test_paste_and_export(qapp, browser, tmp_path, monkeypatch):
@@ -405,23 +475,39 @@ def test_information_editor(browser, monkeypatch):
     assert g.attrs["symbol"] == "gA" and tr.tag == "Approved" and tr.attrs["Note"] == "checked"
 
 
-def test_annotation_list_and_approve_and_next(qapp, browser):
+def test_gene_list_and_approve_toggle(qapp, browser):
     g = browser.genes
     panel = g.panel
-    panel.tabs.setCurrentIndex(panel.PAGE_ALL)
-    assert panel.annotations.table.rowCount() == 2
-    panel.annotations.search.setText("t2")
-    assert panel.annotations.table.rowCount() == 1
-    panel.annotations._picked(0, 0)
+    lst = panel.list
+    panel.set_queue("all")
+    assert lst.model.rowCount() == 2
+    lst.search.setText("t2")
+    assert lst.model.rowCount() == 1 and lst.count.text() == "1"
+    lst._picked(lst.model.index(0))
     t = _track(browser)
     assert t.selected == ["t2"]
-    panel.annotations.search.setText("")
+    lst.search.setText("")
     t.select("t1")
-    g.approve_and_next()
-    assert t.doc.find("t1")[1].tag == "Approved" and t.selected == ["t2"]
-    panel.annotations.status.setCurrentText("Approved")
-    assert panel.annotations.table.rowCount() == 1
-    assert "1 of 2 approved" in panel.annotations.count.text()
+    g.refresh()
+    panel.approve.click()                       # approved, and it stays on t1
+    assert t.doc.find("t1")[1].tag == "Approved" and t.selected == ["t1"]
+    assert panel.approve.isChecked() and panel.approve.text() == "Approved"
+    panel.approve.click()                       # a second click takes it back
+    assert t.doc.find("t1")[1].tag == "" and not panel.approve.isChecked()
+    panel.approve.click()
+    panel.skip.click()                          # › moves on, ‹ comes back
+    assert t.selected == ["t2"]
+    panel.back.click()
+    assert t.selected == ["t1"]
+    panel.set_queue("open")                     # not approved: only t2 is left
+    assert [r[5] for r in lst.model.rows] == ["t2"]
+    t.doc.set_tag("t2", "Needs review")
+    t.sync()
+    g.refresh()
+    # an old "Needs review" (no such list now): simply not approved
+    panel.set_queue("open")
+    assert [r[5] for r in lst.model.rows] == ["t2"]
+    panel.set_queue("check")
 
 
 def test_history_and_revert_in_the_panel(browser):
@@ -463,11 +549,38 @@ def test_suggested_fix_from_reads(qapp, browser, tmp_path):
     c.show_range(1000, 1700)
     t.select("t1")
     browser.genes.refresh()
-    fixes = browser.genes.panel.fixes
-    assert fixes.count() == 1 and "1,191–1,410" in fixes.item(0).text()
-    browser.genes.panel._apply_fix(fixes.item(0))
+    p = browser.genes.panel
+    # the fix is on the intron's own ✕ line, no second blue-dot line (qian)
+    assert p.fixes.count() == 0
+    rows = [p.issues.item(i) for i in range(p.issues.count())]
+    row = next(r for r in rows if "1,191–1,410" in r.text())
+    assert row.text().startswith("Intron 1: reads splice elsewhere at 1,191–1,410 (4 reads, 100%)")
+    assert "start 10 bp earlier and end 10 bp later" in row.toolTip()
+    p._fix_issue(row)
     assert t.doc.find("t1")[1].exons == [(1000, 1190), (1410, 1600)]
     assert "0/1" not in browser.genes.panel.evidence.text()
+
+
+def test_double_click_on_an_intron_warning_takes_the_reads_splice(qapp, browser, tmp_path):
+    """'Intron 1: no reads' double-clicked moves the intron to where the reads
+    splice, like the 'Improve intron 1' row under it (qian)."""
+    c = browser.canvas
+    t = _track(browser)
+    sam = tmp_path / "r.sam"
+    rows = ["@SQ\tSN:chr1\tLN:6000"]
+    for k in range(4):
+        rows.append(f"r{k}\t0\tchr1\t1141\t60\t50M220N50M\t*\t0\t0\t{'A' * 100}\t*")
+    sam.write_text("\n".join(rows) + "\n")
+    _add_reads(qapp, c, sam)
+    c.show_range(1000, 1700)
+    t.select("t1")
+    browser.genes.refresh()
+    p = browser.genes.panel
+    warn = [p.issues.item(i) for i in range(p.issues.count())
+            if p.issues.item(i).data(Qt.ItemDataRole.UserRole) == 1200]
+    assert warn and "double-click" in warn[0].toolTip()
+    p._fix_issue(warn[0])
+    assert t.doc.find("t1")[1].exons == [(1000, 1190), (1410, 1600)]
 
 
 def test_snap_to_evidence_while_dragging(qapp, browser, tmp_path):
@@ -581,6 +694,45 @@ def test_a_selected_transcript_drags_without_a_key(qapp, browser):
     assert abs(t.doc.find("t1")[1].exons[0][1] - 1260) <= 1
 
 
+def test_click_switches_isoform_even_on_green_guide(qapp, browser, tmp_path):
+    """A gene with two isoforms: green guides of the selected one must not block
+    clicking the other when their exon edges share an X column."""
+    fa = tmp_path / "iso.fa"
+    fa.write_text(">chr1\n" + ("C" * 2000) + "\n")
+    ann = tmp_path / "iso.gff3"
+    ann.write_text(
+        "chr1\t.\tgene\t101\t900\t.\t+\t.\tID=g1;Name=GeneA\n"
+        "chr1\t.\tmRNA\t101\t900\t.\t+\t.\tID=t1;Parent=g1;Name=T1\n"
+        "chr1\t.\texon\t101\t300\t.\t+\t.\tParent=t1\n"
+        "chr1\t.\texon\t701\t900\t.\t+\t.\tParent=t1\n"
+        "chr1\t.\tmRNA\t201\t900\t.\t+\t.\tID=t2;Parent=g1;Name=T2\n"
+        "chr1\t.\texon\t201\t300\t.\t+\t.\tParent=t2\n"
+        "chr1\t.\texon\t701\t900\t.\t+\t.\tParent=t2\n")
+    session = tmp_path / "iso.fa_browser.rvgb"
+    gt.write_session(session, fa, [{"path": str(ann), "settings": {"editable": True}}])
+    panel = cv.ContigViewPanel(session)
+    panel.resize(1200, 700)
+    panel.show()
+    _wait(qapp, panel, 1)
+    c = panel.canvas
+    c.show_range(50, 1000)
+    qapp.processEvents()
+    t = next(x for x in c.tracks if getattr(x, "editable", False))
+    t.select("t1")
+    y2 = _row_y(panel, t, "t2")
+    # shared exon end at 300 — same green-guide column as selected t1
+    pos = QPointF(c.x_of(300), y2)
+    assert c.gene_edge_at(pos) is None or c.gene_edge_at(pos)[1] != "t1"
+    assert c.tracks_hover_cursor(pos) != Qt.CursorShape.SizeHorCursor
+    c.mousePressEvent(_mouse(c, QEvent.Type.MouseButtonPress, pos))
+    assert c._gene_drag is None
+    c.mouseReleaseEvent(_mouse(c, QEvent.Type.MouseButtonRelease, pos))
+    assert t.selected == ["t2"]
+    # own row still drags the newly selected isoform
+    assert c.tracks_hover_cursor(pos) == Qt.CursorShape.SizeHorCursor
+    panel.close()
+
+
 def test_exon_edge_keeps_the_left_right_arrow(qapp, browser):
     """Changing an exon edge shows a left-right arrow, and a tooltip cannot take it."""
     from PySide6.QtCore import QPoint
@@ -631,8 +783,9 @@ def test_exon_edge_cursor_beats_track_height_latch(qapp, browser):
 
 
 def test_exon_edge_cursor_over_lower_tracks(qapp, browser, tmp_path):
-    """Green guides cross every track: left-right cursor must work over BAM too."""
-    from genomeflow.widgets.genome_tracks_view import _is_gene_edit
+    """Green guides cross every track, but the left-right cursor shows only where
+    the edge can be dragged: over another track it stays the plain arrow."""
+    from genomebrowser.widgets.genome_tracks_view import _is_gene_edit
 
     c = browser.canvas
     t = _track(browser)
@@ -650,7 +803,10 @@ def test_exon_edge_cursor_over_lower_tracks(qapp, browser, tmp_path):
     pos = QPointF(c.x_of(1200), y)
     assert c.track_at_y(y) == i_low
     assert not _is_gene_edit(c.tracks[i_low])
-    assert c.tracks_hover_cursor(pos) == Qt.CursorShape.SizeHorCursor
+    assert c.tracks_hover_cursor(pos) != Qt.CursorShape.SizeHorCursor
+    c.mousePressEvent(_mouse(c, QEvent.Type.MouseButtonPress, pos))
+    assert c._gene_drag is None                     # and no drag starts there
+    c.mouseReleaseEvent(_mouse(c, QEvent.Type.MouseButtonRelease, pos))
 
 
 def test_an_edit_keeps_the_other_tracks_pictures(browser):
@@ -812,7 +968,7 @@ def test_add_exon_where_the_mouse_is(browser, monkeypatch):
 
 
 def test_split_exon_finds_splice_sites_or_cuts_plainly(qapp, tmp_path):
-    from genomeflow.widgets import contig_view as cv
+    from genomebrowser.widgets import contig_view as cv
 
     seq = list("C" * 3000)
     seq[1100:1102] = "GT"
@@ -924,7 +1080,8 @@ def test_a_duplicate_isoform_is_never_hidden_and_is_on_the_menu(qapp, browser):
     c = browser.canvas
     t = _track(browser)
     i = c.tracks.index(t)
-    c.set_track_height(i, 28)                  # room for the gene and one transcript
+    # room for the gene and one transcript (the row height is measured, not assumed)
+    c.set_track_height(i, 2 * c._row_h(t) + 8)
     c.show_range(900, 1700)
     qapp.processEvents()
     pos = QPointF(c.x_of(1100), _row_y(browser, t))
@@ -1174,7 +1331,7 @@ def test_flagged_transcript_names_are_red_below_the_model(qapp, browser, monkeyp
     monkeypatch.setattr(QPainter, "drawText", spy)
     c.viewport().repaint()
     got = dict(pens)
-    assert got.get("t2") == "#d6452f" and got.get("t1") != "#d6452f"
+    assert got.get("t2") == "#d7191c" and got.get("t1") != "#d7191c"
     c.set_ann_style({})
 
 
@@ -1290,7 +1447,7 @@ def test_canonical_edges_are_green_through_the_tracks(qapp, browser, tmp_path, m
     orig = QPainter.drawLine
 
     def spy(self, *a):
-        if self.pen().color().name() == "#1e9e5a":
+        if self.pen().color().name() == "#00a6a6":
             lines.append(a)
         return orig(self, *a)
 
@@ -1303,7 +1460,7 @@ def test_canonical_edges_are_green_through_the_tracks(qapp, browser, tmp_path, m
 def test_green_match_marks_only_when_zoomed_in(qapp, browser, tmp_path, monkeypatch):
     from PySide6.QtGui import QPainter
 
-    from genomeflow.widgets import genome_tracks_view as gtv
+    from genomebrowser.widgets import genome_tracks_view as gtv
 
     c = browser.canvas
     t = _track(browser)
@@ -1319,12 +1476,12 @@ def test_green_match_marks_only_when_zoomed_in(qapp, browser, tmp_path, monkeypa
     c.show_range(900, 1700)
     qapp.processEvents()
     c.viewport().repaint()
-    assert "#1e9e5a" in seen
+    assert "#00a6a6" in seen
     seen.clear()
     c.show_range(0, 6000)                       # wider than MATCH_SPAN: none
     qapp.processEvents()
     c.viewport().repaint()
-    assert "#1e9e5a" not in seen
+    assert "#00a6a6" not in seen
 
 
 def test_green_edge_marks_sit_above_the_exon_frame(qapp, browser, tmp_path, monkeypatch):
@@ -1343,7 +1500,7 @@ def test_green_edge_marks_sit_above_the_exon_frame(qapp, browser, tmp_path, monk
         order.append("frame") if self.pen().width() == 2 else None, rect(self, *a))[1])
 
     def fills(self, *a):
-        if len(a) == 2 and hasattr(a[1], "name") and a[1].name() == "#1e9e5a":
+        if len(a) == 2 and hasattr(a[1], "name") and a[1].name() == "#00a6a6":
             order.append("green")
         return fill(self, *a)
 
@@ -1421,13 +1578,13 @@ def test_edge_lines_show_without_any_reads(qapp, browser, monkeypatch):
     vertical = {x0: col for x0, x1, y0, y1, col, _s in lines if x0 == x1 and y0 != y1}
     # vertical colour is canonical only (outer ends stay grey)
     assert vertical.get(round(c.x_of(1000))) == "#808080"
-    assert vertical.get(round(c.x_of(1200))) == "#1e9e5a"
-    assert vertical.get(round(c.x_of(1400))) == "#1e9e5a"
+    assert vertical.get(round(c.x_of(1200))) == "#00a6a6"
+    assert vertical.get(round(c.x_of(1400))) == "#00a6a6"
     t.doc.set_exon_edge("t1", 1, "start", 1380)
     t.sync()
     lines = _spy_lines(c, monkeypatch)
     vertical = {x0: col for x0, x1, y0, y1, col, _s in lines if x0 == x1 and y0 != y1}
-    assert vertical.get(round(c.x_of(1380))) == "#d6452f"        # not GT..AG: red
+    assert vertical.get(round(c.x_of(1380))) == "#d7191c"        # not GT..AG: red
 
 
 def test_intron_support_is_drawn_on_the_intron(qapp, browser, tmp_path, monkeypatch):
@@ -1453,14 +1610,14 @@ def test_intron_support_is_drawn_on_the_intron(qapp, browser, tmp_path, monkeypa
                 if y0 == y1 and x0 == round(c.x_of(a)) and x1 == round(c.x_of(b))]
 
     lines = _spy_lines(c, monkeypatch)
-    assert ("#d6452f", _Qt.PenStyle.DashLine) in intron(lines, 1200, 1400)   # no read
+    assert ("#d7191c", _Qt.PenStyle.DashLine) in intron(lines, 1200, 1400)   # no read
     t.doc.set_exon_edge("t1", 1, "start", 1390)
     t.sync()
     v = c.edge_verdicts(*c.visible_span())
     # RNA matches 1200-1390 but the site is no longer canonical → red verticals
     assert v[1200] is False and v[1390] is False
     lines = _spy_lines(c, monkeypatch)
-    assert ("#1e9e5a", _Qt.PenStyle.SolidLine) in intron(lines, 1200, 1390)  # reads
+    assert ("#00a6a6", _Qt.PenStyle.SolidLine) in intron(lines, 1200, 1390)  # reads
 
 
 def test_without_rna_the_intron_line_is_not_coloured(qapp, browser, monkeypatch):
@@ -1475,8 +1632,8 @@ def test_without_rna_the_intron_line_is_not_coloured(qapp, browser, monkeypatch)
     lines = _spy_lines(c, monkeypatch)
     intron = [(col, st) for x0, x1, y0, y1, col, st in lines
               if y0 == y1 and x0 == round(c.x_of(1200)) and x1 == round(c.x_of(1400))]
-    assert ("#1e9e5a", _Qt.PenStyle.SolidLine) not in intron
-    assert ("#d6452f", _Qt.PenStyle.DashLine) not in intron
+    assert ("#00a6a6", _Qt.PenStyle.SolidLine) not in intron
+    assert ("#d7191c", _Qt.PenStyle.DashLine) not in intron
 
 
 def test_without_reads_a_canonical_splice_site_is_a_right_edge(qapp, browser, tmp_path):
@@ -1511,7 +1668,7 @@ def test_without_reads_a_canonical_splice_site_is_a_right_edge(qapp, browser, tm
 def test_gene_editor_can_accept_gc_ag_and_at_ac(qapp, browser, tmp_path):
     from PySide6.QtCore import QSettings
 
-    from genomeflow.widgets import gene_editor as ge
+    from genomebrowser.widgets import gene_editor as ge
 
     c = browser.canvas
     t = _track(browser)
@@ -1578,7 +1735,7 @@ def test_shift_click_selects_a_range_of_transcripts(browser):
 
 def test_assemble_isoforms_reads_from_the_chosen_mapping_tracks(qapp, browser, tmp_path,
                                                                 monkeypatch):
-    from genomeflow.widgets import gene_editor as ge
+    from genomebrowser.widgets import gene_editor as ge
 
     c = browser.canvas
     t = _track(browser)
@@ -1622,11 +1779,16 @@ def test_assemble_isoforms_reads_from_the_chosen_mapping_tracks(qapp, browser, t
 
 
 def test_isoform_dialog_shift_click_ticks_a_range(qapp):
-    from genomeflow.widgets import gene_editor as ge
+    from genomebrowser.widgets import gene_editor as ge
 
     found = [gm.IsoformCandidate("exon skipping", f"e{k}", [(0, 10), (50, 60)], 5, "t",
                                  "+", (10, 50)) for k in range(5)]
     d = ge.IsoformDialog(gm.Gene("g", "c"), found)
+    # the number each isoform has on the track ("1. exon skipping (5)")
+    assert d.table.horizontalHeaderItem(1).text() == "Isoform"
+    assert [d.table.item(r, 1).text() for r in range(5)] == [f"Isoform {k}" for k in
+                                                             range(1, 6)]
+    assert not d.add_button.isEnabled()               # nothing ticked: nothing to add
     for b in d.ticks:
         b.setChecked(False)
     d._toggle(1, 1, shift=False)
@@ -1634,6 +1796,35 @@ def test_isoform_dialog_shift_click_ticks_a_range(qapp):
     assert d.ticked_rows() == {1, 2, 3}
     d._toggle(0, 1, shift=True)                 # from 3 back to 0: all off like row 0's flip
     assert d.ticked_rows() == {0, 1, 2, 3}
+    assert d.add_button.isEnabled() and d.add_button.text() == "Add 4 isoforms"
+
+
+def test_isoform_dialog_checks_column(qapp):
+    """Each predicted isoform gets a clicked transcript's checks: splice sites and
+    intron reads, ✓ when all pass, the first problem (and how many more) otherwise."""
+    from genomebrowser.widgets import gene_editor as ge
+
+    ref = "A" * 10 + "GT" + "A" * 36 + "AG" + "A" * 10 + "GC" + "A" * 26 + "AC" + "A" * 20
+    fetch = lambda s, e: ref[s:e]
+    good = gm.IsoformCandidate("read-based", "a", [(0, 10), (50, 60)], 5, "", "+")
+    bad = gm.IsoformCandidate("read-based", "b", [(0, 10), (50, 60), (90, 110)], 5, "",
+                              "+")
+    support = {(10, 50): 9}
+    for c in (good, bad):
+        ge.candidate_checks(c, fetch, support)
+    assert [i.text for i in good.issues if "Intron" in i.text] == []
+    assert good.introns_in_reads == 1
+    texts = [i.text for i in bad.issues if "Intron" in i.text]
+    assert any("GC…AC" in t for t in texts) and any("no read support" in t for t in texts)
+    d = ge.IsoformDialog(gm.Gene("g", "c"), [good, bad])
+    assert d.table.horizontalHeaderItem(6).text() == "Checks"
+    good.issues = []
+    d._fill([good, bad])
+    assert d.table.item(0, 6).text() == "✓"
+    cell = d.table.item(1, 6)
+    assert cell.text().startswith("✕ Intron 2: GC-AC") and "(+" in cell.text()
+    assert "Introns seen in the reads: 1 / 2" in cell.toolTip()
+    assert "no reads" in cell.toolTip()
 
 
 def test_transcripts_are_drawn_in_name_order(browser):
@@ -1653,7 +1844,7 @@ def test_transcripts_are_drawn_in_name_order(browser):
 
 
 def test_assemble_isoforms_from_the_gene_bar(qapp, browser, tmp_path, monkeypatch):
-    from genomeflow.widgets import gene_editor as ge
+    from genomebrowser.widgets import gene_editor as ge
 
     c = browser.canvas
     t = _track(browser)
@@ -1671,7 +1862,10 @@ def test_assemble_isoforms_from_the_gene_bar(qapp, browser, tmp_path, monkeypatc
     monkeypatch.setattr(ge.IsoformDialog, "exec", lambda self: (seen.append(self.found), 0)[1])
     browser.genes.assemble_isoforms()
     [cand] = seen[0]
-    assert cand.kind == "read-based" and cand.exons[1] == (1440, 1600)
+    ex = gm.merge_intervals(cand.exons)
+    # assembled from the reads (StringTie's way), its ends from the transcript
+    assert cand.source == "assembled" and (1200, 1440) in list(zip([x[1] for x in ex],
+                                                              [y[0] for y in ex[1:]]))
 
 
 def test_to_check_list_and_stepping(qapp, browser):
@@ -1683,19 +1877,20 @@ def test_to_check_list_and_stepping(qapp, browser):
     assert set(g.review.flags) == {"g1", "g2"}             # both: an mRNA without a CDS
     checked = dict(g.review._checked)
     p = g.panel
-    p.pages.setCurrentIndex(p.PAGE_CHECK)
-    assert [f.tid for f in p.checks.flags] == ["t1", "t2"]
-    assert "To check · 2" in p.seg.buttons[p.PAGE_CHECK].text()
-    p.checks.kind.setCurrentIndex(p.checks.kind.findData("splice"))
-    assert p.checks.flags == [] and "No gene fails" in p.checks.empty.text()
-    p.checks.kind.setCurrentIndex(0)
+    p.set_queue("check")
+    g.refresh()
+    assert [r[5] for r in p.list.model.rows] == ["t1", "t2"]
+    assert p.list.count.text() == "2"
+    assert p.list.count.tip_lines == ["2 genes with problems"]
     g.check_picked("t2")
-    assert t.selected == ["t2"] and p.pages.currentIndex() == p.PAGE_GENE
-    assert p.queue.currentData() == "check" and p.position.text() == "2 / 2"
+    assert t.selected == ["t2"]
+    assert p.mode() == "check" and p.list.count.text() == "2 / 2"
+    assert p.list.count.tip_lines == ["2 of 2 genes with problems"]
+    assert p.list.view.selectionModel().isSelected(p.list.model.index(1))
     assert not g.step_queue(1)                             # nothing after it
     p.set_queue("all")
     assert g.step_queue(-1) and t.selected == ["t1"]
-    assert p.position.text() == "1 / 2"
+    assert p.list.count.text() == "1 / 2"
     # an edit re-checks only that gene
     t.doc.set_tag("t1", "Approved")
     t.sync()
@@ -1735,3 +1930,507 @@ def test_stepping_crosses_to_the_next_sequence(qapp, tmp_path):
     g.next_problem()                       # both lack a CDS; the next one is on chr2
     assert t.selected == ["tb"]
     panel.close()
+
+
+def test_short_issue_texts():
+    t = gm.Transcript("t", "+", exons=[(0, 100), (200, 300), (400, 500)])
+    s = gene_editor.short_issue
+    assert s("Intron 301–400 is GC…AG, not GT…AG / AT…AC", t) == "Intron 2: GC-AG (alternative)"
+    assert s("Intron 101–200 has no read support", t) == "Intron 1: no reads"
+    assert s("Starts with TCA, not ATG") == "Start codon: TCA"
+    assert s("Stop codon inside the CDS (codon 5)") == "Early stop: codon 5"
+    assert s("mRNA without a CDS") == "No CDS"
+
+
+def test_card_lists_the_isoforms_the_window_shows(qapp, browser, tmp_path, monkeypatch):
+    """The isoforms are rows right on the card (qian 2026-11-23): the same list as
+    the Isoforms window, a click shows one on the track, Add adds it."""
+    from PySide6.QtWidgets import QDialog
+
+    c = browser.canvas
+    t = _track(browser)
+    sam = tmp_path / "r.sam"
+    rows = ["@SQ\tSN:chr1\tLN:6000"]
+    for k in range(4):        # reads splice 1450-1550 inside the second exon
+        rows.append(f"r{k}\t0\tchr1\t1401\t60\t50M100N50M\t*\t0\t0\t{'A' * 100}\t*")
+    sam.write_text("\n".join(rows) + "\n")
+    _add_reads(qapp, c, sam)
+    c.show_range(1000, 1700)
+    t.select("t1")
+    browser.genes.refresh()
+    p = browser.genes.panel
+    items = [p.fixes.item(i) for i in range(p.fixes.count())]
+    iso = [it for it in items if it.data(gene_editor._ISO_IDX) is not None]
+    assert iso and len(iso) == len(p._card_isos)
+    k = next(i for i, x in enumerate(p._card_isos)
+             if gm.merge_intervals(x.exons) == [(1000, 1200), (1400, 1450), (1550, 1600)])
+    row = iso[k]
+    assert row.text().startswith(f"Isoform {k + 1}: ") and "reads" in row.text()
+    # "(8 reads, 23%)" at the end, no "·" (qian 2026-11-24)
+    assert "·" not in row.text()
+    assert re.search(r" \([\d,]+ reads, \d+%\)$", row.text())
+    # no ✓ / Add at its end: the text has the whole width (qian 2026-11-24)
+    assert not row.data(gene_editor._ADD) and not row.data(gene_editor._TAIL)
+    # the window lists the same ones, in the same order
+    seen = []
+
+    def run(dialog):
+        seen.append([gm.merge_intervals(x.exons) for x in dialog.found])
+        return QDialog.DialogCode.Rejected
+
+    monkeypatch.setattr(gene_editor.IsoformDialog, "exec", run)
+    browser.genes.assemble_isoforms()
+    assert seen[0] == [gm.merge_intervals(x.exons) for x in p._card_isos]
+    # hovering shows it on the track, leaving the rows hides it (qian 2026-11-24)
+    p._hover_fix(row)
+    assert t.previews and t.preview_on == {0} and row.data(gene_editor._SHOWN)
+    shown = [x for xs in t.previews.values() for x in xs]
+    assert len(shown) == 1 and shown[0] is p._card_isos[k]       # only the hovered one
+    p._hover_left()
+    assert not t.previews
+    p._add_hit = False
+    p._preview_fix(row)                     # a click (not on Add) shows it too
+    assert t.previews
+    p._hover_left()
+    # a double click (or Add) adds it
+    p._apply_fix(row)
+    assert len(t.doc.genes["g1"].transcripts) == 2
+
+
+def test_card_isoform_row_counts_as_the_window_does(qapp, browser, tmp_path):
+    """A junction below the window's floor (5% of the gene's strongest) gives no
+    card row: the row and the window always agree (qian 2026-11-23)."""
+    c = browser.canvas
+    t = _track(browser)
+    sam = tmp_path / "r.sam"
+    rows = ["@SQ\tSN:chr1\tLN:6000"]
+    for k in range(80):       # the model's own intron, well supported
+        rows.append(f"a{k}\t0\tchr1\t1151\t60\t50M200N50M\t*\t0\t0\t{'A' * 100}\t*")
+    for k in range(3):        # 3 reads, under 5% of 80: not an isoform
+        rows.append(f"r{k}\t0\tchr1\t1401\t60\t50M100N50M\t*\t0\t0\t{'A' * 100}\t*")
+    sam.write_text("\n".join(rows) + "\n")
+    _add_reads(qapp, c, sam)
+    c.show_range(1000, 1700)
+    t.select("t1")
+    browser.genes.refresh()
+    p = browser.genes.panel
+    assert not any(p.fixes.item(i).data(gene_editor._ISO_IDX) is not None
+                   for i in range(p.fixes.count()))
+
+
+def test_combined_isoforms_marks_the_source():
+    import numpy as np
+
+    from genomebrowser.widgets import gene_editor as ge
+
+    tr = gm.Transcript("t", "+", exons=[(0, 100), (200, 300), (400, 500)])
+    g = gm.Gene("g", "c", transcripts=[tr])
+    cov = np.full(500, 20.0)
+    cov[100:200] = 0
+    cov[300:400] = 0
+    junctions = {(100, 200): 30, (300, 400): 30, (100, 400): 12}   # skips exon 2
+    found = ge.combined_isoforms(g, junctions, cov, 0, tr)
+    skip = [x for x in found if [(a, b) for a, b in gm.merge_intervals(x.exons)]
+            == [(0, 100), (400, 500)]]
+    assert skip and skip[0].source == "both" and skip[0].kind == "exon skipping"
+
+
+def test_short_issue_for_reads_splicing_elsewhere():
+    from genomebrowser.widgets.gene_editor import short_issue
+
+    assert short_issue("Intron 201–252 has weak read support: 2 reads, while 16 "
+                       "splice 198–252") == "Intron: reads splice elsewhere"
+
+
+def test_edits_save_by_themselves(qapp, browser):
+    g = browser.genes
+    t = _track(browser)
+    t.select("t1")
+    g.set_tag("Needs review")
+    assert t.doc.unsaved
+    g._autosave_now()
+    assert not t.doc.unsaved and "Needs review" in t.path.read_text()
+    assert g.panel.unsaved.isHidden()            # saved silently
+
+
+def test_a_row_hover_card_goes_when_the_mouse_leaves_the_row(qapp):
+    from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+    from PySide6.QtGui import QHelpEvent, QMouseEvent
+    from PySide6.QtWidgets import QListWidget
+    from genomebrowser.widgets.track_item_popup import install_tooltip_cards
+
+    cards = install_tooltip_cards(qapp)
+    lst = QListWidget()
+    for k in range(3):
+        lst.addItem(f"row {k}")
+        lst.item(k).setToolTip(f"tip {k}")
+    lst.resize(200, 200)
+    lst.show()
+    vp = lst.viewport()
+    r0 = lst.visualItemRect(lst.item(0))
+    ev = QHelpEvent(QEvent.Type.ToolTip, r0.center(), vp.mapToGlobal(r0.center()))
+    cards.eventFilter(vp, ev)
+    assert cards._tip is not None and cards._tip.isVisible()
+    first = cards._tip
+    r1 = lst.visualItemRect(lst.item(1))
+    cards.eventFilter(vp, QHelpEvent(QEvent.Type.ToolTip, r1.center(),
+                                     vp.mapToGlobal(r1.center())))
+    assert not first.isVisible()                 # one card at a time
+    move = QMouseEvent(QEvent.Type.MouseMove, QPointF(r1.center().x(), 190),
+                       QPointF(vp.mapToGlobal(QPoint(r1.center().x(), 190))),
+                       Qt.MouseButton.NoButton, Qt.MouseButton.NoButton,
+                       Qt.KeyboardModifier.NoModifier)
+    cards.eventFilter(vp, move)
+    assert cards._tip is None                    # off the row: gone at once
+    lst.close()
+
+
+def test_clicking_an_intron_warning_widens_its_edge_lines(qapp, browser):
+    g = browser.genes
+    t = _track(browser)
+    t.select("t1")
+    g.refresh()
+    _g, tr = t.doc.find("t1")
+    s, e = tr.introns()[0]
+    from PySide6.QtWidgets import QListWidgetItem
+
+    item = QListWidgetItem("Intron 1: no reads")
+    item.setData(Qt.ItemDataRole.UserRole, s)
+    g.panel._go_to_issue(item)
+    assert g.canvas.focus_edges == {s, e}
+    browser.grab()                                # drawn with the wide lines
+    t.select("t2")
+    g.refresh()
+    assert not g.canvas.focus_edges
+
+
+def test_alternative_splice_sites_are_violet_not_red():
+    from genomebrowser.widgets.gene_editor import _KIND_COLOR, short_issue
+    from genomebrowser.widgets.gene_review import issue_kind
+
+    gc = "Intron 101–200 is GC…AG, not GT…AG"
+    at = "Intron 101–200 is AT…AC, not GT…AG"
+    other = "Intron 101–200 is AA…AG, not GT…AG"
+    assert issue_kind(gc) == issue_kind(at) == "minor"
+    assert issue_kind(other) == "splice"
+    assert _KIND_COLOR["minor"] != _KIND_COLOR["splice"]
+    assert short_issue(gc) == "Intron: GC-AG (alternative)"
+    assert short_issue(other) == "Intron: AA-AG"
+
+
+def test_an_approved_gene_with_warnings_shows_approved_in_the_list(qapp, browser):
+    g = browser.genes
+    t = _track(browser)
+    t.doc.delete_exon("t1", 0)              # something to flag would be enough;
+    t.sync()                                # any flagged transcript will do
+    g.review.schedule()
+    g.review.finish_now()
+    flagged = [f.tid for fs in g.review.flags.values() for f in fs]
+    assert flagged
+    tid = flagged[0]
+    t.doc.set_tag(tid, "Approved")
+    t.sync()
+    g.review.schedule()
+    g.review.finish_now()
+    for mode in ("all", "check"):
+        g.panel.set_queue(mode)
+        rows = [r for r in g.panel.list.model.rows if r[5] == tid]
+        assert rows and rows[0][2] == "Approved", (mode, rows)
+
+
+def test_a_queued_list_fit_after_the_page_is_gone_does_not_raise(qapp, browser):
+    from shiboken6 import delete
+
+    lst = browser.genes.panel.list
+    area = lst._scroll_area()
+    assert area is not None
+    lst._fit_later()                      # queued, then the page goes first
+    delete(area)
+    lst._fit_now()                        # no "already deleted" RuntimeError
+    assert lst._outer is None or lst._scroll_area() is not area
+
+
+def test_the_rename_window_is_wide_enough_for_a_long_id(qapp):
+    """Rename / Tag windows open about 420 px wide (qian), wider for a longer ID."""
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QInputDialog
+
+    from genomebrowser.widgets.dialogs import InputDialog
+
+    widths = []
+
+    def answer():
+        for w in qapp.topLevelWidgets():
+            if isinstance(w, (QInputDialog, InputDialog)) and w.isVisible():
+                widths.append(w.width())
+                w.accept()
+
+    QTimer.singleShot(200, answer)
+    assert gene_editor._ask_text(None, "Rename transcript", "Transcript ID:",
+                                 "BLGH_07019-mRNA-1") == ("BLGH_07019-mRNA-1", True)
+    QTimer.singleShot(200, answer)
+    gene_editor._ask_text(None, "Rename transcript", "Transcript ID:", "X" * 60)
+    assert widths[0] >= 420 and widths[1] > widths[0]
+
+
+def test_a_long_name_takes_two_lines_at_most_with_the_middle_hidden(qapp):
+    """The gene info name: whole width, two lines at most, '…' in the middle."""
+    from PySide6.QtGui import QFontMetrics
+
+    w = gene_editor._NameTitle("")
+    w.setWordWrap(True)
+    w.resize(220, 40)
+    w.show()
+    w.set_name("BLGH_07019-mRNA-1" * 4, mark="✕ ", color="#d7191c")
+    qapp.processEvents()
+    assert "…" in w.text()
+    line = QFontMetrics(w.font()).lineSpacing()
+    assert w.heightForWidth(220) <= 2 * line + 6
+    w.set_name("t1")
+    assert "<b>t1</b>" in w.text()
+    w.close()
+
+
+def test_predicted_isoforms_are_drawn_in_their_number_order(qapp, browser):
+    """Previews 1., 2., 3. … go down in that order, whatever their starts (qian:
+    "why 5 is above 3")."""
+    t = _track(browser)
+    g = t.doc.genes["g1"]
+    tr = g.transcripts[0]
+    cands = []
+    for k, s0 in enumerate((1100, 1000, 1050)):    # starts not in number order
+        ex = [(s0, 1200)] + [e for e in tr.exons if e[0] >= 1200]
+        if len(ex) < 2:
+            ex = [(s0, 1150), (1300, 1400)]
+        cands.append(gm.IsoformCandidate("read-based", f"c{k}", ex, 5, tr.id, tr.strand))
+    t.set_previews("g1", cands)
+    rows = {it.info["_preview"]: r for it, r in t.fetch("chr1", 0, 6000)
+            if "_preview" in it.info}
+    assert rows[0] < rows[1] < rows[2]
+
+
+def test_show_orfs_draws_them_hides_on_a_click_and_a_double_click_sets_the_cds(
+        qapp, browser, monkeypatch):
+    """Right-click › Show ORFs: the transcript's ORFs drawn under it (longest first,
+    the ORF thick), gone after a click elsewhere; a double click on one makes it
+    the CDS (one undoable edit)."""
+    from PySide6.QtWidgets import QApplication
+
+    from genomebrowser.backends import gene_models as gm
+
+    c = browser.canvas
+    t = _track(browser)
+    c.show_range(900, 3600)
+    qapp.processEvents()
+    t.select("t1")
+    monkeypatch.setattr(gm, "ORF_MIN_AA", 5)
+    tr = t.doc.find("t1")[1]
+    want = gm.transcript_orfs(tr, c._reference_bases(), 5)
+    assert want, "the test reference needs an ORF in t1"
+    browser.genes.show_orfs()
+    shown = [it for it, _r in t.fetch("chr1", 0, 6000) if it.info.get("_preview") is not None]
+    assert [it.name.split(" ·")[0] for it in shown] == [f"ORF{k + 1}" for k in range(len(want))]
+    assert shown[0].thick and t.preview_on == set(range(len(want)))
+    # each bar only as long as its ORF (RepeatViewer's look), green
+    assert [(it.start, it.end) for it in shown] == [
+        (min(a for a, _b in w[1]), max(b for _a, b in w[1])) for w in want]
+    assert all(it.info.get("_orf") for it in shown)
+
+    def row_y(pred):
+        c.grab()
+        i = c.tracks.index(t)
+        top, _h = c._extra_spans[i]
+        row = next(r for it, r in t.fetch("chr1", 0, 6000) if pred(it))
+        goal = top + row * c._row_h(t) + 3
+        for y in range(0, 900):
+            p = QPointF(c.label_w + 5, y)
+            hit = c._header_y(p)
+            if hit is not None and c.in_header(p) and c.track_at_y(hit) == i and hit >= goal:
+                return float(y)
+        raise AssertionError("row not on screen")
+
+    # a click elsewhere hides them
+    empty = QPointF(c.x_of(3500), row_y(lambda it: it.info.get("_tid") == "t1"))
+    QApplication.sendEvent(c.viewport(), _mouse(c, QEvent.Type.MouseButtonPress, empty))
+    QApplication.sendEvent(c.viewport(), _mouse(c, QEvent.Type.MouseButtonRelease, empty))
+    assert not t.previews and browser.genes._orfs is None
+    # shown again: a double click on ORF 1 makes it the CDS
+    t.selected = []
+    t.select("t1")
+    browser.genes.show_orfs()
+    s, cds, _aa, _done, _f = want[0]
+    a, b = cds[0]
+    pos = QPointF(c.x_of((a + b) / 2), row_y(lambda it: it.info.get("_preview") == 0))
+    for kind in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease,
+                 QEvent.Type.MouseButtonDblClick, QEvent.Type.MouseButtonRelease):
+        QApplication.sendEvent(c.viewport(), _mouse(c, kind, pos))
+    tr = t.doc.find("t1")[1]
+    assert gm.merge_intervals(tr.cds) == gm.merge_intervals(cds) and tr.strand == s
+    assert t.doc.done[-1].label == "Set CDS from ORF" and not t.previews
+
+
+def test_find_orfs_one_per_stop_longest_first():
+    from genomebrowser.backends import gene_models as gm
+
+    seq = "CC" + "ATG" + "AAA" * 3 + "ATG" + "CCC" * 2 + "TAA" + "G" + "ATG" + "GGG" * 6
+    got = gm.find_orfs(seq, 2)
+    # the stopped ORF from its first ATG (not the inner one), the open one cut to codons
+    assert (2, 26, True) in got and not any(a == 14 for a, _b, _d in got)
+    assert any(not done for _a, _b, done in got)
+    assert got == sorted(got, key=lambda o: -(o[1] - o[0]))
+
+
+def test_te_overlap_on_the_card_and_its_threshold(qapp, browser, tmp_path, monkeypatch):
+    """A RepeatMasker .out over GeneA's exons: a ✕ "Overlaps TE" line on the card and
+    the transcript named red; Genes › TE overlap… sets the share (0 = off)."""
+    out = tmp_path / "genome.fa.out"
+    out.write_text(
+        "  781   20.6  9.6  3.4  chr1          1001     1200 (9600) + Copia1   "
+        "LTR/Copia               1    200    (0)    1\n")
+    from PySide6.QtCore import QSettings
+
+    QSettings().remove(gene_editor._TE_SHARE_KEY)       # the default, 30%
+    c = browser.canvas
+    t = _track(browser)
+    t.select("t1")
+    browser.genes.refresh()
+    p = browser.genes.panel
+    rows = [p.issues.item(i).text() for i in range(p.issues.count())]
+    assert not any(r.startswith("Overlaps TE") for r in rows)     # no .out: off
+    c.add_track(gt.open_track(out))
+    qapp.processEvents()
+    browser.genes.refresh()
+    rows = [p.issues.item(i).text() for i in range(p.issues.count())]
+    assert "Overlaps TE: 50% of exons (LTR · Copia)" in rows
+    # the problem-gene list (checked again once the .out is loaded) and the red name
+    g = browser.genes
+    g.review.schedule()
+    g.review.finish_now()
+    kinds = {k for fs in g.review.flags.values() for f in fs if f.tid == "t1"
+             for k in f.kinds}
+    assert "te" in kinds
+    it = next(x for x, _row in t.fetch(c.model.ref_id, 1000, 1600)
+              if x.info.get("_tid") == "t1")
+    assert c._gene_flagged(t, it, support=None)
+    assert "te" in t._flag_kinds["t1"]
+    from genomebrowser.widgets.gene_review import issue_kind
+    assert issue_kind(rows[rows.index("Overlaps TE: 50% of exons (LTR · Copia)")]) == "te"
+    monkeypatch.setattr(QInputDialog, "getInt", staticmethod(lambda *a, **k: (60, True)))
+    p.ask_te_share()
+    assert gene_editor.te_overlap_share() == 0.6
+    rows = [p.issues.item(i).text() for i in range(p.issues.count())]
+    assert not any(r.startswith("Overlaps TE") for r in rows)
+    monkeypatch.setattr(QInputDialog, "getInt", staticmethod(lambda *a, **k: (30, True)))
+    p.ask_te_share()
+    assert c.te_share == 0.3
+    rows = [p.issues.item(i).text() for i in range(p.issues.count())]
+    assert "Overlaps TE: 50% of exons (LTR · Copia)" in rows
+    QSettings().remove(gene_editor._TE_SHARE_KEY)
+
+
+def test_confirmed_names_green_and_alternative_site_lines_violet(qapp, browser, monkeypatch):
+    """A confirmed gene's model says "· Confirmed" (not "· Approved"), and approved /
+    confirmed names are green on the track and the card whatever the checks say; the
+    guide lines of an alternative (□ GC-AG) splice site are violet, not red (qian)."""
+    from genomebrowser.ui import palette
+    from genomebrowser.widgets import genome_tracks_view as tv
+
+    c = browser.canvas
+    t = _track(browser)
+    t.select("t1")
+    browser.genes.refresh()
+    browser.genes.panel.approve.click()
+    it = next(x for x, _row in t.fetch(c.model.ref_id, 1000, 1600)
+              if x.info.get("_tid") == "t1")
+    assert it.name.endswith("· Approved")
+    green = QColor(palette.get("approved"))
+    # t1 has no CDS (a ✕ check fails), still green once approved
+    assert c._name_pen(t, it, True) == green
+    assert tv._status_name(it, frozenset()) == it.name
+    assert tv._status_name(it, frozenset({"g1"})).endswith("· Confirmed")
+    title = browser.genes.panel.title.text()
+    assert palette.get("approved") in title
+    monkeypatch.setattr(browser.genes, "confirmed_genes", lambda t=None: frozenset({"g1"}))
+    c.confirmed_genes = browser.genes.confirmed_genes
+    drawn = []
+    orig = QPainter.drawText
+
+    def spy(self, *a):
+        if a and isinstance(a[-1], str) and a[-1].startswith("t1"):
+            drawn.append((a[-1], self.pen().color().name()))
+        return orig(self, *a)
+
+    monkeypatch.setattr(QPainter, "drawText", spy)
+    c.viewport().repaint()
+    assert ("t1 · Confirmed", green.name()) in drawn
+    monkeypatch.setattr(QPainter, "drawText", orig)
+    # an alternative splice site: its edges are "minor" (violet lines), not False (red)
+    sites = [gm.SpliceSite(1200, 1400, "GC", "AG", False)]
+    monkeypatch.setattr(c, "_splice_sites_of", lambda *a: sites)
+    v = c.edge_verdicts(800, 1800, minor=True)
+    assert v[1200] == "minor" and v[1400] == "minor"
+    assert c.edge_verdicts(800, 1800)[1200] is False       # other callers: as before
+    c.viewport().repaint()
+
+
+def test_cancel_on_mark_as_a_problem_leaves_the_button_off(qapp, browser, monkeypatch):
+    """Problem › Cancel marks nothing, and the button is not left red (qian)."""
+    t = _track(browser)
+    t.select("t2")
+    browser.genes.refresh()
+    p = browser.genes.panel
+    assert p.weak.isChecked()                  # red: no CDS
+    p.weak.click()                             # "not a problem": off
+    assert not p.weak.isChecked()
+    assert t.doc.find("t2")[1].attrs.get(gene_editor.gm.FLAG_KEY) == "ok"
+    monkeypatch.setattr(gene_editor, "_ask_unsure", lambda *a, **k: ("", False))
+    p.weak.click()                             # asks why; Cancel
+    assert not p.weak.isChecked()
+    assert t.doc.find("t2")[1].attrs.get(gene_editor.gm.FLAG_KEY) == "ok"
+    monkeypatch.setattr(gene_editor, "_ask_unsure", lambda *a, **k: ("weak RNA", True))
+    p.weak.click()
+    assert p.weak.isChecked()
+    assert t.doc.find("t2")[1].attrs.get(gene_editor.gm.FLAG_KEY) == "problem"
+
+
+def test_mark_as_a_problem_dialog_heading(qapp):
+    d = gene_editor.UnsureDialog(None, "")
+    texts = [w.text() for w in d.findChildren(gene_editor.QLabel)]
+    assert "Why is it a problem?" in texts and "Mark as a problem" not in texts
+    assert d.windowTitle() == "Mark as a problem"
+    d.deleteLater()
+
+
+def test_curate_page_says_how_to_start_without_an_editing_track(qapp, tmp_path):
+    """No annotation open for editing: the Curate page is not blank; it says what to
+    do, with Edit <annotation> for each one loaded (qian)."""
+    fa = tmp_path / "g.fa"
+    fa.write_text(">chr1\n" + "A" * 3000 + "\n")
+    ann = tmp_path / "ann.gff3"
+    ann.write_text("chr1\t.\tgene\t101\t600\t.\t+\t.\tID=g1\n"
+                   "chr1\t.\tmRNA\t101\t600\t.\t+\t.\tID=t1;Parent=g1\n"
+                   "chr1\t.\texon\t101\t600\t.\t+\t.\tParent=t1\n")
+    session = tmp_path / "g.fa_browser.rvgb"
+    gt.write_session(session, fa, [{"path": str(ann), "name": "ann.gff3", "settings": {}}])
+    panel = cv.ContigViewPanel(session)
+    panel.resize(1200, 700)
+    panel.show()
+    try:
+        _wait(qapp, panel, 1)
+        g = panel.genes
+        g.refresh()
+        assert g.track() is None
+        assert g.section.holder.isVisibleTo(panel) or not g.section.holder.isHidden()
+        assert not g.empty.isHidden() and g.panel.isHidden()
+        texts = [b.text() for b in g.empty.findChildren(QPushButton)]
+        assert texts == ["Edit ann.gff3"]
+        assert "Choose an annotation below" in g.empty.note.text()
+        edit = next(b for b in g.empty.findChildren(QPushButton)
+                    if b.text() == "Edit ann.gff3")
+        edit.click()
+        _wait(qapp, panel, 2)
+        g.refresh()
+        assert g.track() is not None
+        assert g.empty.isHidden() and not g.panel.isHidden()
+    finally:
+        panel.close()

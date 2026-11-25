@@ -6,7 +6,8 @@ import json
 
 import pytest
 
-from genomeflow.backends import gene_models as gm
+from genomebrowser.backends import gene_models as gm
+from genomebrowser.backends import genome_tracks as gt
 
 #         0         1         2         3         4         5
 #         012345678901234567890123456789012345678901234567890123456789
@@ -262,7 +263,7 @@ def test_a_new_gene_lands_in_order(doc):
            if "\tgene\t" in ln]
     assert ids == ["g1", "mid", "g2"]
     doc.new_gene("chr2", "-", [(1, 5)], name="elsewhere")
-    assert "chr2\tGenomeFlow\tgene\t2\t5" in doc.text()
+    assert "chr2\tGenomeBrowser\tgene\t2\t5" in doc.text()
 
 
 def test_split_and_merge(doc):
@@ -418,7 +419,7 @@ def test_start_curation_keeps_the_source_and_resumes(tmp_path):
 
 
 def test_blocks_of_closes_small_deletions():
-    from genomeflow.backends.genome_tracks import TrackItem
+    from genomebrowser.backends.genome_tracks import TrackItem
 
     it = TrackItem(0, 500, "+", blocks=[(0, 100, 0), (103, 200, 0), (400, 500, 0)])
     assert gm.blocks_of(it) == [(0, 200), (400, 500)]
@@ -838,3 +839,81 @@ def test_assemble_keeps_strong_junctions_outside_the_deepest_pileup():
     for a, b in ((1000, 1200), (1400, 1600)):
         cov[a - 900:b - 900] = 5
     assert gm.assemble_isoforms(g, junctions, cov, 900) == []
+
+
+def test_an_intron_most_reads_splice_elsewhere_is_not_supported():
+    from genomebrowser.backends import gene_models as gm
+
+    t = gm.Transcript("t", strand="-", exons=[(100, 200), (252, 400)])
+    # 16 reads splice 3 bases to the left, 2 at the model's own ends
+    sup = {(197, 252): 16, (200, 252): 2}
+    assert gm.intron_supported(sup, 200, 252) == 0
+    texts = [i.text for i in gm.check_transcript(t, None, sup)]
+    assert any("weak read support" in x and "198–252" in x for x in texts)
+    ev = gm.review(t, [], sup, set())
+    assert ev.supported == 0 and ev.suggestions[0].start == 197
+    # a minor junction beside a strong exact one: still supported
+    assert gm.intron_supported({(200, 252): 16, (197, 252): 2}, 200, 252) == 16
+    assert ev.suggestions[0].text.startswith("Improve intron 1: reads splice 198–252")
+    # its share counts every read splicing across the intron: 16 of 18
+    assert ev.suggestions[0].share == pytest.approx(16 / 18)
+    assert ev.suggestions[0].text.endswith("(16 reads, 89%)")
+
+
+@pytest.mark.parametrize("strand", ["+", "-"])
+def test_isoform_change_names_every_kind(strand):
+    """Each kind of change a predicted isoform can have is named by itself (exons
+    and introns counted 5' to 3' of the closest transcript)."""
+    t = gm.Transcript("t1", strand, exons=[(0, 100), (200, 300), (400, 500), (600, 700)])
+    g = gm.Gene("g", "chr1", strand, transcripts=[t])
+    rest = [(400, 500), (600, 700)]
+    n1, n2 = (1, 2) if strand == "+" else (3, 3)      # intron 1 / exon 2 of the + gene
+    cases = {
+        "skips exon": [(0, 100)] + rest,
+        "deletes intron": [(0, 300)] + rest,
+        f"other splice site of intron {n1}": [(0, 100), (220, 300)] + rest,
+        f"other splice site of intron {n1} ": [(0, 80), (200, 300)] + rest,
+        f"new exon in intron {n1}": [(0, 100), (130, 160), (200, 300)] + rest,
+        f"new intron in exon {n2}": [(0, 100), (200, 250), (270, 300)] + rest,
+        "other start or end": [(-300, -200), (200, 300)] + rest,
+        "other start or end ": [(50, 100), (200, 300), (400, 500), (600, 650)],
+    }
+    for want, ex in cases.items():
+        introns = tuple((a[1], b[0]) for a, b in zip(ex, ex[1:]))
+        got, closest = gm._against_annotation(g, ex, introns)
+        assert want.strip() in got and closest == "t1", (want, got)
+        assert "new splice junction" not in got
+
+
+def test_te_overlap_names_the_main_te_type(tmp_path):
+    """With a RepeatMasker .out loaded, a transcript whose CDS TEs cover 30% or more
+    gets a ✕ "Overlaps TE" naming the TE type covering most of it; simple repeats do
+    not count, and without a RepeatMasker track the check is off (qian 2026-11-24)."""
+    out = tmp_path / "genome.fa.out"
+    out.write_text(
+        "   SW   perc perc perc  query      position in query           matching   "
+        "repeat              position in  repeat\n"
+        "score   div. del. ins.  sequence    begin     end    (left)    repeat     "
+        "class/family         begin  end (left)   ID\n\n"
+        "  781   20.6  9.6  3.4  chr1          1101     1250 (9600) C TRIM24   "
+        "Ty3_gypsy/OTA/Athila (2052)    320      1    1\n"
+        "  539   21.4  6.9  5.0  chr1          1251     1300 (8784) + Elbe3    "
+        "DNA/hAT-Ac            363    582 (6976)    2\n"
+        "  300   10.0  0.0  0.0  chr1          1401     1600 (8784) + (AT)n    "
+        "Simple_repeat            1    200    (0)    3\n")
+    rm = gt.open_track(out)
+    t = gm.Transcript("t", strand="+", exons=[(1000, 1300), (1400, 1600)],
+                      cds=[(1000, 1300), (1400, 1600)])
+    hits = gm.te_hits([rm], "chr1", t.start, t.end)
+    assert sorted(h[2] for h in hits) == ["DNA/hAT-Ac", "Ty3_gypsy/OTA/Athila"]
+    assert gm.te_hits([], "chr1", 0, 10) is None              # no .out: off
+    assert gm.te_hits([rm], "Chr1", t.start, t.end) == hits   # chr names matched
+    texts = [i.text for i in gm.check_transcript(t, None, None, te=hits)]
+    # 200 of 500 CDS bases (40%), Ty3_gypsy covering most
+    assert "Overlaps TE: 40% of CDS (LTR · Ty3_gypsy)" in texts
+    assert not [x for x in gm.check_transcript(t, None, None, te=hits, te_share=0.5)
+                if x.text.startswith("Overlaps TE")]
+    assert not [x for x in gm.check_transcript(t, None, None, te=hits, te_share=0)
+                if x.text.startswith("Overlaps TE")]
+    nc = gm.Transcript("n", strand="+", kind="ncRNA", exons=[(1100, 1300)])
+    assert gm.te_overlap(nc, hits).text == "Overlaps TE: 100% of exons (LTR · Ty3_gypsy)"

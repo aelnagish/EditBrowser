@@ -12,7 +12,10 @@ from __future__ import annotations
 import datetime as _dt
 import hashlib
 import json
+import os
+import shutil
 import sqlite3
+import tempfile
 import zlib
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -22,6 +25,7 @@ from urllib.parse import unquote
 from genome_vcs import diff as df
 from genome_vcs import merge as mg
 from genome_vcs import serialization as ser
+from genome_vcs import team_files as tf
 
 FORMAT = "1"
 SUFFIX = ".gvcs"
@@ -46,6 +50,8 @@ CREATE TABLE IF NOT EXISTS refs(name TEXT PRIMARY KEY, commit_id TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS merge_state(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS conflicts(
     unit TEXT PRIMARY KEY, base TEXT, ours TEXT, theirs TEXT);
+CREATE TABLE IF NOT EXISTS team_files(
+    path TEXT PRIMARY KEY, body BLOB, at TEXT NOT NULL, gone INTEGER NOT NULL DEFAULT 0);
 """
 
 
@@ -104,6 +110,7 @@ class MergeResult:
     conflicts: list[Conflict] | None = None
     warnings: list[str] | None = None
     two: list[str] | None = None    # genes now kept in two versions (never a stop)
+    near: list[str] | None = None   # the same model, only the ends apart: one kept
 
 
 @dataclass
@@ -133,6 +140,71 @@ class TwoVersions:
     @property
     def place(self) -> tuple[str, int, int, str]:
         return ser.unit_place(self.shown or self.kept or self.base or "")
+
+
+def check_file(path: Path) -> str:
+    """"" when ``path`` is a sound genome_vcs repository file, else what is wrong with
+    it (missing, not a repository, or damaged). Read only."""
+    path = Path(path)
+    if not path.is_file():
+        return f"{path.name} is missing."
+    try:
+        db = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=10)
+        try:
+            ok = db.execute("PRAGMA quick_check").fetchone()
+            if not ok or ok[0] != "ok":
+                return f"{path.name} is damaged ({ok[0] if ok else 'no answer'})."
+            tables = {r[0] for r in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+            if not {"meta", "refs"} <= tables:
+                return f"{path.name} is not a genome_vcs repository."
+            row = db.execute("SELECT value FROM meta WHERE key='format'").fetchone()
+            if not row or row[0] != FORMAT:
+                return f"{path.name} is not a genome_vcs repository."
+            db.execute("SELECT count(*) FROM refs").fetchone()
+        finally:
+            db.close()
+    except sqlite3.Error as exc:
+        return f"{path.name} cannot be read: {exc}."
+    return ""
+
+
+def write_whole(remote: Path, work, tries: int = 3) -> None:
+    """Change the repository file ``remote`` (in a shared folder) without ever writing
+    into it in place: a copy is made on this computer, ``work(copy_path)`` changes the
+    copy, the copy is checked, and it replaces ``remote`` in one step. No half-written
+    file and no journal file appear in the shared folder (Dropbox and the like). When
+    ``remote`` changed meanwhile (someone else wrote), it starts again."""
+    remote = Path(remote)
+    for _ in range(max(1, tries)):
+        st = remote.stat()
+        before = (st.st_mtime_ns, st.st_size)
+        bad = check_file(remote)
+        if bad:
+            raise VCSError(f"The shared database {bad} Nothing was written to it.")
+        with tempfile.TemporaryDirectory(prefix="gvcs-") as td:
+            copy = Path(td) / remote.name
+            src = sqlite3.connect(f"file:{remote.as_posix()}?mode=ro", uri=True, timeout=30)
+            dst = sqlite3.connect(str(copy))
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
+                src.close()
+            work(copy)
+            bad = check_file(copy)
+            if bad:
+                raise VCSError(f"Writing the shared database went wrong ({bad}); "
+                               "it was left as it was.")
+            st = remote.stat()
+            if (st.st_mtime_ns, st.st_size) != before:
+                continue                      # someone wrote meanwhile: again, from theirs
+            side = remote.with_name(f".{remote.name}.{os.getpid()}.tmp")
+            shutil.copyfile(copy, side)
+            os.replace(side, remote)
+            return
+    raise VCSError("The shared database kept changing while sharing (someone else was "
+                   "syncing): try again in a moment.")
 
 
 def _now() -> str:
@@ -191,12 +263,13 @@ class Repository:
 
     @classmethod
     def init(cls, working: Path, user: str, branch: str = "main",
-             message: str = "Start curation") -> "Repository":
+             message: str = "Start curation", file_name: str = "") -> "Repository":
         """A repository for the annotation ``working``, next to it, with a first commit
-        of the file as it is."""
+        of the file as it is. ``file_name``: the team's name of the annotation when the
+        local file carries the member's name (bgh.Anna.curated.gff3)."""
         working = Path(working)
-        repo = cls.create(cls.path_for(working), name=working.name)
-        repo._set("meta", "file_name", working.name)
+        repo = cls.create(cls.path_for(working), name=file_name or working.name)
+        repo._set("meta", "file_name", file_name or working.name)
         repo.working = working
         repo.user = user
         repo._set("config", "head", branch)
@@ -351,14 +424,21 @@ class Repository:
         path = self.working
         if not path.is_file():
             raise VCSError(f"The annotation file {path} is missing.")
-        units = ser.split_units(path.read_text(encoding="utf-8"))
-        self.db.execute("BEGIN")
-        try:
-            out = {k: self.put_blob(v) for k, v in units.items()}
-            self.db.execute("COMMIT")
-        except Exception:
-            self.db.execute("ROLLBACK")
-            raise
+        raw = path.read_bytes()
+        key = hashlib.sha1(raw).hexdigest()
+        cached = self.__dict__.get("_working_cache")
+        if cached is not None and cached[0] == key:
+            out = dict(cached[1])       # the same text as last time: no new split
+        else:
+            units = ser.split_units(raw.decode("utf-8"))
+            self.db.execute("BEGIN")
+            try:
+                out = {k: self.put_blob(v) for k, v in units.items()}
+                self.db.execute("COMMIT")
+            except Exception:
+                self.db.execute("ROLLBACK")
+                raise
+            self._working_cache = (key, dict(out))
         # the kept second versions are not in the file: they stay as they are
         out.update({k: h for k, h in self.state(self.head_commit()).items()
                     if ser.is_extra(k)})
@@ -404,6 +484,11 @@ class Repository:
         body = json.dumps([parent, parent2, author, when, message,
                            sorted(changes.items(), key=lambda kv: kv[0])])
         cid = hashlib.sha1(body.encode("utf-8")).hexdigest()
+        if self.db.execute("SELECT 1 FROM commits WHERE id=?", (cid,)).fetchone():
+            # the very same save point exists already (made again within the same
+            # second, e.g. a Sync redone right after Undo last Sync): just point to it
+            self._set_ref(self.head, cid)
+            return cid
         self.db.execute("BEGIN")
         try:
             self.db.execute("INSERT INTO commits VALUES (?,?,?,?,?,?,?)",
@@ -602,13 +687,15 @@ class Repository:
     def merging(self) -> bool:
         return bool(self._get("merge_state", "theirs"))
 
-    def merge(self, branch: str, author: str | None = None, prefer=None) -> MergeResult:
+    def merge(self, branch: str, author: str | None = None, prefer=None,
+              tolerance: int = 0) -> MergeResult:
         """Merge another branch into this one, gene by gene. Without conflicts this makes
         the merge commit; with conflicts the working file keeps our version of those
         genes until ``resolve`` and ``finish_merge``.
 
         With ``prefer`` (see ``merge.merge_states``) the merge never stops: a gene both
-        sides changed differently keeps both versions (``two_versions``)."""
+        sides changed differently keeps both versions (``two_versions``). ``tolerance``:
+        the same model with transcript ends this many bp apart is no conflict."""
         self._need_clean("merging")
         theirs = self.resolve_ref(branch)
         ours = self.head_commit()
@@ -627,7 +714,7 @@ class Repository:
         base = self.merge_base(ours, theirs)
         other = branch.split("/")[-1]
         sm = mg.merge_states(self.state(base), self.state(ours), self.state(theirs), self.blob,
-                             prefer, (self.head.split("/")[-1], other))
+                             prefer, (self.head.split("/")[-1], other), tolerance)
         for text in sm.new_blobs.values():
             self.put_blob(text)
         n = sum(1 for how in sm.auto.values() if how != "ours")
@@ -637,7 +724,7 @@ class Repository:
                 f"{', …' if len(sm.two) > 5 else ''})" if sm.two else "")
             cid = self.commit(note, author, state=sm.merged, parent2=theirs)
             self.write_working(sm.merged)
-            return MergeResult(branch, "merged", cid, n, [], sm.warnings, sm.two)
+            return MergeResult(branch, "merged", cid, n, [], sm.warnings, sm.two, sm.near)
         self.db.execute("BEGIN")
         self._set("merge_state", "theirs", theirs)
         self._set("merge_state", "branch", branch)
@@ -645,7 +732,8 @@ class Repository:
         self.db.executemany("INSERT OR REPLACE INTO conflicts VALUES (?,?,?,?)", sm.conflicts)
         self.db.execute("COMMIT")
         self.write_working(sm.merged)
-        return MergeResult(branch, "conflicts", None, n, self.conflicts(), sm.warnings)
+        return MergeResult(branch, "conflicts", None, n, self.conflicts(), sm.warnings,
+                           near=sm.near)
 
     def conflicts(self) -> list[Conflict]:
         out = []
@@ -888,36 +976,105 @@ class Repository:
         cid = self.ref(branch)
         if cid is None:
             raise VCSError(f"The branch {branch} has no commits.")
-        other = Repository.open(remote)
-        try:
-            there = other.ref(branch)
-            if there and there != cid and there not in self.ancestors(cid):
-                raise VCSError(f"The shared copy has newer work on {branch}: "
-                               "get it first (merge it), then share again.")
-            other.close()
-            self._copy_to(remote, self.ancestors(cid))
-            other = Repository.open(remote)
-            other._set_ref(branch, cid)
-        finally:
-            other.close()
-        self._set_ref(SHARED + branch, cid)
+        self.set_shared_ref(remote, branch, cid)
         return branch
+
+    def set_shared_ref(self, remote: str | Path, branch: str, cid: str, *,
+                       force: bool = False) -> None:
+        """Put ``branch`` at ``cid`` in the shared copy (with the commits it needs),
+        written whole (``write_whole``). Refused when the shared copy has newer work on
+        that branch, unless ``force`` (taking one's own branch back, Undo last Sync)."""
+        def work(path: Path) -> None:
+            other = Repository.open(path)
+            try:
+                there = other.ref(branch)
+                if not force and there and there != cid and \
+                        there not in self.ancestors(cid):
+                    raise VCSError(f"The shared copy has newer work on {branch}: "
+                                   "get it first (merge it), then share again.")
+            finally:
+                other.close()
+            self._copy_to(path, self.ancestors(cid))
+            other = Repository.open(path)
+            try:
+                other._set_ref(branch, cid)
+                # the team's records (names, blocks, comments, points) go along
+                tf.import_legacy(remote, other.db)
+                tf.merge_rows(self.db, other.db)
+            finally:
+                other.close()
+        write_whole(Path(remote), work)
+        tf.retire_legacy(remote)
+        self._set_ref(SHARED + branch, cid)
+
+    def rows_to_share(self, remote: str | Path | None = None) -> bool:
+        """This copy has team records (``team_files``) newer than the shared copy."""
+        remote = Path(remote or self.remote or "")
+        if not str(remote) or str(remote) == "." or not remote.is_file():
+            return False
+        mine = dict(self.db.execute("SELECT path, at FROM team_files"))
+        if not mine:
+            return False
+        try:
+            con = sqlite3.connect(f"file:{remote.as_posix()}?mode=ro", uri=True, timeout=30)
+            try:
+                there = dict(con.execute("SELECT path, at FROM team_files")) \
+                    if tf._has_table(con) else {}
+            finally:
+                con.close()
+        except sqlite3.Error:
+            return False
+        return any(p not in there or str(a) > str(there[p]) for p, a in mine.items())
+
+    def share_rows(self, remote: str | Path | None = None) -> bool:
+        """Only the team's records into the shared copy (after a Sync made a restore
+        point, a restore, a named version). False when there was nothing new."""
+        remote = Path(remote or self.remote or "")
+        if not self.rows_to_share(remote):
+            return False
+
+        def work(path: Path) -> None:
+            con = sqlite3.connect(str(path), isolation_level=None)
+            try:
+                tf.merge_rows(self.db, con)
+            finally:
+                con.close()
+        write_whole(remote, work)
+        return True
 
     def fetch(self, remote: str | Path | None = None) -> list[str]:
         """Bring every branch of the shared copy here (as ``shared/<name>``)."""
         remote = Path(remote or self.remote or "")
         if not str(remote) or str(remote) == ".":
             raise VCSError("There is no shared copy yet.")
-        other = Repository.open(remote)
-        try:
-            refs = dict(other.db.execute("SELECT name, commit_id FROM refs"))
-            refs = {k: v for k, v in refs.items() if not k.startswith(SHARED)}
-            need: set[str] = set()
-            for cid in refs.values():
-                need |= other.ancestors(cid)
-            other._copy_to(self.path, need)
-        finally:
-            other.close()
+        bad = check_file(remote)
+        if bad:
+            raise VCSError(f"The shared database {bad} Your own copy is fine; a manager "
+                           "can rebuild the shared one from theirs (Change shared "
+                           "database… > Make a new one).")
+        # read from a snapshot made on this computer: the shared file is never opened
+        # for writing, and a file Dropbox is still bringing in is not read half-way
+        with tempfile.TemporaryDirectory(prefix="gvcs-") as td:
+            copy = Path(td) / remote.name
+            src = sqlite3.connect(f"file:{remote.as_posix()}?mode=ro", uri=True, timeout=30)
+            dst = sqlite3.connect(str(copy))
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
+                src.close()
+            other = Repository.open(copy)
+            try:
+                refs = dict(other.db.execute("SELECT name, commit_id FROM refs"))
+                refs = {k: v for k, v in refs.items() if not k.startswith(SHARED)}
+                need: set[str] = set()
+                for cid in refs.values():
+                    need |= other.ancestors(cid)
+                other._copy_to(self.path, need)
+                tf.merge_rows(other.db, self.db)      # the team's records, newest win
+            finally:
+                other.close()
+        tf.import_legacy(remote, self.db)             # a team made before 24 Nov 2026
         for name, cid in refs.items():
             self._set_ref(SHARED + name, cid)
         return sorted(refs)
@@ -929,6 +1086,7 @@ class Repository:
         shared = Repository.create(path, name=self._get("meta", "name"))
         shared._set("meta", "file_name", self._get("meta", "file_name"))
         shared._set("meta", "shared", "1")
+        tf.merge_rows(self.db, shared.db)            # names, blocks, comments, points
         shared.close()
         self.remote = str(path)
         for b in self.branches():
@@ -951,13 +1109,14 @@ class Repository:
 
     @classmethod
     def clone(cls, remote: Path, folder: Path, user: str,
-              branch: str | None = None) -> "Repository":
+              branch: str | None = None, working_name: str = "") -> "Repository":
         """A copy of the shared repository in ``folder``, with the annotation file
-        written there; the curator works on ``branch`` (default: main)."""
+        written there (as ``working_name`` when given: the member's own file name);
+        the curator works on ``branch`` (default: main)."""
         remote, folder = Path(remote), Path(folder)
         src = cls.open(remote)
         name = src._get("meta", "file_name") or "annotation.gff3"
-        working = folder / name
+        working = folder / (working_name or name)
         target = cls.path_for(working)
         if target.exists() or working.exists():
             src.close()
