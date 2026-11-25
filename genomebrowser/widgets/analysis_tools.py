@@ -83,6 +83,36 @@ def open_dot_plot(window) -> None:
     dlg.plot_view()
 
 
+def open_tandem(window) -> None:
+    """Tools > Tandem repeat in the view…: monomers, identity, higher-order units."""
+    from genomebrowser.backends.tandem import MAX_REGION
+    from genomebrowser.widgets.tandem_view import TandemDialog
+
+    if window.panel is None:
+        return
+
+    def source():
+        region = view_region(window.panel)
+        if region is None:
+            return None
+        name, a, b = region
+        seq = region_sequence(window.panel, a, b) if b - a <= MAX_REGION else ""
+        return name, a, b, seq
+
+    def go(a: int, b: int) -> None:
+        canvas = window.panel.canvas
+        canvas.set_region_selection(a, b)
+        canvas.show_base((a + b) // 2)
+        canvas.viewport().update()
+
+    dlg = getattr(window, "_tandem", None)
+    if dlg is None:
+        dlg = window._tandem = TandemDialog(source, go, window)
+    dlg.show()
+    dlg.raise_()
+    dlg.analyse_view()
+
+
 def open_region_stats(window) -> None:
     """Tools > Statistics of the view…: bases, annotation cover, methylation."""
     from genomebrowser.backends.region_stats import MAX_SEQUENCE
@@ -114,6 +144,9 @@ def add_tool_actions(window, menu) -> None:
     act = menu.addAction("Dot plot of the view…", lambda: open_dot_plot(window))
     act.setToolTip("The selected region (or the view) against itself: tandem repeats "
                    "are ladders of diagonals, inverted repeats run the other way")
+    act = menu.addAction("Tandem repeat in the view…", lambda: open_tandem(window))
+    act.setToolTip("The monomers of a satellite array, how alike they are, and its "
+                   "higher-order repeat")
     act = menu.addAction("Statistics of the view…", lambda: open_region_stats(window))
     act.setToolTip("GC content, what each annotation covers and how methylated the "
                    "selected region (or the view) is")
