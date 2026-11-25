@@ -781,6 +781,28 @@ class TeamFolder:
         data["events"] = ev[-self.EVENTS_KEPT:]
         self.save_person(name, data, share)
 
+    SHARES_KEPT = 500
+
+    def add_share(self, name: str, commit: str, genes: int, words: int = 0) -> None:
+        """A Sync of ``name`` brought new work to the team: the save point it shared
+        and how many genes (and managers' words) it carried (qian 2026-11-25)."""
+        data = self.person(name)
+        got = list(data.get("shares") or [])
+        got.append({"commit": commit, "at": now(), "genes": int(genes),
+                    "words": int(words)})
+        data["shares"] = got[-self.SHARES_KEPT:]
+        self.save_person(name, data)
+
+    def shares(self) -> dict[str, dict]:
+        """Every member's shares by save point: {commit: {"name", "at", "genes",
+        "words"}}."""
+        out: dict[str, dict] = {}
+        for name, data in self.everyone().items():
+            for x in data.get("shares") or []:
+                if isinstance(x, dict) and x.get("commit"):
+                    out[x["commit"]] = dict(x, name=name)
+        return out
+
     def activity(self, limit: int = 100) -> list[dict]:
         """Everyone's recent lines, newest first: {"name", "at", "text", "where"}."""
         out = []

@@ -245,14 +245,23 @@ def test_report_and_the_block_size_lock(qapp, tmp_path, monkeypatch):
     assert rows["Bob"]["genes"] == 0 and rows["Bob"]["role"] == tf.MANAGER
     assert m["team"]["genes"] == 1 and m["team"]["bp"] == 301
     dlg = tp.ReportDialog(bob, m)
-    assert dlg.rows[-1][0] == "Team" and dlg.rows[-1][1] == "1  (33%)"
-    assert dlg.rows[-1][5] == "7.5%"                           # 301 of 4,000 bp
+    # the team and the totals on rows of their own (qian 2026-11-25)
+    from genomebrowser.widgets import team_live as tl
+
+    assert dlg.rows[-2][0] == "Team" and dlg.rows[-2][1] == "1  (33%)"
+    assert dlg.rows[-2][3] == "1  (33%)"                       # Confirmed after transcripts
+    assert dlg.rows[-2][5] == "7.5%"                           # 301 of 4,000 bp
+    assert dlg.rows[-1][:3] == ["Total", "3", "3"] and dlg.rows[-1][5] == tl.mb(4000)
+    days, series = dlg.charts.series()
+    assert len(days) == 1 and series["Team"] == [1] and series["Alice"] == [1]
+    dlg.resize(1000, 700)
+    dlg.charts.grab()                                          # the plots paint
     assert dlg.table.horizontalHeaderItem(1).toolTip().startswith("Genes whose every")
     assert dlg.table_text().splitlines()[0].startswith("Person\tGenes approved")
     assert tp._share(1, 3000) == "<0.1%" and tp._share(0, 5) == "0%" and tp._share(1, 0) == ""
     assert b.team_panel.report_link.text() == "Report"
     # without the team: a plain table; with it, a person's row opens their progress
-    assert dlg.show_person.isHidden() and dlg.person_at(0) is None
+    assert not hasattr(dlg, "show_person") and dlg.person_at(0) is None
 
 
 def test_a_block_holds_at_least_200_genes(qapp, tmp_path, monkeypatch):
@@ -269,7 +278,7 @@ def test_a_block_holds_at_least_200_genes(qapp, tmp_path, monkeypatch):
 
 def test_a_click_on_a_person_shows_their_progress(qapp, tmp_path, monkeypatch):
     """No jump to their region: a window with their numbers, blocks and last actions;
-    Go to block is a button inside it."""
+    a double-click on one of their blocks goes to it."""
     from genomebrowser.widgets import team_panel as tp
     from genomebrowser.widgets import team_ui
 
@@ -297,12 +306,9 @@ def test_a_click_on_a_person_shows_their_progress(qapp, tmp_path, monkeypatch):
     tp.open_report(b.team)                                  # the panel's Report link
     [rep] = reports
     names = [r["name"] for r in rep.model["people"]]
-    assert not rep.show_person.isHidden() and not rep.show_person.isEnabled()
-    rep.table.selectRow(rep.table.rowCount() - 1)           # the Team row: no one
-    assert not rep.show_person.isEnabled()
-    rep.table.selectRow(names.index("Alice"))
-    assert rep.show_person.isEnabled()
-    rep.show_person.click()
+    # no "Show their progress" button: a double-click on a member (qian 2026-11-25)
+    assert not hasattr(rep, "show_person")
+    rep.table.cellDoubleClicked.emit(names.index("Alice"), 0)
     assert went == [] and len(opened) == 1
     rep.open_row(rep.table.rowCount() - 1)
     assert len(opened) == 1
@@ -315,18 +321,17 @@ def test_a_click_on_a_person_shows_their_progress(qapp, tmp_path, monkeypatch):
     assert d.tiles["approved"] == "1" and d.tiles["waiting"] == "1"
     assert d.table.rowCount() == 1 and d.table.item(0, 2).text() == "1 of 1  (100%)"
     assert any("took block" in text for text, _ago in m["events"]), m["events"]
-    # Go to block: only with a block picked, and it is the one way to the genome
-    assert not d.go.isHidden() and not d.go.isEnabled()
+    # no Go to block button (qian 2026-11-25): a double-click on the block goes
+    assert not hasattr(d, "go")
     blocks = []
     monkeypatch.setattr(team_ui.TeamMenu, "_go_to_block", lambda self, x: blocks.append(x))
     d.table.selectRow(0)
-    assert d.go.isEnabled()
     d._go()
     assert [x.number for x in blocks] == [blk["number"]]
     # someone with no block: no table, no Go to
     rep.table.cellDoubleClicked.emit(names.index("Bob"), 0)
     d2 = opened[1]
-    assert d2.table.isHidden() and d2.go.isHidden() and d2.tiles["problem"] == "–"
+    assert d2.table.isHidden() and d2.tiles["problem"] == "–"
 
 
 def test_history_window_in_the_comment_style(qapp, tmp_path, monkeypatch):
@@ -784,15 +789,25 @@ def test_the_curation_menu_lists_curate_and_team_commands(qapp, tmp_path, monkey
     bob.genes.team.fill_curation(m)
     top = [a.text() for a in m.actions() if a.text()]
     for want in ("Approve", "Confirm", "Comment on this gene…", "History of this gene…",
-                 "Next gene", "Bob", "Sync with team", "Preview Sync…", "History…",
-                 "Approval…", "Progress report…", "Blocks", "Members", "More",
+                 "Next gene", "History…",
+                 "Manager confirm…", "Progress…",
                  "Team settings…"):
         assert want in top, (want, top)
+    for gone in ("Bob", "Sync with team", "Preview Sync…", "Undo last Sync",
+                 "Two versions…", "What did I change?", "Make a save point…",
+                 "Restore points…", "Name this version…", "Progress report…",
+                 "Contributions…", "Next unchecked gene in my region"):
+        assert gone not in top, (gone, top)
     subs = {a.text(): [x.text() for x in a.menu().actions() if x.text()]
             for a in m.actions() if a.menu() is not None}
-    assert "Take next block" in subs["Blocks"]
-    assert "Switch member…" in subs["Members"] and "Add a member…" in subs["Members"]
-    assert "Change shared database…" in subs["More"]
+    # no submenus: Switch member, Export GFF3 and Join a team in the menu itself
+    assert subs == {}
+    for want in ("Switch member…", "Export GFF3…", "Join a team…"):
+        assert want in top, (want, top)
+    for gone in ("Take next block", "Switch branch…", "Share my work only",
+                 "Get one teammate's work…", "Bring in my earlier work…",
+                 "Merging and evidence…", "Make it a team…", "Change shared database…"):
+        assert gone not in top, (gone, top)
 
 
 def test_a_long_name_on_the_card_is_shortened_in_the_middle(qapp):
@@ -845,9 +860,13 @@ def test_history_shows_team_points_and_syncs_that_brought_work(qapp, tmp_path, m
         " ".join(x.text() for x in d.findChildren(team_ui.QLabel))
     texts = [d.table.item(r, 2).text() for r in range(d.table.rowCount())]
     assert any(t.startswith("◆ Team restore point") for t in texts), texts
-    synced = [r for r in range(d.table.rowCount()) if texts[r].startswith("Alice: ")]
+    # qian 2026-11-25: highlighted = a Sync that brought new work to the team (Alice
+    # shared one gene); Bob's Sync only took from the team: not highlighted
+    synced = [r for r in range(d.table.rowCount())
+              if texts[r] == "⬆ Alice's Sync shared 1 gene with the team"]
     assert synced, texts
     assert d.table.item(synced[0], 2).background().color().alpha() > 0
+    assert not any(t.startswith("⬆ Bob") for t in texts), texts
     # qian 2026-11-25: two kinds of going back. Synced points: the whole team, for
     # a manager; save points not synced yet: your copy alone
     row = next(r for r in range(d.table.rowCount()) if texts[r].startswith("◆"))
@@ -907,6 +926,12 @@ def test_a_manager_restores_the_team_to_a_synced_save_point(qapp, tmp_path, monk
     w = tp.DangerDialog(None, "Restore the whole team", "Every member", "text",
                         "I understand", "Restore the whole team")
     assert not w.yes.isEnabled()
+    long = tp.DangerDialog(None, "Restore the whole team", "Every member", "word " * 150,
+                           "I understand", "Restore the whole team")
+    long.show()
+    qapp.processEvents()
+    assert long.text.height() >= long.text.heightForWidth(long.text.width())
+    long.close()
     w.tick.setChecked(True)
     assert w.yes.isEnabled()
     warned = []
@@ -920,3 +945,80 @@ def test_a_manager_restores_the_team_to_a_synced_save_point(qapp, tmp_path, monk
     assert b.track().doc.find("t2")[1].tag == ""
     assert a.team.sync(quiet=True)
     assert a.track().doc.find("t2")[1].tag == ""
+
+
+def test_the_progress_window_shows_every_block(qapp, tmp_path, monkeypatch):
+    """qian 2026-11-25: the blocks are in the Progress window (no Blocks window): one
+    rectangle per block, filled in its curator's colour as it is done, the name
+    under it; a click goes to the block. No grey line under the title."""
+    from genomebrowser.widgets import team_panel as tp
+    from genomebrowser.widgets import team_ui
+
+    bob, alice, _said, _shared = _two(qapp, tmp_path, monkeypatch)
+    b, a = bob.genes, alice.genes
+    a.team.take_block()
+    arepo = a.team.repo()
+    [mine] = a.team.my_blocks(arepo)
+    [gid] = a.team.blocks(arepo).get(mine).genes
+    a.go_to_transcript("t" + gid[1:])
+    a.toggle_approve()
+    assert a.team.sync() and b.team.sync()
+    b.refresh()
+    assert "blocks_window" not in tp.TeamSettingsDialog(b.team).buttons
+    m = tp.blocks_model(b.team, b.team.repo(), b.track())
+    rows = {r["number"]: r for r in m["rows"]}
+    assert len(rows) == 3 and rows[mine]["curator"] == "Alice"
+    assert rows[mine]["approved"] == 1 and rows[mine]["genes"] == 1
+    reports = []
+    monkeypatch.setattr(tp.ReportDialog, "exec", lambda self: reports.append(self))
+    tp.open_report(b.team)
+    [rep] = reports
+    assert rep.blocks is not None and len(rep.blocks.rows) == 3
+    went = []
+    monkeypatch.setattr(team_ui.TeamMenu, "_go_to_block", lambda self, blk: went.append(blk))
+    rep.go_to_block(rows[mine])
+    assert [x.number for x in went] == [mine]
+    assert "1 of 1 genes approved" in tp.block_tip(rows[mine])
+    rep.resize(980, 760)
+    rep.grab()                                       # the blocks paint
+
+
+def test_export_gff3_writes_the_current_annotation(qapp, tmp_path, monkeypatch):
+    """qian 2026-11-25: Curation > Export GFF3 writes your annotation as it is now,
+    with no version to choose."""
+    from genomebrowser.widgets import team_ui
+
+    bob, _alice, _said, _shared = _two(qapp, tmp_path, monkeypatch)
+    b = bob.genes
+    b.go_to_transcript("t1")
+    b.toggle_approve()                              # an edit not saved yet
+    out = tmp_path / "out.gff3"
+    asked = []
+    monkeypatch.setattr(team_ui.QFileDialog, "getSaveFileName",
+                        lambda *a, **k: (asked.append(a), (str(out), ""))[1])
+    monkeypatch.setattr(team_ui.QInputDialog, "getItem",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("asked")))
+    assert b.team.export_current()
+    text = out.read_text()
+    assert len(asked) == 1 and "g1" in text and "Approved" in text
+
+
+def test_a_click_on_the_team_progress_opens_the_progress_window(qapp, tmp_path,
+                                                                monkeypatch):
+    """qian 2026-11-25: the bar, the percentage and its line open Progress."""
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+
+    from genomebrowser.widgets import team_panel as tp
+
+    bob, _alice, _said, _shared = _two(qapp, tmp_path, monkeypatch)
+    opened = []
+    monkeypatch.setattr(tp, "open_report", lambda team: opened.append(team))
+    p = bob.genes.team_panel
+    for w in (p.team_bar, p.percent, p.total):
+        ev = QMouseEvent(QMouseEvent.Type.MouseButtonPress, QPointF(QPoint(2, 2)),
+                         QPointF(QPoint(2, 2)), Qt.MouseButton.LeftButton,
+                         Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+        w.mousePressEvent(ev)
+        assert w.cursor().shape() == Qt.CursorShape.PointingHandCursor
+    assert len(opened) == 3

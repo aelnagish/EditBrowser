@@ -7340,9 +7340,12 @@ class ContigViewPanel(QWidget):
         self._sessions_load(path)
 
     def _sessions_new(self) -> None:
-        """Sessions rail, New: a new genome tab (pick the genome, then add files); a
-        window without tabs asks for a genome to open."""
+        """Sessions rail, New: a blank genome tab where the genome is chosen (qian
+        2026-11-25: no genome picker window); a window without tabs asks for one."""
         win = self.window()
+        if hasattr(win, "add_blank") and hasattr(win, "active_pane"):
+            win.add_blank(win.active_pane)
+            return
         if hasattr(win, "_new_tab_in") and hasattr(win, "active_pane"):
             win._new_tab_in(win.active_pane)
             return

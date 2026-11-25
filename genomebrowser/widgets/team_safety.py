@@ -340,6 +340,7 @@ class TeamSafety:
         if not token:
             return False
         before = repo.head_commit()
+        sent_before = repo.ref(SHARED + repo.head)
         try:
             ok = self._sync(quiet)
         finally:
@@ -357,10 +358,40 @@ class TeamSafety:
             bad = self._shared_problem(repo)
             if bad and not quiet:
                 self._say_damaged(repo, bad)
+            self.note_share(repo, sent_before)
             self.auto_point(repo)
             self.share_rows(repo)               # this computer's note, the point
             self.tidy_conflicted(repo)
         return ok
+
+    def note_share(self, repo, sent_before: str | None) -> None:
+        """When this Sync brought new work of yours to the team, note it: History
+        shows that save point as a share (qian 2026-11-25: a Sync that only takes
+        from the team is not one)."""
+        folder = self.folder(repo)
+        head = repo.ref(SHARED + repo.head)
+        if folder is None or not head or head == sent_before:
+            return
+        try:
+            old = repo.ancestors(sent_before) if sent_before else set()
+            me = (repo.user or "").strip().lower()
+            mine = [c for c in repo.ancestors(head) - old
+                    if (repo.get_commit(c).author or "").strip().lower() == me
+                    and not repo.get_commit(c).parent2]
+            if not mine:
+                return
+            units = set()
+            for i in range(0, len(mine), 400):
+                part = mine[i:i + 400]
+                units |= {u for (u,) in repo.db.execute(
+                    "SELECT DISTINCT unit FROM changes WHERE commit_id IN (%s)"
+                    % ",".join("?" * len(part)), part)}
+            genes = sum(1 for u in units if not vser.is_extra(u))
+            words = sum(1 for u in units if u.startswith(vser.REVIEW))
+            if genes or words:
+                folder.add_share(repo.user, head, genes, words)
+        except (VCSError, OSError, sqlite3.Error):
+            pass
 
     @staticmethod
     def _own_part(repo, before: str, after: str) -> str:

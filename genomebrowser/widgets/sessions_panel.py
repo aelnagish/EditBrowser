@@ -72,7 +72,7 @@ class SessionsPanel(QWidget):
 
     loadRequested = Signal(object)   # Path | None (None → pick a file)
     storeRequested = Signal(object)  # Path | None (None → pick a file)
-    newRequested = Signal()          # a new genome tab: pick a genome, then add files
+    newRequested = Signal()          # a new blank tab: choose its genome there
     renamed = Signal(object, object)  # old Path, new Path
     # Path, "replace" | "tab" | "side": in place of the genome in front, in a new tab,
     # or on the other side of the window
@@ -94,7 +94,7 @@ class SessionsPanel(QWidget):
         self._hints = HoverTipBinder(self)
         self.new = QPushButton("New", self)
         self._hints.bind(self.new, "New session",
-                         "A new genome tab: pick the genome, then add its files",
+                         "A new blank tab: choose its genome there, then add files",
                          compact=False)
         self.new.clicked.connect(self.newRequested)
         self.store = QPushButton("Save", self)

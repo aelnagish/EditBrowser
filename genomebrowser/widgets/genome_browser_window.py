@@ -882,6 +882,12 @@ class GenomeBrowserWindow(QMainWindow):
                 self.activate(tab)
             return tab
         pane = pane or self.active_pane
+        if index < 0:
+            # a blank tab (Sessions > New) on this side: the genome takes its place
+            for t in self._tabs.values():
+                if t.blank and pane.indexOf(t.holder) >= 0:
+                    index = pane.indexOf(t.holder)
+                    break
         # first, so the tab bar never shows two tabs for a moment (title bar on macOS)
         self._drop_blank()
         holder = QWidget(pane)
@@ -897,10 +903,16 @@ class GenomeBrowserWindow(QMainWindow):
             self._set_active(pane)
         return tab
 
-    def add_blank(self) -> _GenomeTab:
-        """The window with no genome yet: the browser's view (rail, toolbar, menus) with
-        no tracks and a hint; the first genome opened takes its place."""
-        pane = self.active_pane
+    def add_blank(self, pane: QTabWidget | None = None) -> _GenomeTab:
+        """A tab with no genome yet: the browser's view (rail, toolbar, menus) with no
+        tracks and a hint; the next genome opened takes its place. Used when the window
+        starts with nothing to open and by Sessions > New (qian 2026-11-25: no genome
+        picker there; the genome is chosen in the tab). One blank tab at most."""
+        for t in self._tabs.values():
+            if t.blank:
+                self.activate(t)
+                return t
+        pane = pane or self.active_pane
         holder = QWidget(pane)
         box = QVBoxLayout(holder)
         box.setContentsMargins(0, 0, 0, 0)

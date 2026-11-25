@@ -371,7 +371,8 @@ class PersonRow(QFrame):
 class ProgressDialog(QDialog):
     """Team > Progress…: everyone's numbers as a table."""
 
-    HEAD = ["Person", "Genes ✓", "of them ✓✓", "Transcripts ✓", "Genome done",
+    # qian 2026-11-25: "Confirmed" (by a manager) after the transcripts
+    HEAD = ["Person", "Genes ✓", "Transcripts ✓", "Confirmed", "Genome done",
             "Region", "Last active"]
 
     def __init__(self, parent, rows: list[list[str]]) -> None:

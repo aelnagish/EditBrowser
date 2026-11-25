@@ -436,3 +436,27 @@ def test_a_fasta_opens_on_its_own_without_old_tracks(qapp, isolated_settings, ge
     panel = SessionsPanel()
     panel.refresh(session)
     assert panel._paths == [saved]
+
+
+def test_sessions_new_opens_a_blank_tab_not_a_genome_picker(qapp, manager, genomes):
+    """Sessions > New: a blank tab where the genome is chosen, no file window (qian
+    2026-11-25); the genome chosen there takes the blank tab's place, and a second New
+    brings the blank tab forward instead of adding another."""
+    a, b, _c = genomes
+    manager.open_path(a)
+    win = manager.windows[0]
+    asked = []
+    win.genomeRequested.connect(lambda p: asked.append(p) if p is None else None)
+    win.panel.sessions_panel.newRequested.emit()
+    qapp.processEvents()
+    assert asked == []                                   # no genome picker
+    assert win.blank and win.tab_widget.count() == 2
+    assert "No genome open" in win.panel.canvas.empty_text
+    win.tab_widget.setCurrentIndex(0)
+    win.panel.sessions_panel.newRequested.emit()         # again: the same blank tab
+    qapp.processEvents()
+    assert win.blank and win.tab_widget.count() == 2
+    win.genomeRequested.emit(b)
+    qapp.processEvents()
+    assert not win.blank and _names(win) == ["Csat_v2.fa", "Ccart_v1.fa"]
+    assert win.reference == b

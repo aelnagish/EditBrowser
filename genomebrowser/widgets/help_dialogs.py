@@ -101,8 +101,6 @@ SHORTCUTS: list[tuple[str, str, list[tuple[str, tuple[str, ...]]]]] = [
     ("Gene editing: moving", "In a genome with a curated track (Curate)", [
         ("Next gene", ("Alt+J",)),
         ("Previous gene", ("Alt+Shift+J",)),
-        ("Next gene to look at", ("Alt+K",)),
-        ("Next unchecked gene in my region (team)", ("Alt+M",)),
         ("Next transcript", ("}",)),
         ("Previous transcript", ("{",)),
         ("Next exon edge", ("]",)),

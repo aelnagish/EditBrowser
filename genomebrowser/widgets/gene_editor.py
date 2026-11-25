@@ -1822,8 +1822,7 @@ class GenePanel(QWidget):
         self.back.clicked.connect(lambda: editor.step_queue(-1))
         self.skip = self._round_arrow(1, card)
         self.hints.bind(self.skip, "Next gene of the list below",
-                        f"{_keys('Alt+J')}: next of all genes · "
-                        f"{_keys('Alt+K')}: next to fix")
+                        f"{_keys('Alt+J')}: next of all genes")
         self.skip.clicked.connect(lambda: editor.step_queue(1))
         # Approve carries a tick and may read "Approved": it gets the wider share
         decide.addWidget(self.approve, 3)
@@ -4648,7 +4647,7 @@ class GeneEditor(QObject):
         act("save_as", "Export curated annotation…", self.save_as)
         act("next", "Next gene", self.next_gene, "Alt+J")
         act("prev", "Previous gene", lambda: self.next_gene(-1), "Alt+Shift+J")
-        act("problem", "Next gene to look at", self.next_problem, "Alt+K")
+        # "Next gene to look at" (Alt+K) is gone (qian 2026-11-25)
         act("new_gene", "New gene here", self.new_gene, "Alt+G")
         act("new", "New transcript in this gene", self.new_transcript, "Alt+N")
         act("copy", "Duplicate transcript", self.copy_transcript, "Alt+C")
@@ -4703,7 +4702,7 @@ class GeneEditor(QObject):
         a["undo"].setEnabled(bool(undo))
         a["redo"].setEnabled(bool(redo))
         a["save"].setEnabled(bool(doc and doc.unsaved))
-        for key in ("save_as", "next", "prev", "problem", "new_gene",
+        for key in ("save_as", "next", "prev", "new_gene",
                     "paste", "export", "split"):
             a[key].setEnabled(doc is not None)
         for key in ("edge_next", "edge_prev", "approve", "weak"):
@@ -4781,8 +4780,7 @@ class GeneEditor(QObject):
                             ("CDS", "cds"), ("Protein", "protein")):
             copy.addAction(label, lambda k=kind: self.copy_sequence(k))
         go = menu.addMenu("Go to")
-        self._add(go, "edge_prev", "edge_next", "", "tx_prev", "tx_next", "", "prev", "next",
-                  "problem")
+        self._add(go, "edge_prev", "edge_next", "", "tx_prev", "tx_next", "", "prev", "next")
         menu.addSeparator()
         self._add(menu, "paste")
 
@@ -4817,8 +4815,7 @@ class GeneEditor(QObject):
 
     def _go_menu(self, menu: QMenu) -> None:
         go = menu.addMenu("Go to")
-        self._add(go, "edge_prev", "edge_next", "", "tx_prev", "tx_next", "", "prev", "next",
-                  "problem")
+        self._add(go, "edge_prev", "edge_next", "", "tx_prev", "tx_next", "", "prev", "next")
 
     def _fill_gene_menu(self, menu: QMenu) -> None:
         """Right-click on a gene's bar: what one does to a gene."""
@@ -4865,8 +4862,7 @@ class GeneEditor(QObject):
         menu.clear()
         self._add(menu, "undo", "redo", "")
         self._fill_commands(menu)
-        # Next / Previous gene and Next gene to look at moved to Curation (qian
-        # 2026-11-25)
+        # Next / Previous gene moved to Curation (qian 2026-11-25)
         self._add(menu, "", "save", "save_as", "export", "")
         self.panel.fill_menu_entries(menu)
         self._add(menu, "", "split", "merge")

@@ -1635,8 +1635,9 @@ class HistoryDialog(QDialog):
         sub = (f"{count} that changed this gene. Pick one to see what it changed."
                if gene else
                f"{count}, the newest first. Pick one to see what it changed." if ref else
-               f"{count}, the newest first. Violet rows are other members' changes "
-               "brought in by Sync; ◆ rows are restore points of the whole team.")
+               f"{count}, the newest first. Violet ⬆ rows are Syncs that brought a "
+               "member's new work to the team; ◆ rows are restore points of the whole "
+               "team.")
         # the Comment window's look (qian 2026-11-23): title + a grey line, a table
         # without grid, a rounded box for the details, small grey buttons
         body, foot, c = tl._help_frame(self, title, sub)
@@ -1656,7 +1657,16 @@ class HistoryDialog(QDialog):
               " selection-color: palette(text); }")
         self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         grey = QColor(rs.muted(self))
-        me = clean_name(repo.user or "").lower()
+        # the Syncs that brought a member's new work to the team (qian 2026-11-25; a
+        # Sync that only takes from the team is not one)
+        shares: dict = {}
+        if self._team_mode:
+            try:
+                folder = team_menu.folder(repo)
+                shares = folder.shares() if folder is not None else {}
+            except Exception:             # noqa: BLE001 - the history shows anyway
+                shares = {}
+        self.shares = shares
         violet = QColor(rs.VIOLET)
         tint = QColor(violet)
         tint.setAlpha(34)
@@ -1668,12 +1678,13 @@ class HistoryDialog(QDialog):
                        + (f" on {cm['host']}" if cm.get("host") else "")
                        + f" · save point {str(cm.get('commit', ''))[:8]}")
             else:
-                cells = (_when(cm.time), cm.author, _commit_words(cm))
+                sh = shares.get(cm.id)
+                words = _commit_words(cm)
+                if sh:
+                    words = f"⬆ {sh['name']}'s Sync shared {_share_size(sh)} with the team"
+                cells = (_when(cm.time), sh["name"] if sh else cm.author, words)
                 tip = cm.message
-            # other members' work, brought in by a Sync: their save points, and the
-            # Sync that merged them (qian 2026-11-25)
-            synced_in = not isinstance(cm, dict) and bool(
-                cm.parent2 or clean_name(cm.author).lower() != me)
+            synced_in = not isinstance(cm, dict) and cm.id in shares
             for col, text in enumerate(cells):
                 item = QTableWidgetItem(text)
                 if col == 0:
@@ -1681,13 +1692,13 @@ class HistoryDialog(QDialog):
                     item.setToolTip(_when(cm.get("at", ""), full=True) if isinstance(cm, dict)
                                     else f"{_when(cm.time, full=True)}  ·  save point {cm.short}")
                 else:
-                    item.setToolTip(tip + ("\nBrought in by a Sync" if synced_in else ""))
+                    item.setToolTip(tip + ("\nA Sync that brought new work to the team"
+                                           if synced_in else ""))
                 if isinstance(cm, dict):
                     f = item.font()
                     f.setBold(True)
                     item.setFont(f)
                 elif synced_in:
-                    # a Sync that brought in other members' changes (qian 2026-11-25)
                     item.setBackground(tint)
                     if col == 2:
                         item.setForeground(violet)
@@ -1832,6 +1843,17 @@ class HistoryDialog(QDialog):
             return
         if self.team.restore_point(p):
             self.accept()
+
+
+def _share_size(sh: dict) -> str:
+    """"3 genes", "1 gene and 2 manager decisions"."""
+    g, w = int(sh.get("genes") or 0), int(sh.get("words") or 0)
+    parts = []
+    if g:
+        parts.append(f"{g} gene{'' if g == 1 else 's'}")
+    if w:
+        parts.append(f"{w} manager decision{'' if w == 1 else 's'}")
+    return " and ".join(parts) or "changes"
 
 
 def _entry_time(x) -> float:
@@ -2059,9 +2081,9 @@ class TeamMenu(TeamMore):
                 ("gene", "History of this gene…", "gene_history"),
                 ("member", "Switch member…", "switch_member"),
                 ("branch", "Switch branch…", "switch_branch"),
-                ("export", "Export a version as GFF3…", "export_pick"),
+                ("export", "Export GFF3…", "export_current"),
                 ("stats", "Contributions…", "contributions"),
-                ("review", "Approval…", "approval_dialog"),
+                ("review", "Manager confirm…", "approval_dialog"),
                 ("confirm_gene", "Confirm this gene", "confirm_gene"),
                 ("return_gene", "Return this gene to its curator…", "return_gene"),
                 ("take", "Take next block", "take_block"),
@@ -4132,6 +4154,18 @@ class TeamMenu(TeamMore):
             return self._say(err, True)
         ContributionsDialog(self, got, repo.start_units(), len(t.doc.genes)).exec()
 
+    def export_current(self) -> bool:
+        """Curation > Export GFF3 (qian 2026-11-25): your annotation as it is now,
+        edits not saved yet included; no version to choose."""
+        t, repo = self._ready()
+        if repo is None:
+            return False
+        _got, err = self._busy(lambda: self._commit_pending(t, repo))
+        if err:
+            self._say(err, True)
+            return False
+        return self.export_version(repo.head, repo.user or "")
+
     def export_pick(self) -> None:
         """Team menu > Export a version: yours, a teammate's, or the shared copy's."""
         t, repo = self._ready()
@@ -4483,46 +4517,27 @@ class TeamMenu(TeamMore):
             add(menu, "comment", "Comment on this gene…")
         add(menu, "gene")
         menu.addSeparator()
-        e._add(menu, "next", "prev", "problem")
-        if on:
-            add(menu, "next_mine")
+        e._add(menu, "next", "prev")
         menu.addSeparator()
         if not on:
             add(menu, "setup")
             add(menu, "join")
             add(menu, "make_team")
             return
-        # the team
-        who = menu.addAction(state["repo"].user or "?")
-        who.setEnabled(False)
-        add(menu, "sync")
-        add(menu, "preview")
-        add(menu, "undo_sync")
-        add(menu, "resolve")
-        menu.addSeparator()
+        # the team (qian 2026-11-25: Sync and the version commands live in the Team
+        # panel; the menu keeps only History here)
         add(menu, "history")
-        add(menu, "changes")
-        add(menu, "commit")
-        add(menu, "versions")
-        add(menu, "name_version")
         menu.addSeparator()
         add(menu, "review")
+        # one Progress window (Progress report merged in); no Contributions
+        # (qian 2026-11-25)
         add(menu, "progress")
-        from genomebrowser.widgets.team_panel import open_report
-
-        menu.addAction("Progress report…", lambda: open_report(self))
-        add(menu, "stats")
         menu.addSeparator()
-        blocks = menu.addMenu("Blocks")
-        for key in ("take", "take_here", "done_block", "give_back", "", "block_size"):
-            blocks.addSeparator() if not key else add(blocks, key)
-        people = menu.addMenu("Members")
-        for key in ("add_name", "names", "member", "photo"):
-            add(people, key)
-        more = menu.addMenu("More")
-        for key in ("push", "get", "branch", "export", "", "bring", "merging", "relink",
-                    "", "join", "make_team"):
-            more.addSeparator() if not key else add(more, key)
+        # no More menu: only these three, in the menu itself (qian 2026-11-25);
+        # Blocks and Members live in Team settings
+        add(menu, "member")
+        add(menu, "export")
+        add(menu, "join")
         menu.addSeparator()
         add(menu, "settings")
 

@@ -22,7 +22,6 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import QCoreApplication, QSettings, Qt, QTimer
-from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -118,12 +117,7 @@ class TeamMore(TeamSafety):
         self._threads_key = None
         self._threads: list[dict] = []
         self._timers_on = False
-        a = QAction("Next unchecked gene in my region", self.owner)
-        a.setShortcuts([QKeySequence("Alt+M")])
-        a.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
-        a.triggered.connect(lambda _on=False: self.next_unchecked_gene())
-        self.owner.addAction(a)
-        self.next_action = a
+        # no "Next unchecked gene in my region" (Alt+M) any more (qian 2026-11-25)
 
     def team_on(self, t=None) -> bool:
         t = t or self.editor.track()
@@ -637,9 +631,9 @@ class TeamMore(TeamSafety):
             g = p["progress"] or {}
             bp = int(g.get("bp", 0))
             rows.append([p["name"] + (" (manager)" if p["role"] == tf.MANAGER else ""),
-                         f"{g.get('genes', 0):,}", f"{g.get('confirmed', 0):,}",
-                         f"{g.get('transcripts', 0):,}",
-                         (f"{tl.mb(bp)} · {100 * bp / total:.1f} %" if total else tl.mb(bp)),
+                         f"{g.get('genes', 0):,}", f"{g.get('transcripts', 0):,}",
+                         f"{g.get('confirmed', 0):,}",
+                         (f"{tl.mb(bp)} ({100 * bp / total:.1f} %)" if total else tl.mb(bp)),
                          f"{len(p['blocks'])} block{'' if len(p['blocks']) == 1 else 's'}",
                          "now" if p["me"] else (_ago(p["last"]) if p["last"] else "")])
         t = self.editor.track()
@@ -647,19 +641,24 @@ class TeamMore(TeamSafety):
             d = tl.team_done(t.doc)
             conf = len(self.approval(t, repo)["confirmed"])
             blocks = self.blocks(repo)
-            rows.append(["Team", f"{d['genes']:,} of {d['genes_all']:,}", f"{conf:,}",
-                         f"{d['transcripts']:,} of {d['transcripts_all']:,}",
-                         tl.mb(sum(int((p['progress'] or {}).get('bp', 0))
-                                   for p in self.people(repo))),
+            done_bp = sum(int((p['progress'] or {}).get('bp', 0))
+                          for p in self.people(repo))
+            rows.append(["Team", f"{d['genes']:,} of {d['genes_all']:,}",
+                         f"{d['transcripts']:,} of {d['transcripts_all']:,}", f"{conf:,}",
+                         (f"{tl.mb(done_bp)} ({100 * done_bp / total:.1f} %)" if total
+                          else tl.mb(done_bp)),
                          (f"{len(self.claims(repo))} of {len(blocks)} blocks"
                           if blocks is not None else ""), ""])
         return rows
 
     def progress_dialog(self) -> None:
-        t, repo = self._ready()
+        """One Progress window: plots and the table (qian 2026-11-25)."""
+        _t, repo = self._ready()
         if repo is None:
             return
-        tl.ProgressDialog(self.owner, self.progress_rows(repo)).exec()
+        from genomebrowser.widgets.team_panel import open_report
+
+        open_report(self)
 
     def person_menu(self, p: dict, pos, parent) -> None:
         """Right-click on a person: go to their block, comment, their work; managers

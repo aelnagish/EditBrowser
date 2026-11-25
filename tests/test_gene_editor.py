@@ -404,8 +404,9 @@ def test_window_has_a_genes_menu(qapp, browser, tmp_path):
     win.panel.genes.team.fill_curation(win.curation_menu)
     titles = [a.text() for a in win.curation_menu.actions()]
     for want in ("Approve", "Problem…", "Confirm", "Return to the curator…",
-                 "Next gene", "Previous gene", "Next gene to look at", "Join a team…"):
+                 "Next gene", "Previous gene", "Join a team…"):
         assert want in titles, (want, titles)
+    assert "Next gene to look at" not in titles        # removed (qian 2026-11-25)
     win.close()
 
 
