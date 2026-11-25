@@ -1436,6 +1436,9 @@ class GenomeBrowserWindow(QMainWindow):
         self.samtools_menu.addAction("Sort…", lambda: self._samtools_action("sort"))
         self.samtools_menu.addAction(
             "Convert to BAM…", lambda: self._samtools_action("convert"))
+        from genomebrowser.widgets.analysis_tools import add_tool_actions
+
+        add_tool_actions(self, menu)                 # dot plot and the other region tools
 
     def _samtools_action(self, op: str) -> None:
         """Run index / sort / convert on a file chosen by the user."""

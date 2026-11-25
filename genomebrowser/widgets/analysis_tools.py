@@ -1,0 +1,91 @@
+"""Tools that look at a region of the genome: the dot plot and its relatives.
+
+One place knows how to ask the genome view "which region, and what are its bases?"
+(``view_region``, ``region_sequence``) and puts the commands in the Tools menu
+(``add_tool_actions``). Each tool's window is in a module of its own.
+
+Developer: Abdullah Yusuf
+"""
+
+from __future__ import annotations
+
+from genomebrowser.backends import genome_tracks as gt
+
+
+def view_region(panel) -> tuple[str, int, int] | None:
+    """(sequence name, start, end) of the selected region, or of what the genome
+    view shows when nothing is selected. None with no sequence open."""
+    canvas = getattr(panel, "canvas", None)
+    m = getattr(canvas, "model", None)
+    if m is None:
+        return None
+    sel = getattr(canvas, "region_sel", None)
+    if sel:
+        a, b = int(sel[0]), int(sel[1])
+    else:
+        span = canvas.visible_span()
+        if span is None:
+            return None
+        a, b = int(span[0]), int(span[1])
+    a, b = max(0, a), min(int(m.length), b)
+    return (str(m.ref_id), a, b) if b > a else None
+
+
+def region_sequence(panel, start: int, end: int) -> str:
+    """The bases [start, end) of the sequence in view, upper case: from memory when
+    the sequence is loaded, else read from the FASTA by its index. "" if neither."""
+    canvas = getattr(panel, "canvas", None)
+    m = getattr(canvas, "model", None)
+    if m is None or end <= start:
+        return ""
+    ref = getattr(m, "reference", "") or ""
+    if ref:
+        return ref[start:end].upper()
+    fai = getattr(panel, "_fai", None) or {}
+    entry = fai.get(m.ref_id)
+    fasta = panel._reference_fasta() if hasattr(panel, "_reference_fasta") else None
+    if entry is None or fasta is None:
+        return ""
+    try:
+        return gt.fetch_sequence(fasta, entry, start, end)
+    except OSError:
+        return ""
+
+
+def _go_to_base(panel, bp: int) -> None:
+    canvas = panel.canvas
+    canvas.show_base(int(bp), mark=True)
+    canvas.viewport().update()
+
+
+def open_dot_plot(window) -> None:
+    """Tools > Dot plot of the view…: one window per genome window, reused."""
+    from genomebrowser.widgets.dotplot_view import MAX_REGION, DotPlotDialog
+
+    panel = window.panel
+    if panel is None:
+        return
+
+    def source():
+        region = view_region(window.panel)
+        if region is None:
+            return None
+        name, a, b = region
+        seq = region_sequence(window.panel, a, b) if b - a <= MAX_REGION else ""
+        return name, a, b, seq
+
+    dlg = getattr(window, "_dot_plot", None)
+    if dlg is None:
+        dlg = window._dot_plot = DotPlotDialog(
+            source, lambda bp: _go_to_base(window.panel, bp), window)
+    dlg.show()
+    dlg.raise_()
+    dlg.plot_view()
+
+
+def add_tool_actions(window, menu) -> None:
+    """The region tools, after what the Tools menu already has."""
+    menu.addSeparator()
+    act = menu.addAction("Dot plot of the view…", lambda: open_dot_plot(window))
+    act.setToolTip("The selected region (or the view) against itself: tandem repeats "
+                   "are ladders of diagonals, inverted repeats run the other way")
