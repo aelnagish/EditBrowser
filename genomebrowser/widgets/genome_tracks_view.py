@@ -2227,7 +2227,7 @@ class GenomeTracksMixin:
             if cache is None or m is None:
                 return
             tw = self.TILE_PX
-            hval = self.horizontalScrollBar().value()
+            hval = self._hpx()                 # pixels (the scroll bar may count in units)
             k0 = max(0, int(hval // tw))
             k1 = int((hval + self._data_w()) // tw)
             for t in list(self.tracks):

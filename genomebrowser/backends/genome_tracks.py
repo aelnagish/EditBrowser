@@ -5402,4 +5402,8 @@ def fetch_sequence(path: Path, entry: FaiEntry, start: int = 0, end: int | None 
     with Path(path).open("rb") as fh:
         fh.seek(first)
         raw = fh.read(last - first + 1)
-    return raw.replace(b"\n", b"").replace(b"\r", b"").decode("ascii", errors="replace").upper()
+    # one step at a time, each dropping the copy before it: a whole 669 Mb scaffold
+    # peaks at two copies in memory, not four
+    raw = raw.translate(None, b"\r\n")
+    raw = raw.upper()
+    return raw.decode("ascii", errors="replace")

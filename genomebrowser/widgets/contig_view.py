@@ -684,12 +684,6 @@ def _no_raise(handler):
     return run
 
 
-# A view's sideways scroll position is in pixels, in a 32-bit QScrollBar: a whole
-# sequence drawn wider than this overflowed it (OverflowError inside the double-click
-# zoom to the bases of a 231 Mb chromosome, and PySide crashed the app reporting it).
-SCROLL_PX_MAX = 2**31 - 1 - 65_536
-
-
 class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
     INFO_H = 48          # details of the selected sequence, foot of the name column
 
@@ -697,15 +691,10 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         return self._ppb
 
     def _set_ppb(self, value: float) -> None:
-        # zoom never makes the sequence wider than the scroll bar can hold: on a very
-        # long chromosome the closest zoom stops there (letters still show up to about
-        # 350 Mb sequences)
-        m = getattr(self, "model", None)
-        n = getattr(m, "length", 0) if m is not None else 0
-        value = float(value)
-        if n and value * n > SCROLL_PX_MAX:
-            value = SCROLL_PX_MAX / n
-        self._ppb = value
+        # no upper limit from the sequence's length: the scroll bar counts in units of
+        # several pixels once the sequence is wider than it can hold (_hunit), so even
+        # a 700 Mb scaffold zooms to its bases
+        self._ppb = float(value)
 
     ppb = property(_get_ppb, _set_ppb)        # pixels per base (zoom)
     readClicked = Signal(int)
@@ -1272,9 +1261,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             v.setPageStep(max(1, self.viewport().height()))
             v.setSingleStep(max(1, self.read_h()))
             return
-        if m.length * self.ppb > SCROLL_PX_MAX:
-            self.ppb = self.ppb           # a longer sequence came in at this zoom: cap it
-        content = min(int(m.length * self.ppb) + 20, SCROLL_PX_MAX)
+        content = int(m.length * self.ppb) + 20
         h = self.horizontalScrollBar()
         # QScrollBar holds a 32-bit int: a long contig at base zoom is billions of
         # pixels wide, so one scrollbar step then stands for several pixels
@@ -1422,7 +1409,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             return False
         hist = self.__dict__.setdefault("_view_history", [])
         i = int(getattr(self, "_view_hist_i", len(hist)))
-        here = (m.ref_id, float(self.ppb), int(self.horizontalScrollBar().value()))
+        here = (m.ref_id, float(self.ppb), int(self._hpx()))
         # Park the live view at the tip once, so the first Back leaves it behind and
         # further Backs can walk the older stops (pop-based history only allowed one).
         if i >= len(hist) and (not hist or hist[-1] != here):
@@ -1535,7 +1522,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         # While nothing else moved the view, the same anchor (base and x) is reused.
         h = self.horizontalScrollBar()
         keep = getattr(self, "_zoom_keep", None)
-        if (keep is not None and keep[0] == self.model.ref_id and keep[3] == h.value()
+        if (keep is not None and keep[0] == self.model.ref_id and keep[3] == self._hpx()
                 and keep[4] == self.ppb and abs(keep[1] - bp) * self.ppb <= 1.5
                 and abs(keep[2] - anchor_x) <= 1.5):
             bp, anchor_x = keep[1], keep[2]
@@ -1551,8 +1538,9 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         else:
             want = int(round(bp * self.ppb - (anchor_x - self.label_w)))
             self._scroll_to(want)
-            if h.value() == want:                  # not stopped by the sequence's end
-                self._zoom_keep = (self.model.ref_id, bp, anchor_x, want, self.ppb)
+            got = self._hpx()                      # pixels; a scroll-bar unit may be several
+            if abs(got - want) < getattr(self, "_hunit", 1):   # not stopped by the end
+                self._zoom_keep = (self.model.ref_id, bp, anchor_x, got, self.ppb)
         # Crossing from coverage into reads: start the BAM workers now. Waiting
         # for the settled paint left the window frozen until every tile was in.
         kick = getattr(self, "_kick_bam_reads", None)
@@ -5876,8 +5864,9 @@ class ContigViewPanel(QWidget):
             self.canvas.set_model(None)
         self._refresh_sessions_panel(path)
 
-    # one chromosome is held in memory; longer ones are drawn without bases
-    BROWSER_SEQ_LIMIT = 400_000_000
+    # one chromosome is held in memory (a byte a base); longer ones are drawn without
+    # bases. 1 Gb covers the long scaffolds of large plant genomes (saffron: 669 Mb).
+    BROWSER_SEQ_LIMIT = 1_000_000_000
 
     def _browser_model(self, entry: dict) -> ContigModel:
         seq = ""
