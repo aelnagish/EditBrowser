@@ -750,7 +750,15 @@ def test_a_manager_confirms_and_returns(qapp, tmp_path, monkeypatch):
     a.team.sync()
     a.refresh()
     lines = a.team_panel.waiting_lines()
-    assert any("1 gene returned to you" in x for x in lines), lines
+    # qian 2026-11-25: on the status line, in red; a click lists them with the note
+    assert lines[0].startswith("1 approved gene returned to you"), lines
+    from genomebrowser.widgets import rail_style as rs
+
+    assert rs.RED in a.team_panel.status.styleSheet()
+    back = team_ui.ReturnedDialog(a.team, at, arepo)
+    assert back.rows == ["g2"]
+    assert back.table.item(0, 2).text() == "Bob"
+    assert "no read support" in back.table.item(0, 4).text()
     hover = dict(a.team.hover_rows(at, type("I", (), {"info": {"_gid": "g2"}})()))
     assert "no read support" in hover["Approval"]
     hers = team_ui.ReviewDialog(a.team, at, arepo)

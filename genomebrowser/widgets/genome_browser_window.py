@@ -573,14 +573,17 @@ class GenomeBrowserWindow(QMainWindow):
         self.genes_menu.aboutToShow.connect(
             lambda: self.panel.genes.fill_menu(self.genes_menu))
         self.panel.genes.fill_menu(self.genes_menu)
-        # Team: curating as a team (genome_vcs)
-        self.team_menu = self.menuBar().addMenu("T&eam")
-        self.team_menu.aboutToShow.connect(
-            lambda: self.panel.genes.team.fill(self.team_menu))
         # Bookmarks: add the view, import / export BED, then the bookmarks to go to
         self.bookmarks_menu = self.menuBar().addMenu("&Bookmarks")
         self.bookmarks_menu.aboutToShow.connect(self._fill_bookmarks_menu)
         self._fill_bookmarks_menu()
+        # Curation: every Curate and Team command (qian 2026-11-25; replaces the Team
+        # menu, which macOS hid while it was empty before its first opening)
+        self.curation_menu = self.menuBar().addMenu("&Curation")
+        self.curation_menu.aboutToShow.connect(
+            lambda: self.panel.genes.team.fill_curation(self.curation_menu))
+        self.panel.genes.team.fill_curation(self.curation_menu)
+        self.team_menu = self.curation_menu
         # View: the tabs and the two sides, and freeing the memory of hidden tabs
         self._make_view_actions()
         self.view_menu = self.menuBar().addMenu("&View")

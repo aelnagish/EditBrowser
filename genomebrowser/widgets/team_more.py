@@ -64,6 +64,29 @@ def _now() -> str:
     return tf.now()
 
 
+def _named_chip(chip, word: str, who: str, gap: str = " ") -> str:
+    """"Approved  Anna" on one line: a name too long for the card is shortened in
+    the middle ("Jiang…Qian"), never wrapped (qian 2026-11-25); the full name is in
+    the chip's hover."""
+    if not who:
+        chip.setToolTip("")
+        return word
+    from PySide6.QtGui import QFontMetrics
+
+    card = chip.parentWidget()
+    room = (card.width() if card is not None else 0) - 28
+    fm = QFontMetrics(chip.font())
+    head = word + gap
+    if room > 80 and fm.horizontalAdvance(head + who) > room:
+        least = fm.horizontalAdvance("Ab…yz")
+        who_ = fm.elidedText(who, Qt.TextElideMode.ElideMiddle,
+                             max(least, room - fm.horizontalAdvance(head)))
+        chip.setToolTip(f"{word} {who}")
+        return head + who_
+    chip.setToolTip("")
+    return head + who
+
+
 class TeamMore(TeamSafety):
     """Mixin of ``TeamMenu``: see the module."""
 
@@ -405,11 +428,12 @@ class TeamMore(TeamSafety):
         folder = self.folder(repo)
         if folder is None or not repo.user:
             return
-        from genomebrowser.widgets.team_ui import this_computer
+        from genomebrowser.widgets.team_ui import login_name, this_computer
 
         cid, host = this_computer()
         try:
-            others = folder.seen(repo.user, cid, host)
+            others = folder.seen(repo.user, cid, host, login=login_name(),
+                                 local=str(Path(repo.path).parent))
         except OSError:
             return
         self._other_pcs = [o for o in others if _age_s(o.get("last", "")) < TWO_PC_S]
@@ -851,14 +875,17 @@ class TeamMore(TeamSafety):
             else:
                 tr.attrs.pop(gm.TAG_KEY, None)
             if tag in tl.DONE_TAGS:
-                tr.attrs[tl.APPROVED_BY] = who
+                # approved again after another person's change: the first approver
+                # keeps the credit (qian 2026-11-25)
+                tr.attrs[tl.APPROVED_BY] = tr.attrs.get(tl.APPROVED_BY) or who
                 tr.attrs[tl.APPROVED_AT] = when
+                tr.attrs.pop(gm.EDITED_BY, None)
                 if used:
                     tr.attrs[tl.APPROVED_WITH] = used
                 else:
                     tr.attrs.pop(tl.APPROVED_WITH, None)
             else:
-                for k in (tl.APPROVED_BY, tl.APPROVED_AT, tl.APPROVED_WITH):
+                for k in (tl.APPROVED_BY, tl.APPROVED_AT, tl.APPROVED_WITH, gm.EDITED_BY):
                     tr.attrs.pop(k, None)
 
         t.doc._in_transcript(f"Tag: {tag}" if tag else "Remove tag", tid, change)
@@ -944,6 +971,10 @@ class TeamMore(TeamSafety):
             return "Confirmed ✓✓", GREEN_DARK
         if rv is not None and rv.state == vser.RETURNED and rv.current:
             return "Returned ↩", rs.AMBER
+        edited = self.edited_by(g, tr) if tag not in tl.DONE_TAGS else ""
+        if edited:
+            # approved, then changed by another person: no longer approved
+            return f"Edited by {edited}", rs.AMBER
         if rv is not None and rv.state == vser.CONFIRMED:
             if rv.current and tag in tl.DONE_TAGS:
                 return "Confirmed ✓✓", GREEN_DARK
@@ -969,6 +1000,17 @@ class TeamMore(TeamSafety):
 
         by = tr.attrs.get(tl.APPROVED_BY) or g.attrs.get("last_curator") or ""
         return gm.unescape(by)
+
+    @staticmethod
+    def edited_by(g, tr=None) -> str:
+        """Who changed the transcript (else any of the gene's) after another person
+        approved it, while nobody approved it again ("" when no one)."""
+        from genomebrowser.backends import gene_models as gm
+
+        for x in ([tr] if tr is not None else []) + list(g.transcripts):
+            if x.tag not in tl.DONE_TAGS and x.attrs.get(gm.EDITED_BY):
+                return gm.unescape(x.attrs[gm.EDITED_BY])
+        return ""
 
     def responsible(self, t, g) -> str:
         """Who a gene belongs to in the team: the holder of its block ("" when the
@@ -1057,19 +1099,28 @@ class TeamMore(TeamSafety):
         if t is None or not self.team_on(t):
             return
         got = self.gene_word(t, g, tr)
+        chip2 = getattr(panel, "state_chip2", None)
+
+        def named(chip, word: str, who: str, color: str) -> None:
+            gap = " " if word == "Edited by" else "  "
+            rs.set_chip(chip, _named_chip(chip, word, who, gap), color)
+
         if got is not None:
             if got[0].startswith("Confirmed"):
                 # two lines: who approved (✓), then the manager who confirmed (✓✓)
-                who = self.approved_by(g, tr)
-                rs.set_chip(panel.state_chip, tr.tag + (f"  {who}" if who else ""),
-                            rs.GREEN)
-                by = self.confirmed_by(t, g.id)
-                chip2 = getattr(panel, "state_chip2", None)
+                named(panel.state_chip, tr.tag, self.approved_by(g, tr), rs.GREEN)
                 if chip2 is not None:
-                    rs.set_chip(chip2, "Confirmed" + (f"  {by}" if by else ""), got[1])
+                    named(chip2, "Confirmed", self.confirmed_by(t, g.id), got[1])
+            elif got[0].startswith("Edited by") and tr.attrs.get(tl.APPROVED_BY):
+                # the first approval stays in sight, the edit on the line below
+                # (qian 2026-11-25); the gene waits to be approved again
+                named(panel.state_chip, "Approved", self.approved_by(g, tr), rs.GREEN)
+                if chip2 is not None:
+                    named(chip2, "Edited by", self.edited_by(g, tr), got[1])
+            elif got[0].startswith("Edited by"):
+                named(panel.state_chip, "Edited by", self.edited_by(g, tr), got[1])
             elif got[0].endswith("✓") and tr.tag in tl.DONE_TAGS:
-                who = self.approved_by(g, tr)
-                rs.set_chip(panel.state_chip, tr.tag + (f"  {who}" if who else ""), got[1])
+                named(panel.state_chip, tr.tag, self.approved_by(g, tr), got[1])
             else:
                 rs.set_chip(panel.state_chip, got[0], got[1])
         if self.is_manager(self.repo(t)) and tr.tag == "Approved":

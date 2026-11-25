@@ -397,7 +397,15 @@ def test_window_has_a_genes_menu(qapp, browser, tmp_path):
     win = GenomeBrowserWindow(tmp_path / "g.fa_browser.rvgb", tmp_path / "g.fa")
     win.panel.genes.fill_menu(win.genes_menu)
     titles = [a.text() for a in win.genes_menu.actions()]
-    assert "Exon" in titles and "Next gene" in titles
+    assert "Exon" in titles and "Next gene" not in titles      # in Curation now
+    # Curation, right after Bookmarks (qian 2026-11-25): every Curate and Team command
+    bar = [a.text() for a in win.menuBar().actions()]
+    assert bar.index("&Curation") == bar.index("&Bookmarks") + 1 and "T&eam" not in bar
+    win.panel.genes.team.fill_curation(win.curation_menu)
+    titles = [a.text() for a in win.curation_menu.actions()]
+    for want in ("Approve", "Problem…", "Confirm", "Return to the curator…",
+                 "Next gene", "Previous gene", "Next gene to look at", "Join a team…"):
+        assert want in titles, (want, titles)
     win.close()
 
 

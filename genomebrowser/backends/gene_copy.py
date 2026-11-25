@@ -57,7 +57,7 @@ def overlapping(doc: gm.GeneDocument, seqid: str, gene: gm.Gene) -> list[gm.Gene
 def _tag(tr: gm.Transcript, where: str) -> gm.Transcript:
     tr = copy.deepcopy(tr)
     tr.attrs.pop(gm.TAG_KEY, None)
-    for k in ("approved_by", "approved_at", "approved_with"):
+    for k in ("approved_by", "approved_at", "approved_with", gm.EDITED_BY):
         tr.attrs.pop(k, None)
     tr.attrs[COPIED_FROM] = gm.escape(where)
     return tr
