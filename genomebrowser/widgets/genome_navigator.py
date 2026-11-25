@@ -1032,17 +1032,22 @@ class _SideTabs(QWidget):
         p.fillRect(self.rect(), pal.color(pal.ColorRole.Window))
         col = QRectF(0, 0, SIDE_COL_W, self.height())
         p.fillRect(col, pal.color(pal.ColorRole.Base))
-        p.setPen(QPen(QColor(SIDE_TAB_EDGE), 0.5))
+        # RepeatViewer's colours are for a light window. On a dark one the names were
+        # dark on dark (only the tab in front could be read): take them from the palette.
+        dark = pal.color(pal.ColorRole.Base).lightness() < 128
+        edge = pal.color(pal.ColorRole.Mid) if dark else QColor(SIDE_TAB_EDGE)
+        text = pal.color(pal.ColorRole.WindowText) if dark else QColor(SIDE_TAB_TEXT)
+        p.setPen(QPen(edge, 0.5))
         p.drawLine(QPointF(0.25, 0), QPointF(0.25, self.height()))
         for i, (name, r) in enumerate(zip(self.names, self._rects())):
             on = i == self.current and not getattr(self, "folded", False)
             # rounded tabs close together; the one in front filled blue
-            p.setPen(QPen(QColor(SIDE_TAB_ON_EDGE if on else SIDE_TAB_EDGE), 1))
+            p.setPen(QPen(QColor(SIDE_TAB_ON_EDGE) if on else edge, 1))
             p.setBrush(QColor(SIDE_TAB_ON) if on else pal.color(pal.ColorRole.Base))
             radius = 5.0
             p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
             p.setFont(self._tab_font(on))
-            p.setPen(QColor("white") if on else QColor(SIDE_TAB_TEXT))
+            p.setPen(QColor("white") if on else text)
             p.save()
             p.translate(r.center())
             p.rotate(-90)
