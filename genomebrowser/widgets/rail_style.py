@@ -8,7 +8,7 @@ secondary text, and no boxes around lists."""
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QEvent, Qt, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -77,7 +77,7 @@ class ElidedButton(QPushButton):
     and its middle gives way to "…" (so a file name keeps its start and its ending),
     instead of being centred and cut on both sides. ``full_text()`` is the whole text."""
 
-    PAD = 12          # the stylesheet's padding and border on both sides, and a little air
+    PAD = 28          # the style's button margins, padding and border on both sides
 
     def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -95,10 +95,16 @@ class ElidedButton(QPushButton):
         super().resizeEvent(event)
         self._elide()
 
+    def changeEvent(self, event) -> None:          # noqa: N802 (Qt name)
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange):
+            self._elide()
+
     def _elide(self) -> None:
+        full = getattr(self, "_full", "")     # a change event can come before __init__ ends
         room = max(10, self.width() - self.PAD)
         QPushButton.setText(self, self.fontMetrics().elidedText(
-            self._full, Qt.TextElideMode.ElideMiddle, room))
+            full, Qt.TextElideMode.ElideMiddle, room))
 
 
 def button(text: str, parent: QWidget, *, primary: bool = False,
