@@ -5319,7 +5319,10 @@ def write_session(path: Path, reference: Path, tracks: list[Track] | list[dict],
     those not given are kept from the file as it is."""
     data = {"format": SESSION_FORMAT, "version": 1, "reference": str(reference),
             "tracks": [t.to_json() if isinstance(t, Track) else t for t in tracks],
-            "locus": locus}
+            "locus": locus,
+            # where the session was when written: after the folder is moved or
+            # copied to another computer, its files are found from here
+            "written_in": str(Path(path).resolve().parent)}
     old: dict = {}
     if Path(path).is_file():
         try:
@@ -5357,10 +5360,26 @@ def read_session(path: Path) -> dict:
     if data.get("format") != SESSION_FORMAT:
         raise TrackError(f"{Path(path).name} is not a genome browser session.")
     base = Path(path).parent
+    old_base = data.get("written_in") or ""
 
     def resolve(p: str) -> str:
         q = Path(p)
-        return str(q if q.is_absolute() else (base / q))
+        if not q.is_absolute():
+            return str(base / q)
+        if not p or q.exists():
+            return p
+        # the file is not where the session says: the session's folder was moved
+        # (or sent to someone). Look in the same place under the new folder, then
+        # beside the session.
+        if old_base:
+            try:
+                moved = base / q.relative_to(old_base)
+            except ValueError:
+                moved = None
+            if moved is not None and moved.exists():
+                return str(moved)
+        beside = base / q.name
+        return str(beside) if beside.exists() else p
 
     data["reference"] = resolve(data.get("reference", ""))
     for t in data.get("tracks", []):
