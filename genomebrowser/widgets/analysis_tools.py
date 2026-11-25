@@ -190,6 +190,45 @@ def open_region_stats(window) -> None:
     dlg.update_from_view()
 
 
+def export_plain_features(window) -> None:
+    """Tools > Export curated features…: the edited repeat / satellite / TE track as
+    a file of plain features again (one line each), as it is on disk now."""
+    from pathlib import Path
+
+    from PySide6.QtWidgets import QFileDialog, QMessageBox
+
+    from genomebrowser.backends import feature_curation as fc
+
+    panel = window.panel
+    tracks = [t for t in getattr(panel.canvas, "tracks", [])
+              if getattr(t, "editable", False) and fc.is_wrapped(t.path)] if panel else []
+    if not tracks:
+        QMessageBox.information(
+            window, "Export curated features",
+            "No repeat or feature annotation is open for editing.\n\nOpen one with "
+            "Curate > Edit, then export it from here. Gene models are saved as they "
+            "are and need no export.")
+        return
+    t = tracks[0]
+    doc = getattr(t, "doc", None)
+    if doc is not None and getattr(doc, "unsaved", 0):
+        doc.save()                                  # what is exported is what is shown
+    start = str(Path(t.path).with_name(
+        Path(t.path).name.replace(".curated.gff3", ".curated.plain.gff3")))
+    path, _ = QFileDialog.getSaveFileName(window, "Export curated features", start,
+                                          "GFF3 (*.gff3 *.gff);;All files (*)")
+    if not path:
+        return
+    try:
+        n = fc.unwrap_features(t.path, Path(path))
+    except OSError as exc:
+        QMessageBox.warning(window, "Export curated features",
+                            f"Could not write {path}:\n{exc}")
+        return
+    QMessageBox.information(window, "Export curated features",
+                            f"{n:,} features written to {Path(path).name}.")
+
+
 def add_tool_actions(window, menu) -> None:
     """The region tools, after what the Tools menu already has."""
     menu.addSeparator()
@@ -205,3 +244,7 @@ def add_tool_actions(window, menu) -> None:
     act = menu.addAction("Genome overview…", lambda: open_overview(window))
     act.setToolTip("Every main sequence to scale, shaded by the tracks you choose; "
                    "click a place to go there")
+    menu.addSeparator()
+    act = menu.addAction("Export curated features…", lambda: export_plain_features(window))
+    act.setToolTip("Save an edited repeat, satellite or TE annotation as plain "
+                   "features, one line each")
