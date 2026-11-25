@@ -5020,11 +5020,8 @@ class ContigViewPanel(QWidget):
                    + f" · {engine} {d.get('engine_version', '')}")
         self._title.setToolTip("\n".join([summary.strip(), *d.get("warnings", [])]))
         self._contig_models.clear()
-        self._contig.blockSignals(True)
-        self._contig.clear()
-        for c in d.get("contigs", []):
-            self._contig.addItem(f"{c['id']} ({c['n_reads']:,})", c["id"])
-        self._contig.blockSignals(False)
+        self._fill_contig_box((f"{c['id']} ({c['n_reads']:,})", c["id"])
+                              for c in d.get("contigs", []))
         self._contig.setVisible(self._contig.count() > 1)
         self._build_files_menu()
         self._fill_unused()
@@ -5815,6 +5812,28 @@ class ContigViewPanel(QWidget):
             p = self._path.parent / p
         return p if p.is_file() else None
 
+    def _fill_contig_box(self, rows) -> None:
+        """The sequence list, replaced in one step. ``rows``: (text, id) pairs.
+
+        The rows go into a model that no widget shows yet and the box takes it whole.
+        Adding them to the box one by one made it work on every row once its window
+        was up, so a genome of 81,000 scaffolds opened as a second tab never finished
+        (macOS; opened first, before the window showed, it took a moment)."""
+        from PySide6.QtGui import QStandardItem, QStandardItemModel
+
+        model = QStandardItemModel(self._contig)
+        root = model.invisibleRootItem()
+        items = []
+        for text, key in rows:
+            it = QStandardItem(text)
+            it.setData(key, Qt.ItemDataRole.UserRole)
+            items.append(it)
+        if items:
+            root.appendRows(items)
+        self._contig.blockSignals(True)
+        self._contig.setModel(model)      # the box deletes its old model (it was its parent)
+        self._contig.blockSignals(False)
+
     def _load_session(self, path: Path) -> None:
         """A genome browser session (``.rvgb``): a reference FASTA plus tracks."""
         try:
@@ -5834,11 +5853,8 @@ class ContigViewPanel(QWidget):
         self._title.setText(f"<b>{ref.name}</b> · genome browser")
         self._title.setToolTip(f"{path}\nReference: {ref}")
         self._contig_models.clear()
-        self._contig.blockSignals(True)
-        self._contig.clear()
-        for e in index.values():
-            self._contig.addItem(f"{e.name} ({e.length:,} bp)", e.name)
-        self._contig.blockSignals(False)
+        self._fill_contig_box((f"{e.name} ({e.length:,} bp)", e.name)
+                              for e in index.values())
         self._contig.setVisible(self._contig.count() > 1)
         self._build_files_menu()
         self._fill_unused()
