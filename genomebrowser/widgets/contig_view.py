@@ -6446,7 +6446,7 @@ class ContigViewPanel(QWidget):
         files, _f = QFileDialog.getOpenFileNames(
             self, "Add tracks", start,
             "Track files (*.gff *.gff3 *.gtf *.bed *.vcf *.gz *.paf *.sam *.bam *.cram "
-            "*.bw *.bigwig *.bedgraph *.bdg "
+            "*.bw *.bigwig *.bedgraph *.bdg *.bedmethyl *.cov "
             "*.out *.tabular *.outfmt6 *.m8 *.blast *.blastn *.tsv *.txt *.tab);;"
             "RepeatMasker (*.out *.out.gz *.tabular);;All files (*)")
         if files:
@@ -6685,10 +6685,15 @@ class ContigViewPanel(QWidget):
                         self_inner.tick.emit(fname, status, b + s * max(0.0, min(1.0, frac)))
 
                     try:
-                        ok.append(gt.open_track(
+                        got = gt.open_track(
                             pth, reference_names=names, reference_fasta=ref,
                             settings=st, progress=on_prog,
-                            cancel=lambda: self_inner._cancel))
+                            cancel=lambda: self_inner._cancel)
+                        ok.append(got)
+                        # a methylation file added by hand: a track per context
+                        more = getattr(got, "more_tracks", None)
+                        if more is not None and "context" not in (st or {}):
+                            ok.extend(more())
                         self_inner.tick.emit(name, "Done", base + span)
                     except (gt.TrackError, OSError, ValueError) as exc:
                         if str(exc) == "Cancelled." or self_inner._cancel:

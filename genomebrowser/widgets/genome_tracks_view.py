@@ -1732,6 +1732,16 @@ class GenomeTracksMixin:
         ys = bot_y - (v - flo) / (fhi - flo) * (bot_y - top_y)
         has = np.isfinite(vals) & (vals != 0)
         color = QColor(t.settings.get("color", SIGNAL_COLOR))
+        if getattr(t, "zero_is_data", False):
+            # methylation: a measured 0 % is not "no data". Every measured column
+            # gets a mark on the zero line, so an unmethylated stretch shows as a
+            # thin line and an uncovered one as nothing.
+            covered = np.isfinite(vals)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(color)
+            edge = np.flatnonzero(np.diff(np.concatenate(([0], covered.view(np.int8), [0]))))
+            for r0, r1 in zip(edge[::2].tolist(), edge[1::2].tolist()):
+                p.drawRect(QRectF(x0 + r0, zero_y - 1.5, r1 - r0, 1.5))
         # columns with data in runs, each run one filled step outline
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(color)
@@ -5957,7 +5967,10 @@ class GenomeTracksMixin:
                 if self.model is not None and t.count(self.model.ref_id):
                     note += f" · {t.count(self.model.ref_id):,} variants"
             elif _is_signal(t):
-                note = "bigWig" if t.format == "bigwig" else "bedGraph"
+                note = {"bigwig": "bigWig", "methylation": "% methylated"}.get(
+                    t.format, "bedGraph")
+                if t.format == "methylation" and t.sampled(*self.visible_span()):
+                    note += " (sampled)"       # a wide view of an indexed file
                 if t.settings.get("range_max") is None:
                     note += " · autoscale"
                 if t.settings.get("coverage_scale") == "log":
