@@ -2342,9 +2342,9 @@ def test_rail_sorts_sequences_and_finds_features(qapp, genome):
     r.set_sort("file")                   # back to file order (it is remembered)
     assert r._sort_actions["file"].isChecked()
     r.set_chroms(panel._nav_chroms())
-    # Find: only the annotation track is offered; mapped reads are not searched
+    # Find: the annotation track and the bases are offered; mapped reads are not searched
     names = [r.find_track.itemText(i) for i in range(r.find_track.count())]
-    assert names == ["a.gff3"]
+    assert names == ["a.gff3", gn.FIND_SEQUENCE_NAME]
     r.find_box.setText("genea")
     r._find_now()
     assert [h[0] for h in r.find_hits] == ["GeneA"] and r.find_hits[0][1] == "chr1"

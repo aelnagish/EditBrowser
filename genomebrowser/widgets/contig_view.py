@@ -684,6 +684,9 @@ def _no_raise(handler):
     return run
 
 
+_SEQ_FIND_JOBS: set = set()        # sequence searches still running (see _nav_find_sequence)
+
+
 class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
     INFO_H = 48          # details of the selected sequence, foot of the name column
 
@@ -7474,6 +7477,7 @@ class ContigViewPanel(QWidget):
         r.set_sort(_read_text("rail_sort", "file"))
         r.sortChanged.connect(lambda key: _write("rail_sort", key))
         r.findRequested.connect(self._nav_find)
+        r.findSaveRequested.connect(self._nav_save_sequence_hits)
         self._density_track = None             # None: the first annotation track
         self.canvas.bookmarkRequested.connect(self._add_bookmark)
         self.canvas.sequenceContextMenu.connect(self._sequence_menu)
@@ -7852,7 +7856,8 @@ class ContigViewPanel(QWidget):
         self._rail.set_density_tracks([(str(t.path), t.name + what.get(t.kind, ""))
                                        for t in tracks], str(src[0].path) if src else "")
         self._rail.set_find_tracks([(str(t.path), t.name) for t in tracks
-                                    if t.kind == gt.KIND_ANNOTATION])
+                                    if t.kind == gt.KIND_ANNOTATION],
+                                   sequence=getattr(self, "_fai", None) is not None)
         chroms = self._nav_chroms()
         if not src or len(chroms) > 5000:
             self._rail.set_density({})
@@ -7883,8 +7888,12 @@ class ContigViewPanel(QWidget):
     def _nav_find(self, path: str, text: str) -> None:
         """Find in the rail: features of one annotation track (or all) whose name,
         type or attributes hold ``text``; listed with the reference's sequence names."""
-        from genomebrowser.widgets.genome_navigator import FIND_LIMIT
+        from genomebrowser.widgets.genome_navigator import FIND_LIMIT, FIND_SEQUENCE
 
+        self._stop_sequence_find()
+        if path == FIND_SEQUENCE:
+            self._nav_find_sequence(text)
+            return
         tracks = [t for t in self.canvas.tracks if t.kind == gt.KIND_ANNOTATION
                   and (not path or str(t.path) == path)]
         to_ref: dict[str, str] = {}
@@ -7907,6 +7916,129 @@ class ContigViewPanel(QWidget):
                     detail = f"{detail} · {t.name}" if detail else t.name
                 hits.append((it.name or it.kind or "feature", ref, it.start, it.end, detail))
         self._rail.set_find_results(hits[:FIND_LIMIT], max(total, len(hits[:FIND_LIMIT])))
+
+    # find: the bases of the sequence in view (a motif, a primer, a monomer)
+
+    def _stop_sequence_find(self) -> None:
+        job = getattr(self, "_seq_find_job", None)
+        if job is not None:
+            job.stop = True
+            self._seq_find_job = None
+
+    def _nav_find_sequence(self, text: str) -> None:
+        """Search the loaded sequence for ``text`` on a worker thread; the hits are
+        listed in the rail (a click goes there) and can be saved as BED."""
+        from PySide6.QtCore import QThread
+
+        from genomebrowser.backends import seq_search as ss
+        from genomebrowser.widgets.genome_navigator import FIND_LIMIT
+
+        rail = self._rail
+        self._seq_hits = None
+        m = self.canvas.model
+        seq = getattr(m, "reference", "") if m is not None else ""
+        if not seq:
+            rail.set_find_message("The bases of this sequence are not loaded, so they "
+                                  "cannot be searched.")
+            return
+        try:
+            query = ss.clean_query(text)
+        except ss.QueryError as exc:
+            rail.set_find_message(str(exc))
+            return
+        allowed = ss.max_mismatches(query)
+        mismatches = min(int(rail.find_mismatches.value()), allowed)
+        both = bool(rail.find_both.isChecked())
+        ref_id = m.ref_id
+
+        class _Job(QThread):
+            tick = Signal(int)
+            found = Signal(object, bool)
+
+            def __init__(self_inner, parent) -> None:
+                super().__init__(parent)
+                self_inner.stop = False
+
+            def run(self_inner) -> None:
+                last = [-1]
+
+                def on_progress(done: int, total: int) -> None:
+                    pct = int(100 * done / max(1, total))
+                    if pct != last[0]:
+                        last[0] = pct
+                        self_inner.tick.emit(pct)
+
+                hits, cut = ss.find_all(seq, query, mismatches=mismatches,
+                                        both_strands=both, limit=FIND_LIMIT,
+                                        progress=on_progress,
+                                        cancel=lambda: self_inner.stop)
+                if not self_inner.stop:
+                    self_inner.found.emit(hits, cut)
+
+        # no parent: the thread outlives a panel closed while it runs (it is kept
+        # in _SEQ_FIND_JOBS until it ends, a few megabases after it is told to stop)
+        job = _Job(None)
+        _SEQ_FIND_JOBS.add(job)
+
+        def on_tick(pct: int) -> None:
+            try:
+                if self._seq_find_job is job:
+                    rail.set_find_status(f"Searching {ref_id}… {pct} %")
+            except RuntimeError:                     # the panel is gone
+                job.stop = True
+
+        def on_found(hits: list, cut: bool) -> None:
+            try:
+                show_found(hits, cut)
+            except RuntimeError:                     # the panel is gone
+                pass
+
+        def show_found(hits: list, cut: bool) -> None:
+            if self._seq_find_job is not job:
+                return                               # a newer search took over
+            self._seq_find_job = None
+            self._seq_hits = (ref_id, query, hits)
+            rows = []
+            for h in hits:
+                here = seq[h.start:h.end]
+                shown = here if len(here) <= 36 else here[:33] + "…"
+                detail = "forward" if h.strand == "+" else "reverse"
+                if h.mismatches:
+                    detail += f" · {h.mismatches} mismatch" + ("es" if h.mismatches > 1 else "")
+                rows.append((shown, ref_id, h.start, h.end, detail))
+            rail.set_find_results(rows, len(rows), more=cut)
+            if not rows:
+                note = "Not found on this sequence"
+                if mismatches < allowed:
+                    note += f" with {mismatches} mismatch" + ("" if mismatches == 1 else "es")
+                rail.find_note.setText(note + ".")
+
+        job.tick.connect(on_tick)
+        job.found.connect(on_found)
+        job.finished.connect(lambda: _SEQ_FIND_JOBS.discard(job))
+        self._seq_find_job = job
+        rail.set_find_status(f"Searching {ref_id}…")
+        job.start()
+
+    def _nav_save_sequence_hits(self) -> None:
+        """Save BED… in the Find page: the places the bases were found."""
+        from PySide6.QtWidgets import QFileDialog, QMessageBox
+
+        from genomebrowser.backends import seq_search as ss
+
+        got = getattr(self, "_seq_hits", None)
+        if not got or not got[2]:
+            return
+        ref_id, query, hits = got
+        start = str(self._path.parent / f"{ref_id}_{query[:16]}.bed") if self._path else ""
+        path, _ = QFileDialog.getSaveFileName(self, "Save the places found", start,
+                                              "BED (*.bed);;All files (*)")
+        if not path:
+            return
+        try:
+            Path(path).write_text(ss.hits_as_bed(hits, ref_id, query), encoding="utf-8")
+        except OSError as exc:
+            QMessageBox.warning(self, "Save BED", f"Could not write {path}:\n{exc}")
 
     # bookmarks
 
