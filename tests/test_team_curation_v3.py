@@ -696,7 +696,7 @@ def test_blocks_band_on_the_edited_track_and_show_blocks(qapp, tmp_path, monkeyp
     assert not any(getattr(x, "team_blocks", False) for x in bob.canvas.tracks)
     spans = t.overlay_spans["c"]
     assert len(spans) == 3 and spans[1][3] is not None and spans[0][3] is None
-    assert spans[1][4] == "Block 2 · Bob" and spans[0][4] == "Block 1 · Not assigned"
+    assert spans[1][4] == "Block 2 (Bob)" and spans[0][4] == "Block 1 (Not assigned)"
     # the band is the track's top row: the genes start one row lower
     assert min(r for _it, r in t.fetch("c", 0, 4000)) == t.__dict__.get("overlay_rows", 1)
     b.team.set_blocks_shown(False)
@@ -714,7 +714,7 @@ def test_blocks_band_on_the_edited_track_and_show_blocks(qapp, tmp_path, monkeyp
     menu = QMenu()
     b.team.fill_block_menu(menu, t)
     texts = [a.text() for a in menu.actions()]
-    assert "Block 2 · Bob" in texts and "Show blocks" in texts
+    assert "Block 2 (Bob)" in texts and "Show blocks" in texts
     # Show ▾ > Blocks: one row per block; only the held one has a mark
     lst = b.panel.list
     lst.set_mode("check")                            # (settings may hold an old pick)

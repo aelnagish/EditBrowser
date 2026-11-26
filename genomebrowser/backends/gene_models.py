@@ -638,6 +638,9 @@ class GeneDocument:
         self.unsaved = 0
         self.changed: set[str] = set()       # sequences touched by the last edit
         self.curator = ""                     # stamped on the genes edited (team work)
+        # called after each edit with (label, gene ids it touched); the team asks for a
+        # note when a gene in someone else's block changes (qian 2026-11-26)
+        self.after_edit = None
         self.on_seq: dict[str, dict[str, None]] = {}       # sequence -> its genes
         self._new_serial = 0
         self.journal = self.path.with_name(self.path.name + JOURNAL_SUFFIX) if journal else None
@@ -766,7 +769,9 @@ class GeneDocument:
                     t.id = f"{base}.{k}"
                 seen.add(t.id)
         after: dict[str, Gene | None] = {}
-        stamp = time.strftime("%Y-%m-%d")
+        # the UTC date, so members in other time zones stamp the same day (qian
+        # 2026-11-26): the merge's "edited first" rule compares these
+        stamp = time.strftime("%Y-%m-%d", time.gmtime())
         for gid, g in work.items():
             if not g.transcripts:
                 continue                   # its last transcript went: so does the gene
@@ -790,6 +795,12 @@ class GeneDocument:
         self._log({"kind": "edit", "label": label, "time": edit.time,
                    "before": {k: _gene_to_json(v) for k, v in before.items()},
                    "after": {k: _gene_to_json(v) for k, v in after.items()}})
+        hook = self.after_edit
+        if hook is not None:
+            try:
+                hook(label, list(after))
+            except Exception:  # noqa: BLE001 - an edit never fails because of the team
+                pass
 
     def can_undo(self) -> bool:
         return bool(self.done)
@@ -3005,9 +3016,9 @@ class GeneEditTrack(gt.Track):
     def reload(self) -> None:
         """Read the file again (it was changed outside: another git branch, a merge).
         The edit journal no longer fits it and is set aside; git keeps the history."""
-        curator = self.doc.curator
+        curator, hook = self.doc.curator, self.doc.after_edit
         self.doc = GeneDocument(self.path)
-        self.doc.curator = curator
+        self.doc.curator, self.doc.after_edit = curator, hook
         self.warnings = list(self.doc.warnings)
         self._chroms = {}
         self.__dict__.pop("_gene_base", None)

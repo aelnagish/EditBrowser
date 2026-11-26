@@ -470,6 +470,17 @@ class MessageDialog(Dialog):
             self.mine[id(b)] = mine
         if default is not None and id(default) in self.mine:
             self.mine[id(default)].setFocus()
+        # QMessageBox.setCheckBox (e.g. "Don't ask again"): bottom left, as on macOS
+        self.tick = None
+        real_tick = box.checkBox()
+        if real_tick is not None:
+            from PySide6.QtWidgets import QCheckBox
+
+            self.tick = QCheckBox(real_tick.text(), self)
+            self.tick.setChecked(real_tick.isChecked())
+            self.tick.setFont(px_font(self, 12))
+            self.foot.insertWidget(0, self.tick)
+            self.tick.toggled.connect(real_tick.setChecked)
 
     def _pick(self, real: QAbstractButton) -> None:
         self.chosen = real

@@ -287,8 +287,8 @@ class TeamMore(TeamSafety):
     def set_news(self, lines: list[str], amber: bool = False, can_get: bool = False,
                  refresh: bool = True) -> None:
         """Teammates' news, kept out of the track area (qian 2026-11-24: a note over
-        the tracks stopped her curating). The Team tab counts it; the Team panel
-        shows a "New from teammates" row that opens the list."""
+        the tracks stopped her curating). The Team tab does not count these lines
+        (nothing in the panel lists them); it counts ``unread_news()``."""
         self._news = list(lines)
         self._news_amber = bool(amber)
         self._news_get = bool(can_get)
@@ -327,6 +327,7 @@ class TeamMore(TeamSafety):
         repo = self.repo(t) if t is not None else None
         if repo is None:
             return
+        self.news_read(mate)             # opened: the Team tab stops counting it
         tip, _ref = self._tip(repo, mate["branch"])
         try:
             a, c, d = self.incoming_genes(repo, tip) if tip else ([], [], [])
@@ -383,12 +384,65 @@ class TeamMore(TeamSafety):
             i = rail.page_keys().index("team")
         except ValueError:
             return
-        n = len(self._news)          # comments are not counted (qian 2026-11-24)
+        # members whose new genes you have not opened yet (qian 2026-11-25: the number
+        # rises with each new one and goes once it is read); comments are not counted
+        # (qian 2026-11-24)
+        n = len(self.unread_news())
         name = "Team" + (f" · {n}" if n else "")
         if tabs.names[i] != name:
             tabs.names[i] = name
             tabs.updateGeometry()
             tabs.update()
+
+    def _news_seen_key(self, repo) -> str:
+        return f"team/news_seen/{repo.path}"
+
+    def _news_seen(self, repo) -> dict:
+        import json
+
+        try:
+            got = json.loads(str(QSettings().value(self._news_seen_key(repo), "") or "{}"))
+        except ValueError:
+            got = {}
+        return got if isinstance(got, dict) else {}
+
+    def unread_news(self) -> list[dict]:
+        """The members with new genes for you (what a Sync would bring, the violet
+        line under their name) that you have not opened yet. The Team tab counts
+        them. Read = you opened that member's line; a Sync takes the genes, so
+        nothing is left to read then. A later save point of theirs is new again."""
+        try:
+            t = self.editor.track()
+            repo = self.repo(t) if t is not None else None
+            if repo is None or not repo.remote:
+                return []
+            from genomebrowser.widgets.team_ui import BRANCH_PREFIX
+
+            seen = self._news_seen(repo)
+            return [m for m in self.overview()["mates"]
+                    if m.get("genes") and m["branch"].startswith(BRANCH_PREFIX)
+                    and str(m.get("at", "")) > str(seen.get(m["branch"], ""))]
+        except (VCSError, OSError, sqlite3.Error, KeyError, AttributeError, RuntimeError):
+            return []
+
+    def news_read(self, mate: dict | None = None) -> None:
+        """Mark a member's new genes as read (``None``: every member's)."""
+        import json
+
+        try:
+            t = self.editor.track()
+            repo = self.repo(t) if t is not None else None
+            if repo is None:
+                return
+            mates = [mate] if mate is not None else self.unread_news()
+            seen = self._news_seen(repo)
+            for m in mates:
+                if m.get("branch") and str(m.get("at", "")) > str(seen.get(m["branch"], "")):
+                    seen[m["branch"]] = str(m.get("at", ""))
+            QSettings().setValue(self._news_seen_key(repo), json.dumps(seen))
+        except (VCSError, OSError, KeyError, AttributeError, RuntimeError):
+            pass
+        self._update_badge()
 
     def _heartbeat(self, force: bool = False) -> None:
         """Every 30 s, READ only (qian 2026-11-24: no timed writes to the team folder,
@@ -1539,7 +1593,8 @@ class TeamMore(TeamSafety):
         k = blocks.at(ref, int(bp) + 1) if bp is not None and ref else 0
         if k and self.blocks_shown():
             held = self.claims(repo).get(k)
-            sub = menu.addMenu(f"Block {k} · " + (held["name"] if held else "Not assigned"))
+            sub = menu.addMenu(f"Block {k} (" + (held["name"] if held else "Not assigned")
+                               + ")")
             self.fill_block_entries(sub, k)
             sub.addAction(f"Comment on block {k}…",
                           lambda: self.comment_on("block", str(k), ""))

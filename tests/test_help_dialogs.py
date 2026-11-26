@@ -109,7 +109,8 @@ def test_help_menu_after_view(qapp, tmp_path):
         mw = win.show_manual()
         assert mw.isVisible() and win.show_manual() is mw
         assert [s.title for s in mw.sections] == ["Predict isoforms from reads",
-                                                  "How isoforms are predicted"]
+                                                  "How isoforms are predicted",
+                                                  "Compare two genomes (synteny)"]
         mw.search.setText("pre-mRNA")
         assert [s.title for s in mw.sections if not s.isHidden()] == [
             "How isoforms are predicted"]

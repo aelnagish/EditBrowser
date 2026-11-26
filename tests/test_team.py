@@ -117,7 +117,7 @@ def test_two_curators_in_genomebrowser(qapp, tmp_path, monkeypatch):
     assert two.unit == "g2" and {two.shown_by, two.kept_by} == {"Alice", "Bob"}
     assert "both versions are kept" in said[-1], said
     g.refresh()
-    assert "1 gene in two versions (with Alice)" in g.team_panel.waiting_lines()
+    assert "1 Sync conflict (with Alice)" in g.team_panel.waiting_lines()
     hover = dict(g.team.hover_rows(t, type("I", (), {"info": {"_gid": "g2"}})()))
     assert "settle in Team" in hover["Two versions"]
     # the dialog: Bob is one of the two, so he may settle; he takes hers
@@ -251,7 +251,7 @@ def test_sync_with_team_and_the_panel(qapp, tmp_path, monkeypatch):
     assert (two.shown_by, two.kept_by) == ("Alice", "Bob")   # the later edit is shown
     assert at.doc.find("t2")[1].exons == [(999, 1300)]
     a.refresh()
-    assert "1 gene in two versions (with Bob)" in a.team_panel.waiting_lines()
+    assert "1 Sync conflict (with Bob)" in a.team_panel.waiting_lines()
     # Bob's next Sync shows him the same; a third curator could look but not settle
     g.team.sync()
     assert [x.unit for x in g.team.repo(t).two_versions()] == ["g2"]
@@ -614,7 +614,7 @@ def test_blocks_who_works_where(qapp, tmp_path, monkeypatch):
     assert len(spans) == 3
     assert sum(sp[3] is None for sp in spans) == 2         # two Not assigned, grey
     assert sum(sp[2] == "#c3c9d0" for sp in spans) == 2
-    assert f"Block {mine} · Bob" in [sp[4] for sp in spans]
+    assert f"Block {mine} (Bob)" in [sp[4] for sp in spans]
     assert not bob.canvas.grab().isNull()            # the band is drawn
     g.team.set_blocks_shown(False)                   # right-click > Show blocks
     assert not t.overlay_spans
@@ -641,20 +641,21 @@ def test_blocks_who_works_where(qapp, tmp_path, monkeypatch):
     g.team.finish_block()
     assert not team.claims()[mine]["done"]
 
-    # bob changes a gene of Alice's block: Sync asks for a note, kept on the gene
+    # bob changes a gene of Alice's block: a warning at the change, once per block
+    # (qian 2026-11-26: no note); Sync asks nothing
     gene = blocks.get(other).genes[0]
     tid = "t" + gene[1:]
     t.doc.set_tag(tid, "Needs review")
     t.sync()
-    g.team.sync()                                    # no note given: no Sync
-    assert "Sync was not done" in said[-1], said
-    texts += ["the last exon had no read support"]
+    shown = g.team.warn_outside(t)
+    assert f"in Alice's block {other}" in shown and shown in said[-1], said
+    assert t.doc.find(tid)[1].tag == "Needs review"           # the change stays
+    t.doc.set_tag(tid, "Approved")
+    assert g.team.warn_outside(t) == ""                       # that block: once
     g.team.sync()
     assert "Synced" in g.team.last_result, (g.team.last_result, said)
     hover = dict(g.team.hover_rows(t, type("I", (), {"info": {"_gid": gene}})()))
     assert hover["Block"] == f"{other} · Alice"
-    assert hover["Note"].startswith("Bob, ") and "no read support" in hover["Note"]
-    assert "curation_note=" in t.path.read_text()
     # the holder of a block goes first when two versions meet
     owner = g.team.block_owner(repo)
     assert owner(gene) == "Alice" and owner(blocks.get(mine).genes[0]) == "Bob"

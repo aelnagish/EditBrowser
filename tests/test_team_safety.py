@@ -266,6 +266,38 @@ def test_safe_sync_preview_undo_and_protected_genes(qapp, tmp_path, monkeypatch)
     assert not a.team.share_locked(arepo, arepo.push)
 
 
+def test_sync_shows_a_managers_words_even_with_no_gene_changes(qapp, tmp_path, monkeypatch):
+    """qian 2026-11-25: after confirming genes, Sync showed no window. Managers' words
+    (confirm, return, taken back) going out or coming in now open the preview too."""
+    from genomebrowser.widgets import team_safety
+
+    g, a, said, _texts, _keep = _team(qapp, tmp_path, monkeypatch)
+    t, at = g.track(), a.track()
+    repo, arepo = g.team.repo(t), a.team.repo(at)
+    assert g.team.sync(), said
+    assert a.team.sync(), said
+    assert g.team.review_genes(["g1"], vser.CONFIRMED)
+    info = g.team.sync_preview(repo)
+    assert not any(info["out"]) and not info["inc"]
+    assert info["words_out"] == [("g1", "confirmed")]
+    assert team_safety.TeamSafety._preview_wanted(info)
+    dlg = team_safety.SyncPreviewDialog(None, info, str)
+    assert dlg.rows == [("g1", "confirmed", "you")]
+    shown = []
+    monkeypatch.setattr(team_safety.TeamSafety, "ask_sync_preview",
+                        lambda self, inf: shown.append(inf) or True)
+    assert g.team.sync(), said
+    assert shown and shown[0]["words_out"] == [("g1", "confirmed")]
+    # Alice sees the word coming in, with no gene of Bob's
+    info = a.team.sync_preview(arepo)
+    assert info["words_in"] == [("g1", "confirmed", "Bob")] and not info["inc"]
+    assert team_safety.TeamSafety._preview_wanted(info)
+    dlg = team_safety.SyncPreviewDialog(None, info, str)
+    assert ("g1", "confirmed", "Bob") in dlg.rows
+    # taking the word back shows too
+    assert g.team.review_genes(["g1"], "")
+    assert g.team.sync_preview(repo)["words_out"] == [("g1", "confirm taken back")]
+
 def test_named_versions_and_confirmations_in_gff3(qapp, tmp_path, monkeypatch):
     from genomebrowser.widgets import team_ui
 
@@ -391,6 +423,42 @@ def test_restore_the_whole_team_to_a_point_and_back(qapp, tmp_path, monkeypatch)
     assert g.track().doc.find("t2")[1].exons == [(999, 1300)]
     assert "g1" in g.team.confirmed_units(repo) and "Carol" in folder.members()
 
+
+def test_a_synced_row_with_no_point_takes_blocks_from_the_point_before(
+        qapp, tmp_path, monkeypatch):
+    """qian 2026-11-25: a whole-team restore to a synced save point that kept no
+    members and blocks puts them back as at the nearest restore point before it,
+    never leaving blocks as they are now while genes go back."""
+    from PySide6.QtWidgets import QDialog
+
+    from genomebrowser.widgets import team_safety as ts
+
+    g, a, said, _texts, _keep = _team(qapp, tmp_path, monkeypatch)
+    t = g.track()
+    repo = g.team.repo(t)
+    folder = g.team.folder(repo)
+    t.doc.set_exon_edge("t3", 0, "end", 2500)
+    t.sync()
+    assert g.team.sync(), said
+    [p0] = g.team.restore_points(repo)
+    # a save point row of History with no restore point of its own, made later
+    row = {"commit": repo.head_commit(), "kind": "sync", "by": "Bob",
+           "at": "2999-01-01T00:00:00Z"}
+    assert g.team.team_files_point(repo, row)["id"] == p0["id"]
+    assert g.team.team_files_point(repo, p0) is p0
+    assert g.team.team_files_point(repo, {"commit": "x", "at": "2000-01-01T00:00:00Z"}) \
+        is None
+    # Alice takes a block after the point: the restore gives it back
+    assert folder.take("Alice", 1)
+    assert "1" in (folder.person("Alice").get("blocks") or {})
+    seen = []
+    monkeypatch.setattr(ts.RestorePreviewDialog, "exec",
+                        lambda self: seen.append(self) or QDialog.DialogCode.Accepted)
+    info = g.team.restore_info(repo, row)
+    assert info["files"] and info["files_from"].startswith(g.team.point_label(p0))
+    assert any("blocks of 1 member" in x for x in info["team"]), info["team"]
+    assert g.team.restore_point(row), said
+    assert "1" not in (folder.person("Alice").get("blocks") or {})
 
 def test_one_window_edits_a_copy_and_own_pushes_are_no_news(qapp, tmp_path, monkeypatch):
     import json
@@ -624,3 +692,102 @@ def test_a_deleted_shared_file_is_made_again_from_my_copy(qapp, tmp_path, monkey
     finally:
         r.close()
     assert g.team.sync(), said                    # and Sync works from it
+
+
+def test_track_labels_name_the_curator_unless_it_is_their_block(qapp, tmp_path, monkeypatch):
+    """qian 2026-11-26: a model's label shows its curator's name, except when that
+    curator holds the gene's block; Two versions name both curators."""
+    from types import SimpleNamespace
+
+    from genomebrowser.widgets import genome_tracks_view as tv
+
+    g, _a, said, _texts, _keep = _team(qapp, tmp_path, monkeypatch)
+    t = g.track()
+    t.doc.set_exon_edge("t3", 0, "end", 2500)
+    t.sync()
+    assert g.team.sync(), said
+    assert g.canvas.curator_labels(t) == {"g3": "Bob"}       # no blocks: the name
+    holder = {"name": "Bob"}
+    monkeypatch.setattr(type(g.team), "blocks",
+                        lambda self, repo: SimpleNamespace(of=lambda gid: 1))
+    monkeypatch.setattr(type(g.team), "claims",
+                        lambda self, repo, fresh=False: {1: holder})
+    g.team._labels_key = None
+    assert g.canvas.curator_labels(t) == {}                    # his own block
+    holder["name"] = "Alice"
+    g.team._labels_key = None
+    assert g.canvas.curator_labels(t) == {"g3": "Bob"}         # Alice's block
+    monkeypatch.setattr(type(g.team), "two_versions", lambda self, repo: [
+        SimpleNamespace(unit="g2", shown_by="Bob", kept_by="Alice")])
+    g.team._labels_key = None
+    names = g.canvas.curator_labels(t)
+    assert names["g2"] == "Sync conflict: Bob, Alice"
+    it = SimpleNamespace(name="t2 · Approved", info={"Parent": "g2"})
+    assert tv._status_name(it, frozenset({"g2"}), names) == \
+        "t2 · Confirmed · Sync conflict: Bob, Alice"
+
+
+def test_team_windows_name_a_gene_by_its_transcripts():
+    """qian 2026-11-26: the Sync window showed a gene's old tool name
+    ("maker-…-mRNA-1"); team windows show the transcripts' names, as the track does."""
+    from types import SimpleNamespace as NS
+
+    from genomebrowser.widgets.team_safety import gene_label
+
+    tr = NS(name="BLGH_02316-mRNA-1", id="t1")
+    g = NS(name="maker-scaffold_6-augustus-gene-51.43-mRNA-1", id="g1", transcripts=[tr])
+    assert gene_label(g) == "BLGH_02316-mRNA-1"
+    g.transcripts = [NS(name="", id=f"t{i}") for i in range(5)]
+    assert gene_label(g) == "t0, t1, t2 +2"
+    g.transcripts = []
+    assert gene_label(g) == "maker-scaffold_6-augustus-gene-51.43-mRNA-1"
+
+
+def test_history_says_what_a_sync_shared(qapp, tmp_path, monkeypatch):
+    """qian 2026-11-26: a Sync row in History says what its genes became
+    ("1 gene (1 modification)"), not only how many."""
+    from genomebrowser.widgets.team_ui import _share_size
+
+    g, _a, said, _texts, _keep = _team(qapp, tmp_path, monkeypatch)
+    t = g.track()
+    repo = g.team.repo(t)
+    assert g.team.sync(), said
+    t.doc.set_exon_edge("t3", 0, "end", 2500)
+    t.sync()
+    assert g.team.sync(), said
+    sh = g.team.folder(repo).shares()[repo.ref("shared/" + repo.head)]
+    assert (sh["genes"], sh.get("changed"), sh.get("added"), sh.get("deleted")) == \
+        (1, 1, None, None), sh
+    assert _share_size(sh) == "1 gene (1 modification)"
+    assert _share_size({"genes": 3, "added": 1, "changed": 0, "deleted": 2, "words": 1}) == \
+        "3 genes (1 addition, 2 deletions) and 1 manager decision"
+    assert _share_size({"genes": 2}) == "2 genes"
+
+
+def test_history_shows_the_genes_of_each_sync(qapp, tmp_path, monkeypatch):
+    """qian 2026-11-26: a Sync row recorded without kinds (an older app) still gets
+    them, and its details list the genes that Sync shared."""
+    from genomebrowser.widgets.team_ui import HistoryDialog
+
+    g, _a, said, _texts, _keep = _team(qapp, tmp_path, monkeypatch)
+    t = g.track()
+    repo = g.team.repo(t)
+    assert g.team.sync(), said
+    t.doc.set_exon_edge("t3", 0, "end", 2500)
+    t.sync()
+    assert g.team.sync(), said
+    folder = g.team.folder(repo)
+    head = repo.ref("shared/" + repo.head)
+    data = folder.person("Bob")
+    data["shares"] = [{k: v for k, v in x.items() if k not in ("added", "changed",
+                                                                 "deleted")}
+                      for x in data["shares"]]
+    folder.save_person("Bob", data)
+    d = HistoryDialog(g.team, repo)
+    r = next(i for i, c in enumerate(d.rows)
+             if (c.get("commit") if isinstance(c, dict) else c.id) == head)
+    assert d.table.item(r, 2).text() == \
+        "⬆ Bob's Sync shared 1 gene (1 modification) with the team"
+    d.table.selectRow(r)
+    text = d.details.toPlainText()
+    assert "Shared in this Sync:" in text and "g3" in text, text

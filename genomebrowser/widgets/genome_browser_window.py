@@ -536,6 +536,7 @@ class GenomeBrowserWindow(QMainWindow):
         self._closing = False
         self._linking = False
         self._title_tabs = False                   # tabs drawn up in the title bar (macOS)
+        self.synteny = None                        # PAF link of the two sides (synteny_view)
 
         # the genome drop-down (the breadcrumb chip of every tab, and File)
         self.genome_menu = QMenu(self)
@@ -698,6 +699,10 @@ class GenomeBrowserWindow(QMainWindow):
                 bar.set_lead(self.TRAFFIC_LIGHTS_W if self._title_tabs and k == 0 else 0)
 
     def _is_drag_area(self, obj, pos) -> bool:
+        if self.splitter.orientation() == Qt.Orientation.Vertical and self.split:
+            pane = obj if obj in self._panes else self._pane_of(obj)
+            if pane is not None and pane is not self._panes[0]:
+                return False       # the side below: its tab row is not the title bar
         if obj in self._panes:
             # the free strip left of the first tab, under the window buttons
             bar = obj.tabBar()
@@ -738,6 +743,10 @@ class GenomeBrowserWindow(QMainWindow):
         return getattr(pane.tabBar(), "plus", None)
 
     def _even_sides(self) -> None:
+        from genomebrowser.widgets.synteny_view import even_sides
+
+        if even_sides(self):          # synteny: one above the other, ribbons between
+            return
         n = len(self._panes)
         width = max(self.splitter.width(), 2 * n)
         self.splitter.setSizes([width // n] * n)
@@ -746,6 +755,7 @@ class GenomeBrowserWindow(QMainWindow):
         """An empty side goes; the other one fills the window."""
         if pane not in self._panes or len(self._panes) == 1:
             return
+        self.remove_synteny()
         self._panes.remove(pane)
         pane.hide()
         pane.setParent(None)
@@ -1108,6 +1118,8 @@ class GenomeBrowserWindow(QMainWindow):
         menu.addSeparator()
         if self.split:
             side = "left" if self._panes.index(pane) == 1 else "right"
+            if self.splitter.orientation() == Qt.Orientation.Vertical:
+                side = "top" if side == "left" else "bottom"
             menu.addAction(f"Move to the {side} side", lambda: self.move_to_other_side(tab))
             menu.addAction("Back to one side", self.unsplit)
         else:
@@ -1224,12 +1236,19 @@ class GenomeBrowserWindow(QMainWindow):
             if k < len(self._panes) and 0 <= i < self._panes[k].count():
                 self._panes[k].setCurrentIndex(i)
         self._set_active(self._panes[min(layout.get("active", 0), len(self._panes) - 1)])
+        syn = layout.get("synteny") or {}
+        if self.split and syn.get("paf") and Path(syn["paf"]).is_file():
+            from genomebrowser.widgets.synteny_view import start_synteny
+
+            QTimer.singleShot(0, self, lambda: start_synteny(
+                self, Path(syn["paf"]), refs=syn.get("genomes")))
 
     def _layout(self) -> dict:
         return {"sides": [[str(t.session) for t in self.genome_tabs(p) if not t.blank]
                           for p in self._panes],
                 "current": [p.currentIndex() for p in self._panes],
-                "active": self._active}
+                "active": self._active,
+                "synteny": self.synteny.state() if self.synteny is not None else {}}
 
     # ---------------------------------------------------------- linked sides
 
@@ -1263,6 +1282,9 @@ class GenomeBrowserWindow(QMainWindow):
         act.setEnabled(self.split)
         menu.addAction(self.link_action)
         self.link_action.setEnabled(self.split)
+        from genomebrowser.widgets.synteny_view import fill_view_menu
+
+        fill_view_menu(self, menu)
         menu.addSeparator()
         menu.addAction(self.unload_action)
         n = sum(1 for t in self.genome_tabs()
@@ -1329,6 +1351,8 @@ class GenomeBrowserWindow(QMainWindow):
 
     def _on_view_changed(self, holder: QWidget) -> None:
         """One side moved: the other side goes to the same place (when linked)."""
+        if self.synteny is not None and not self._closing:
+            self.synteny.strip.update()          # the ribbons follow both sides
         if self._linking or self._closing or not self.split \
                 or not self.link_action.isChecked():
             return
@@ -1336,6 +1360,8 @@ class GenomeBrowserWindow(QMainWindow):
         visible = self._visible_tabs()
         if src is None or src not in visible or src.panel is None:
             return
+        if self.synteny is not None and self.synteny.follow(src):
+            return                               # through the PAF, not by name
         m = src.panel.canvas.model
         span = src.panel.canvas.visible_span() if m is not None else None
         if span is None:
@@ -1357,6 +1383,19 @@ class GenomeBrowserWindow(QMainWindow):
                     dst.panel.canvas.show_range(a, b)
         finally:
             self._linking = False
+
+    def synteny_from_paf(self, path: str | None = None, wait: bool = False):
+        """Link the two genomes in front through a whole-genome PAF (ribbons)."""
+        from genomebrowser.widgets.synteny_view import choose_paf, start_synteny
+
+        if path is not None:
+            return start_synteny(self, Path(path), wait=wait)
+        return choose_paf(self)
+
+    def remove_synteny(self) -> None:
+        from genomebrowser.widgets.synteny_view import remove_synteny
+
+        remove_synteny(self)
 
     # ------------------------------------------------------------ memory
 

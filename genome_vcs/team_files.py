@@ -783,13 +783,19 @@ class TeamFolder:
 
     SHARES_KEPT = 500
 
-    def add_share(self, name: str, commit: str, genes: int, words: int = 0) -> None:
+    def add_share(self, name: str, commit: str, genes: int, words: int = 0,
+                  kinds: dict | None = None) -> None:
         """A Sync of ``name`` brought new work to the team: the save point it shared
-        and how many genes (and managers' words) it carried (qian 2026-11-25)."""
+        and how many genes (and managers' words) it carried (qian 2026-11-25), and
+        of those genes how many were new, modified and deleted (``kinds``: {"added",
+        "changed", "deleted"}; qian 2026-11-26)."""
         data = self.person(name)
         got = list(data.get("shares") or [])
-        got.append({"commit": commit, "at": now(), "genes": int(genes),
-                    "words": int(words)})
+        row = {"commit": commit, "at": now(), "genes": int(genes), "words": int(words)}
+        for k in ("added", "changed", "deleted"):
+            if kinds and kinds.get(k):
+                row[k] = int(kinds[k])
+        got.append(row)
         data["shares"] = got[-self.SHARES_KEPT:]
         self.save_person(name, data)
 
@@ -960,7 +966,8 @@ class TeamFolder:
     # The genes of a point are a save point in the shared repository (``commit``).
 
     POINTS = "points"
-    KEEP_SYNC_POINTS = 40       # per person; daily, named and before-restore stay
+    KEEP_SYNC_POINTS = 300      # per person (one per Sync that shared new work);
+    # daily, named and before-restore points stay
 
     @staticmethod
     def _points_key(name: str) -> str:

@@ -43,20 +43,70 @@ from PySide6.QtWidgets import (
 from genome_vcs import VCSError
 from genome_vcs import serialization as vser
 from genome_vcs import team_files as tf
-from genome_vcs.repository import SHARED, check_file
+from genome_vcs.repository import SHARED, check_file, clean_name
 from genomebrowser.widgets import rail_style as rs
 
 PREVIEW_KEY = "team/sync_preview"     # show the preview before every Sync (default on)
 BIG_CHANGE = 20                       # more deletions than this: always previewed
 LOCK_WAIT_S = 15                      # how long a Sync waits for someone else's
 _LAST_SYNC = "last_sync"              # repo config: {before, after, branch, at, got}
-POINT_EVERY_S = 30 * 60               # a Sync makes a restore point at most this often
 CONFIRMED_BY = "manager_confirmed_by"   # GFF3 gene attributes: a manager's confirmation,
 CONFIRMED_AT = "manager_confirmed_at"   # kept in exports so a new team starts with it
 
 
+def gene_label(g, most: int = 3) -> str:
+    """How a gene is named in team windows: its transcripts' names, as the track
+    labels them ("BLGH_02316-mRNA-1"; qian 2026-11-26: a gene's own Name may be an
+    old tool's model name), else the gene's name or ID."""
+    names = [tr.name or tr.id for tr in (getattr(g, "transcripts", None) or [])]
+    names = [n for n in dict.fromkeys(names) if n]
+    if not names:
+        return g.name or g.id
+    more = len(names) - most
+    return ", ".join(names[:most]) + (f" +{more}" if more > 0 else "")
+
+
+def _point_when(p: dict) -> str:
+    """When a restore point was made: "23 Nov 2026 19:35"."""
+    from genomebrowser.widgets.team_ui import _when
+
+    return _when(p.get("at", ""), full=True)
+
+
 def _genes(units) -> list[str]:
     return sorted(u for u in units if not u.startswith("#"))
+
+
+# the Sync window's dots (qian 2026-11-26): blue for what you share, green for what
+# teammates bring, grey for nothing; blue and green stay apart for colour-blind eyes
+MINE, THEIRS = rs.ACCENT, rs.GREEN
+
+_WORD_TEXT = {vser.CONFIRMED: "confirmed", vser.RETURNED: "returned"}
+
+
+def _words(repo, a: dict, b: dict) -> list[tuple[str, str]]:
+    """Managers' words that differ from state ``a`` to state ``b``: (gene, "confirmed",
+    "returned" or "confirm taken back"), so a Sync shows them too (qian 2026-11-25)."""
+    out = []
+    for key in sorted(k for k in set(a) | set(b)
+                      if k.startswith(vser.REVIEW) and a.get(k) != b.get(k)):
+        word = "confirm taken back"
+        if b.get(key):
+            try:
+                state = vser.review_parse(repo.blob(b[key])).get("state", "")
+            except (VCSError, OSError, KeyError, ValueError):
+                state = ""
+            word = _WORD_TEXT.get(state, "confirm taken back")
+        out.append((key[len(vser.REVIEW):], word))
+    return out
+
+
+def _word_parts(words) -> str:
+    """"2 confirmed, 1 returned"."""
+    n: dict[str, int] = {}
+    for _u, w in words:
+        n[w] = n.get(w, 0) + 1
+    return ", ".join(f"{k} {w}" for w, k in n.items())
 
 
 def _changed(a: dict, b: dict) -> tuple[list[str], list[str], list[str]]:
@@ -73,17 +123,6 @@ def _exons_of(text: str | None, tid: str) -> set[tuple[int, int]]:
         return set()
     return {(f.start - 1, f.end) for f in vser.features(text)
             if f.type == "exon" and tid in f.parents}
-
-
-def _age_s(stamp: str) -> float:
-    import datetime as dt
-
-    try:
-        then = dt.datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ").replace(
-            tzinfo=dt.timezone.utc)
-    except ValueError:
-        return 1e9
-    return (dt.datetime.now(dt.timezone.utc) - then).total_seconds()
 
 
 def clean(name: str) -> str:
@@ -143,7 +182,7 @@ class TeamSafety:
     def _gene_name(self, unit: str) -> str:
         t = self.editor.track()
         g = t.doc.genes.get(unit) if t is not None else None
-        return g.name if g is not None and g.name else unit
+        return gene_label(g) if g is not None else unit
 
     def _names(self, units, n: int = 8) -> str:
         names = [self._gene_name(u) for u in units[:n]]
@@ -358,20 +397,21 @@ class TeamSafety:
             bad = self._shared_problem(repo)
             if bad and not quiet:
                 self._say_damaged(repo, bad)
-            self.note_share(repo, sent_before)
-            self.auto_point(repo)
+            # every Sync that brings your new work to the team is a team restore
+            # point (qian 2026-11-25)
+            self.auto_point(repo, shared=self.note_share(repo, sent_before))
             self.share_rows(repo)               # this computer's note, the point
             self.tidy_conflicted(repo)
         return ok
 
-    def note_share(self, repo, sent_before: str | None) -> None:
+    def note_share(self, repo, sent_before: str | None) -> bool:
         """When this Sync brought new work of yours to the team, note it: History
         shows that save point as a share (qian 2026-11-25: a Sync that only takes
         from the team is not one)."""
         folder = self.folder(repo)
         head = repo.ref(SHARED + repo.head)
         if folder is None or not head or head == sent_before:
-            return
+            return False
         try:
             old = repo.ancestors(sent_before) if sent_before else set()
             me = (repo.user or "").strip().lower()
@@ -379,19 +419,84 @@ class TeamSafety:
                     if (repo.get_commit(c).author or "").strip().lower() == me
                     and not repo.get_commit(c).parent2]
             if not mine:
-                return
+                return False
             units = set()
             for i in range(0, len(mine), 400):
                 part = mine[i:i + 400]
                 units |= {u for (u,) in repo.db.execute(
                     "SELECT DISTINCT unit FROM changes WHERE commit_id IN (%s)"
                     % ",".join("?" * len(part)), part)}
-            genes = sum(1 for u in units if not vser.is_extra(u))
             words = sum(1 for u in units if u.startswith(vser.REVIEW))
+            # what each gene became, from what the team had before this Sync
+            if not sent_before:              # a first Sync: from where the team started
+                row = repo.db.execute("SELECT id FROM commits WHERE parent IS NULL "
+                                      "ORDER BY time, id LIMIT 1").fetchone()
+                sent_before = row[0] if row else None
+            s0 = repo.state(sent_before) if sent_before else {}
+            s1 = repo.state(head)
+            kinds = {"added": 0, "changed": 0, "deleted": 0}
+            for u in units:
+                if vser.is_extra(u) or u.startswith("#") or s0.get(u) == s1.get(u):
+                    continue
+                kinds["added" if u not in s0 else "deleted" if u not in s1
+                      else "changed"] += 1
+            genes = sum(kinds.values())
             if genes or words:
-                folder.add_share(repo.user, head, genes, words)
+                folder.add_share(repo.user, head, genes, words, kinds)
+                return True
         except (VCSError, OSError, sqlite3.Error):
             pass
+        return False
+
+    def share_detail(self, repo, sh: dict, shares: dict | None = None) -> dict | None:
+        """What one member's Sync shared, read from its save points (qian 2026-11-26):
+        {"added", "changed", "deleted": counts, "changes": the gene changes}. From
+        that member's previous share (or the start) to this one, only their own save
+        points. None when this copy does not have that save point yet."""
+        from genome_vcs import diff as df
+
+        commit = sh.get("commit")
+        try:
+            if not commit or repo.get_commit(commit) is None:
+                return None
+            prev = None
+            for c, x in (shares or {}).items():
+                if x.get("name") == sh.get("name") and x.get("at", "") < sh.get("at", "") \
+                        and (prev is None or x.get("at", "") > prev[1]):
+                    prev = (c, x.get("at", ""))
+            base = prev[0] if prev else None
+            if base is not None:
+                try:
+                    repo.get_commit(base)
+                except VCSError:
+                    base = None
+            if base is None:
+                row = repo.db.execute("SELECT id FROM commits WHERE parent IS NULL "
+                                      "ORDER BY time, id LIMIT 1").fetchone()
+                base = row[0] if row else None
+            old = repo.ancestors(base) if base else set()
+            who = clean_name(sh.get("name", "")).lower()
+            mine = [c for c in repo.ancestors(commit) - old
+                    if clean_name(repo.get_commit(c).author or "").lower() == who
+                    and not repo.get_commit(c).parent2]
+            units: set = set()
+            for i in range(0, len(mine), 400):
+                part = mine[i:i + 400]
+                units |= {u for (u,) in repo.db.execute(
+                    "SELECT DISTINCT unit FROM changes WHERE commit_id IN (%s)"
+                    % ",".join("?" * len(part)), part)}
+            s0 = repo.state(base) if base else {}
+            s1 = repo.state(commit)
+            genes = {u for u in units if not u.startswith("#") and s0.get(u) != s1.get(u)}
+            out = {"added": 0, "changed": 0, "deleted": 0}
+            for u in genes:
+                out["added" if u not in s0 else "deleted" if u not in s1 else "changed"] += 1
+            out["changes"] = df.diff_states({u: s0[u] for u in genes if u in s0},
+                                            {u: s1[u] for u in genes if u in s1},
+                                            repo.blob)
+            return out
+        except (VCSError, OSError, sqlite3.Error, KeyError):
+            return None
 
     @staticmethod
     def _own_part(repo, before: str, after: str) -> str:
@@ -452,11 +557,13 @@ class TeamSafety:
         self._fetched(repo)
         work = repo.read_working()
         mine = repo.ref(SHARED + repo.head) or repo.head_commit()
-        out = _changed(repo.state(mine) if mine else {}, work)
+        sent = repo.state(mine) if mine else {}
+        out = _changed(sent, work)
+        words_out = _words(repo, sent, work)
         head = repo.head_commit()
         graph = repo._graph()
         have = repo.ancestors(head, graph) if head else set()
-        inc, both, confirm = [], set(), 0
+        inc, both, confirm, words_in = [], set(), 0, []
         sources = [(repo.head, repo.ref(SHARED + repo.head))]
         sources += [(n, self._tip(repo, n)[0]) for n in self.teammates(repo)]
         for name, tip in sources:
@@ -465,16 +572,21 @@ class TeamSafety:
             s0, s1 = self._incoming_states(repo, head, tip)
             a, c, d = _changed(s0, s1)
             confirm += sum(1 for u in s1 if u.startswith(vser.REVIEW) and s0.get(u) != s1[u])
-            if not (a or c or d):
-                continue
             from genomebrowser.widgets.team_ui import _who
 
             who = "you, on another computer" if name == repo.head else _who(name)
+            words = _words(repo, s0, s1)
+            words_in += [(u, w, who) for u, w in words]
+            if words:
+                have |= repo.ancestors(tip, graph)
+            if not (a or c or d):
+                continue
             inc.append((who, a, c, d))
             mine_now = set(sum(_changed(s0, work), []))
             both |= {u for u in set(a + c + d) & mine_now if s1.get(u) != work.get(u)}
             have |= repo.ancestors(tip, graph)
-        return {"out": out, "inc": inc, "both": sorted(both), "confirm": confirm}
+        return {"out": out, "inc": inc, "both": sorted(both), "confirm": confirm,
+                "words_out": words_out, "words_in": words_in}
 
     @staticmethod
     def _incoming_states(repo, head, tip) -> tuple[dict, dict]:
@@ -492,7 +604,8 @@ class TeamSafety:
 
     @staticmethod
     def _preview_wanted(info: dict) -> bool:
-        if not (any(info["out"]) or info["inc"]):
+        if not (any(info["out"]) or info["inc"] or info.get("words_out")
+                or info.get("words_in")):
             return False                       # nothing to share, nothing to get
         if len(info["out"][2]) > BIG_CHANGE or \
                 any(len(x[3]) > BIG_CHANGE for x in info["inc"]):
@@ -609,10 +722,13 @@ class TeamSafety:
         except OSError:
             return []
 
-    def auto_point(self, repo) -> dict | None:
+    def auto_point(self, repo, shared: bool = False) -> dict | None:
         """After a Sync: a restore point of the whole team as it is now (genes as this
-        Sync left them, members, roles, blocks). The first of each day is kept for
-        good; others at most every 30 minutes, the last 40 per person."""
+        Sync left them, members, roles, blocks). Every Sync that brought your new work
+        to the team (``shared``) makes one (qian 2026-11-25: each push of every member
+        is a team restore point); one that only took from the team makes one only as
+        the first of the day. The first of each day is kept for good; the others, the
+        last TeamFolder.KEEP_SYNC_POINTS per person."""
         folder = self.folder(repo)
         head = repo.head_commit()
         if folder is None or not head or repo.ref(SHARED + repo.head) != head:
@@ -626,12 +742,10 @@ class TeamSafety:
         today = tf.now()[:10]
         if not any(p.get("at", "")[:10] == today for p in points):
             kind = "daily"
-        else:
-            mine = [p for p in points if p.get("by") == repo.user]
-            last = mine[0].get("at", "") if mine else ""
-            if last and _age_s(last) < POINT_EVERY_S:
-                return None
+        elif shared:
             kind = "sync"
+        else:
+            return None                          # took only: nothing new of yours
         from genomebrowser.widgets.team_ui import this_computer
 
         try:
@@ -696,7 +810,7 @@ class TeamSafety:
         rows = self.restore_points(repo)
         if not rows:
             self._say("There is no restore point yet. One is made at the first Sync of "
-                      "each day, then at most every 30 minutes.")
+                      "each day and at every Sync that shares new work.")
             return
         d = RestorePointsDialog(self.owner, rows, self.is_manager(repo), self.point_label)
         d.exec()
@@ -733,6 +847,27 @@ class TeamSafety:
 
     export_named = export_point
 
+    def team_files_point(self, repo, p: dict) -> dict | None:
+        """The restore point whose members, roles and blocks go with ``p``: ``p``
+        itself when it kept them, else the nearest restore point at or before it
+        that did (a synced save point with no point of its own, qian 2026-11-25),
+        so blocks never stay as they are now while genes go back."""
+        folder = self.folder(repo)
+        if folder is None:
+            return None
+        if p.get("id") and folder.point_team(p["id"]) is not None:
+            return p
+        from genomebrowser.widgets.team_ui import _entry_time
+
+        when = _entry_time(p)
+        if not when:
+            return None
+        for q in self.restore_points(repo):          # newest first
+            if q.get("id") and q is not p and 0 < _entry_time(q) <= when \
+                    and folder.point_team(q["id"]) is not None:
+                return q
+        return None
+
     def restore_info(self, repo, p: dict) -> dict:
         """What restoring ``p`` would change, against this copy as it is now."""
         now, old = repo.state(repo.head_commit()), repo.state(p["commit"])
@@ -744,8 +879,8 @@ class TeamSafety:
                   if k.startswith(vser.TWO) and now.get(k) != old.get(k))
         team: list[str] = []
         folder = self.folder(repo)
-        got = (folder.point_team(p["id"]) if folder is not None and p.get("id")
-               else None)
+        fp = self.team_files_point(repo, p)
+        got = folder.point_team(fp["id"]) if fp is not None else None
         if got is not None:
             was, people = got
             cur = folder.members()
@@ -766,7 +901,9 @@ class TeamSafety:
             if moved:
                 team.append(f"blocks of {moved} member{'' if moved == 1 else 's'} as they were")
         return {"genes": genes, "words": words, "two": two, "team": team,
-                "files": got is not None}
+                "files": got is not None,
+                "files_from": (self.point_label(fp) + ", " + _point_when(fp))
+                if fp is not None and fp is not p else ""}
 
     def restore_point(self, p: dict) -> bool:
         """A manager restores the whole team to a point: every gene, the managers'
@@ -789,6 +926,7 @@ class TeamSafety:
         if not self._have_commit(repo, p["commit"]):
             return False
         label = self.point_label(p)
+        fp = self.team_files_point(repo, p)
         info, err = self._busy(lambda: self.restore_info(repo, p))
         if err:
             self._say(err, True)
@@ -810,8 +948,8 @@ class TeamSafety:
                                     f"Before restore to {label}", this_computer()[1])
             repo.restore(p["commit"], None, repo.user)
             repo.push()
-            if p.get("id"):                 # a synced save point has no team files
-                folder.restore_point_files(p["id"])
+            if fp is not None:              # members and blocks: p's or the nearest before
+                folder.restore_point_files(fp["id"])
             folder.add_event(repo.user, f"restored the team to {label}", kind="restore")
             repo.share_rows()
             return undo
@@ -1013,27 +1151,42 @@ class SyncPreviewDialog(QDialog):
         if n_out:
             parts = [f"{len(x)} {w}" for x, w in ((changed, "changed"), (added, "new"),
                                                    (deleted, "deleted")) if x]
-            line(rs.ACCENT, f"<b>Share {n_out} of your gene{'' if n_out == 1 else 's'}</b>"
+            line(MINE, f"<b>Share {n_out} of your gene{'' if n_out == 1 else 's'}</b>"
                             f" ({', '.join(parts)})")
             rows += [(u, "changed", "you") for u in changed]
             rows += [(u, "new", "you") for u in added]
             rows += [(u, "deleted", "you") for u in deleted]
-        else:
+        words_out = info.get("words_out") or []
+        if words_out:
+            k = len(words_out)
+            line(MINE, f"<b>Share {k} manager's decision{'' if k == 1 else 's'}</b> "
+                            f"({_word_parts(words_out)})")
+            rows += [(u, w, "you") for u, w in words_out]
+        if not n_out and not words_out:
             line(muted, "Nothing of yours to share")
         for who, a, ch, d in info["inc"]:
             n = len(a) + len(ch) + len(d)
             parts = [f"{len(x)} {w}" for x, w in ((ch, "changed"), (a, "new"),
                                                    (d, "deleted")) if x]
-            line(rs.GREEN, f"<b>Get {n} gene{'' if n == 1 else 's'} from {who}</b>"
+            line(THEIRS, f"<b>Get {n} gene{'' if n == 1 else 's'} from {who}</b>"
                            f" ({', '.join(parts)})")
             rows += [(u, "changed", who) for u in ch]
             rows += [(u, "new", who) for u in a]
             rows += [(u, "deleted", who) for u in d]
-        if not info["inc"]:
+        words_in = info.get("words_in") or []
+        by_who: dict[str, list] = {}
+        for u, w, who in words_in:
+            by_who.setdefault(who, []).append((u, w))
+        for who, words in by_who.items():
+            k = len(words)
+            line(THEIRS, f"<b>Get {k} manager's decision{'' if k == 1 else 's'} from {who}"
+                           f"</b> ({_word_parts(words)})")
+            rows += [(u, w, who) for u, w in words]
+        if not info["inc"] and not words_in:
             line(muted, "Nothing new from the team")
-        if info.get("confirm"):
+        if info.get("confirm") and "words_in" not in info:
             k = info["confirm"]
-            line(rs.GREEN, f"{k} manager's word{'' if k == 1 else 's'} (confirm or return) "
+            line(THEIRS, f"{k} manager's decision{'' if k == 1 else 's'} (confirm or return) "
                            "coming in")
         both = info["both"]
         if both:
@@ -1059,17 +1212,22 @@ class SyncPreviewDialog(QDialog):
             for col, text in enumerate((name_of(u), what + (" · both" if u in both_set
                                                             else ""), who)):
                 item = QTableWidgetItem(text)
-                if what == "deleted":
+                if col == 2:                 # who: the colour of its dot above
+                    item.setForeground(QColor(MINE if who == "you" else THEIRS))
+                elif what == "deleted":
                     item.setForeground(QColor(rs.RED))
                 elif u in both_set:
                     item.setForeground(QColor(rs.AMBER))
                 self.table.setItem(r, col, item)
         self.table.setVisible(bool(rows))
-        # as tall as its rows, up to MAX_ROWS; more scroll (qian 2026-11-24)
-        self.table.resizeRowsToContents()
-        row_h = self.table.verticalHeader().defaultSectionSize()
-        if rows:
-            row_h = max(row_h, self.table.rowHeight(0))
+        # as tall as its rows, up to MAX_ROWS; more scroll (qian 2026-11-24). One
+        # tight line per gene (qian 2026-11-26): no wrapping, long names elided
+        self.table.setWordWrap(False)
+        self.table.setTextElideMode(Qt.TextElideMode.ElideMiddle)
+        row_h = max(self.table.fontMetrics().height() + 6, 20)
+        vh = self.table.verticalHeader()
+        vh.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        vh.setDefaultSectionSize(row_h)
         shown = min(len(rows), PREVIEW_ROWS)
         self.table.setFixedHeight(self.table.horizontalHeader().sizeHint().height()
                                   + shown * row_h + 2 * self.table.frameWidth() + 2)
@@ -1136,8 +1294,9 @@ class RestorePointsDialog(QDialog):
         if rows:
             self.table.selectRow(0)
         body.addWidget(self.table, 1)
-        note = QLabel("A point is made at the first Sync of each day, then at most every "
-                      "30 minutes, and when a manager names a version. A restore makes a "
+        note = QLabel("A point is made at the first Sync of each day, at every Sync "
+                      "that shares new work, and when a manager names a version. A "
+                      "restore makes a "
                       "point first, so it can be taken back." if boss else
                       "Only a manager restores the team; anyone can export a point as "
                       "GFF3.", self)
@@ -1197,15 +1356,18 @@ class RestorePreviewDialog(QDialog):
         else:
             line(c["muted"].name(), "Genes: as they are now")
         if info["words"]:
-            line(rs.GREEN, f"{info['words']} manager's word{'' if info['words'] == 1 else 's'}"
+            line(rs.GREEN, f"{info['words']} manager's decision{'' if info['words'] == 1 else 's'}"
                            " (confirm or return) as they were")
         if info["two"]:
             line(rs.AMBER, f"{info['two']} Two versions as they were")
         for x in info["team"]:
             line(rs.VIOLET, x)
         if not info["files"]:
-            line(c["muted"].name(), "Members and blocks stay as they are (this point "
-                                    "kept no copy of them)")
+            line(c["muted"].name(), "Members and blocks stay as they are (no restore "
+                                    "point before this one kept them)")
+        elif info.get("files_from"):
+            line(c["muted"].name(), "Members and blocks as at the nearest restore point "
+                                    f"before it: {info['files_from']}")
         line(c["muted"].name(), "Comments, photos and activity stay. Work a teammate has "
                                 "not synced yet stays theirs.")
         self.table = QTableWidget(len(rows), 2, self)
@@ -1220,11 +1382,14 @@ class RestorePreviewDialog(QDialog):
             self.table.setItem(r, 0, QTableWidgetItem(name_of(u)))
             self.table.setItem(r, 1, QTableWidgetItem(what))
         self.table.setVisible(bool(rows))
-        # as tall as its rows, up to MAX_ROWS; more scroll (qian 2026-11-24)
-        self.table.resizeRowsToContents()
-        row_h = self.table.verticalHeader().defaultSectionSize()
-        if rows:
-            row_h = max(row_h, self.table.rowHeight(0))
+        # as tall as its rows, up to MAX_ROWS; more scroll. One tight line per gene
+        # (qian 2026-11-26): no wrapping, long names elided
+        self.table.setWordWrap(False)
+        self.table.setTextElideMode(Qt.TextElideMode.ElideMiddle)
+        row_h = max(self.table.fontMetrics().height() + 6, 20)
+        vh = self.table.verticalHeader()
+        vh.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        vh.setDefaultSectionSize(row_h)
         shown = min(len(rows), PREVIEW_ROWS)
         self.table.setFixedHeight(self.table.horizontalHeader().sizeHint().height()
                                   + shown * row_h + 2 * self.table.frameWidth() + 2)

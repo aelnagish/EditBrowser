@@ -16,8 +16,9 @@ from __future__ import annotations
 import datetime as _dt
 from pathlib import Path
 
-from PySide6.QtCore import QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QGuiApplication, QPainter, QPainterPath
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
+from PySide6.QtGui import (QColor, QFont, QGuiApplication, QPainter, QPainterPath,
+                           QTextLayout, QTextOption)
 from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
@@ -260,10 +261,90 @@ def _photo(name: str, parent: QWidget, size: int, color: str | None, live: bool,
     return host
 
 
+class WrapLines(QWidget):
+    """A short text on as many lines as it needs, up to ``max_lines``: it wraps at
+    words and is never cut in the middle with "…" (qian 2026-11-25). Only a text that
+    does not fit on the last line allowed ends with "…" there. The widget is as tall
+    as its lines; ``lines()`` are the lines as drawn."""
+
+    def __init__(self, text: str, parent: QWidget | None = None, max_lines: int = 3,
+                 color: str = "") -> None:
+        super().__init__(parent)
+        self._text = text
+        self.max_lines = max(1, int(max_lines))
+        self.color = color
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setMinimumWidth(0)
+        self._fit()
+
+    def full_text(self) -> str:
+        return self._text
+
+    def setText(self, text: str) -> None:          # noqa: N802 (Qt name)
+        self._text = text
+        self._fit()
+        self.update()
+
+    def lines(self, width: int | None = None) -> list[str]:
+        w = self.width() if width is None else int(width)
+        fm = self.fontMetrics()
+        if w < 24 or not self._text:
+            return [self._text] if self._text else []
+        lay = QTextLayout(self._text, self.font())
+        opt = QTextOption()
+        opt.setWrapMode(QTextOption.WrapMode.WordWrap)
+        lay.setTextOption(opt)
+        out: list[str] = []
+        lay.beginLayout()
+        while True:
+            line = lay.createLine()
+            if not line.isValid():
+                break
+            line.setLineWidth(w)
+            start = line.textStart()
+            if len(out) == self.max_lines - 1:      # the last line: all that is left
+                rest = self._text[start:].strip()
+                out.append(fm.elidedText(rest, Qt.TextElideMode.ElideRight, w))
+                break
+            out.append(self._text[start:start + line.textLength()].rstrip())
+        lay.endLayout()
+        return out
+
+    def _fit(self) -> None:
+        n = max(1, len(self.lines()))
+        h = n * self.fontMetrics().lineSpacing() + 2
+        if h != self.height() or self.minimumHeight() != h:
+            self.setFixedHeight(h)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        if event.size().width() != event.oldSize().width():
+            self._fit()
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if event.type() == event.Type.FontChange:
+            self._fit()
+
+    def paintEvent(self, _e) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setFont(self.font())
+        p.setPen(QColor(self.color) if self.color else self.palette().windowText().color())
+        fm = self.fontMetrics()
+        y = 1 + fm.ascent()
+        for text in self.lines():
+            p.drawText(QPointF(0, y), text)
+            y += fm.lineSpacing()
+        p.end()
+
+
 class MemberRow(QFrame):
-    """One member of the team: photo (green dot: working now), name, and the role in
-    grey on the right. No bar and no numbers (qian 2026-11-23). Click: their details
-    (blocks, progress, last actions); right-click: what can be done."""
+    """One member of the team: photo (green dot: working now), the name with the role
+    in grey right after it, and under them what they synced, on up to three lines. No
+    bar and no numbers (qian 2026-11-23). Click: their details (blocks, progress, last
+    actions); right-click: what can be done."""
+
+    NEWS_LINES = 3
 
     def __init__(self, row: dict, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -277,34 +358,42 @@ class MemberRow(QFrame):
         lay.setContentsMargins(4, 2, 6, 2)
         lay.setSpacing(7)
         ghost = not row["joined"]
+        news = self.news_text()
         lay.addWidget(_photo(row["name"], self, 20, row["color"], row["live"], ghost),
-                      0, Qt.AlignmentFlag.AlignVCenter)
+                      0, Qt.AlignmentFlag.AlignTop if news else Qt.AlignmentFlag.AlignVCenter)
+        col = QVBoxLayout()
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(0)
+        # name, then the role right after it (qian 2026-11-25: on one level, not in a
+        # column of its own on the right); a long name gives way, the role does not
+        top = QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(6)
         self.who = _ElidedLabel(row["name"], self)
+        self.who.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
+        self.who.setMinimumHeight(self.who.fontMetrics().height() + 1)
         if ghost:
             self.who.setStyleSheet(f"color: {rs.muted(self)};")
-        # what they synced and you have not got yet, under their name (qian 2026-11-24:
-        # here, not as a separate "new from teammates" row)
-        self.news = None
-        self.on_news = None
-        self.on_confirm = None
-        if self.news_text():
-            col = QVBoxLayout()
-            col.setContentsMargins(0, 0, 0, 0)
-            col.setSpacing(0)
-            col.addWidget(self.who)
-            self.news = _ElidedLabel(self.news_text(), self)
-            self.news.setFont(rs.small_font(self))
-            self.news.setStyleSheet(f"color: {rs.VIOLET};")
-            self.news.setMinimumHeight(self.news.fontMetrics().height() + 2)
-            self.who.setMinimumHeight(self.who.fontMetrics().height() + 1)
-            col.addWidget(self.news)
-            lay.addLayout(col, 1)
-        else:
-            lay.addWidget(self.who, 1)
+        top.addWidget(self.who, 0)
         self.role = QLabel(self.role_text(), self)
         self.role.setFont(rs.small_font(self))
         self.role.setStyleSheet(f"color: {rs.muted(self)};")
-        lay.addWidget(self.role, 0)
+        self.role.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
+        top.addWidget(self.role, 0, Qt.AlignmentFlag.AlignBaseline)
+        top.addStretch(1)
+        col.addLayout(top)
+        # what they synced and you have not got yet, under their name (qian 2026-11-24:
+        # here, not as a separate "new from teammates" row); it has the row's whole
+        # width and wraps to at most three lines, never "…" in the middle
+        self.news = None
+        self.on_news = None
+        self.on_confirm = None
+        if news:
+            self.news = WrapLines(news, self, self.NEWS_LINES, rs.VIOLET)
+            self.news.setFont(rs.small_font(self))
+            self.news._fit()
+            col.addWidget(self.news)
+        lay.addLayout(col, 1)
         self.setStyleSheet("QFrame#memberRow { border-radius: 6px; }"
                            "QFrame#memberRow:hover { background: palette(alternate-base); }")
         self.on_click = None
@@ -2173,6 +2262,8 @@ QFrame#todoLine { background: palette(midlight); border: none; }
         people = self.model.get("people", [])
         from genomebrowser.widgets import team_ui
 
+        if hasattr(team, "_update_badge"):
+            team._update_badge()         # the Team tab's number follows what is shown
         key = repr([(r["name"], r["role"], r["me"], r["joined"], r["live"], r["color"],
                      r["blocks"], r["line"],
                      (r["incoming"] or {}).get("genes"), (r["incoming"] or {}).get("when"),
@@ -2275,13 +2366,14 @@ QFrame#todoLine { background: palette(midlight); border: none; }
         if two and not n:
             others = sorted({w for x in two for w in (x.shown_by, x.kept_by)
                              if clean_name(w).lower() != clean_name(info["me"]).lower()})
-            out.append((f"{'gene' if len(two) == 1 else 'genes'} in two versions"
+            # called a Sync conflict (qian 2026-11-26)
+            out.append((f"Sync conflict{'' if len(two) == 1 else 's'}"
                         + (f" (with {', '.join(others)})" if others else ""),
                         len(two), rs.VIOLET, act(team.resolve)))
         rest = len(state["two"]) - len(two)
         if rest:
-            out.append((f"{'gene' if rest == 1 else 'genes'} in two versions, for their "
-                        "curators", rest, rs.VIOLET, act(team.resolve)))
+            out.append((f"Sync conflict{'' if rest == 1 else 's'} for their curators",
+                        rest, rs.VIOLET, act(team.resolve)))
         ap = team.approval(team._track(), repo)
         # genes returned to you are on the status line under Sync (qian 2026-11-25)
         if ap["waiting"] and repo.remote and team.is_manager(repo):

@@ -1902,6 +1902,14 @@ class GenePanel(QWidget):
         act.setToolTip("With a RepeatMasker .out track loaded, a transcript whose CDS "
                        "(exons when it has none) TEs cover this much gets a ✕")
         menu.addAction("Colour key…", self.show_key)
+        kept = str(QSettings().value(_LOAD_MODE_KEY, "") or "")
+        if kept in ("edit", "view"):
+            # "Don't ask again" was ticked when an annotation was opened
+            act = menu.addAction("Ask again before opening annotations",
+                                 lambda: QSettings().remove(_LOAD_MODE_KEY))
+            act.setToolTip("Annotations now open "
+                           + ("for viewing and editing" if kept == "edit" else "for viewing only")
+                           + " without asking")
         act = menu.addAction("Check every gene again", e.recheck)
         act.setEnabled(t is not None)
 
@@ -2771,6 +2779,7 @@ def flow_candidates(g, junctions: dict, cov, cov_start: int, chains=(),
 
 
 _TE_SHARE_KEY = "gene_editor/te_overlap_percent"
+_LOAD_MODE_KEY = "gene_editor/load_mode"   # "edit" / "view": "Don't ask again" ticked
 
 
 def te_overlap_share() -> float:
@@ -3336,6 +3345,12 @@ class GeneEditor(QObject):
         self.owner._load_tracks(out, settings)
 
     def ask_mode(self, path: Path) -> bool:
+        """View only, or view and edit? Not asked again once "Don't ask again" was
+        ticked (qian 2026-11-25): the button pressed then is used. Genes menu >
+        Ask again before opening annotations brings the question back."""
+        kept = str(QSettings().value(_LOAD_MODE_KEY, "") or "")
+        if kept in ("edit", "view"):
+            return kept == "edit"
         box = QMessageBox(self.owner)
         box.setWindowTitle("Load annotation")
         box.setText(f"Edit the gene models of {path.name}?")
@@ -3343,8 +3358,13 @@ class GeneEditor(QObject):
                                "original file is not changed.")
         yes = box.addButton("View and edit", QMessageBox.ButtonRole.AcceptRole)
         box.addButton("View only", QMessageBox.ButtonRole.RejectRole)
+        tick = QCheckBox("Don't ask again", box)
+        box.setCheckBox(tick)
         box.exec()
-        return box.clickedButton() is yes
+        edit = box.clickedButton() is yes
+        if tick.isChecked() and box.clickedButton() is not None:
+            QSettings().setValue(_LOAD_MODE_KEY, "edit" if edit else "view")
+        return edit
 
     def _working_copy(self, source: Path) -> Path | None:
         target = gm.curated_path(source)
@@ -4933,6 +4953,9 @@ class GeneEditor(QObject):
                                    else "Show history models",
                                    lambda g=gid: self.team.toggle_history_models(t, g))
                 self.team.fill_comment_entries(menu, t, gid)
+                from genomebrowser.widgets.synteny_view import fill_copy_menu
+
+                fill_copy_menu(self, menu, t, it)     # two genomes linked: to the other
                 menu.addSeparator()
             if on_gene:
                 self._fill_gene_menu(menu)
@@ -4949,6 +4972,9 @@ class GeneEditor(QObject):
         if t.kind == gt.KIND_ANNOTATION and hits:
             # another GFF: copy its gene into the edit track; a team block: comment
             self.team.fill_copy_entries(menu, t, hits[0])
+            from genomebrowser.widgets.synteny_view import fill_copy_menu
+
+            fill_copy_menu(self, menu, t, hits[0])   # two genomes linked: to the other
             # Same Copy sequence as the editing track (genomic / cDNA / CDS / protein)
             self._add_get_sequence_menu(menu, hits[0])
             menu.addSeparator()

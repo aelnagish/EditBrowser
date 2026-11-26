@@ -48,6 +48,7 @@ from genome_vcs.repository import SHARED, clean_name
 from genomebrowser.widgets import rail_style as rs
 from genomebrowser.widgets import team_live as tl
 from genomebrowser.widgets.team_more import TeamMore
+from genomebrowser.widgets import team_safety as ts
 
 BRANCH_PREFIX = "curator/"
 _NAME_KEY = "team/name"
@@ -151,8 +152,10 @@ def block_spans(blocks: tf.Blocks, lengths: dict[str, int] | None = None) -> dic
 
 
 def _block_label(k: int, held: dict | None) -> str:
-    return f"Block {k} · " + (held["name"] if held else BLOCK_FREE) + \
-        (" (finished)" if held and held["done"] else "")
+    """"Block 1 (Not assigned)", "Block 2 (Anna)", "Block 3 (Anna, finished)": the
+    state in brackets (qian 2026-11-25)."""
+    who = (held["name"] + (", finished" if held["done"] else "")) if held else BLOCK_FREE
+    return f"Block {k} ({who})"
 
 
 def blocks_gff(blocks: tf.Blocks, claims: dict[int, dict],
@@ -1331,7 +1334,7 @@ class ReviewDialog(QDialog):
         self.ret = tl._help_button("Return to curator…", self, c)
         self.ret.clicked.connect(lambda: self._word(vser.RETURNED, self.picked()))
         self.back = tl._help_button("Take back", self, c)
-        self.back.setToolTip("Remove the manager's word from the genes selected")
+        self.back.setToolTip("Remove the manager's decision from the genes selected")
         self.back.clicked.connect(lambda: self._word("", self.picked()))
         close = tl._help_button("Close", self, c)
         close.clicked.connect(self.accept)
@@ -1390,7 +1393,7 @@ class ReviewDialog(QDialog):
             else:
                 what = f"{rv.state} by {rv.by}, {_day(rv.at)}" + \
                     (f": {rv.note}" if rv.note else "")
-            name = (g.name or u) if g is not None else u
+            name = ts.gene_label(g) if g is not None else u
             for col, text in enumerate((name, where, data["curator"].get(u, ""), what)):
                 item = QTableWidgetItem(text)
                 item.setToolTip(text)
@@ -1478,7 +1481,7 @@ class ReturnedDialog(QDialog):
             g = self.t.doc.genes.get(u)
             rv = data["reviews"].get(u)
             where = f"{g.seqid}:{g.start + 1:,}-{g.end:,}" if g is not None else "deleted"
-            cells = ((g.name or u) if g is not None else u, where,
+            cells = (ts.gene_label(g) if g is not None else u, where,
                      rv.by if rv else "", _day(rv.at) if rv else "",
                      (rv.note if rv else "") or "No note")
             for col, text in enumerate(cells):
@@ -1617,8 +1620,18 @@ class HistoryDialog(QDialog):
                 self.boss = team_menu.is_manager(repo)
             except Exception:             # noqa: BLE001 - the history shows anyway
                 self.points = []
+        # a point made at one of your own Syncs is that save point: one row, marked
+        # as a team restore point (qian 2026-11-25: every push is one)
+        ids = {c.id for c in self.rows}
+        self.point_of: dict[str, dict] = {}
+        for p in self.points:
+            if p.get("commit") in ids:
+                self.point_of.setdefault(p["commit"], p)
+        extra = [p for p in self.points if p.get("commit") not in self.point_of
+                 or self.point_of[p["commit"]] is not p]
+        extra = [p for p in extra if p.get("commit") not in ids]
         if self.points:
-            self.rows = sorted(self.rows + self.points, key=_entry_time, reverse=True)
+            self.rows = sorted(self.rows + extra, key=_entry_time, reverse=True)
         # two kinds of going back (qian 2026-11-25): a save point not synced yet only
         # changes your copy; a synced one is the whole team's, for a manager only
         self.synced: set[str] = set()
@@ -1629,6 +1642,7 @@ class HistoryDialog(QDialog):
             except Exception:             # noqa: BLE001
                 self.synced = set()
         k = len(self.points)
+        n = len([c for c in self.rows if not isinstance(c, dict)])
         count = "No save points yet" if not n else f"{n:,} save point" + ("s" if n != 1 else "")
         if k:
             count += f" and {k:,} team restore point" + ("s" if k != 1 else "")
@@ -1636,8 +1650,7 @@ class HistoryDialog(QDialog):
                if gene else
                f"{count}, the newest first. Pick one to see what it changed." if ref else
                f"{count}, the newest first. Violet ⬆ rows are Syncs that brought a "
-               "member's new work to the team; ◆ rows are restore points of the whole "
-               "team.")
+               "member's new work to the team. Bold rows are team restore points.")
         # the Comment window's look (qian 2026-11-23): title + a grey line, a table
         # without grid, a rounded box for the details, small grey buttons
         body, foot, c = tl._help_frame(self, title, sub)
@@ -1667,24 +1680,33 @@ class HistoryDialog(QDialog):
             except Exception:             # noqa: BLE001 - the history shows anyway
                 shares = {}
         self.shares = shares
+        self._share_details: dict = {}
         violet = QColor(rs.VIOLET)
         tint = QColor(violet)
         tint.setAlpha(34)
         for r, cm in enumerate(self.rows):
+            point = cm if isinstance(cm, dict) else self.point_of.get(cm.id)
             if isinstance(cm, dict):           # a team restore point
-                label = "◆ Team restore point · " + team_menu.point_label(cm)
+                sh = self._share_of(cm.get("commit"))
+                label = (f"⬆ {sh['name']}'s Sync shared {_share_size(sh)} with the team"
+                         if sh else "Team restore point · " + team_menu.point_label(cm))
                 cells = (_when(cm.get("at", "")), cm.get("by", ""), label)
                 tip = (f"{team_menu.point_label(cm)} · {cm.get('by', '')}"
                        + (f" on {cm['host']}" if cm.get("host") else "")
                        + f" · save point {str(cm.get('commit', ''))[:8]}")
             else:
-                sh = shares.get(cm.id)
+                sh = self._share_of(cm.id)
                 words = _commit_words(cm)
                 if sh:
                     words = f"⬆ {sh['name']}'s Sync shared {_share_size(sh)} with the team"
+                elif point is not None:
+                    words = "Team restore point · " + team_menu.point_label(point)
                 cells = (_when(cm.time), sh["name"] if sh else cm.author, words)
                 tip = cm.message
-            synced_in = not isinstance(cm, dict) and cm.id in shares
+            if point is not None:
+                tip += "\nA team restore point: the whole team as it was then"
+            synced_in = (shares.get(cm.get("commit")) is not None if isinstance(cm, dict)
+                         else cm.id in shares)
             for col, text in enumerate(cells):
                 item = QTableWidgetItem(text)
                 if col == 0:
@@ -1694,11 +1716,11 @@ class HistoryDialog(QDialog):
                 else:
                     item.setToolTip(tip + ("\nA Sync that brought new work to the team"
                                            if synced_in else ""))
-                if isinstance(cm, dict):
+                if point is not None:
                     f = item.font()
                     f.setBold(True)
                     item.setFont(f)
-                elif synced_in:
+                if synced_in:
                     item.setBackground(tint)
                     if col == 2:
                         item.setForeground(violet)
@@ -1729,9 +1751,17 @@ class HistoryDialog(QDialog):
         self.restore.clicked.connect(self._restore_any)
         self.export = tl._help_button("Export as GFF3…", self, c)
         self.export.clicked.connect(self._export)
+        # the curation report under History (qian 2026-11-25)
+        self.report_btn = tl._help_button("Report…", self, c)
+        self.report_btn.setToolTip("Every change by transcript and by position, with "
+                                   "the genes before and after")
+        # History is modal: it closes first, so the report can stay open beside
+        # the browser
+        self.report_btn.clicked.connect(lambda: (self.accept(), QTimer.singleShot(
+            0, lambda: team_menu.curation_report(gene))))
         self.close_btn = tl._help_button("Close", self, c)
         self.close_btn.clicked.connect(self.accept)
-        for btn in (self.restore, self.export):
+        for btn in (self.restore, self.export, self.report_btn):
             foot.addWidget(btn)
         foot.addStretch(1)
         foot.addWidget(self.close_btn)
@@ -1740,6 +1770,41 @@ class HistoryDialog(QDialog):
         self.export.setEnabled(bool(self.rows))
         if self.rows:
             self.table.selectRow(0)
+
+    def _detail(self, commit: str | None) -> dict | None:
+        """What the Sync that shared ``commit`` changed (counted once, then kept)."""
+        if commit not in self._share_details:
+            sh = self.shares.get(commit)
+            try:
+                got = self.team.share_detail(self.repo, sh, self.shares) if sh else None
+            except Exception:             # noqa: BLE001 - the history shows anyway
+                got = None
+            self._share_details[commit] = got
+        return self._share_details[commit]
+
+    def _share_of(self, commit: str | None) -> dict | None:
+        """A member's share at ``commit`` with its kinds (from the save points when
+        the Sync did not record them; qian 2026-11-26)."""
+        sh = self.shares.get(commit)
+        if sh is None or any(k in sh for k in ("added", "changed", "deleted")):
+            return sh
+        got = self._detail(commit)
+        if got:
+            sh = dict(sh, **{k: got[k] for k in ("added", "changed", "deleted")})
+            sh["genes"] = max(int(sh.get("genes") or 0),
+                              got["added"] + got["changed"] + got["deleted"])
+        return sh
+
+    def _share_lines(self, commit: str | None) -> str:
+        """The genes a Sync shared, for the details box."""
+        if self.shares.get(commit) is None:
+            return ""
+        got = self._detail(commit)
+        if got is None:
+            return ("\n\nThe genes this Sync shared show here after your next Sync "
+                    "(this copy does not have them yet).")
+        lines = [str(x) for x in got["changes"]]
+        return ("\n\nShared in this Sync:\n" + "\n".join(lines)) if lines else ""
 
     def current(self):
         r = self.table.currentRow()
@@ -1766,7 +1831,8 @@ class HistoryDialog(QDialog):
                 "the members, roles and blocks. "
                 + ("Restoring it brings every member back to this point at their next "
                    "Sync." if self.boss else
-                   "Only a manager restores the team; you can export it as GFF3."))
+                   "Only a manager restores the team; you can export it as GFF3.")
+                + self._share_lines(c.get("commit")))
             return
         changes = self.repo.diff(c.parent, c.id) if c.parent else []
         if self.gene:
@@ -1777,7 +1843,8 @@ class HistoryDialog(QDialog):
                    else "") + "\n\n")
         self.details.setPlainText(head + ("\n".join(str(x) for x in changes)
                                           or "First version." if not c.parent else
-                                          "\n".join(str(x) for x in changes) or "-"))
+                                          "\n".join(str(x) for x in changes) or "-")
+                                  + self._share_lines(c.id))
 
     def _export(self) -> None:
         c = self.current()
@@ -1825,16 +1892,29 @@ class HistoryDialog(QDialog):
         c = self.current()
         if c is None or not self.boss or not self.is_synced(c):
             return
-        p = c if isinstance(c, dict) else {
+        p = c if isinstance(c, dict) else self.point_of.get(c.id) or {
             "commit": c.id, "kind": "sync", "by": c.author, "at": c.time}
         when = _when(p.get("at", ""), full=True)
+        blocks = ""
+        try:
+            fp = self.team.team_files_point(self.repo, p)
+        except Exception:                 # noqa: BLE001 - the warning shows anyway
+            fp = None
+        if fp is None:
+            blocks = ("\n\nNo restore point before this one kept the members and "
+                      "blocks, so they stay as they are now.")
+        elif fp is not p:
+            blocks = ("\n\nThis point kept no copy of the members and blocks, so they "
+                      "go back to the nearest restore point before it: "
+                      f"{self.team.point_label(fp)}, {_when(fp.get('at', ''), full=True)}.")
         if not tp.danger(
                 self, "Restore the whole team",
                 "This changes the work of every member",
                 f"This point is synced, so it belongs to the whole team. Every member goes "
                 f"back to the team as it was on {when}: all genes, approvals, "
                 "confirmations, members and blocks. Everything anyone did after that "
-                "point is undone for the whole team at their next Sync.\n\nUse this only "
+                f"point is undone for the whole team at their next Sync.{blocks}"
+                "\n\nUse this only "
                 "after a serious mistake, when the whole team has to start again from "
                 "one point. Tell the team before you do it. A restore point is made "
                 "first, so it can be taken back.",
@@ -1846,11 +1926,17 @@ class HistoryDialog(QDialog):
 
 
 def _share_size(sh: dict) -> str:
-    """"3 genes", "1 gene and 2 manager decisions"."""
+    """"3 genes (2 modifications, 1 deletion)", "1 gene (1 addition) and 2 manager
+    decisions" (the kinds only for Syncs that recorded them; qian 2026-11-26)."""
     g, w = int(sh.get("genes") or 0), int(sh.get("words") or 0)
     parts = []
     if g:
-        parts.append(f"{g} gene{'' if g == 1 else 's'}")
+        kinds = [f"{k} {word}{'' if k == 1 else 's'}" for k, word in (
+            (int(sh.get("added") or 0), "addition"),
+            (int(sh.get("changed") or 0), "modification"),
+            (int(sh.get("deleted") or 0), "deletion")) if k]
+        parts.append(f"{g} gene{'' if g == 1 else 's'}"
+                     + (f" ({', '.join(kinds)})" if kinds else ""))
     if w:
         parts.append(f"{w} manager decision{'' if w == 1 else 's'}")
     return " and ".join(parts) or "changes"
@@ -2078,6 +2164,7 @@ class TeamMenu(TeamMore):
                 ("resolve", "Two versions…", "resolve"),
                 ("changes", "What did I change?", "changes"),
                 ("history", "History…", "history"),
+                ("report", "Curation report…", "curation_report"),
                 ("gene", "History of this gene…", "gene_history"),
                 ("member", "Switch member…", "switch_member"),
                 ("branch", "Switch branch…", "switch_branch"),
@@ -2106,6 +2193,10 @@ class TeamMenu(TeamMore):
         self._overview_key = None
         self._overview = None
         self.more_init()
+        # the track adds the curator's name to a model's label (qian 2026-11-26)
+        canvas = getattr(editor, "canvas", None)
+        if canvas is not None:
+            canvas.curator_labels = self.curator_labels
 
     @property
     def owner(self):
@@ -2139,6 +2230,9 @@ class TeamMenu(TeamMore):
                 t.doc.id_tag = clean_name(got.user)   # new genes: IDs of their own
             if got is not None and got.remote:
                 QTimer.singleShot(0, self._safe(lambda: self.live_start()))
+        if got is not None and got.remote and getattr(t.doc, "after_edit", 0) is None:
+            # a note at the change of a gene in someone else's block (qian 2026-11-26)
+            t.doc.after_edit = functools.partial(self._after_edit, t)
         return got
 
     @staticmethod
@@ -2665,6 +2759,38 @@ class TeamMenu(TeamMore):
         self._approval_key = key
         return self._approval
 
+    def curator_labels(self, t=None) -> dict[str, str]:
+        """What the track adds after a gene's model names (qian 2026-11-26): the
+        curator's name, unless that curator holds the gene's block (a gene in a free
+        block or curated by someone else shows it); a gene in Two versions shows
+        "Sync conflict: <shown>, <kept>". Empty outside a team."""
+        try:
+            t = t or self.editor.track()
+            repo = self.repo(t) if t is not None else None
+            if repo is None or not repo.remote:
+                return {}
+            info = self.approval(t, repo)
+            claims = self.claims(repo)
+            two = self.two_versions(repo)
+            key = (id(info), id(claims), id(two))
+            if getattr(self, "_labels_key", None) == key:
+                return self._labels
+            blocks = self.blocks(repo)
+            out: dict[str, str] = {}
+            for gid, who in info["curator"].items():
+                k = blocks.of(gid) if blocks is not None else 0
+                held = (claims.get(k) or {}).get("name", "") if k else ""
+                if held and clean_name(held).lower() == clean_name(who).lower():
+                    continue                     # the block's own curator: no name
+                out[gid] = clean_name(who)
+            for x in two:
+                names = [clean_name(n) for n in (x.shown_by, x.kept_by) if n]
+                out[x.unit] = "Sync conflict: " + ", ".join(dict.fromkeys(names))
+            self._labels, self._labels_key = out, key
+            return out
+        except Exception:                 # noqa: BLE001 - only the names are lost
+            return {}
+
     def confirmed_count(self, t=None) -> int:
         t = t or self.editor.track()
         repo = self.repo(t) if t is not None else None
@@ -2817,7 +2943,8 @@ class TeamMenu(TeamMore):
             except OSError:
                 continue
             self.last_result = (f"{who} took block {k} a moment before you, so it is "
-                                f"{who}'s. Take next block gives you another one.")
+                                f"{who}'s. Your edits there are kept; choose another free "
+                                "block.")
         if lost:
             claims = self.claims(repo, fresh=True)
         self.show_blocks(t, repo, blocks, claims)
@@ -2878,7 +3005,7 @@ class TeamMenu(TeamMore):
 
     def block_overlay(self, blocks, claims, repo) -> dict:
         """{seqid: [(start, end, colour, mark, label)]} for the edited track's block
-        band (the label goes under the bar: "Block 3 · Alice")."""
+        band (the label goes under the bar: "Block 3 (Alice)")."""
         from PySide6.QtGui import QPixmap
 
         marks: dict[str, QPixmap] = {}
@@ -3116,65 +3243,51 @@ class TeamMenu(TeamMore):
                                        max(low, start), low, 100000, 50)
         return int(size) if ok else None
 
-    def _outside_needs_note(self, t, repo: Repository) -> bool:
-        """Would a Sync ask for a note (a change in someone else's block)?"""
+    def _after_edit(self, t, label: str, gene_ids) -> None:
+        """After an edit: a gene changed in a block someone else holds gets a warning,
+        once per block (qian 2026-11-26: a warning at the change, no note, nothing at
+        Sync)."""
+        pend = self.__dict__.setdefault("_warn_due", {})
+        pend.setdefault(id(t), (t, set()))[1].update(gene_ids)
+        QTimer.singleShot(0, self._safe(lambda: self.warn_outside(t)))
+
+    def outside_genes(self, t, repo: Repository, gene_ids) -> list[tuple[str, str, int]]:
+        """Of ``gene_ids``, the genes in a block someone else holds: (gene, holder,
+        block)."""
         blocks = self.blocks(repo)
         if blocks is None:
-            return False
+            return []
         claims = self.claims(repo)
-        try:
-            changes = repo.status()
-        except VCSError:
-            return True
-        for ch in changes:
-            held = claims.get(blocks.of(ch.unit, ch.place))
-            if held and not self._is_my_name(repo, held["name"]) and ch.unit in t.doc.genes \
-                    and not ch.details[:1] == ["the two versions were settled"]:
-                return True
-        return False
+        out = []
+        for u in sorted(set(gene_ids)):
+            if u not in t.doc.genes:
+                continue
+            k = blocks.of(u)
+            held = claims.get(k) if k else None
+            if held and not self._is_my_name(repo, held["name"]):
+                out.append((u, held["name"], k))
+        return out
 
-    def _outside_note(self, t, repo: Repository) -> bool:
-        """Before a Sync: genes changed in a block someone else holds get a short note,
-        kept on the gene. False when the curator cancels (the Sync is not done)."""
-        from genomebrowser.backends import gene_models as gm
-
-        blocks = self.blocks(repo)
-        if blocks is None:
-            return True
-        claims = self.claims(repo)
-        mine = []
-        for ch in repo.status():
-            held = claims.get(blocks.of(ch.unit, ch.place))
-            if held and not self._is_my_name(repo, held["name"]) and ch.unit in t.doc.genes \
-                    and not ch.details[:1] == ["the two versions were settled"]:
-                mine.append((ch.unit, held["name"], blocks.of(ch.unit, ch.place)))
-        if not mine:
-            return True
-        listed = ", ".join(f"{u} ({w}'s block {k})" for u, w, k in mine[:6]) + \
-            (f" and {len(mine) - 6} more" if len(mine) > 6 else "")
-        text, ok = QInputDialog.getText(
-            self.owner, "Sync with team",
-            f"You changed {len(mine)} gene{'' if len(mine) == 1 else 's'} in blocks held "
-            f"by others: {listed}.\nThat is fine. A short note why (it is kept on "
-            f"{'the gene' if len(mine) == 1 else 'each gene'}):")
-        text = text.strip() if ok else ""
-        if not text:
-            self._say("Sync was not done: the note is needed for changes in someone "
-                      "else's block.")
-            return False
-        import time as _time
-
-        note = f"{repo.user}, {_time.strftime('%Y-%m-%d')}: {text}"
-
-        def run(work) -> None:
-            for g in work.values():
-                old = gm.unescape(g.attrs.get(NOTE_KEY, ""))
-                g.attrs[NOTE_KEY] = gm.escape(f"{old} | {note}" if old else note)
-
-        t.doc._edit("Note for the block's curator", [u for u, _w, _k in mine], run)
-        t.sync()
-        self.editor.save_track(t)
-        return True
+    def warn_outside(self, t) -> str:
+        """The warning for genes just changed in others' blocks (each block once a
+        session); the text shown, "" when none."""
+        pend = self.__dict__.setdefault("_warn_due", {})
+        _t, ids = pend.pop(id(t), (t, set()))
+        repo = self.repo(t)
+        if not ids or repo is None or not repo.remote:
+            return ""
+        seen = self.__dict__.setdefault("_warned_blocks", set())
+        new = [(u, w, k) for u, w, k in self.outside_genes(t, repo, ids) if k not in seen]
+        if not new:
+            return ""
+        seen.update(k for _u, _w, k in new)
+        u, w, k = new[0]
+        text = (f"{ts.gene_label(t.doc.genes[u])} is in {w}'s block {k}. You are "
+                "editing in another member's block.")
+        if len(new) > 1:
+            text += f" ({len(new) - 1} more gene{'' if len(new) == 2 else 's'} too.)"
+        self._say(text, True)
+        return text
 
     def two_versions(self, repo: Repository) -> list:
         """The genes kept in two versions (read again only after a new save point)."""
@@ -3344,7 +3457,7 @@ class TeamMenu(TeamMore):
         if gid:
             g = t.doc.genes.get(gid)
             hist = repo.history(gid)
-            name = g.name if g is not None else gid
+            name = ts.gene_label(g) if g is not None else gid
             if hist:
                 c = hist[0][0]
                 out["gene"] = (f"{name}: {len(hist)} save point{'' if len(hist) == 1 else 's'}"
@@ -3959,8 +4072,6 @@ class TeamMenu(TeamMore):
                     or repo.merging():
                 return False
             self.claims(repo, fresh=True)
-            if self._outside_needs_note(t, repo):
-                return False
             self.editor.save_track(t)
             say = lambda text, warn=False: setattr(self, "last_result", text)  # noqa: E731
         else:
@@ -3975,8 +4086,6 @@ class TeamMenu(TeamMore):
         if not repo.remote and not self._choose_shared(repo):
             return False
         self.claims(repo, fresh=True)
-        if not quiet and not self._outside_note(t, repo):
-            return False
         shared_units: list[str] = []
         note_of = self._note(repo)
 
@@ -4115,6 +4224,38 @@ class TeamMenu(TeamMore):
             return self._say("Select a gene first.")
         HistoryDialog(self, repo, gene).exec()
 
+    def curation_report(self, gene: str | None = None) -> None:
+        """The curation report (widgets/curation_report.py): every recorded change by
+        transcript and by position, and the genes before and after. It stays open
+        beside the browser; Go to gene shows a gene. Read only."""
+        from genomebrowser.widgets import curation_report as cr
+
+        t, repo = self._ready()
+        if repo is None:
+            return
+
+        def go_to(gid: str, tid: str = "") -> None:
+            tr = self.editor.track()
+            if tr is None:
+                return
+            if tid and tid in tr.doc.tx_gene:
+                return self.editor.go_to_transcript(tid)
+            g = tr.doc.genes.get(gid)
+            if g is not None and g.transcripts:
+                self.editor.go_to_transcript(g.transcripts[0].id)
+
+        old = self.__dict__.get("_report_dlg")
+        if old is not None:
+            try:
+                old.close()
+            except RuntimeError:            # already gone
+                pass
+        dlg = cr.ReportDialog(self.owner, repo, gene, go_to=go_to)
+        dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        self._report_dlg = dlg
+        dlg.show()
+        dlg.raise_()
+
     def revert(self, commit: str) -> bool:
         t, repo = self._ready()
         if repo is None:
@@ -4242,10 +4383,8 @@ class TeamMenu(TeamMore):
             # warned twice (qian 2026-11-24): before choosing, and on the name chosen
             if QMessageBox.question(
                     self.owner, "Switch member",
-                    "Work under another member's name?\n\nAfter switching, everything "
-                    "you edit, approve and Sync is recorded as that member's work. Only "
-                    f"switch when that member is using this computer. Your work so far "
-                    f"stays saved under {me}.",
+                    "Work under another member's name?\n\nFrom now on, your edits are "
+                    f"saved as that member's work.\n{me}'s work stays as it is.",
                     QMessageBox.StandardButton.Yes | No, No) != QMessageBox.StandardButton.Yes:
                 return False
             name = tp.ask_member(self.owner, rows, me)
@@ -4263,9 +4402,9 @@ class TeamMenu(TeamMore):
         role_word = "manager" if members[name].get("role") == tf.MANAGER else "curator"
         if QMessageBox.question(
                 self.owner, "Switch member",
-                f"Work as {name} ({role_word}) on this computer?\n\nYour edits stay saved "
-                f"under {me}. Everyone sees in Activity that this computer now works as "
-                f"{name}.", QMessageBox.StandardButton.Yes | No,
+                f"Work as {name} ({role_word}) on this computer?\n\nFrom now on, your "
+                f"edits are saved as {name}'s work.\n{me}'s work stays as it is.",
+                QMessageBox.StandardButton.Yes | No,
                 No) != QMessageBox.StandardButton.Yes:
             return False
 
@@ -4527,6 +4666,9 @@ class TeamMenu(TeamMore):
         # the team (qian 2026-11-25: Sync and the version commands live in the Team
         # panel; the menu keeps only History here)
         add(menu, "history")
+        # every recorded change by transcript and position, with before / after
+        # pictures (qian 2026-11-25)
+        add(menu, "report")
         menu.addSeparator()
         add(menu, "review")
         # one Progress window (Progress report merged in); no Contributions

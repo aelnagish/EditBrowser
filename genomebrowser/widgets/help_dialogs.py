@@ -1289,6 +1289,30 @@ MANUAL = [
          "Under 3 reads or 5% of the strongest: not shown. Ends the reads do not "
          "reach come from the closest transcript."),
     ]),
+    ("Compare two genomes (synteny)", "View › Synteny ribbons from PAF…", [
+        ("1. Align the genomes",
+         "Make a whole-genome alignment as PAF, for example "
+         "minimap2 -x asm5 -c --eqx genomeA.fa genomeB.fa > B_on_A.paf "
+         "(-c writes the CIGAR, so genes carry over base by base)."),
+        ("2. Two sides",
+         "Open both genomes and split the window (View › Split into two sides), "
+         "one genome on each side."),
+        ("3. Ribbons",
+         "View › Synteny ribbons from PAF… and pick the file. The sides go one above "
+         "the other with ribbons between them: blue, same orientation; gold, "
+         "inverted. Hover a ribbon for its places; click it to show the block on "
+         "both sides."),
+        ("4. In step",
+         "With Link navigation on, moving one side takes the other to the matching "
+         "place through the alignment. Right-click the ribbons for the "
+         "chromosomes this one aligns to."),
+        ("5. Copy a gene",
+         "Open the gene models of the other genome for editing (right-click its "
+         "gene track › Edit gene models). Then right-click a gene › Copy (gene) to "
+         "(genome): it is added there as a new, not reviewed gene."),
+        ("6. Remove",
+         "View › Remove synteny ribbons, or go back to one side."),
+    ]),
 ]
 
 

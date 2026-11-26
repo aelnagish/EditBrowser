@@ -596,14 +596,19 @@ _TRANSCRIPT_KINDS = {"mrna", "transcript", "ncrna", "lnc_rna", "lncrna", "mirna"
                      "snorna", "trna", "rrna", "primary_transcript", "pseudogenic_transcript"}
 
 
-def _status_name(it, confirmed) -> str:
+def _status_name(it, confirmed, names=None) -> str:
     """A model's name with its status: "… · Confirmed" for a confirmed gene's
-    approved transcript (the item says "… · Approved")."""
+    approved transcript (the item says "… · Approved"), then the team name the gene
+    shows, if any ("… · Anna", "… · Two versions: Anna, Bob"; qian 2026-11-26)."""
     name = it.name
-    if confirmed and it.info.get("Parent") in confirmed:
+    parent = it.info.get("Parent")
+    if confirmed and parent in confirmed:
         for tag in (" · Approved", " · Finished"):
             if name.endswith(tag):
-                return name[:-len(tag)] + " · Confirmed"
+                name = name[:-len(tag)] + " · Confirmed"
+                break
+    if names and parent in names:
+        name += " · " + names[parent]
     return name
 
 
@@ -3786,6 +3791,13 @@ class GenomeTracksMixin:
                 confirmed = frozenset(got(t) or ()) if got is not None else frozenset()
             except Exception:  # noqa: BLE001 - only the word and colour are lost
                 confirmed = frozenset()
+        team_names: dict = {}
+        if editable and labels:
+            try:
+                got = getattr(self, "curator_labels", None)
+                team_names = dict(got(t) or {}) if got is not None else {}
+            except Exception:  # noqa: BLE001 - only the names are lost
+                team_names = {}
         x_of = self._x_mapper()
         cx0 = getattr(self, "_cx0", self.label_w)
         cx1 = getattr(self, "_cx1", None)
@@ -3841,7 +3853,7 @@ class GenomeTracksMixin:
                 p.setPen(QPen(GENE_SELECTED, 1.5, Qt.PenStyle.DashLine))
                 p.setBrush(Qt.BrushStyle.NoBrush)
                 p.drawRect(QRectF(x0 - 2, y, x1 - x0 + 4, body_h + 2))
-            name = _status_name(it, confirmed) if editable else it.name
+            name = _status_name(it, confirmed, team_names) if editable else it.name
             if not labels or squished or not name or (row, name) in named:
                 continue
             text_w = widths.get(name)
