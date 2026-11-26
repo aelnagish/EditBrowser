@@ -781,6 +781,34 @@ class TeamFolder:
         data["events"] = ev[-self.EVENTS_KEPT:]
         self.save_person(name, data, share)
 
+    SHARES_KEPT = 500
+
+    def add_share(self, name: str, commit: str, genes: int, words: int = 0,
+                  kinds: dict | None = None) -> None:
+        """A Sync of ``name`` brought new work to the team: the save point it shared
+        and how many genes (and managers' words) it carried (qian 2026-11-25), and
+        of those genes how many were new, modified and deleted (``kinds``: {"added",
+        "changed", "deleted"}; qian 2026-11-26)."""
+        data = self.person(name)
+        got = list(data.get("shares") or [])
+        row = {"commit": commit, "at": now(), "genes": int(genes), "words": int(words)}
+        for k in ("added", "changed", "deleted"):
+            if kinds and kinds.get(k):
+                row[k] = int(kinds[k])
+        got.append(row)
+        data["shares"] = got[-self.SHARES_KEPT:]
+        self.save_person(name, data)
+
+    def shares(self) -> dict[str, dict]:
+        """Every member's shares by save point: {commit: {"name", "at", "genes",
+        "words"}}."""
+        out: dict[str, dict] = {}
+        for name, data in self.everyone().items():
+            for x in data.get("shares") or []:
+                if isinstance(x, dict) and x.get("commit"):
+                    out[x["commit"]] = dict(x, name=name)
+        return out
+
     def activity(self, limit: int = 100) -> list[dict]:
         """Everyone's recent lines, newest first: {"name", "at", "text", "where"}."""
         out = []
@@ -938,7 +966,8 @@ class TeamFolder:
     # The genes of a point are a save point in the shared repository (``commit``).
 
     POINTS = "points"
-    KEEP_SYNC_POINTS = 40       # per person; daily, named and before-restore stay
+    KEEP_SYNC_POINTS = 300      # per person (one per Sync that shared new work);
+    # daily, named and before-restore points stay
 
     @staticmethod
     def _points_key(name: str) -> str:

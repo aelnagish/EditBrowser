@@ -136,6 +136,7 @@ class TwoVersions:
     shown: str | None
     kept: str | None
     since: str = ""             # when the two versions met
+    both: bool = False          # both are in the gene, as separate transcripts
 
     @property
     def place(self) -> tuple[str, int, int, str]:
@@ -442,6 +443,14 @@ class Repository:
         # the kept second versions are not in the file: they stay as they are
         out.update({k: h for k, h in self.state(self.head_commit()).items()
                     if ser.is_extra(k)})
+        # a Sync conflict shown as two transcripts is over once one version's
+        # transcripts are gone (anyone may delete them; qian 2026-11-26)
+        for k in [k for k in out if k.startswith(ser.TWO)]:
+            unit = k[len(ser.TWO):]
+            info, _kept = ser.two_parse(self.blob(out[k]))
+            if info.get("both") == "1" and (
+                    unit not in out or len(_conflict_names(self.blob(out[unit]))) < 2):
+                del out[k]
         return out
 
     def write_working(self, state: dict[str, str]) -> None:
@@ -790,7 +799,7 @@ class Repository:
             out.append(TwoVersions(
                 unit, info.get("shown", ""), info.get("kept", ""), info.get("ask", ""),
                 base_text, self.blob(state[unit]) if unit in state else None, kept,
-                (when[0] if when else "") or ""))
+                (when[0] if when else "") or "", info.get("both") == "1"))
         return out
 
     def settle(self, unit: str, keep: str = "shown", author: str | None = None) -> str | None:
@@ -802,7 +811,13 @@ class Repository:
         if key not in state:
             raise VCSError(f"{unit} is not kept in two versions.")
         info, kept = ser.two_parse(self.blob(state[key]))
-        if keep == "kept":
+        if info.get("both") == "1" and unit in state:
+            # both are in the gene: keep one curator's transcripts (qian 2026-11-26)
+            from genome_vcs import merge as mg
+
+            who = info.get("kept" if keep == "kept" else "shown") or ""
+            state[unit] = self.put_blob(mg.keep_one(self.blob(state[unit]), who))
+        elif keep == "kept":
             if kept is None:
                 state.pop(unit, None)
             else:
@@ -813,6 +828,34 @@ class Repository:
         self.write_working(state)
         return cid
 
+    def show_old_twos(self, author: str | None = None) -> list[str]:
+        """Sync conflicts kept the old way (the other version hidden) put into the gene
+        as separate transcripts, like new ones (qian 2026-11-26: both always on the
+        track). One save point; the genes changed."""
+        from genome_vcs import merge as mg
+
+        state = self.read_working()
+        done = []
+        for key in sorted(k for k in state if k.startswith(ser.TWO)):
+            unit = key[len(ser.TWO):]
+            info, kept = ser.two_parse(self.blob(state[key]))
+            if info.get("both") == "1" or unit not in state or kept is None:
+                continue
+            both = mg.show_both(self.blob(state[unit]), kept, info.get("shown", "") or "?",
+                                info.get("kept", "") or "?")
+            if both is None:
+                continue
+            state[unit] = self.put_blob(both)
+            state[key] = self.put_blob(ser.two_text(
+                info.get("shown", ""), info.get("kept", ""), info.get("base") or None,
+                kept, info.get("ask", ""), "1"))
+            done.append(unit)
+        if done:
+            self.commit(f"Sync conflicts shown as two transcripts ({', '.join(done[:5])})",
+                        author, state=state)
+            self.write_working(state)
+        return done
+
     def ask_manager(self, unit: str, who: str) -> str | None:
         """Hand a gene kept in two versions to the managers (``who`` asks)."""
         key = ser.TWO + unit
@@ -821,7 +864,7 @@ class Repository:
             raise VCSError(f"{unit} is not kept in two versions.")
         info, kept = ser.two_parse(self.blob(state[key]))
         text = ser.two_text(info.get("shown", ""), info.get("kept", ""),
-                            info.get("base") or None, kept, who)
+                            info.get("base") or None, kept, who, info.get("both", ""))
         state[key] = self.put_blob(text)
         return self.commit(f"{who} asked a manager about {unit}", who, state=state)
 
@@ -1143,3 +1186,9 @@ class Repository:
             repo._set_ref(pick, cid)
         repo.write_working(repo.state(cid))
         return repo
+
+
+def _conflict_names(text: str) -> set[str]:
+    from genome_vcs import merge as mg
+
+    return mg.conflict_names(text)

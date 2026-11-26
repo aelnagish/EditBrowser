@@ -109,3 +109,33 @@ def test_the_window_title_survives_macos(qapp, styled, monkeypatch):
     box.exec()
     assert seen["window"] == "Shared team file not found"
     assert dialogs._title_of(box) == "Shared team file not found"
+
+
+def test_dont_ask_again_tick_and_the_load_annotation_question(qapp, styled, tmp_path):
+    """A QMessageBox check box shows bottom left; ticked, "Load annotation" is not
+    asked again and the button pressed is used (qian 2026-11-25)."""
+    from PySide6.QtCore import QSettings
+    from PySide6.QtWidgets import QCheckBox
+
+    from genomebrowser.widgets import gene_editor
+
+    key = gene_editor._LOAD_MODE_KEY
+    QSettings().remove(key)
+
+    class Owner:
+        owner = None
+
+    def press_edit_ticked():
+        w = qapp.activeModalWidget()
+        w.findChild(QCheckBox).setChecked(True)
+        next(b for b in w.findChildren(QPushButton) if b.text() == "View and edit").click()
+
+    QTimer.singleShot(150, press_edit_ticked)
+    path = tmp_path / "a.gff3"
+    try:
+        assert gene_editor.GeneEditor.ask_mode(Owner(), path) is True
+        assert QSettings().value(key) == "edit"
+        # asked no more: the answer comes at once (a window would wait here)
+        assert gene_editor.GeneEditor.ask_mode(Owner(), path) is True
+    finally:
+        QSettings().remove(key)

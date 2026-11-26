@@ -236,7 +236,7 @@ class GeneReview(QObject):
             found = gm.with_curator_flag(tr, gm.check_transcript(
                 tr, fetch, sup, allowed=want, te=te, te_share=share))
             if found:
-                name = g.name if len(g.transcripts) == 1 else f"{g.name} · {tr.name}"
+                name = g.name if len(g.transcripts) == 1 else f"{g.name} ({tr.name})"
                 out.append(Flag(g, tr.id, name, g.seqid, tr.start, tr.end, found,
                                 frozenset(issue_kind(i.text) for i in found)))
         return out

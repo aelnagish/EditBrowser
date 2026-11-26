@@ -570,7 +570,7 @@ def build_gff_annotation_html(
 </head>
 <body>
   <h1>GFF feature map</h1>
-  <p class="sub">Sequence: <code>{html.escape(fasta_path.name)}</code> ·
+  <p class="sub">Sequence: <code>{html.escape(fasta_path.name)}</code>;
   Annotations: <code>{html.escape(gff_path.name)}</code></p>
   {body}
   <p class="sub">Edit the GFF on disk and reopen this view to refresh. For full editing use IGV, Apollo, or GenomeView.</p>

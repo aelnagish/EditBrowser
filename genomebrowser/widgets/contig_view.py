@@ -2351,12 +2351,12 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         if m.reference and bp < len(m.reference):
             ctx = mr.methylation_context(m.reference, bp)
             if ctx:
-                lines[0] += f" · {ctx} context"
+                lines[0] += f"; {ctx} context"
         if m.reference and bp < len(m.reference):
-            lines[0] += f" · reference {m.reference[bp]}"
+            lines[0] += f"; reference {m.reference[bp]}"
         cons = self.consensus_seq()
         if cons and bp < len(cons):
-            lines[0] += f" · consensus {cons[bp]}"
+            lines[0] += f"; consensus {cons[bp]}"
         cov = m.coverage_at(bp)
         if cov <= 0:
             lines.append("No coverage")
@@ -2364,10 +2364,10 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             line = f"Depth {cov:.0f}"
             if m.detailed and bp < len(m.diff_count) and m.diff_count[bp]:
                 k = int(m.diff_count[bp])
-                line += f" · {k} differ ({k / cov:.0%})"
+                line += f"; {k} differ ({k / cov:.0%})"
             counts = self._base_counts(bp)
             if counts:
-                line += " · " + " ".join(f"{b} {n}" for b, n in counts)
+                line += "; " + " ".join(f"{b} {n}" for b, n in counts)
             lines.append(line)
         here = [k for k, f in enumerate(m.features) if f.start <= bp + 1 <= f.end
                 and (k >= len(self._feat_row) or self._feat_row[k] >= 0)]
@@ -2784,9 +2784,9 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             mapq = r.data.get("mapq", -1)
             third = "reverse" if r.strand == "-" else "forward"
             if mapq is not None and int(mapq) >= 0:
-                third += f" · mapping quality {int(mapq)}"
+                third += f"; mapping quality {int(mapq)}"
             return (r.label.replace(" (reversed)", ""),
-                    f"{r.start + 1:,}–{r.end:,} · identity {r.identity:.1%}", third)
+                    f"{r.start + 1:,}–{r.end:,}; identity {r.identity:.1%}", third)
         shown = len(m.reads) - self.hidden_count()
         first = (f"{shown:,} of {m.n_reads:,} shown" if shown < m.n_reads
                  else f"{m.n_reads:,} sequences")
@@ -2945,7 +2945,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
                        Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "Identity")
             p.setFont(label_font)
             fm_ref = QFontMetrics(label_font)
-            label(ys["reference"], fm_ref.elidedText(f"Reference · {m.ref_id}",
+            label(ys["reference"], fm_ref.elidedText(f"Reference: {m.ref_id}",
                                                      Qt.TextElideMode.ElideMiddle, self.label_w - 12))
         if "coverage" in ys:
             top = max(1.0, float(m.coverage[max(0, bp0 // m.bin_size):
@@ -2954,7 +2954,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         elif "reference" in ys:
             fm_ref = QFontMetrics(label_font)
             # the browser: just the sequence name
-            ref_text = m.ref_id if m.browser else f"Sequence · {m.ref_id}"
+            ref_text = m.ref_id if m.browser else f"Sequence: {m.ref_id}"
             label(ys["reference"], fm_ref.elidedText(ref_text,
                                                      Qt.TextElideMode.ElideMiddle, self.label_w - 12))
             if "revcomp" in ys:
@@ -3070,7 +3070,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             bar_top = top + (self.OUTSIDE_LABEL_H if outside else 0) + 1
             rect = QRectF(x0, bar_top, max(2.0, x1 - x0), FEATURE_ROW_H - 3)
             status = feature_status_text(summary[k]) if k < len(summary) else ""
-            text = f"{f.name} · {status}" if status else f.name
+            text = f"{f.name} ({status})" if status else f.name
             _feature_bar(p, rect, self.feature_color(f), forward=f.is_forward(),
                          label=text if self.label_mode == self.LABELS_INSIDE else "",
                          point_size=7, left_edge=self.label_w, right_edge=self.viewport().width())
@@ -3479,7 +3479,7 @@ def _paint_read_features_impl(canvas: "ContigCanvas", p: QPainter, r: "ReadView"
             color = QColor("#c4c4c0")
         elif status == mr.STATUS_PARTIAL:
             color.setAlpha(120)
-        label = f.name if status == mr.STATUS_INTACT else f"{f.name} · " + (
+        label = f.name if status == mr.STATUS_INTACT else f"{f.name}, " + (
             f"{ndiff} diff" if status == mr.STATUS_CHANGED else status)
         if canvas.label_mode == canvas.LABELS_NONE:
             label = ""
@@ -3710,7 +3710,7 @@ class ContigOverview(QWidget):
         if not getattr(self.canvas, "labels_folded", False):    # folded: no clipped "ch"
             p.drawText(QRectF(6, 0, self.canvas.label_w - 10, h),
                        Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                       f"{m.ref_id} · {text}")
+                       f"{m.ref_id}: {text}")
         x0, sc = self._x0(), self._scale()
         full = m.length * sc
         p.fillRect(QRectF(x0, h / 2 - 4, full, 8), QColor("#c9d1da"))
@@ -3752,7 +3752,7 @@ class ContigOverview(QWidget):
         p.setFont(f)
         p.drawText(QRectF(6, 0, self.canvas.label_w - 10, self.HEIGHT),
                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                   f"Whole reference · {m.length:,} bp")
+                   f"Whole reference ({m.length:,} bp)")
         x0, sc = self._x0(), self._scale()
         track = QRectF(x0, 4, m.length * sc, self.HEIGHT - 8)
         # same background as the bars around it; a thin outline marks the track
@@ -5016,8 +5016,8 @@ class ContigViewPanel(QWidget):
         self._title.setText(f"<b>{d.get('title', self._path.name)}</b>")
         summary = (f"{s.get('n_placed', 0):,} of {s.get('n_sequences', 0):,} placed "
                    f"({s.get('n_reversed', 0):,} reversed, {s.get('n_unused', 0):,} not used)"
-                   + (f" · mean identity {mean:.1%}" if mean is not None else "")
-                   + f" · {engine} {d.get('engine_version', '')}")
+                   + (f"; mean identity {mean:.1%}" if mean is not None else "")
+                   + f"; {engine} {d.get('engine_version', '')}")
         self._title.setToolTip("\n".join([summary.strip(), *d.get("warnings", [])]))
         self._contig_models.clear()
         self._contig.blockSignals(True)
@@ -5831,7 +5831,7 @@ class ContigViewPanel(QWidget):
         self._data = {"title": ref.name, "browser_reference": str(ref),
                       "contigs": [{"id": e.name, "length": e.length, "n_reads": 0,
                                    "browser": True} for e in index.values()]}
-        self._title.setText(f"<b>{ref.name}</b> · genome browser")
+        self._title.setText(f"<b>{ref.name}</b>, genome browser")
         self._title.setToolTip(f"{path}\nReference: {ref}")
         self._contig_models.clear()
         self._contig.blockSignals(True)
@@ -5929,6 +5929,10 @@ class ContigViewPanel(QWidget):
             modes = []
             signal = True
             self._fill_coverage_menu(menu, i)
+        if getattr(t, "format", "") == "peaks":
+            from genomebrowser.widgets import signal_extras
+
+            signal_extras.fill_peak_menu(self, menu, i)
 
         menu.addSection("Display")
         for label, value in modes:
@@ -5960,7 +5964,7 @@ class ContigViewPanel(QWidget):
             act.setCheckable(True)
             act.setChecked(cur is not None and int(cur) == px)
         height.addSeparator()
-        hint = height.addAction("Or drag the track's bottom line · ⋯ marks rows "
+        hint = height.addAction("Or drag the track's bottom line; ⋯ marks rows "
                                 "that do not fit" if not signal else
                                 "Or drag the track's bottom line")
         hint.setEnabled(False)
@@ -6438,7 +6442,7 @@ class ContigViewPanel(QWidget):
         files, _f = QFileDialog.getOpenFileNames(
             self, "Add tracks", start,
             "Track files (*.gff *.gff3 *.gtf *.bed *.vcf *.gz *.paf *.sam *.bam *.cram "
-            "*.bw *.bigwig *.bedgraph *.bdg "
+            "*.bw *.bigwig *.bedgraph *.bdg *.narrowPeak *.broadPeak *.gappedPeak "
             "*.out *.tabular *.outfmt6 *.m8 *.blast *.blastn *.tsv *.txt *.tab);;"
             "RepeatMasker (*.out *.out.gz *.tabular);;All files (*)")
         if files:
@@ -6934,15 +6938,12 @@ class ContigViewPanel(QWidget):
 
     def _fill_signal_menu(self, menu: QMenu, i: int) -> None:
         """bigWig / bedGraph: the data range (fitted to the view, or fixed) and colour."""
+        from genomebrowser.widgets import signal_extras
+
         t = self.canvas.tracks[i]
         rng = menu.addMenu("Data range")
-        act = rng.addAction("Autoscale to the view",
-                            lambda: self._set_signal_range(i, None))
-        act.setCheckable(True)
-        act.setChecked(t.settings.get("range_max") is None)
-        act = rng.addAction("Set range…", lambda: self._ask_signal_range(i))
-        act.setCheckable(True)
-        act.setChecked(t.settings.get("range_max") is not None)
+        # own autoscale, shared with other signal tracks (ChIP vs input), or fixed
+        signal_extras.fill_range_menu(self, rng, i)
         scale = menu.addMenu("Scale")
         cur = t.settings.get("coverage_scale", "linear")
         for label, value in (("Linear", "linear"), ("Log", "log")):
@@ -6950,6 +6951,7 @@ class ContigViewPanel(QWidget):
                 label, lambda v=value: self._set_track_setting(i, "coverage_scale", v))
             act.setCheckable(True)
             act.setChecked(cur == value)
+        signal_extras.fill_overlay_menu(self, menu, i)
         menu.addAction("Colour…", lambda: self._ask_signal_color(i))
         menu.addSeparator()
 
@@ -6958,6 +6960,7 @@ class ContigViewPanel(QWidget):
         if rng is None:
             t.settings.pop("range_min", None)
             t.settings.pop("range_max", None)
+            t.settings.pop("scale_group", None)
         else:
             t.settings["range_min"], t.settings["range_max"] = float(rng[0]), float(rng[1])
         self.canvas._tracks_changed()
@@ -7151,7 +7154,7 @@ class ContigViewPanel(QWidget):
                     n = getattr(t, "_junc_count", None) or 0
                     if t.has_spliced_reads():
                         t.warnings.append(
-                            f"Coverage ready · {n:,} splice junction read"
+                            f"Coverage ready; {n:,} splice junction read"
                             f"{'' if n == 1 else 's'}")
                     else:
                         t.warnings.append(
@@ -7340,9 +7343,12 @@ class ContigViewPanel(QWidget):
         self._sessions_load(path)
 
     def _sessions_new(self) -> None:
-        """Sessions rail, New: a new genome tab (pick the genome, then add files); a
-        window without tabs asks for a genome to open."""
+        """Sessions rail, New: a blank genome tab where the genome is chosen (qian
+        2026-11-25: no genome picker window); a window without tabs asks for one."""
         win = self.window()
+        if hasattr(win, "add_blank") and hasattr(win, "active_pane"):
+            win.add_blank(win.active_pane)
+            return
         if hasattr(win, "_new_tab_in") and hasattr(win, "active_pane"):
             win._new_tab_in(win.active_pane)
             return
@@ -7843,7 +7849,7 @@ class ContigViewPanel(QWidget):
         if key == self._nav_density_key:
             return
         self._nav_density_key = key
-        what = {gt.KIND_SIGNAL: " · signal"}
+        what = {gt.KIND_SIGNAL: " (signal)"}
         self._rail.set_density_tracks([(str(t.path), t.name + what.get(t.kind, ""))
                                        for t in tracks], str(src[0].path) if src else "")
         self._rail.set_find_tracks([(str(t.path), t.name) for t in tracks
@@ -7899,7 +7905,7 @@ class ContigViewPanel(QWidget):
                     continue
                 detail = it.kind or ""
                 if len(tracks) > 1:
-                    detail = f"{detail} · {t.name}" if detail else t.name
+                    detail = f"{detail}; {t.name}" if detail else t.name
                 hits.append((it.name or it.kind or "feature", ref, it.start, it.end, detail))
         self._rail.set_find_results(hits[:FIND_LIMIT], max(total, len(hits[:FIND_LIMIT])))
 

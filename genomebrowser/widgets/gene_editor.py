@@ -451,9 +451,9 @@ class ProgressBar(QWidget):
         levels, checked (light) and confirmed (full)."""
         pct = (100 * done / total) if total else 0
         shown = f"{pct:.0f}%" if pct >= 1 or not done else "<1%"
-        text = f"Checked {done:,} of {total:,} genes · {shown}" if total else ""
+        text = f"Checked {done:,} of {total:,} genes; {shown}" if total else ""
         if text and confirmed is not None:
-            text += f" · {confirmed:,} confirmed"
+            text += f"; {confirmed:,} confirmed"
         confirmed = confirmed or 0
         if (done, total, text, confirmed) != (self.done, self.total, self.text,
                                               self.confirmed):
@@ -1046,7 +1046,7 @@ class GeneList(QWidget):
     def _label_show(self) -> None:
         where = _scope_text(self._scope)
         self.show_btn.setText("Show: " + _show_text(self._mode)
-                              + (" · " + where if where else "") + " ▾")
+                              + (" (" + where + ")" if where else "") + " ▾")
 
     def _rows(self, t) -> list[tuple]:
         """The rows for the mode and the filter, along the genome."""
@@ -1543,7 +1543,7 @@ class GeneDetails(QDialog):
         box.addWidget(rs.subhead("Exons, 5′ to 3′ (double-click a start or end to type it)",
                                  self))
         self.exons = QTableWidget(0, 4, self)
-        self.exons.setHorizontalHeaderLabels(["Start", "End", "bp", "Intron · reads"])
+        self.exons.setHorizontalHeaderLabels(["Start", "End", "bp", "Intron (reads)"])
         rs.flat_table(self.exons)
         self.exons.verticalHeader().setMinimumWidth(18)
         self.exons.horizontalHeader().setStretchLastSection(True)
@@ -1822,8 +1822,7 @@ class GenePanel(QWidget):
         self.back.clicked.connect(lambda: editor.step_queue(-1))
         self.skip = self._round_arrow(1, card)
         self.hints.bind(self.skip, "Next gene of the list below",
-                        f"{_keys('Alt+J')}: next of all genes · "
-                        f"{_keys('Alt+K')}: next to fix")
+                        f"{_keys('Alt+J')}: next of all genes")
         self.skip.clicked.connect(lambda: editor.step_queue(1))
         # Approve carries a tick and may read "Approved": it gets the wider share
         decide.addWidget(self.approve, 3)
@@ -1903,6 +1902,14 @@ class GenePanel(QWidget):
         act.setToolTip("With a RepeatMasker .out track loaded, a transcript whose CDS "
                        "(exons when it has none) TEs cover this much gets a ✕")
         menu.addAction("Colour key…", self.show_key)
+        kept = str(QSettings().value(_LOAD_MODE_KEY, "") or "")
+        if kept in ("edit", "view"):
+            # "Don't ask again" was ticked when an annotation was opened
+            act = menu.addAction("Ask again before opening annotations",
+                                 lambda: QSettings().remove(_LOAD_MODE_KEY))
+            act.setToolTip("Annotations now open "
+                           + ("for viewing and editing" if kept == "edit" else "for viewing only")
+                           + " without asking")
         act = menu.addAction("Check every gene again", e.recheck)
         act.setEnabled(t is not None)
 
@@ -1928,18 +1935,18 @@ class GenePanel(QWidget):
         self.legend.setText(
             "The state is the shape; the colour only adds the verdict."
             f"<br><span style='color:{green}'>○</span> approved"
-            f" · <span style='color:{red}'>✕</span> no read support or a splice site"
-            " not canonical" f" · <span style='color:{minor}'>□</span> alternative splice"
+            f"; <span style='color:{red}'>✕</span> no read support or a splice site"
+            " not canonical" f"; <span style='color:{minor}'>□</span> alternative splice"
             " site (GC-AG / AT-AC) or UTR not right"
-            f" · <span style='color:{red}'>⊗</span> approved although a check fails"
-            " · △ the gene has other isoforms · grey dot: the rest"
+            f"; <span style='color:{red}'>⊗</span> approved although a check fails"
+            "; △ the gene has other isoforms; grey dot: the rest"
             " (each turns into a green ○ once approved)"
             f"<br><br>Track: <span style='color:{red}'>▌</span> splice site not {pairs}"
-            f" · <span style='color:{minor}'>▌</span> alternative splice site (GC-AG, AT-AC)"
+            f"; <span style='color:{minor}'>▌</span> alternative splice site (GC-AG, AT-AC)"
             f"<br><span style='color:{red}'>- - -</span> dashed intron: no read spans it"
             " (shown when reads are loaded)"
             f"<br><span style='color:{palette.get('match')}'>▌</span> right splice edge"
-            f" ({pairs}) · <span style='color:{palette.get('match')}'>─</span> intron"
+            f" ({pairs}); <span style='color:{palette.get('match')}'>─</span> intron"
             " supported by reads"
             "<br>drag: ✓ junction reads or a sharp coverage step, ≈ annotation /"
             " isoform only, ✕ nothing there"
@@ -2034,8 +2041,8 @@ class GenePanel(QWidget):
                "one change": "This transcript with one change from the reads",
                "both": "This transcript with one change; the assembly finds it too"}
         lines = [f"{k + 1}. {cand.text}", how.get(src, src),
-                 f"{len(gm.merge_intervals(cand.exons))} exons · {cand.reads:,} reads "
-                 f"assigned to it · {cand.share * 100:.0f}% of the gene's reads"]
+                 f"{len(gm.merge_intervals(cand.exons))} exons; {cand.reads:,} reads "
+                 f"assigned to it; {cand.share * 100:.0f}% of the gene's reads"]
         lines += getattr(cand, "known", [])
         if cell.toolTip():
             lines.append(cell.toolTip())
@@ -2258,7 +2265,7 @@ class GenePanel(QWidget):
             self.hints.set_lines(
                 self.title, gsel.name,
                 f"{gsel.seqid}:{gsel.start + 1:,}–{gsel.end:,} ({gsel.strand})",
-                f"{gsel.kind} · {k} transcript{'' if k == 1 else 's'}: "
+                f"{gsel.kind}, {k} transcript{'' if k == 1 else 's'}: "
                 + ", ".join(x.name for x in gsel.transcripts), compact=False)
             return
         if got is None:
@@ -2281,10 +2288,10 @@ class GenePanel(QWidget):
         self.editor.team.dress_comments(self, g, t)    # in a team: 💬 Comment…
         cds = sum(e - s for s, e in t.cds)
         k = len(t.exons)
-        size = f"{k} exon{'' if k == 1 else 's'} · " + (
-            f"CDS {cds:,} bp · {cds // 3 - 1 if cds >= 3 else 0:,} aa" if t.cds else "no CDS")
+        size = f"{k} exon{'' if k == 1 else 's'}; " + (
+            f"CDS {cds:,} bp; {cds // 3 - 1 if cds >= 3 else 0:,} aa" if t.cds else "no CDS")
         if t.name != g.name:
-            size += f" · gene {g.name}"
+            size += f"; gene {g.name}"
         place = f"{g.seqid}:{t.start + 1:,}–{t.end:,} ({t.strand})"
         self.sub.setText(f"{place}\n{size}")
         who = gm.unescape(g.attrs.get("last_curator", ""))
@@ -2418,7 +2425,7 @@ class GenePanel(QWidget):
         blame = bool(authors)
         self.exons.setColumnCount(5 if blame else 4)
         self.exons.setHorizontalHeaderLabels(
-            ["Start", "End", "bp", "Intron · reads"] + (["Changed by"] if blame else []))
+            ["Start", "End", "bp", "Intron (reads)"] + (["Changed by"] if blame else []))
         self.exons.setRowCount(len(parts))
         red = QBrush(QColor(rs.RED))
         for r, (s, e) in enumerate(parts):
@@ -2434,7 +2441,7 @@ class GenePanel(QWidget):
                 bad = bool(site and not site.canonical)
                 if support is not None:
                     reads = support.get(intron, 0)
-                    text += f" · {reads:,}"
+                    text += f" ({reads:,})"
                     bad = bad or not reads
             for c, value in enumerate((f"{s + 1}", f"{e}", f"{e - s:,}", text)):
                 item = QTableWidgetItem(value)
@@ -2451,7 +2458,7 @@ class GenePanel(QWidget):
                 else:
                     from genomebrowser.widgets.team_ui import _day
 
-                    text = f"{who[0]} · {_day(who[1])}" + (" · start" if who[2] else "")
+                    text = f"{who[0]}, {_day(who[1])}" + (", start" if who[2] else "")
                     tip = (f"{who[0]} made this exon as it is, {who[1]}"
                            + (" (as it was when the team started)" if who[2] else ""))
                 item = QTableWidgetItem(text)
@@ -2765,13 +2772,14 @@ def flow_candidates(g, junctions: dict, cov, cov_start: int, chains=(),
         cand = gm.IsoformCandidate("read-based", f"read-based: {detail}", exons, reads,
                                    closest, strand, None, share=x["share"])
         cand.source = "assembled"
-        cand.label = f"{reads:,} reads · {x['share'] * 100:.0f}%"
+        cand.label = f"{reads:,} reads, {x['share'] * 100:.0f}%"
         cand.known = known
         out.append(cand)
     return out[:fl.MAX_ISOFORMS]
 
 
 _TE_SHARE_KEY = "gene_editor/te_overlap_percent"
+_LOAD_MODE_KEY = "gene_editor/load_mode"   # "edit" / "view": "Don't ask again" ticked
 
 
 def te_overlap_share() -> float:
@@ -2897,7 +2905,7 @@ class IsoformDialog(QDialog):
         self.table.cellClicked.connect(self._toggle)
         self.table.cellDoubleClicked.connect(self._add_row)
         box.addWidget(self.table, 1)
-        self.hint = QLabel("Hover a row to see it on the track · click to tick · "
+        self.hint = QLabel("Hover a row to see it on the track; click to tick; "
                            "double-click to add it", self)
         self.hint.setFont(rs.small_font(self))
         self.hint.setStyleSheet("color: palette(placeholder-text);")
@@ -3337,6 +3345,12 @@ class GeneEditor(QObject):
         self.owner._load_tracks(out, settings)
 
     def ask_mode(self, path: Path) -> bool:
+        """View only, or view and edit? Not asked again once "Don't ask again" was
+        ticked (qian 2026-11-25): the button pressed then is used. Genes menu >
+        Ask again before opening annotations brings the question back."""
+        kept = str(QSettings().value(_LOAD_MODE_KEY, "") or "")
+        if kept in ("edit", "view"):
+            return kept == "edit"
         box = QMessageBox(self.owner)
         box.setWindowTitle("Load annotation")
         box.setText(f"Edit the gene models of {path.name}?")
@@ -3344,8 +3358,13 @@ class GeneEditor(QObject):
                                "original file is not changed.")
         yes = box.addButton("View and edit", QMessageBox.ButtonRole.AcceptRole)
         box.addButton("View only", QMessageBox.ButtonRole.RejectRole)
+        tick = QCheckBox("Don't ask again", box)
+        box.setCheckBox(tick)
         box.exec()
-        return box.clickedButton() is yes
+        edit = box.clickedButton() is yes
+        if tick.isChecked() and box.clickedButton() is not None:
+            QSettings().setValue(_LOAD_MODE_KEY, "edit" if edit else "view")
+        return edit
 
     def _working_copy(self, source: Path) -> Path | None:
         target = gm.curated_path(source)
@@ -4122,7 +4141,7 @@ class GeneEditor(QObject):
                 bits.append("no stop")
             if now is not None and strand == tr.strand and gm.merge_intervals(cds) == now:
                 bits.append("the CDS now")
-            c.title = f"ORF{k + 1} · " + " · ".join(bits)
+            c.title = f"ORF{k + 1}: " + "; ".join(bits)
             cands.append(c)
         self.hide_orfs()
         self.panel._fix_preview = None          # the previews are the ORFs now
@@ -4648,7 +4667,7 @@ class GeneEditor(QObject):
         act("save_as", "Export curated annotation…", self.save_as)
         act("next", "Next gene", self.next_gene, "Alt+J")
         act("prev", "Previous gene", lambda: self.next_gene(-1), "Alt+Shift+J")
-        act("problem", "Next gene to look at", self.next_problem, "Alt+K")
+        # "Next gene to look at" (Alt+K) is gone (qian 2026-11-25)
         act("new_gene", "New gene here", self.new_gene, "Alt+G")
         act("new", "New transcript in this gene", self.new_transcript, "Alt+N")
         act("copy", "Duplicate transcript", self.copy_transcript, "Alt+C")
@@ -4703,7 +4722,7 @@ class GeneEditor(QObject):
         a["undo"].setEnabled(bool(undo))
         a["redo"].setEnabled(bool(redo))
         a["save"].setEnabled(bool(doc and doc.unsaved))
-        for key in ("save_as", "next", "prev", "problem", "new_gene",
+        for key in ("save_as", "next", "prev", "new_gene",
                     "paste", "export", "split"):
             a[key].setEnabled(doc is not None)
         for key in ("edge_next", "edge_prev", "approve", "weak"):
@@ -4781,8 +4800,7 @@ class GeneEditor(QObject):
                             ("CDS", "cds"), ("Protein", "protein")):
             copy.addAction(label, lambda k=kind: self.copy_sequence(k))
         go = menu.addMenu("Go to")
-        self._add(go, "edge_prev", "edge_next", "", "tx_prev", "tx_next", "", "prev", "next",
-                  "problem")
+        self._add(go, "edge_prev", "edge_next", "", "tx_prev", "tx_next", "", "prev", "next")
         menu.addSeparator()
         self._add(menu, "paste")
 
@@ -4817,8 +4835,7 @@ class GeneEditor(QObject):
 
     def _go_menu(self, menu: QMenu) -> None:
         go = menu.addMenu("Go to")
-        self._add(go, "edge_prev", "edge_next", "", "tx_prev", "tx_next", "", "prev", "next",
-                  "problem")
+        self._add(go, "edge_prev", "edge_next", "", "tx_prev", "tx_next", "", "prev", "next")
 
     def _fill_gene_menu(self, menu: QMenu) -> None:
         """Right-click on a gene's bar: what one does to a gene."""
@@ -4865,8 +4882,7 @@ class GeneEditor(QObject):
         menu.clear()
         self._add(menu, "undo", "redo", "")
         self._fill_commands(menu)
-        # Next / Previous gene and Next gene to look at moved to Curation (qian
-        # 2026-11-25)
+        # Next / Previous gene moved to Curation (qian 2026-11-25)
         self._add(menu, "", "save", "save_as", "export", "")
         self.panel.fill_menu_entries(menu)
         self._add(menu, "", "split", "merge")
@@ -4937,6 +4953,9 @@ class GeneEditor(QObject):
                                    else "Show history models",
                                    lambda g=gid: self.team.toggle_history_models(t, g))
                 self.team.fill_comment_entries(menu, t, gid)
+                from genomebrowser.widgets.synteny_view import fill_copy_menu
+
+                fill_copy_menu(self, menu, t, it)     # two genomes linked: to the other
                 menu.addSeparator()
             if on_gene:
                 self._fill_gene_menu(menu)
@@ -4953,6 +4972,9 @@ class GeneEditor(QObject):
         if t.kind == gt.KIND_ANNOTATION and hits:
             # another GFF: copy its gene into the edit track; a team block: comment
             self.team.fill_copy_entries(menu, t, hits[0])
+            from genomebrowser.widgets.synteny_view import fill_copy_menu
+
+            fill_copy_menu(self, menu, t, hits[0])   # two genomes linked: to the other
             # Same Copy sequence as the editing track (genomic / cDNA / CDS / protein)
             self._add_get_sequence_menu(menu, hits[0])
             menu.addSeparator()

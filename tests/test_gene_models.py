@@ -910,10 +910,10 @@ def test_te_overlap_names_the_main_te_type(tmp_path):
     assert gm.te_hits([rm], "Chr1", t.start, t.end) == hits   # chr names matched
     texts = [i.text for i in gm.check_transcript(t, None, None, te=hits)]
     # 200 of 500 CDS bases (40%), Ty3_gypsy covering most
-    assert "Overlaps TE: 40% of CDS (LTR · Ty3_gypsy)" in texts
+    assert "Overlaps TE: 40% of CDS (LTR/Ty3_gypsy)" in texts
     assert not [x for x in gm.check_transcript(t, None, None, te=hits, te_share=0.5)
                 if x.text.startswith("Overlaps TE")]
     assert not [x for x in gm.check_transcript(t, None, None, te=hits, te_share=0)
                 if x.text.startswith("Overlaps TE")]
     nc = gm.Transcript("n", strand="+", kind="ncRNA", exons=[(1100, 1300)])
-    assert gm.te_overlap(nc, hits).text == "Overlaps TE: 100% of exons (LTR · Ty3_gypsy)"
+    assert gm.te_overlap(nc, hits).text == "Overlaps TE: 100% of exons (LTR/Ty3_gypsy)"

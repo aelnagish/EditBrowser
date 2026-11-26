@@ -306,3 +306,80 @@ def test_a_manager_confirms_or_returns_genes(tmp_path, ann):
     # taken back
     bob.review(["g1"], "", "Bob")
     assert "g1" not in bob.reviews()
+
+
+def test_a_sync_conflict_shows_both_versions_as_transcripts(tmp_path, ann):
+    """qian 2026-11-26: a conflict that cannot be merged puts both versions in the
+    gene as separate transcripts, each marked with its curator; deleting one
+    version's transcript (anyone may) ends it."""
+    from genome_vcs import merge as mg
+    from genome_vcs.merge import default_prefer
+
+    bob = Repository.init(ann, "Bob", branch="curator/Bob")
+    shared = bob.make_shared(tmp_path / "s" / "ann.team.gvcs")
+    alice = Repository.clone(shared, tmp_path / "alice", "Alice")
+    alice.create_branch("curator/Alice")
+    alice.switch("curator/Alice")
+    line = "exon\t5000\t6000\t.\t-\t.\tParent=g2.t1"
+    edit(ann, line, "exon\t5000\t5900\t.\t-\t.\tParent=g2.t1")
+    edit(ann, "ID=g2\n", "ID=g2;last_curator=Bob;last_edited=2026-11-13\n")
+    bob.commit("bob")
+    bob.push()
+    edit(alice.working, line, "exon\t5000\t5800\t.\t-\t.\tParent=g2.t1")
+    edit(alice.working, "ID=g2\n", "ID=g2;last_curator=Alice;last_edited=2026-11-14\n")
+    alice.commit("alice")
+    alice.fetch()
+    alice.merge("shared/curator/Bob", prefer=default_prefer())
+    [two] = alice.two_versions()
+    assert two.both
+    text = alice.working.read_text()
+    assert "ID=g2.t1;Parent=g2" in text and "ID=g2.t1.Bob;Parent=g2" in text, text
+    assert "sync_conflict=Alice" in text and "sync_conflict=Bob" in text
+    assert "5000\t5800" in text and "5000\t5900" in text
+    assert mg.conflict_names(alice.blob(alice.read_working()["g2"])) == {"Alice", "Bob"}
+    # keeping one version by the buttons: only its transcript stays, unmarked
+    kept = mg.keep_one(alice.blob(alice.read_working()["g2"]), "Bob")
+    assert "g2.t1.Bob" not in kept and "ID=g2.t1;" in kept and "5900" in kept
+    assert "sync_conflict" not in kept and "5800" not in kept
+    # deleting Alice's transcript by hand: the conflict is over at the next save point
+    lines = [ln for ln in text.splitlines()
+             if "Parent=g2.t1\n" not in ln + "\n" and "ID=g2.t1;" not in ln]
+    alice.working.write_text("\n".join(lines) + "\n")
+    assert ser.TWO + "g2" not in alice.read_working()
+    alice.commit("solved")
+    assert alice.two_versions() == []
+
+
+def test_older_sync_conflicts_are_drawn_as_two_transcripts(tmp_path, ann):
+    """qian 2026-11-26: a conflict kept the old way (the other version hidden) is
+    turned into two transcripts too."""
+    from genome_vcs import merge as mg
+    from genome_vcs.merge import default_prefer
+
+    bob = Repository.init(ann, "Bob", branch="curator/Bob")
+    shared = bob.make_shared(tmp_path / "s" / "ann.team.gvcs")
+    alice = Repository.clone(shared, tmp_path / "alice", "Alice")
+    alice.create_branch("curator/Alice")
+    alice.switch("curator/Alice")
+    line = "exon\t5000\t6000\t.\t-\t.\tParent=g2.t1"
+    edit(ann, line, "exon\t5000\t5900\t.\t-\t.\tParent=g2.t1")
+    bob.commit("bob")
+    bob.push()
+    edit(alice.working, line, "exon\t5000\t5800\t.\t-\t.\tParent=g2.t1")
+    alice.commit("alice")
+    alice.fetch()
+    alice.merge("shared/curator/Bob", prefer=default_prefer())
+    # make it as an older app kept it: the shown version only, no "both"
+    [two] = alice.two_versions()
+    state = alice.read_working()
+    info, kept = ser.two_parse(alice.blob(state[ser.TWO + "g2"]))
+    state["g2"] = alice.put_blob(mg.keep_one(alice.blob(state["g2"]), info["shown"]))
+    state[ser.TWO + "g2"] = alice.put_blob(ser.two_text(info["shown"], info["kept"],
+                                                        info.get("base") or None, kept))
+    alice.commit("old style", state=state)
+    alice.write_working(state)
+    assert not alice.two_versions()[0].both
+    assert alice.show_old_twos("Alice") == ["g2"]
+    [two] = alice.two_versions()
+    assert two.both and mg.conflict_names(two.shown) == {"Alice", "Bob"}
+    assert alice.show_old_twos("Alice") == []

@@ -461,7 +461,7 @@ class ChromosomeMap(QWidget):
                 self._hints.hide()
             return
         chrom, n = self.chroms[i]
-        lines = [f"{chrom} · {n:,} bp"]
+        lines = [f"{chrom} ({n:,} bp)"]
         if bp is not None:
             lines.append(f"Click to go to {bp + 1:,}")
         else:
@@ -937,6 +937,9 @@ RAIL_PAGE_HINTS = {
     "curate": "Gene editor: the genes to fix, one by one",
     "team": "Curate with others: share, sync, approve",
 }
+# a key per tab, in tab order (⌘1 … ⌘6 on macOS); the key of the tab in front folds
+# the rail to its tabs and back, as a click on that tab does (qian 2026-11-26)
+RAIL_PAGE_KEYS = ("Ctrl+1", "Ctrl+2", "Ctrl+3", "Ctrl+4", "Ctrl+5", "Ctrl+6")
 # the page each section added later goes on
 SECTION_PAGE = {"Display": "display", "Sessions": "browse", "Gene editor": "curate",
                 "Team": "team"}
@@ -963,7 +966,9 @@ class _SideTabs(QWidget):
         super().__init__(parent)
         self.names = list(names)
         self.hints: list[str] = [""] * len(self.names)
+        self.keys: list[str] = [""] * len(self.names)     # shown after the hint
         self.current = 0
+        self._wheel = 0
         self.setMouseTracking(True)
         self.setFixedWidth(SIDE_COL_W + SIDE_TAB_PAD)
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
@@ -1013,8 +1018,24 @@ class _SideTabs(QWidget):
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
         i = self.tab_at(event.position())
         tip = self.hints[i] if i >= 0 else ""
+        if tip and i < len(self.keys) and self.keys[i]:
+            tip = f"{tip} ({self.keys[i]})"
         if tip != self.toolTip():
             self.setToolTip(tip)       # shown as the rounded hover card
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        """The wheel over the tabs steps to the tab above or below (one notch, or a
+        trackpad's worth of it, per tab); folded, the wheel does nothing."""
+        if getattr(self, "folded", False):
+            event.ignore()
+            return
+        d = event.angleDelta()
+        self._wheel += d.y() if abs(d.y()) >= abs(d.x()) else d.x()
+        while abs(self._wheel) >= 120:
+            step = -1 if self._wheel > 0 else 1
+            self._wheel -= 120 if self._wheel > 0 else -120
+            self.set_current(self.current + step)
+        event.accept()
 
     def paintEvent(self, event) -> None:  # noqa: N802
         p = QPainter(self)
@@ -1174,6 +1195,10 @@ class NavigatorRail(QWidget):
         outer.addWidget(self._stack, 1)
         self.side_tabs = _SideTabs([t for _k, t in RAIL_PAGES], self)
         self.side_tabs.hints = [RAIL_PAGE_HINTS.get(k, "") for k, _t in RAIL_PAGES]
+        from PySide6.QtGui import QKeySequence
+
+        self.side_tabs.keys = [QKeySequence(k).toString(QKeySequence.SequenceFormat.NativeText)
+                               for k in RAIL_PAGE_KEYS]
         outer.addWidget(self.side_tabs)
         self._pages: dict[str, dict] = {}
         for key, title in RAIL_PAGES:
@@ -1568,6 +1593,16 @@ class NavigatorRail(QWidget):
         if key in self._pages:
             self.side_tabs.set_current(self.page_keys().index(key))
 
+    def press_page(self, key: str) -> None:
+        """A page's key (⌘1 … ⌘6): that page to the front; the key of the page already
+        in front folds the rail to its tabs, or opens it again (as a click does)."""
+        if key not in self._pages:
+            return
+        if key == self.current_page():
+            self.set_folded(not self.folded)
+        else:
+            self.show_page(key)
+
     def show_section(self, sec: "_Section") -> None:
         """The page holding ``sec`` to the front, the section open."""
         for key, pg in self._pages.items():
@@ -1784,7 +1819,7 @@ class NavigatorRail(QWidget):
             where = f"{chrom}:{a + 1:,}-{b:,}"
             tip = [name, where] + ([detail] if detail else [])
             # the name on a line of its own (the full width), place and kind under it
-            under = f"{chrom}:{a + 1:,}" + (f"  ·  {detail}" if detail else "")
+            under = f"{chrom}:{a + 1:,}" + (f" ({detail})" if detail else "")
             row = _ListRow(name, under, parent=self.find_scroll.widget(),
                            tip_lines=tip, name_first=True,
                            tip_delay_ms=TRACK_HOVER_DELAY_MS)

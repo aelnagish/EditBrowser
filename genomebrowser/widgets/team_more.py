@@ -22,7 +22,6 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import QCoreApplication, QSettings, Qt, QTimer
-from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -49,7 +48,8 @@ from genomebrowser.widgets.team_safety import TeamSafety
 # the Gene editor list's team entries: (menu text, key, noun after "N genes")
 TEAM_SHOW = (("My region", "mine", "in my region"),
              ("Waiting for confirm", "confirm", "waiting for confirm"),
-             ("With comments", "comments", "with comments"))
+             ("With comments", "comments", "with comments"),
+             ("Sync conflicts", "conflicts", "in a Sync conflict"))
 IDLE_S = 20               # teammates' work is merged by itself after this long idle
 SHARE_S = 120             # (no longer used: genes move only on Sync, qian 2026-11-24)
 HEARTBEAT_S = 300         # "works from this computer now", for the two-computer warning
@@ -118,12 +118,7 @@ class TeamMore(TeamSafety):
         self._threads_key = None
         self._threads: list[dict] = []
         self._timers_on = False
-        a = QAction("Next unchecked gene in my region", self.owner)
-        a.setShortcuts([QKeySequence("Alt+M")])
-        a.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
-        a.triggered.connect(lambda _on=False: self.next_unchecked_gene())
-        self.owner.addAction(a)
-        self.next_action = a
+        # no "Next unchecked gene in my region" (Alt+M) any more (qian 2026-11-25)
 
     def team_on(self, t=None) -> bool:
         t = t or self.editor.track()
@@ -286,15 +281,15 @@ class TeamMore(TeamSafety):
             inside = any(set(e.get("blocks") or ()) & mine for e in evs)
             amber |= inside
             lines.append(f"{name}: " + "; ".join(texts) + (f" (+{more})" if more else "")
-                         + (" · in your region" if inside else "")
-                         + f" · {_ago(evs[0]['at'])}")
+                         + (" (in your region)" if inside else "")
+                         + f", {_ago(evs[0]['at'])}")
         return lines, amber
 
     def set_news(self, lines: list[str], amber: bool = False, can_get: bool = False,
                  refresh: bool = True) -> None:
         """Teammates' news, kept out of the track area (qian 2026-11-24: a note over
-        the tracks stopped her curating). The Team tab counts it; the Team panel
-        shows a "New from teammates" row that opens the list."""
+        the tracks stopped her curating). The Team tab does not count these lines
+        (nothing in the panel lists them); it counts ``unread_news()``."""
         self._news = list(lines)
         self._news_amber = bool(amber)
         self._news_get = bool(can_get)
@@ -333,6 +328,7 @@ class TeamMore(TeamSafety):
         repo = self.repo(t) if t is not None else None
         if repo is None:
             return
+        self.news_read(mate)             # opened: the Team tab stops counting it
         tip, _ref = self._tip(repo, mate["branch"])
         try:
             a, c, d = self.incoming_genes(repo, tip) if tip else ([], [], [])
@@ -389,12 +385,65 @@ class TeamMore(TeamSafety):
             i = rail.page_keys().index("team")
         except ValueError:
             return
-        n = len(self._news)          # comments are not counted (qian 2026-11-24)
-        name = "Team" + (f" · {n}" if n else "")
+        # members whose new genes you have not opened yet (qian 2026-11-25: the number
+        # rises with each new one and goes once it is read); comments are not counted
+        # (qian 2026-11-24)
+        n = len(self.unread_news())
+        name = "Team" + (f" ({n})" if n else "")
         if tabs.names[i] != name:
             tabs.names[i] = name
             tabs.updateGeometry()
             tabs.update()
+
+    def _news_seen_key(self, repo) -> str:
+        return f"team/news_seen/{repo.path}"
+
+    def _news_seen(self, repo) -> dict:
+        import json
+
+        try:
+            got = json.loads(str(QSettings().value(self._news_seen_key(repo), "") or "{}"))
+        except ValueError:
+            got = {}
+        return got if isinstance(got, dict) else {}
+
+    def unread_news(self) -> list[dict]:
+        """The members with new genes for you (what a Sync would bring, the violet
+        line under their name) that you have not opened yet. The Team tab counts
+        them. Read = you opened that member's line; a Sync takes the genes, so
+        nothing is left to read then. A later save point of theirs is new again."""
+        try:
+            t = self.editor.track()
+            repo = self.repo(t) if t is not None else None
+            if repo is None or not repo.remote:
+                return []
+            from genomebrowser.widgets.team_ui import BRANCH_PREFIX
+
+            seen = self._news_seen(repo)
+            return [m for m in self.overview()["mates"]
+                    if m.get("genes") and m["branch"].startswith(BRANCH_PREFIX)
+                    and str(m.get("at", "")) > str(seen.get(m["branch"], ""))]
+        except (VCSError, OSError, sqlite3.Error, KeyError, AttributeError, RuntimeError):
+            return []
+
+    def news_read(self, mate: dict | None = None) -> None:
+        """Mark a member's new genes as read (``None``: every member's)."""
+        import json
+
+        try:
+            t = self.editor.track()
+            repo = self.repo(t) if t is not None else None
+            if repo is None:
+                return
+            mates = [mate] if mate is not None else self.unread_news()
+            seen = self._news_seen(repo)
+            for m in mates:
+                if m.get("branch") and str(m.get("at", "")) > str(seen.get(m["branch"], "")):
+                    seen[m["branch"]] = str(m.get("at", ""))
+            QSettings().setValue(self._news_seen_key(repo), json.dumps(seen))
+        except (VCSError, OSError, KeyError, AttributeError, RuntimeError):
+            pass
+        self._update_badge()
 
     def _heartbeat(self, force: bool = False) -> None:
         """Every 30 s, READ only (qian 2026-11-24: no timed writes to the team folder,
@@ -621,11 +670,11 @@ class TeamMore(TeamSafety):
         d = tl.team_done(t.doc)
         blocks = self.blocks(repo)
         conf = len(self.approval(t, repo)["confirmed"])
-        out = (f"Team: {d['genes']:,} of {d['genes_all']:,} genes ✓ ({conf:,} ✓✓) · "
+        out = (f"Team: {d['genes']:,} of {d['genes_all']:,} genes ✓ ({conf:,} ✓✓); "
                f"{d['transcripts']:,} of {d['transcripts_all']:,} transcripts")
         if blocks is not None:
             claims = self.claims(repo)
-            out += f" · {len(claims)} of {len(blocks)} blocks taken"
+            out += f"; {len(claims)} of {len(blocks)} blocks taken"
         return out
 
     def progress_rows(self, repo) -> list[list[str]]:
@@ -637,9 +686,9 @@ class TeamMore(TeamSafety):
             g = p["progress"] or {}
             bp = int(g.get("bp", 0))
             rows.append([p["name"] + (" (manager)" if p["role"] == tf.MANAGER else ""),
-                         f"{g.get('genes', 0):,}", f"{g.get('confirmed', 0):,}",
-                         f"{g.get('transcripts', 0):,}",
-                         (f"{tl.mb(bp)} · {100 * bp / total:.1f} %" if total else tl.mb(bp)),
+                         f"{g.get('genes', 0):,}", f"{g.get('transcripts', 0):,}",
+                         f"{g.get('confirmed', 0):,}",
+                         (f"{tl.mb(bp)} ({100 * bp / total:.1f} %)" if total else tl.mb(bp)),
                          f"{len(p['blocks'])} block{'' if len(p['blocks']) == 1 else 's'}",
                          "now" if p["me"] else (_ago(p["last"]) if p["last"] else "")])
         t = self.editor.track()
@@ -647,19 +696,24 @@ class TeamMore(TeamSafety):
             d = tl.team_done(t.doc)
             conf = len(self.approval(t, repo)["confirmed"])
             blocks = self.blocks(repo)
-            rows.append(["Team", f"{d['genes']:,} of {d['genes_all']:,}", f"{conf:,}",
-                         f"{d['transcripts']:,} of {d['transcripts_all']:,}",
-                         tl.mb(sum(int((p['progress'] or {}).get('bp', 0))
-                                   for p in self.people(repo))),
+            done_bp = sum(int((p['progress'] or {}).get('bp', 0))
+                          for p in self.people(repo))
+            rows.append(["Team", f"{d['genes']:,} of {d['genes_all']:,}",
+                         f"{d['transcripts']:,} of {d['transcripts_all']:,}", f"{conf:,}",
+                         (f"{tl.mb(done_bp)} ({100 * done_bp / total:.1f} %)" if total
+                          else tl.mb(done_bp)),
                          (f"{len(self.claims(repo))} of {len(blocks)} blocks"
                           if blocks is not None else ""), ""])
         return rows
 
     def progress_dialog(self) -> None:
-        t, repo = self._ready()
+        """One Progress window: plots and the table (qian 2026-11-25)."""
+        _t, repo = self._ready()
         if repo is None:
             return
-        tl.ProgressDialog(self.owner, self.progress_rows(repo)).exec()
+        from genomebrowser.widgets.team_panel import open_report
+
+        open_report(self)
 
     def person_menu(self, p: dict, pos, parent) -> None:
         """Right-click on a person: go to their block, comment, their work; managers
@@ -1166,6 +1220,9 @@ class TeamMore(TeamSafety):
             b = blocks.get(int(mode[6:])) if blocks is not None and \
                 mode[6:].isdigit() else None
             return set(b.genes) & set(t.doc.genes) if b is not None else set()
+        if mode == "conflicts":
+            # genes in a Sync conflict (qian 2026-11-26)
+            return {x.unit for x in self.two_versions(repo)} & set(t.doc.genes)
         if mode == "comments":
             return {h["about"].get("id", "") for h in self.threads()
                     if (h.get("about") or {}).get("kind") == "gene" and not h.get("done")}
@@ -1200,7 +1257,7 @@ class TeamMore(TeamSafety):
                     if by:
                         note += "\t" + by
             if g.id in talked:
-                note += " · comment"
+                note += " (comment)"
             out.append((name, where, note, dot, note_c, tid, tip))
         return out
 
@@ -1521,7 +1578,7 @@ class TeamMore(TeamSafety):
             return []
         h = open_[0]
         text = h.get("text", "").replace("\n", " ")
-        return [("Comments", f"{len(open_)} open · {h.get('by', '?')}: "
+        return [("Comments", f"{len(open_)} open; {h.get('by', '?')}: "
                              f"{text[:60]}{'…' if len(text) > 60 else ''}")]
 
     # ------------------------------------------------------------------ tracks
@@ -1540,7 +1597,8 @@ class TeamMore(TeamSafety):
         k = blocks.at(ref, int(bp) + 1) if bp is not None and ref else 0
         if k and self.blocks_shown():
             held = self.claims(repo).get(k)
-            sub = menu.addMenu(f"Block {k} · " + (held["name"] if held else "Not assigned"))
+            sub = menu.addMenu(f"Block {k} (" + (held["name"] if held else "Not assigned")
+                               + ")")
             self.fill_block_entries(sub, k)
             sub.addAction(f"Comment on block {k}…",
                           lambda: self.comment_on("block", str(k), ""))
@@ -1588,7 +1646,7 @@ class TeamMore(TeamSafety):
                 "Free to take"
             row.tip_lines = [f"Block {b.number}",
                              held["name"] if held else "Not assigned",
-                             f"{n:,} gene{'' if n == 1 else 's'} · {state}",
+                             f"{n:,} gene{'' if n == 1 else 's'}; {state}",
                              b.where()]
             if held and held.get("by"):
                 row.tip_lines.append(f"Given by {held['by']}")

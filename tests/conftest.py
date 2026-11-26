@@ -64,6 +64,10 @@ def _team_windows_never_wait(monkeypatch):
     from genomebrowser.widgets import team_safety as ts
 
     monkeypatch.setattr(ts.TeamSafety, "ask_sync_preview", lambda self, info: True)
+    # "Take block K?" after an edit in a free block: Not now (qian 2026-11-26)
+    from genomebrowser.widgets.team_ui import TeamMenu
+
+    monkeypatch.setattr(TeamMenu, "ask_take_block", lambda self, gene, k: False)
 
     # the name window goes through QInputDialog here, which tests patch
     from genomebrowser.widgets import team_ui

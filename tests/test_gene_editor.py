@@ -404,8 +404,9 @@ def test_window_has_a_genes_menu(qapp, browser, tmp_path):
     win.panel.genes.team.fill_curation(win.curation_menu)
     titles = [a.text() for a in win.curation_menu.actions()]
     for want in ("Approve", "Problem…", "Confirm", "Return to the curator…",
-                 "Next gene", "Previous gene", "Next gene to look at", "Join a team…"):
+                 "Next gene", "Previous gene", "Join a team…"):
         assert want in titles, (want, titles)
+    assert "Next gene to look at" not in titles        # removed (qian 2026-11-25)
     win.close()
 
 
@@ -2229,7 +2230,7 @@ def test_show_orfs_draws_them_hides_on_a_click_and_a_double_click_sets_the_cds(
     assert want, "the test reference needs an ORF in t1"
     browser.genes.show_orfs()
     shown = [it for it, _r in t.fetch("chr1", 0, 6000) if it.info.get("_preview") is not None]
-    assert [it.name.split(" ·")[0] for it in shown] == [f"ORF{k + 1}" for k in range(len(want))]
+    assert [it.name.split(":")[0] for it in shown] == [f"ORF{k + 1}" for k in range(len(want))]
     assert shown[0].thick and t.preview_on == set(range(len(want)))
     # each bar only as long as its ORF (RepeatViewer's look), green
     assert [(it.start, it.end) for it in shown] == [
@@ -2301,7 +2302,7 @@ def test_te_overlap_on_the_card_and_its_threshold(qapp, browser, tmp_path, monke
     qapp.processEvents()
     browser.genes.refresh()
     rows = [p.issues.item(i).text() for i in range(p.issues.count())]
-    assert "Overlaps TE: 50% of exons (LTR · Copia)" in rows
+    assert "Overlaps TE: 50% of exons (LTR/Copia)" in rows
     # the problem-gene list (checked again once the .out is loaded) and the red name
     g = browser.genes
     g.review.schedule()
@@ -2314,7 +2315,7 @@ def test_te_overlap_on_the_card_and_its_threshold(qapp, browser, tmp_path, monke
     assert c._gene_flagged(t, it, support=None)
     assert "te" in t._flag_kinds["t1"]
     from genomebrowser.widgets.gene_review import issue_kind
-    assert issue_kind(rows[rows.index("Overlaps TE: 50% of exons (LTR · Copia)")]) == "te"
+    assert issue_kind(rows[rows.index("Overlaps TE: 50% of exons (LTR/Copia)")]) == "te"
     monkeypatch.setattr(QInputDialog, "getInt", staticmethod(lambda *a, **k: (60, True)))
     p.ask_te_share()
     assert gene_editor.te_overlap_share() == 0.6
@@ -2324,7 +2325,7 @@ def test_te_overlap_on_the_card_and_its_threshold(qapp, browser, tmp_path, monke
     p.ask_te_share()
     assert c.te_share == 0.3
     rows = [p.issues.item(i).text() for i in range(p.issues.count())]
-    assert "Overlaps TE: 50% of exons (LTR · Copia)" in rows
+    assert "Overlaps TE: 50% of exons (LTR/Copia)" in rows
     QSettings().remove(gene_editor._TE_SHARE_KEY)
 
 
@@ -2342,12 +2343,12 @@ def test_confirmed_names_green_and_alternative_site_lines_violet(qapp, browser, 
     browser.genes.panel.approve.click()
     it = next(x for x, _row in t.fetch(c.model.ref_id, 1000, 1600)
               if x.info.get("_tid") == "t1")
-    assert it.name.endswith("· Approved")
+    assert it.name.endswith(", Approved")
     green = QColor(palette.get("approved"))
     # t1 has no CDS (a ✕ check fails), still green once approved
     assert c._name_pen(t, it, True) == green
     assert tv._status_name(it, frozenset()) == it.name
-    assert tv._status_name(it, frozenset({"g1"})).endswith("· Confirmed")
+    assert tv._status_name(it, frozenset({"g1"})).endswith(", Confirmed")
     title = browser.genes.panel.title.text()
     assert palette.get("approved") in title
     monkeypatch.setattr(browser.genes, "confirmed_genes", lambda t=None: frozenset({"g1"}))
@@ -2362,7 +2363,7 @@ def test_confirmed_names_green_and_alternative_site_lines_violet(qapp, browser, 
 
     monkeypatch.setattr(QPainter, "drawText", spy)
     c.viewport().repaint()
-    assert ("t1 · Confirmed", green.name()) in drawn
+    assert ("t1, Confirmed", green.name()) in drawn
     monkeypatch.setattr(QPainter, "drawText", orig)
     # an alternative splice site: its edges are "minor" (violet lines), not False (red)
     sites = [gm.SpliceSite(1200, 1400, "GC", "AG", False)]

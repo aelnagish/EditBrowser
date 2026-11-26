@@ -34,7 +34,7 @@ HOVER_JUNCTION_W = 400     # junction tip — strand counts + multi-line reads
 HOVER_HINT_W = 300         # short control hints (+ Add, ⋯, section heads, …)
 # Bookmark / find / coverage tips: wide enough for a long locus or "Position 12,345,678,901"
 # on one line (Qt word-wrap was splitting "Position" from the coordinate).
-HOVER_LOCUS_SAMPLE = "Position 12,345,678,901 · scaffold_6:12,345,678–12,456,789"
+HOVER_LOCUS_SAMPLE = "Position 12,345,678,901; scaffold_6:12,345,678–12,456,789"
 HOVER_HINT_DELAY_MS = 450  # dwell before control hint cards
 HOVER_VALUE_MAX_LINES = 2  # Flags etc.: wrap, then stop (click popup has the rest)
 
@@ -329,7 +329,7 @@ class HoverCard(QFrame):
         if len(self.rows) > 1 and self.rows[1][0] in ("Position", "Track", ""):
             sub_text = self.rows[1][1]
             if track_name and self.rows[1][0] != "Position":
-                sub_text = " · ".join(p for p in (sub_text, track_name) if p)
+                sub_text = "; ".join(p for p in (sub_text, track_name) if p)
             body_start = 2
         elif track_name:
             body_start = 1
@@ -801,7 +801,7 @@ class TrackItemPopup(QFrame):
         sub_parts = [r[1] for r in self.rows[1:2]]
         if track_name:
             sub_parts.append(track_name)
-        sub_text = " · ".join(sub_parts)
+        sub_text = "; ".join(sub_parts)
         sub = QLabel(self)
         sub.setObjectName("sub")
         # long file names are shortened in the middle so the card stays narrow

@@ -117,12 +117,29 @@ def test_two_curators_in_genomebrowser(qapp, tmp_path, monkeypatch):
     assert two.unit == "g2" and {two.shown_by, two.kept_by} == {"Alice", "Bob"}
     assert "both versions are kept" in said[-1], said
     g.refresh()
-    assert "1 gene in two versions (with Alice)" in g.team_panel.waiting_lines()
+    assert "1 Sync conflict (with Alice)" in g.team_panel.waiting_lines()
     hover = dict(g.team.hover_rows(t, type("I", (), {"info": {"_gid": "g2"}})()))
     assert "settle in Team" in hover["Two versions"]
     # the dialog: Bob is one of the two, so he may settle; he takes hers
     dlg = team_ui.TwoVersionsDialog(g.team, repo)
     assert dlg.keep.isEnabled() and dlg.other.isEnabled() and dlg.table.rowCount() == 1
+    # mainly a list (qian 2026-11-26): gene, where, with whom; the track shows the rest
+    assert {dlg.keep.text(), dlg.other.text()} == {"Keep mine", "Keep Alice's"}
+    assert [dlg.table.horizontalHeaderItem(k).text() for k in range(4)] == [
+        "Gene", "Where", "With", "Note"]
+    assert dlg.table.item(0, 0).text() == "t2" and dlg.table.item(0, 2).text() == "Alice"
+    assert dlg.table.item(0, 1).text().startswith("c:")
+    gone = []
+    monkeypatch.setattr(g.team, "_go_to", gone.append)
+    dlg.table.clearSelection()
+    dlg.table.selectRow(0)                  # picking a row shows the gene on the track
+    assert gone == [dlg.table.item(0, 1).text()], gone
+    assert g.team.mode_genes(t, "conflicts") == {"g2"}      # the Curate list's filter
+    import os as _os
+    if _os.environ.get("CONFLICT_SHOT"):
+        dlg.show()
+        qapp.processEvents()
+        dlg.grab().save(_os.environ["CONFLICT_SHOT"])
     dlg._settle("shown" if two.shown_by == "Alice" else "kept")
     assert dlg.table.rowCount() == 0 and repo.two_versions() == []
     assert t.doc.find("t2")[1].exons == [(999, 1500)]
@@ -251,13 +268,20 @@ def test_sync_with_team_and_the_panel(qapp, tmp_path, monkeypatch):
     assert (two.shown_by, two.kept_by) == ("Alice", "Bob")   # the later edit is shown
     assert at.doc.find("t2")[1].exons == [(999, 1300)]
     a.refresh()
-    assert "1 gene in two versions (with Bob)" in a.team_panel.waiting_lines()
+    assert "1 Sync conflict (with Bob)" in a.team_panel.waiting_lines()
     # Bob's next Sync shows him the same; a third curator could look but not settle
     g.team.sync()
     assert [x.unit for x in g.team.repo(t).two_versions()] == ["g2"]
     assert t.doc.find("t2")[1].exons == [(999, 1300)]
-    assert not a.team.two_is_mine(arepo, type("X", (), {"shown_by": "Carol",
-                                                        "kept_by": "Dave"})())
+    # both versions are on the track as separate transcripts, each with its name
+    # (qian 2026-11-26)
+    assert t.doc.find("t2.Bob")[1].exons == [(999, 1450)]
+    labels = g.team.curator_labels(t)
+    assert labels["t2"] == "Sync conflict: Alice's version", labels
+    assert labels["t2.Bob"] == "Sync conflict: Bob's version", labels
+    # everyone can solve a Sync conflict (qian 2026-11-26)
+    assert a.team.two_is_mine(arepo, type("X", (), {"shown_by": "Carol",
+                                                    "kept_by": "Dave"})())
     # Alice asks a manager (Bob made the team: he is one); then takes Bob's version
     assert a.team.ask_manager("g2") and arepo.two_versions()[0].ask == "Alice"
     assert a.team.settle_two("g2", "kept")
@@ -275,6 +299,26 @@ def test_sync_with_team_and_the_panel(qapp, tmp_path, monkeypatch):
     first = g.team.repo(t).log()[-1]
     assert g.team.export_version(first.id, "first")
     assert gm.GeneDocument(out, journal=False).find("t2")[1].exons == [(999, 1400)]
+    # a new conflict on g2, solved by deleting one version's transcript (anyone may)
+    t.doc.set_exon_edge("t2", 0, "end", 1460)
+    t.sync()
+    g.team.sync()
+    at.doc.set_exon_edge("t2", 0, "end", 1250)
+    at.sync()
+    a.team.sync()
+    g.team.sync()
+    alices = [x.id for x in t.doc.genes["g2"].transcripts
+              if x.attrs.get("sync_conflict") == "Alice"]
+    assert len(alices) == 1 and len(t.doc.genes["g2"].transcripts) == 2
+    t.doc.delete_transcript(alices[0])                 # Alice's goes: Bob's stays
+    t.sync()
+    assert g.team.solve_conflicts(t, ["g2"]) == ["g2"]
+    tr = t.doc.find("t2")[1]
+    assert tr.exons == [(999, 1460)] and "sync_conflict" not in tr.attrs
+    assert g.team.two_versions(g.team.repo(t)) == []
+    g.team.sync()
+    a.team.sync()
+    assert at.doc.find("t2")[1].exons == [(999, 1460)] and arepo.two_versions() == []
     for w in (bob, alice):
         w.close()
 
@@ -614,7 +658,7 @@ def test_blocks_who_works_where(qapp, tmp_path, monkeypatch):
     assert len(spans) == 3
     assert sum(sp[3] is None for sp in spans) == 2         # two Not assigned, grey
     assert sum(sp[2] == "#c3c9d0" for sp in spans) == 2
-    assert f"Block {mine} · Bob" in [sp[4] for sp in spans]
+    assert f"Block {mine} (Bob)" in [sp[4] for sp in spans]
     assert not bob.canvas.grab().isNull()            # the band is drawn
     g.team.set_blocks_shown(False)                   # right-click > Show blocks
     assert not t.overlay_spans
@@ -641,20 +685,21 @@ def test_blocks_who_works_where(qapp, tmp_path, monkeypatch):
     g.team.finish_block()
     assert not team.claims()[mine]["done"]
 
-    # bob changes a gene of Alice's block: Sync asks for a note, kept on the gene
+    # bob changes a gene of Alice's block: a warning at the change, once per block
+    # (qian 2026-11-26: no note); Sync asks nothing
     gene = blocks.get(other).genes[0]
     tid = "t" + gene[1:]
     t.doc.set_tag(tid, "Needs review")
     t.sync()
-    g.team.sync()                                    # no note given: no Sync
-    assert "Sync was not done" in said[-1], said
-    texts += ["the last exon had no read support"]
+    shown = g.team.warn_outside(t)
+    assert f"in Alice's block {other}" in shown and shown in said[-1], said
+    assert t.doc.find(tid)[1].tag == "Needs review"           # the change stays
+    t.doc.set_tag(tid, "Approved")
+    assert g.team.warn_outside(t) == ""                       # that block: once
     g.team.sync()
     assert "Synced" in g.team.last_result, (g.team.last_result, said)
     hover = dict(g.team.hover_rows(t, type("I", (), {"info": {"_gid": gene}})()))
-    assert hover["Block"] == f"{other} · Alice"
-    assert hover["Note"].startswith("Bob, ") and "no read support" in hover["Note"]
-    assert "curation_note=" in t.path.read_text()
+    assert hover["Block"] == f"{other} (Alice)"
     # the holder of a block goes first when two versions meet
     owner = g.team.block_owner(repo)
     assert owner(gene) == "Alice" and owner(blocks.get(mine).genes[0]) == "Bob"
@@ -662,6 +707,21 @@ def test_blocks_who_works_where(qapp, tmp_path, monkeypatch):
     g.team._go_to_block(blocks.get(mine))
     g.team.give_back_block()
     assert g.team.my_blocks(repo) == [] and mine not in team.claims()
+    # an edit in a block nobody has: take it? (qian 2026-11-26) once per block
+    free = next(k for k in (1, 2, 3) if k not in team.claims())
+    asked = []
+    monkeypatch.setattr(g.team, "ask_take_block",
+                        lambda gene, k: asked.append((gene, k)) or True)
+    gene = blocks.get(free).genes[0]
+    t.doc.set_tag("t" + gene[1:], "Needs review")
+    t.sync()
+    shown = g.team.warn_outside(t)
+    assert f"in block {free}, which nobody has taken" in shown and asked[-1][1] == free
+    assert team.claims()[free]["name"] == "Bob" and free in g.team.my_blocks(repo)
+    t.doc.set_tag("t" + gene[1:], "Approved")
+    assert g.team.warn_outside(t) == "" and len(asked) == 1
+    g.team._go_to_block(blocks.get(free))
+    g.team.give_back_block()
     # a new size with a block taken: that block stays, the free ones are cut again
     held = {k: list(blocks.get(k).genes) for k in team.claims()}
     g.team.set_block_size()
@@ -741,7 +801,7 @@ def test_a_manager_confirms_and_returns(qapp, tmp_path, monkeypatch):
     assert dlg.rows == []
     got = g.progress_counts()
     assert (got["done"], got["confirmed"]) == (2, 1), got
-    assert g.panel.progress.text.endswith("· 1 confirmed"), g.panel.progress.text
+    assert g.panel.progress.text.endswith("; 1 confirmed"), g.panel.progress.text
     hover = dict(g.team.hover_rows(t, type("I", (), {"info": {"_gid": "g1"}})()))
     assert hover["Approval"].startswith("Confirmed by Bob")
     g.team.sync()
@@ -818,7 +878,7 @@ def test_history_models_on_the_track(qapp, tmp_path, monkeypatch):
     t.sync()
     g.team.sync()
     versions = g.team.gene_versions(t, "g2")
-    assert [v["label"].split(" · ")[-1] for v in versions] == ["Bob", "Original"]
+    assert [v["label"].split(", ")[-1] for v in versions] == ["Bob", "Original"]
     assert any("1,500 -> 1,000-1,450" in d for d in versions[0]["now"]), versions[0]
     assert any("1,400 -> 1,000-1,500" in d for d in versions[0]["then"]), versions[0]
 
@@ -827,7 +887,7 @@ def test_history_models_on_the_track(qapp, tmp_path, monkeypatch):
                  key=lambda x: x[0])
     items = [it for _r, it in got]                # by row: the newest first
     assert len(items) == 2 and [it.blocks[0][:2] for it in items] == [(999, 1500), (999, 1400)]
-    assert items[1].name == "Original" and items[0].name.endswith("· Bob")
+    assert items[1].name == "Original" and items[0].name.endswith(", Bob")
     rows = {it.info.get("_tid", it.name): r for it, r in t.fetch("c", 0, 4000)
             if it.info.get("Parent") == "g2"}
     assert rows["t2"] < got[0][0] < got[1][0]     # the transcript, then the two versions

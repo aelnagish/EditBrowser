@@ -436,3 +436,85 @@ def test_a_fasta_opens_on_its_own_without_old_tracks(qapp, isolated_settings, ge
     panel = SessionsPanel()
     panel.refresh(session)
     assert panel._paths == [saved]
+
+
+def test_sessions_new_opens_a_blank_tab_not_a_genome_picker(qapp, manager, genomes):
+    """Sessions > New: a blank tab where the genome is chosen, no file window (qian
+    2026-11-25); the genome chosen there takes the blank tab's place, and a second New
+    brings the blank tab forward instead of adding another."""
+    a, b, _c = genomes
+    manager.open_path(a)
+    win = manager.windows[0]
+    asked = []
+    win.genomeRequested.connect(lambda p: asked.append(p) if p is None else None)
+    win.panel.sessions_panel.newRequested.emit()
+    qapp.processEvents()
+    assert asked == []                                   # no genome picker
+    assert win.blank and win.tab_widget.count() == 2
+    assert "No genome open" in win.panel.canvas.empty_text
+    win.tab_widget.setCurrentIndex(0)
+    win.panel.sessions_panel.newRequested.emit()         # again: the same blank tab
+    qapp.processEvents()
+    assert win.blank and win.tab_widget.count() == 2
+    win.genomeRequested.emit(b)
+    qapp.processEvents()
+    assert not win.blank and _names(win) == ["Csat_v2.fa", "Ccart_v1.fa"]
+    assert win.reference == b
+
+
+def test_side_panel_tabs_switch_with_ctrl_digit_keys(qapp, manager, genomes):
+    """⌘1 … ⌘6 bring the side panel's tabs to the front; the key of the tab in front
+    folds the panel to its tabs and opens it again; the wheel over the tabs steps;
+    the keys are in View › Side panel, the tab hints and Help › Shortcuts."""
+    from PySide6.QtCore import QPointF
+    from PySide6.QtGui import QKeySequence, QWheelEvent
+
+    from genomebrowser.widgets.genome_navigator import RAIL_PAGE_KEYS, RAIL_PAGES
+    from genomebrowser.widgets.help_dialogs import SHORTCUTS
+
+    a, _b, _c = genomes
+    assert manager.open_path(a)
+    win = manager.windows[0]
+    win.show()
+    assert _wait(qapp, lambda: win._front_rail() is not None)
+    rail = win._front_rail()
+    keys = [a.shortcut().toString() for a in win.rail_actions]
+    assert keys == [QKeySequence(k).toString() for k in RAIL_PAGE_KEYS]
+    assert [a.text() for a in win.rail_actions] == [t for _k, t in RAIL_PAGES]
+    win.press_rail_page("find")
+    assert rail.current_page() == "find" and not rail.folded
+    win.rail_actions[4].trigger()                       # Curate
+    assert rail.current_page() == "curate"
+    win.press_rail_page("curate")                       # its own key: fold
+    assert rail.folded and rail.current_page() == "curate"
+    win.press_rail_page("curate")                       # and open again
+    assert not rail.folded
+    win.press_rail_page("curate")
+    win.press_rail_page("display")                      # another key opens it there
+    assert not rail.folded and rail.current_page() == "display"
+
+    tabs = rail.side_tabs
+    native = QKeySequence("Ctrl+3").toString(QKeySequence.SequenceFormat.NativeText)
+    assert tabs.keys[2] == native
+
+    def wheel(dy: int) -> None:
+        pos = QPointF(10, 10)
+        ev = QWheelEvent(pos, QPointF(tabs.mapToGlobal(pos.toPoint())), QPoint(0, 0),
+                         QPoint(0, dy), Qt.MouseButton.NoButton,
+                         Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase,
+                         False)
+        tabs.wheelEvent(ev)
+
+    wheel(-120)
+    assert rail.current_page() == "find"
+    wheel(60)
+    assert rail.current_page() == "find"                # half a notch: not yet
+    wheel(60)
+    assert rail.current_page() == "display"
+
+    win._fill_view_menu()
+    side = [m for m in win.view_menu.actions() if m.text() == "Side panel"]
+    assert side and [x.text() for x in side[0].menu().actions()] == [
+        t for _k, t in RAIL_PAGES]
+    listed = {k for _s, _w, rows in SHORTCUTS for _t, ks in rows for k in ks}
+    assert set(RAIL_PAGE_KEYS) <= listed

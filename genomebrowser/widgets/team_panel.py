@@ -16,8 +16,9 @@ from __future__ import annotations
 import datetime as _dt
 from pathlib import Path
 
-from PySide6.QtCore import QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QGuiApplication, QPainter, QPainterPath
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
+from PySide6.QtGui import (QColor, QFont, QGuiApplication, QPainter, QPainterPath,
+                           QTextLayout, QTextOption)
 from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
@@ -131,7 +132,7 @@ def progress_model(team, repo, t) -> dict:
             "transcripts": int(g.get("transcripts", 0)), "bp": int(g.get("bp", 0)),
             "joined": bool(p["joined"] or p["me"]), "new": p["new"],
             "live": bool(p["me"] or _recent(p["last"])),
-            "line": " · ".join(x for x in bits if x),
+            "line": ", ".join(x for x in bits if x),
             "incoming": None if p["me"] else incoming.get(clean_name(p["name"]).lower()),
             "to_confirm": len(confirm.get(clean_name(p["name"]).lower(), [])),
             "color": team.color_of(p["name"], repo), "person": p})
@@ -260,10 +261,90 @@ def _photo(name: str, parent: QWidget, size: int, color: str | None, live: bool,
     return host
 
 
+class WrapLines(QWidget):
+    """A short text on as many lines as it needs, up to ``max_lines``: it wraps at
+    words and is never cut in the middle with "…" (qian 2026-11-25). Only a text that
+    does not fit on the last line allowed ends with "…" there. The widget is as tall
+    as its lines; ``lines()`` are the lines as drawn."""
+
+    def __init__(self, text: str, parent: QWidget | None = None, max_lines: int = 3,
+                 color: str = "") -> None:
+        super().__init__(parent)
+        self._text = text
+        self.max_lines = max(1, int(max_lines))
+        self.color = color
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setMinimumWidth(0)
+        self._fit()
+
+    def full_text(self) -> str:
+        return self._text
+
+    def setText(self, text: str) -> None:          # noqa: N802 (Qt name)
+        self._text = text
+        self._fit()
+        self.update()
+
+    def lines(self, width: int | None = None) -> list[str]:
+        w = self.width() if width is None else int(width)
+        fm = self.fontMetrics()
+        if w < 24 or not self._text:
+            return [self._text] if self._text else []
+        lay = QTextLayout(self._text, self.font())
+        opt = QTextOption()
+        opt.setWrapMode(QTextOption.WrapMode.WordWrap)
+        lay.setTextOption(opt)
+        out: list[str] = []
+        lay.beginLayout()
+        while True:
+            line = lay.createLine()
+            if not line.isValid():
+                break
+            line.setLineWidth(w)
+            start = line.textStart()
+            if len(out) == self.max_lines - 1:      # the last line: all that is left
+                rest = self._text[start:].strip()
+                out.append(fm.elidedText(rest, Qt.TextElideMode.ElideRight, w))
+                break
+            out.append(self._text[start:start + line.textLength()].rstrip())
+        lay.endLayout()
+        return out
+
+    def _fit(self) -> None:
+        n = max(1, len(self.lines()))
+        h = n * self.fontMetrics().lineSpacing() + 2
+        if h != self.height() or self.minimumHeight() != h:
+            self.setFixedHeight(h)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        if event.size().width() != event.oldSize().width():
+            self._fit()
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if event.type() == event.Type.FontChange:
+            self._fit()
+
+    def paintEvent(self, _e) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setFont(self.font())
+        p.setPen(QColor(self.color) if self.color else self.palette().windowText().color())
+        fm = self.fontMetrics()
+        y = 1 + fm.ascent()
+        for text in self.lines():
+            p.drawText(QPointF(0, y), text)
+            y += fm.lineSpacing()
+        p.end()
+
+
 class MemberRow(QFrame):
-    """One member of the team: photo (green dot: working now), name, and the role in
-    grey on the right. No bar and no numbers (qian 2026-11-23). Click: their details
-    (blocks, progress, last actions); right-click: what can be done."""
+    """One member of the team: photo (green dot: working now), the name with the role
+    in grey right after it, and under them what they synced, on up to three lines. No
+    bar and no numbers (qian 2026-11-23). Click: their details (blocks, progress, last
+    actions); right-click: what can be done."""
+
+    NEWS_LINES = 3
 
     def __init__(self, row: dict, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -277,34 +358,42 @@ class MemberRow(QFrame):
         lay.setContentsMargins(4, 2, 6, 2)
         lay.setSpacing(7)
         ghost = not row["joined"]
+        news = self.news_text()
         lay.addWidget(_photo(row["name"], self, 20, row["color"], row["live"], ghost),
-                      0, Qt.AlignmentFlag.AlignVCenter)
+                      0, Qt.AlignmentFlag.AlignTop if news else Qt.AlignmentFlag.AlignVCenter)
+        col = QVBoxLayout()
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(0)
+        # name, then the role right after it (qian 2026-11-25: on one level, not in a
+        # column of its own on the right); a long name gives way, the role does not
+        top = QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(6)
         self.who = _ElidedLabel(row["name"], self)
+        self.who.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
+        self.who.setMinimumHeight(self.who.fontMetrics().height() + 1)
         if ghost:
             self.who.setStyleSheet(f"color: {rs.muted(self)};")
-        # what they synced and you have not got yet, under their name (qian 2026-11-24:
-        # here, not as a separate "new from teammates" row)
-        self.news = None
-        self.on_news = None
-        self.on_confirm = None
-        if self.news_text():
-            col = QVBoxLayout()
-            col.setContentsMargins(0, 0, 0, 0)
-            col.setSpacing(0)
-            col.addWidget(self.who)
-            self.news = _ElidedLabel(self.news_text(), self)
-            self.news.setFont(rs.small_font(self))
-            self.news.setStyleSheet(f"color: {rs.VIOLET};")
-            self.news.setMinimumHeight(self.news.fontMetrics().height() + 2)
-            self.who.setMinimumHeight(self.who.fontMetrics().height() + 1)
-            col.addWidget(self.news)
-            lay.addLayout(col, 1)
-        else:
-            lay.addWidget(self.who, 1)
+        top.addWidget(self.who, 0)
         self.role = QLabel(self.role_text(), self)
         self.role.setFont(rs.small_font(self))
         self.role.setStyleSheet(f"color: {rs.muted(self)};")
-        lay.addWidget(self.role, 0)
+        self.role.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
+        top.addWidget(self.role, 0, Qt.AlignmentFlag.AlignBaseline)
+        top.addStretch(1)
+        col.addLayout(top)
+        # what they synced and you have not got yet, under their name (qian 2026-11-24:
+        # here, not as a separate "new from teammates" row); it has the row's whole
+        # width and wraps to at most three lines, never "…" in the middle
+        self.news = None
+        self.on_news = None
+        self.on_confirm = None
+        if news:
+            self.news = WrapLines(news, self, self.NEWS_LINES, rs.VIOLET)
+            self.news.setFont(rs.small_font(self))
+            self.news._fit()
+            col.addWidget(self.news)
+        lay.addLayout(col, 1)
         self.setStyleSheet("QFrame#memberRow { border-radius: 6px; }"
                            "QFrame#memberRow:hover { background: palette(alternate-base); }")
         self.on_click = None
@@ -326,9 +415,9 @@ class MemberRow(QFrame):
             bits.append(f"{n} new gene{'' if n == 1 else 's'}")
         if k:
             bits.append(f"{k} to confirm")
-        if n and inc.get("when"):
-            bits.append(f"synced {inc['when']}")
-        return " · ".join(bits)
+        # no "synced just now" here (qian 2026-11-26); the hover card and the window
+        # behind the line say when
+        return ", ".join(bits)
 
     def tip(self) -> list[str]:
         r = self.row
@@ -359,7 +448,7 @@ class MemberRow(QFrame):
         if self.news is not None:
             lines.append("Click the line under the name to see the genes")
         lines.append("Click: blocks, progress and last actions. Right-click: more")
-        return [f"{r['name']} · {self.role_text()}", "\n".join(lines)]
+        return [f"{r['name']}, {self.role_text()}", "\n".join(lines)]
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         pos = event.globalPosition().toPoint()
@@ -547,7 +636,7 @@ class TeamSettingsDialog(QDialog):
                          f"{_n(len(managers), 'manager')}") if members else "",
              "Names and roles", "Manage…", "curator_names", shared),
             ("Block size", block_now, block_more, "Change…", "set_block_size", boss),
-            ("Working as", (f"{repo.user} · {'Manager' if boss else 'Curator'}"
+            ("Working as", (f"{repo.user}, {'Manager' if boss else 'Curator'}"
                             if shared else (repo.user if repo is not None else "")),
              f"Branch {repo.head}" if repo is not None else "",
              "Switch…", "switch_member", shared and len(members) > 1),
@@ -569,7 +658,7 @@ class TeamSettingsDialog(QDialog):
         now = (f"{_n(len(log), 'save point')}, last {_when(log[0].time)}"
                if log else "No save points yet")
         if points:
-            now += f" · {_n(len(points), 'team restore point')}"
+            now += f"; {_n(len(points), 'team restore point')}"
         rows.append(("History", now,
                      "Your save points and the whole team's restore points; restore "
                      "any of them", "Open…", "history", bool(log or points)))
@@ -620,6 +709,173 @@ class TeamSettingsDialog(QDialog):
         self.activateWindow()
 
     _busy = False
+
+
+def blocks_model(team, repo, t) -> dict:
+    """Every block for the Blocks window: ``rows`` (number, where, sequence, genes,
+    approved, confirmed, curator, finished, taken), ``size`` and the curators'
+    colours."""
+    blocks = team.blocks(repo)
+    if blocks is None:
+        return {"rows": [], "size": 0, "colors": {}}
+    claims = team.claims(repo, fresh=True)
+    genes = t.doc.genes if t is not None else {}
+    try:
+        confirmed = set(team.approval(t, repo)["confirmed"]) if t is not None else set()
+    except (VCSError, OSError, KeyError, AttributeError):
+        confirmed = set()
+    colors: dict[str, str] = {}
+    rows = []
+    for b in blocks.blocks:
+        held = claims.get(b.number)
+        who = held["name"] if held else ""
+        if who and who not in colors:
+            colors[who] = team.color_of(who, repo)
+        done = sum(1 for g in b.genes if g in genes and tl.gene_done(genes[g]))
+        rows.append({"number": b.number, "where": b.where() if b.spans else "",
+                     "seqid": b.spans[0][0] if b.spans else "", "genes": len(b.genes),
+                     "approved": done, "confirmed": sum(1 for g in b.genes if g in confirmed),
+                     "curator": who, "finished": bool(held and held.get("done")),
+                     "taken": (held or {}).get("taken", ""), "block": b})
+    return {"rows": rows, "size": blocks.size, "colors": colors}
+
+
+class BlockGrid(QWidget):
+    """The blocks in the Progress window (qian 2026-11-25): one rectangle per block
+    in block-number order, wrapping; filled from the left in its curator's colour
+    as its genes are approved, the curator's name under it. A click goes to the
+    block, hover tells where it is."""
+
+    W = 58
+    H = 22
+    NAME_H = 15
+    GAP_X = 10
+    GAP_Y = 8
+    PAD = 5
+
+    def __init__(self, rows: list[dict], colors: dict[str, str], parent=None) -> None:
+        super().__init__(parent)
+        self.rows = sorted(rows, key=lambda r: r["number"])
+        self.colors = colors
+        self.on_pick = None
+        self.selected = 0
+        self._cells: list[tuple[QRectF, dict]] = []
+        self.setMouseTracking(True)
+        self._layout(900)
+
+    def _layout(self, width: int) -> int:
+        sx, sy = self.W + self.GAP_X, self.H + self.NAME_H + self.GAP_Y
+        # whole pixels and a margin of PAD all round, so the ring of a picked block
+        # is the same on every side and never cut (qian 2026-11-25)
+        pad = self.PAD
+        per = max(1, int((width - 2 * pad + self.GAP_X) // sx))
+        self._cells = [(QRectF(pad + (i % per) * sx, pad + (i // per) * sy, self.W, self.H),
+                        r) for i, r in enumerate(self.rows)]
+        lines = (len(self.rows) + per - 1) // per
+        return 2 * pad + lines * sy
+
+    def hasHeightForWidth(self) -> bool:  # noqa: N802
+        return True
+
+    def heightForWidth(self, w: int) -> int:  # noqa: N802
+        return self._layout(w)
+
+    def rows_height(self, width: int, most: int) -> int:
+        """The height of the grid at ``width``, at most ``most`` lines of blocks."""
+        sy = self.H + self.NAME_H + self.GAP_Y
+        lines = max(1, (self._layout(width) - 2 * self.PAD) // sy)
+        return 2 * self.PAD + min(lines, most) * sy
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        h = self._layout(self.width())
+        if self.minimumHeight() != h:
+            self.setMinimumHeight(h)
+        super().resizeEvent(event)
+
+    def cell_at(self, pos) -> dict | None:
+        for rect, r in self._cells:
+            if rect.adjusted(-2, -2, 2, self.NAME_H).contains(pos):
+                return r
+        return None
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        r = self.cell_at(event.position())
+        self.setToolTip(block_tip(r) if r is not None else "")
+        self.setCursor(Qt.CursorShape.PointingHandCursor if r is not None
+                       else Qt.CursorShape.ArrowCursor)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        r = self.cell_at(event.position())
+        if r is not None:
+            self.selected = r["number"]
+            self.update()
+            if self.on_pick is not None:
+                self.on_pick(r)
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        from PySide6.QtGui import QPen
+
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        try:
+            pal = self.palette()
+            ink = pal.color(pal.ColorRole.WindowText)
+            muted = QColor(ink)
+            muted.setAlpha(140)
+            free = QColor(ink)
+            free.setAlpha(22)
+            small = rs.small_font(self)
+            p.setFont(small)
+            fm = p.fontMetrics()
+            for rect, r in self._cells:
+                who = r["curator"]
+                col = QColor(self.colors.get(who) or rs.ACCENT) if who else None
+                p.setPen(Qt.PenStyle.NoPen)
+                if col is None:
+                    p.setBrush(free)
+                    p.drawRoundedRect(rect, 4, 4)
+                else:
+                    light = QColor(col)
+                    light.setAlpha(55)
+                    p.setBrush(light)
+                    p.drawRoundedRect(rect, 4, 4)
+                    share = 1.0 if r["finished"] else (r["approved"] / r["genes"]
+                                                       if r["genes"] else 0.0)
+                    if share > 0:
+                        p.save()
+                        p.setClipRect(QRectF(rect.left(), rect.top(),
+                                             max(2.0, rect.width() * share), rect.height()))
+                        p.setBrush(col)
+                        p.drawRoundedRect(rect, 4, 4)
+                        p.restore()
+                # the block number inside, its curator under it
+                p.setPen(QColor("white") if col is not None and (
+                    r["finished"] or r["approved"] >= r["genes"] / 2) else muted)
+                p.drawText(rect, Qt.AlignmentFlag.AlignCenter,
+                           f"{r['number']}" + (" ✓" if r["finished"] else ""))
+                p.setPen(col.darker(115) if col is not None else muted)
+                p.drawText(QRectF(rect.left() - 3, rect.bottom() + 1, rect.width() + 6,
+                                  self.NAME_H),
+                           Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop,
+                           fm.elidedText(who, Qt.TextElideMode.ElideMiddle,
+                                         int(rect.width() + 6)) if who else "")
+                if r["number"] == self.selected:
+                    # a 2 px ring 2 px off the block on every side
+                    p.setBrush(Qt.BrushStyle.NoBrush)
+                    p.setPen(QPen(QColor(rs.ACCENT), 2))
+                    p.drawRoundedRect(rect.adjusted(-3, -3, 3, 3), 6, 6)
+        except Exception:                    # noqa: BLE001 - a Qt handler never raises
+            pass
+        finally:
+            p.end()
+
+
+def block_tip(r: dict) -> str:
+    who = (f"{r['curator']}" + (", finished" if r["finished"] else "")
+           if r["curator"] else "Free")
+    return (f"Block {r['number']} ({r['where']})\n{who}\n"
+            f"{r['approved']:,} of {r['genes']:,} genes approved"
+            f" ({_share(r['approved'], r['genes']) or '0%'}), {r['confirmed']:,} confirmed")
 
 
 class ConfirmDialog(QDialog):
@@ -684,7 +940,14 @@ class DangerDialog(QDialog):
         self.yes.clicked.connect(self.accept)
         foot.addWidget(self.cancel)
         foot.addWidget(self.yes)
-        self.resize(500, self.sizeHint().height())
+        # wrapped text gets the height it needs at this width: nothing is cut off
+        # (qian 2026-11-25)
+        wide = 520
+        for lab in (self.headline, self.text):
+            lab.setMinimumWidth(wide)
+            lab.setMinimumHeight(lab.heightForWidth(wide) + 4)
+        self.setMinimumWidth(wide + 80)
+        self.adjustSize()
         self.cancel.setFocus()
 
 
@@ -718,7 +981,7 @@ class SwitchMemberDialog(QDialog):
         grey = QColor(rs.muted(self))
         for r, row in enumerate(rows):
             role = "Manager" if row["role"] == tf.MANAGER else "Curator"
-            cells = (row["name"], role + (" · you now" if row["me"] else ""), row["where"])
+            cells = (row["name"], role + (" (you now)" if row["me"] else ""), row["where"])
             for col, text in enumerate(cells):
                 it = QTableWidgetItem(text)
                 if row["me"]:
@@ -909,6 +1172,7 @@ def report_model(team, repo, t) -> dict:
         row(key, p["name"])["role"] = p["role"]
     total = {"name": "Team", "genes": 0, "confirmed": 0, "transcripts": 0, "bp": 0}
     all_tx = all_bp = 0
+    days: list[tuple[str, str]] = []
     for gid, g in doc.genes.items():
         span = max(0, int(g.end) - int(g.start))
         all_bp += span
@@ -927,27 +1191,312 @@ def report_model(team, repo, t) -> dict:
                 x["genes"] += 1
                 x["confirmed"] += gid in confirmed
                 x["bp"] += span
+            # the day the gene was done: its last transcript's approval
+            day = max((str(x.attrs.get(tl.APPROVED_AT, ""))[:10] for x in g.transcripts),
+                      default="")
+            if day:
+                days.append((day, r["name"]))
     order = sorted(rows.items(), key=lambda kv: (kv[0] == "", kv[0] not in names,
                                                  -kv[1]["genes"], kv[1]["name"].lower()))
     people = [r for k, r in order if k in names or r["genes"] or r["transcripts"]]
+    try:
+        blocks = team.blocks(repo)
+    except (VCSError, OSError):
+        blocks = None
     return {"people": people, "team": total, "genes_all": len(doc.genes),
-            "transcripts_all": all_tx, "bp_all": all_bp, "genome_bp": team.genome_bp()}
+            "transcripts_all": all_tx, "bp_all": all_bp, "genome_bp": team.genome_bp(),
+            "days": sorted(days), "blocks_all": None if blocks is None else len(blocks)}
+
+
+class ProgressCharts(QWidget):
+    """The plots on top of the Progress window (qian 2026-11-25): the team's genes
+    and gene length done, each person's genes (the confirmed part darker), and the
+    genes approved over time, the team and each person."""
+
+    LEFT_W = 110
+
+    def __init__(self, model: dict, colors: dict[str, str], parent=None) -> None:
+        super().__init__(parent)
+        self.model = model
+        self.colors = colors
+        n = len(model["people"])
+        self.setMinimumHeight(max(200, 64 + 20 * n))
+
+    def color(self, name: str) -> QColor:
+        return QColor(self.colors.get(name) or rs.ACCENT)
+
+    # --- painting
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        try:
+            w, h = self.width(), self.height()
+            gap = 18
+            cw = (w - 2 * gap) / 3
+            for i, draw in enumerate((self._team, self._people, self._time)):
+                r = QRectF(i * (cw + gap), 0, cw, h)
+                self._panel(p, r)
+                draw(p, r.adjusted(12, 8, -12, -10))
+        except Exception:                    # noqa: BLE001 - a Qt handler never raises
+            pass
+        finally:
+            p.end()
+
+    def _ink(self) -> tuple[QColor, QColor, QColor]:
+        pal = self.palette()
+        text = pal.color(pal.ColorRole.WindowText)
+        muted = QColor(text)
+        muted.setAlpha(150)
+        track = QColor(text)
+        track.setAlpha(28)
+        return text, muted, track
+
+    def _panel(self, p: QPainter, r: QRectF) -> None:
+        pal = self.palette()
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(pal.color(pal.ColorRole.Base))
+        p.drawRoundedRect(r, 8, 8)
+
+    def _title(self, p: QPainter, r: QRectF, text: str) -> float:
+        ink, _m, _t = self._ink()
+        f = QFont(self.font())
+        f.setWeight(QFont.Weight.DemiBold)
+        p.setFont(f)
+        p.setPen(ink)
+        p.drawText(QRectF(r.left(), r.top(), r.width(), 20),
+                   Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, text)
+        p.setFont(rs.small_font(self))
+        return r.top() + 26
+
+    def _bar(self, p: QPainter, r: QRectF, parts: list[tuple[float, QColor]],
+             total: float, track: QColor) -> None:
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(track)
+        p.drawRoundedRect(r, 3, 3)
+        if total <= 0:
+            return
+        # one bar: only its outer ends are round, the parts meet straight with no
+        # gap (qian 2026-11-25)
+        widths = [max(2.0, r.width() * n / total) if n > 0 else 0.0 for n, _c in parts]
+        filled = QRectF(r.left(), r.top(), min(r.width(), sum(widths)), r.height())
+        x = r.left()
+        for (n, col), ww in zip(parts, widths):
+            if ww <= 0:
+                continue
+            p.save()
+            p.setClipRect(QRectF(x, r.top(), ww, r.height()))
+            p.setBrush(col)
+            p.drawRoundedRect(filled, 3, 3)
+            p.restore()
+            x += ww
+
+    def parts(self) -> list[tuple[str, int, QColor]]:
+        """The pie's slices: genes confirmed, approved (not confirmed yet), not yet."""
+        m = self.model
+        t = m["team"]
+        # shades of the text colour, never a member's colour (qian 2026-11-25:
+        # green and blue read as Jiangzhao and Anna)
+        ink, _m, _track = self._ink()
+
+        def shade(alpha: int) -> QColor:
+            c = QColor(ink)
+            c.setAlpha(alpha)
+            return c
+
+        return [("Confirmed", t["confirmed"], shade(235)),
+                ("Approved", max(0, t["genes"] - t["confirmed"]), shade(120)),
+                ("Not yet", max(0, m["genes_all"] - t["genes"]), shade(32))]
+
+    def _team(self, p: QPainter, r: QRectF) -> None:
+        """A pie of the team's genes (qian 2026-11-25: the bars are on the Team page
+        already)."""
+        m = self.model
+        ink, muted, _track = self._ink()
+        y = self._title(p, r, "Team genes")
+        parts = self.parts()
+        total = sum(n for _w, n, _c in parts)
+        d = min(r.bottom() - y - 4, r.width() * 0.45)
+        pie = QRectF(r.left(), y + (r.bottom() - y - d) / 2, d, d)
+        p.setPen(Qt.PenStyle.NoPen)
+        if total <= 0:
+            p.setBrush(parts[-1][2])
+            p.drawEllipse(pie)
+        else:
+            at = 90 * 16
+            for k, (_w, n, col) in enumerate(parts):
+                if n <= 0:
+                    continue
+                span = -max(16, round(360 * 16 * n / total))
+                if k == len(parts) - 1 or all(x[1] <= 0 for x in parts[k + 1:]):
+                    span = -(360 * 16 - (90 * 16 - at))     # close the circle
+                p.setBrush(col)
+                p.drawPie(pie, at, span)
+                at += span
+        # the hole, with the share done in it
+        pal = self.palette()
+        hole = pie.adjusted(d * 0.22, d * 0.22, -d * 0.22, -d * 0.22)
+        p.setBrush(pal.color(pal.ColorRole.Base))
+        p.drawEllipse(hole)
+        f = QFont(self.font())
+        f.setWeight(QFont.Weight.DemiBold)
+        p.setFont(f)
+        p.setPen(ink)
+        p.drawText(hole, Qt.AlignmentFlag.AlignCenter,
+                   _share(parts[0][1] + parts[1][1], total) or "0%")
+        p.setFont(rs.small_font(self))
+        # the legend, with the numbers
+        x = pie.right() + 14
+        ly = pie.center().y() - 3 * 22 / 2
+        for word, n, col in parts:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(col)
+            p.drawRoundedRect(QRectF(x, ly + 4, 10, 10), 2, 2)
+            p.setPen(ink)
+            p.drawText(QRectF(x + 16, ly - 1, r.right() - x - 16, 20),
+                       Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, word)
+            p.setPen(muted)
+            p.drawText(QRectF(x + 16, ly - 1, r.right() - x - 16, 20),
+                       Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                       f"{n:,}")
+            ly += 22
+        p.setPen(muted)
+        p.drawText(QRectF(x, ly + 2, r.right() - x, 18),
+                   Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                   f"of {m['genes_all']:,} genes")
+
+    def _people(self, p: QPainter, r: QRectF) -> None:
+        ink, muted, track = self._ink()
+        y = self._title(p, r, "Genes approved by person")
+        people = self.model["people"]
+        if not people:
+            return
+        top = max(1, max(x["genes"] for x in people))
+        fm = p.fontMetrics()
+        left = min(self.LEFT_W, r.width() * 0.4)
+        nw = max(fm.horizontalAdvance(f"{x['genes']:,}") for x in people) + 6
+        bw = max(10.0, r.width() - left - nw)
+        for x in people:
+            p.setPen(ink)
+            p.drawText(QRectF(r.left(), y, left - 6, 16),
+                       Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                       fm.elidedText(x["name"], Qt.TextElideMode.ElideMiddle, int(left - 6)))
+            col = self.color(x["name"])
+            light = QColor(col)
+            light.setAlpha(110)
+            self._bar(p, QRectF(r.left() + left, y + 3, bw, 10),
+                      [(x["confirmed"], col), (x["genes"] - x["confirmed"], light)],
+                      top, track)
+            p.setPen(muted)
+            p.drawText(QRectF(r.right() - nw, y, nw, 16),
+                       Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                       f"{x['genes']:,}")
+            y += 20
+        p.setPen(muted)
+        p.drawText(QRectF(r.left(), y + 2, r.width(), 16),
+                   Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                   "Darker part: confirmed by a manager")
+
+    def series(self) -> tuple[list[str], dict[str, list[int]]]:
+        """Days with work, and the running count of genes approved by each day:
+        "Team" and each person."""
+        days = sorted({d for d, _n in self.model["days"]})
+        out: dict[str, list[int]] = {"Team": [0] * len(days)}
+        at = {d: i for i, d in enumerate(days)}
+        for d, name in self.model["days"]:
+            for key in ("Team", name):
+                out.setdefault(key, [0] * len(days))[at[d]] += 1
+        for key, xs in out.items():
+            run = 0
+            for i, n in enumerate(xs):
+                run += n
+                xs[i] = run
+        return days, out
+
+    def _time(self, p: QPainter, r: QRectF) -> None:
+        ink, muted, track = self._ink()
+        y = self._title(p, r, "Genes approved over time")
+        days, series = self.series()
+        box = QRectF(r.left() + 30, y + 4, r.width() - 34, r.bottom() - y - 44)
+        if not days:
+            p.setPen(muted)
+            p.drawText(box, Qt.AlignmentFlag.AlignCenter, "No approved genes yet")
+            return
+        top = max(1, series["Team"][-1])
+        p.setPen(track)
+        for v in sorted({0, top // 2, top} if top >= 4 else {0, top}):
+            yy = box.bottom() - box.height() * v / top
+            p.drawLine(int(box.left()), int(yy), int(box.right()), int(yy))
+            p.setPen(muted)
+            p.drawText(QRectF(r.left(), yy - 8, 26, 16),
+                       Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                       f"{v:,}")
+            p.setPen(track)
+        n = len(days)
+
+        def pt(i: int, v: int):
+            from PySide6.QtCore import QPointF
+
+            x = box.left() + (box.width() * i / (n - 1) if n > 1 else box.width() / 2)
+            return QPointF(x, box.bottom() - box.height() * v / top)
+
+        from PySide6.QtGui import QPen
+
+        order = [k for k in series if k != "Team"] + ["Team"]
+        for key in order:
+            xs = series[key]
+            col = ink if key == "Team" else self.color(key)
+            pen = QPen(col, 2.2 if key == "Team" else 1.6)
+            p.setPen(pen)
+            if n == 1:
+                p.setBrush(col)
+                p.drawEllipse(pt(0, xs[0]), 3, 3)
+                continue
+            path = QPainterPath(pt(0, xs[0]))
+            for i in range(1, n):
+                path.lineTo(pt(i, xs[i]))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPath(path)
+        p.setPen(muted)
+        p.drawText(QRectF(box.left(), box.bottom() + 4, box.width(), 16),
+                   Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, days[0])
+        if n > 1:
+            p.drawText(QRectF(box.left(), box.bottom() + 4, box.width(), 16),
+                       Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, days[-1])
+        # which line is whose
+        x, ly = r.left(), box.bottom() + 24
+        fm = p.fontMetrics()
+        for key in ["Team"] + [k for k in series if k != "Team"]:
+            col = ink if key == "Team" else self.color(key)
+            tw = fm.horizontalAdvance(key)
+            if x + 18 + tw > r.right():
+                break
+            p.setPen(QPen(col, 2.2))
+            p.drawLine(int(x), int(ly + 8), int(x + 12), int(ly + 8))
+            p.setPen(muted)
+            p.drawText(QRectF(x + 16, ly, tw + 2, 16),
+                       Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, key)
+            x += 16 + tw + 12
 
 
 class ReportDialog(QDialog):
-    """Progress report: one row per person and one for the team; genes, confirmed,
-    transcripts and the share of the genome, each with what it is a share of."""
+    """Progress (one window since qian 2026-11-25, was Progress and Progress
+    report): plots, then one row per person, the team, and the totals; genes,
+    transcripts, confirmed, length and the share of the genome, blocks, last active."""
+
+    MAX_PEOPLE = 8                      # members shown before the table scrolls
 
     HEAD = (("Person", ""),
             ("Genes approved", "Genes whose every transcript is approved, credited to who "
                                "approved them. The percentage is of all genes"),
-            ("Confirmed", "Of those, the genes a manager confirmed. The percentage is of "
-                          "all genes"),
             ("Transcripts approved", "Approved transcripts. The percentage is of all "
                                      "transcripts"),
+            ("Confirmed", "Of the approved genes, those a manager confirmed. The "
+                          "percentage is of all genes"),
             ("Length of those genes", "Summed length of the approved genes, start to end. "
                                       "The percentage is of the summed length of all genes"),
-            ("Of the genome", "That length as a share of the whole genome sequence"))
+            ("Of the genome", "That length as a share of the whole genome sequence"),
+            ("Blocks", "Blocks of genes the person took"),
+            ("Last active", "When the person last used the app"))
 
     def __init__(self, parent, model: dict, team=None, people: dict | None = None) -> None:
         super().__init__(parent)
@@ -956,16 +1505,19 @@ class ReportDialog(QDialog):
         # progress window opens from their row here
         self.team = team
         self.people = people or {}          # name -> their row of progress_model
-        self.setWindowTitle("Progress report")
-        body, foot, c = tl._help_frame(
-            self, "Progress report",
-            f"{m['genes_all']:,} genes · {m['transcripts_all']:,} transcripts · "
-            f"genes cover {tl.mb(m['bp_all'])}"
-            + (f" of a {tl.mb(m['genome_bp'])} genome" if m["genome_bp"] else "")
-            + ". Counted on your copy: everyone's work up to your last Sync."
-            + (" Double-click a person for their progress in detail."
-               if self.people else ""))
-        self.rows = [self.cells(r) for r in m["people"]] + [self.cells(m["team"])]
+        self.setWindowTitle("Progress")
+        # no grey line under the title (qian 2026-11-25)
+        body, foot, c = tl._help_frame(self, "Progress", "")
+        colors = {}
+        for r in m["people"]:
+            row_ = self.people.get(r["name"])
+            if row_ is not None and row_.get("color"):
+                colors[r["name"]] = row_["color"]
+        self.charts = ProgressCharts(m, colors, self)
+        body.addWidget(self.charts)
+        # the team's numbers and the totals on rows of their own (qian 2026-11-25)
+        self.rows = ([self.cells(r) for r in m["people"]] + [self.cells(m["team"])]
+                     + [self.total_cells()])
         self.table = QTableWidget(len(self.rows), len(self.HEAD), self)
         self.table.setHorizontalHeaderLabels([h for h, _tip in self.HEAD])
         self.table.verticalHeader().setVisible(False)
@@ -981,50 +1533,82 @@ class ReportDialog(QDialog):
             + "QTableWidget { selection-background-color: rgba(61,123,224,0.18);"
               " selection-color: palette(text); }")
         head = self.table.horizontalHeader()
-        head.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        head.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        head.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        head.setStretchLastSection(True)
         for col, (_h, tip) in enumerate(self.HEAD):
             self.table.horizontalHeaderItem(col).setToolTip(tip)
         bold = QFont(self.table.font())
         bold.setWeight(QFont.Weight.DemiBold)
+        grey = QColor(c["muted"])
         for r, cells in enumerate(self.rows):
             for col, text in enumerate(cells):
                 it = QTableWidgetItem(text)
                 it.setToolTip(self.HEAD[col][1])
-                if r == len(self.rows) - 1:
+                if r == len(self.rows) - 2:
                     it.setFont(bold)
+                elif r == len(self.rows) - 1:
+                    it.setForeground(grey)
+                    it.setToolTip("All genes, transcripts and blocks, and the genome length")
                 if self.person_at(r) is None:
                     it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsSelectable)
                 elif col == 0:
                     it.setToolTip("Double-click: their progress in detail. "
                                   "Right-click: more")
                 self.table.setItem(r, col, it)
-        body.addWidget(self.table, 1)
-        note = QLabel("Approved: every transcript of the gene is approved. Confirmed: a "
-                      "manager agreed. The Team page itself shows live numbers, which can "
-                      "be ahead of this table until you Sync.", self)
-        note.setWordWrap(True)
-        note.setFont(rs.small_font(self))
-        note.setStyleSheet(f"color: {c['muted'].name()};")
-        body.addWidget(note)
+        # the table as tall as its rows (no grey note under it, qian 2026-11-25)
+        # up to 8 members (+ Team and Total) without a scroll bar (qian 2026-11-25)
+        self.table.setFixedHeight(self.table.horizontalHeader().sizeHint().height() + 6
+                                  + 24 * min(len(self.rows), self.MAX_PEOPLE + 2))
+        body.addWidget(self.table)
+        # every block under the table: who took it and how far it is; many blocks
+        # scroll inside their area, which grows with the window (qian 2026-11-25)
+        self.blocks = None
+        brows = (m.get("block_rows") or {}).get("rows") or []
+        if brows:
+            bcolors = dict((m.get("block_rows") or {}).get("colors") or {})
+            bcolors.update(colors)
+            head = QLabel(f"Blocks ({len(brows):,})", self)
+            head.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+            f = QFont(head.font())
+            f.setWeight(QFont.Weight.DemiBold)
+            head.setFont(f)
+            body.addWidget(head)
+            self.blocks = BlockGrid(brows, bcolors, self)
+            self.blocks.on_pick = self.go_to_block
+            from PySide6.QtWidgets import QScrollArea
+
+            area = QScrollArea(self)
+            area.setWidgetResizable(True)
+            area.setFrameShape(QFrame.Shape.NoFrame)
+            area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            area.setWidget(self.blocks)
+            # the area takes any spare height of the window, and the blocks start at
+            # its top: no gaps above or below the heading (qian 2026-11-25)
+            # as tall as its blocks, at most 3 lines; more scroll (qian 2026-11-25)
+            area.setFixedHeight(self.blocks.rows_height(930, 3) + 2)
+            area.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+            self.block_area = area
+            body.addWidget(area)
         self.copy = tl._help_button("Copy table", self, c)
         self.copy.clicked.connect(
             lambda: QGuiApplication.clipboard().setText(self.table_text()))
-        self.show_person = tl._help_button("Show their progress", self, c)
-        self.show_person.clicked.connect(lambda: self.open_row(self.table.currentRow()))
-        self.show_person.setVisible(bool(self.people))
-        self.show_person.setEnabled(False)
-        self.table.itemSelectionChanged.connect(self._update)
+        # no "Show their progress" button: a double-click on a member opens their
+        # window (qian 2026-11-25)
         self.table.cellDoubleClicked.connect(lambda r, _c: self.open_row(r))
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._menu)
         close = tl._help_button("Close", self, c)
         close.clicked.connect(self.accept)
-        foot.addWidget(self.show_person)
         foot.addWidget(self.copy)
         foot.addStretch(1)
         foot.addWidget(close)
-        self.resize(820, min(560, 250 + 24 * len(self.rows)))
+        # the window as tall as what it shows (qian 2026-11-25)
+        self.resize(980, 100)
+        self.resize(980, self.sizeHint().height())
+
+    def go_to_block(self, r: dict) -> None:
+        if self.team is not None and r.get("block") is not None and r["block"].spans:
+            self.team._go_to_block(r["block"])
 
     def person_at(self, r: int) -> dict | None:
         """The person of a table row (None: the Team row, or work with no name)."""
@@ -1032,10 +1616,6 @@ class ReportDialog(QDialog):
         if not 0 <= r < len(people):
             return None
         return self.people.get(people[r]["name"])
-
-    def _update(self) -> None:
-        rows = {i.row() for i in self.table.selectedItems()}
-        self.show_person.setEnabled(any(self.person_at(r) is not None for r in rows))
 
     def open_row(self, r: int) -> None:
         row = self.person_at(r)
@@ -1055,15 +1635,42 @@ class ReportDialog(QDialog):
             share = _share(n, total)
             return (text or f"{n:,}") + (f"  ({share})" if share else "")
 
+        blocks = last = ""
+        person = self.people.get(r["name"])
+        if person is not None and person.get("person") is not None:
+            p = person["person"]
+            n = len(p.get("blocks") or [])
+            blocks = f"{n} block{'' if n == 1 else 's'}"
+            last = ("now" if p.get("me") else _ago_text(p.get("last", "")))
+        elif r is m["team"] and m.get("blocks_all") is not None:
+            taken = sum(len((x.get("person") or {}).get("blocks") or [])
+                        for x in self.people.values())
+            blocks = f"{taken} block{'' if taken == 1 else 's'}"
         return [r["name"] + (" (manager)" if r.get("role") == tf.MANAGER else ""),
-                of(r["genes"], m["genes_all"]), of(r["confirmed"], m["genes_all"]),
+                of(r["genes"], m["genes_all"]),
                 of(r["transcripts"], m["transcripts_all"]),
+                of(r["confirmed"], m["genes_all"]),
                 of(r["bp"], m["bp_all"], tl.mb(r["bp"])),
-                _share(r["bp"], m["genome_bp"]) or "no genome length"]
+                _share(r["bp"], m["genome_bp"]) or "no genome length", blocks, last]
+
+    def total_cells(self) -> list[str]:
+        """What the shares are of: all genes, transcripts, their length, the genome
+        and the blocks."""
+        m = self.model
+        return ["Total", f"{m['genes_all']:,}", f"{m['transcripts_all']:,}", "",
+                tl.mb(m["bp_all"]), tl.mb(m["genome_bp"]) if m["genome_bp"] else "",
+                (f"{m['blocks_all']:,} blocks" if m.get("blocks_all") is not None else ""),
+                ""]
 
     def table_text(self) -> str:
         return "\n".join("\t".join(x) for x in
                          [[h for h, _t in self.HEAD]] + self.rows)
+
+
+def _ago_text(when: str) -> str:
+    from genomebrowser.widgets.team_ui import _ago
+
+    return _ago(when) if when else ""
 
 
 def open_report(team) -> None:
@@ -1072,7 +1679,12 @@ def open_report(team) -> None:
     if t is None or repo is None:
         return
     people = {r["name"]: r for r in progress_model(team, repo, t)["people"]}
-    ReportDialog(team.owner, report_model(team, repo, t), team, people).exec()
+    m = report_model(team, repo, t)
+    try:
+        m["block_rows"] = blocks_model(team, repo, t)
+    except (VCSError, OSError):
+        m["block_rows"] = {}
+    ReportDialog(team.owner, m, team, people).exec()
 
 
 def person_model(team, repo, t, name: str) -> dict:
@@ -1143,7 +1755,7 @@ def person_model(team, repo, t, name: str) -> dict:
 
 class PersonDialog(QDialog):
     """A click on a person: their numbers, their blocks with how far each is, and
-    what they did lately. "Go to block" is the only way from here to the genome."""
+    what they did lately. A double-click on a block goes to it."""
 
     def __init__(self, team, row: dict, model: dict) -> None:
         super().__init__(team.owner)
@@ -1156,7 +1768,7 @@ class PersonDialog(QDialog):
         elif row.get("live"):
             bits.append("working now")
         bits.append("counted on your copy, up to your last Sync")
-        body, foot, c = tl._help_frame(self, m["name"], " · ".join(bits))
+        body, foot, c = tl._help_frame(self, m["name"], ", ".join(bits))
         muted = f"color: {c['muted'].name()};"
         base = m["own"] or m["genes_all"]
         tiles = QHBoxLayout()
@@ -1201,7 +1813,7 @@ class PersonDialog(QDialog):
             "not done yet")
         body.addWidget(self.bar)
         self.more = QLabel(
-            f"{_n(m['transcripts'], 'transcript')} approved · their approved genes cover "
+            f"{_n(m['transcripts'], 'transcript')} approved; their approved genes cover "
             f"{tl.mb(m['bp'])}"
             + (f" ({_share(m['bp'], m['genome_bp'])} of the genome)" if m["genome_bp"] else ""),
             self)
@@ -1236,7 +1848,6 @@ class PersonDialog(QDialog):
                      "finished" if b["done"] else "")
             for col, text in enumerate(cells):
                 self.table.setItem(r, col, QTableWidgetItem(text))
-        self.table.itemSelectionChanged.connect(self._update)
         self.table.itemDoubleClicked.connect(lambda _i: self._go())
         self.table.setVisible(bool(m["blocks"]))
         self.table.setMaximumHeight(34 + 24 * min(8, max(1, len(m["blocks"]))))
@@ -1247,27 +1858,19 @@ class PersonDialog(QDialog):
         self.no_blocks.setVisible(not m["blocks"])
         body.addWidget(self.no_blocks)
         head("LATELY")
-        self.lately = QLabel("\n".join(f"{text} · {ago}" if ago else text
+        self.lately = QLabel("\n".join(f"{text} ({ago})" if ago else text
                                        for text, ago in m["events"]) or "Nothing yet.", self)
         self.lately.setFont(rs.small_font(self))
         self.lately.setStyleSheet(muted)
         self.lately.setWordWrap(True)
         body.addWidget(self.lately)
         body.addStretch(1)
-        self.go = tl._help_button("Go to block", self, c)
-        self.go.setToolTip("Show the selected block in the browser")
-        self.go.clicked.connect(self._go)
+        # no "Go to block" button (qian 2026-11-25); a double-click on a block goes
         close = tl._help_button("Close", self, c)
         close.clicked.connect(self.accept)
-        foot.addWidget(self.go)
         foot.addStretch(1)
         foot.addWidget(close)
-        self.go.setVisible(bool(m["blocks"]))
         self.resize(640, self.sizeHint().height())
-        self._update()
-
-    def _update(self) -> None:
-        self.go.setEnabled(bool(self.table.selectedItems()))
 
     def _go(self) -> None:
         rows = sorted({i.row() for i in self.table.selectedItems()})
@@ -1442,11 +2045,16 @@ class TeamPanel(QWidget):
         self.report_link.setStyleSheet(f"color: {rs.muted(self)};")
         self.report_link.setCursor(Qt.CursorShape.PointingHandCursor)
         self.report_link.mousePressEvent = lambda _e: open_report(self.team)
-        self.hints.bind(self.report_link, "Progress report",
+        self.hints.bind(self.report_link, "Progress",
                         "Genes, transcripts and genome share for each member and for the "
                         "team. Select a member's row to see their progress in detail.")
         trow.addWidget(self.report_link, 0)
         pb.addLayout(trow)
+        # a click on the percentage, the line next to it or the bar opens the
+        # Progress window too (qian 2026-11-25)
+        for w in (self.percent, self.total, self.team_bar):
+            w.setCursor(Qt.CursorShape.PointingHandCursor)
+            w.mousePressEvent = self._open_progress
         self.hints.bind(self.total2, "Reading the numbers",
                         "The big percentage: approved genes of all genes in the "
                         "annotation. A gene is approved when every transcript of it is.\n"
@@ -1543,6 +2151,10 @@ QFrame#todoLine { background: palette(midlight); border: none; }
 """)
 
     # ------------------------------------------------------------------ small parts
+
+    def _open_progress(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            open_report(self.team)
 
     def _tick(self) -> None:
         if self.isVisible() and self.team.repo() is not None:
@@ -1650,6 +2262,8 @@ QFrame#todoLine { background: palette(midlight); border: none; }
         people = self.model.get("people", [])
         from genomebrowser.widgets import team_ui
 
+        if hasattr(team, "_update_badge"):
+            team._update_badge()         # the Team tab's number follows what is shown
         key = repr([(r["name"], r["role"], r["me"], r["joined"], r["live"], r["color"],
                      r["blocks"], r["line"],
                      (r["incoming"] or {}).get("genes"), (r["incoming"] or {}).get("when"),
@@ -1674,7 +2288,7 @@ QFrame#todoLine { background: palette(midlight); border: none; }
             self.hints.bind(row, *row.tip())
             self.mates.addWidget(row)
             self.member_rows.append(row)
-        self.members_head.setText(f"Members · {len(people)}")
+        self.members_head.setText(f"Members ({len(people)})")
 
     def _shared_menu(self, global_pos) -> None:
         """Right-click on your name: the shared file in Finder, or its path."""
@@ -1752,13 +2366,14 @@ QFrame#todoLine { background: palette(midlight); border: none; }
         if two and not n:
             others = sorted({w for x in two for w in (x.shown_by, x.kept_by)
                              if clean_name(w).lower() != clean_name(info["me"]).lower()})
-            out.append((f"{'gene' if len(two) == 1 else 'genes'} in two versions"
+            # called a Sync conflict (qian 2026-11-26)
+            out.append((f"Sync conflict{'' if len(two) == 1 else 's'}"
                         + (f" (with {', '.join(others)})" if others else ""),
                         len(two), rs.VIOLET, act(team.resolve)))
         rest = len(state["two"]) - len(two)
         if rest:
-            out.append((f"{'gene' if rest == 1 else 'genes'} in two versions, for their "
-                        "curators", rest, rs.VIOLET, act(team.resolve)))
+            out.append((f"Sync conflict{'' if rest == 1 else 's'} for their curators",
+                        rest, rs.VIOLET, act(team.resolve)))
         ap = team.approval(team._track(), repo)
         # genes returned to you are on the status line under Sync (qian 2026-11-25)
         if ap["waiting"] and repo.remote and team.is_manager(repo):
@@ -1846,7 +2461,7 @@ QFrame#todoLine { background: palette(midlight); border: none; }
             bits.append("New work from " + ", ".join(names))
             if color == rs.GREEN:
                 color = rs.VIOLET
-        text = " · ".join(bits) or "Up to date"
+        text = "; ".join(bits) or "Up to date"
         self.status.setText(text)
         self.status_dot.setStyleSheet(f"background: {color}; border-radius: 3px;")
         more = []
@@ -1877,7 +2492,7 @@ QFrame#todoLine { background: palette(midlight); border: none; }
         self.percent.setText(f"{pct(m['done'], m['total'])}%")
         self.total.setText(f"{m['done']:,} of {m['total']:,} genes approved")
         wait = m["done"] - m["confirmed"]
-        self.total2.setText(f"{m['confirmed']:,} confirmed · {wait:,} waiting")
+        self.total2.setText(f"{m['confirmed']:,} confirmed; {wait:,} waiting")
         pieces = []
         for r in m["people"]:
             w = r["genes"] - r["confirmed"]

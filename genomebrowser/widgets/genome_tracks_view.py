@@ -566,6 +566,9 @@ def wrap_track_name(fm: QFontMetrics, name: str, width: int, max_lines: int) -> 
     return lines
 
 
+from genomebrowser.widgets import signal_extras as _sx  # noqa: E402 (ChIP-seq extras)
+
+
 def _is_signal(t) -> bool:
     return getattr(t, "kind", None) == gt.KIND_SIGNAL
 
@@ -596,14 +599,23 @@ _TRANSCRIPT_KINDS = {"mrna", "transcript", "ncrna", "lnc_rna", "lncrna", "mirna"
                      "snorna", "trna", "rrna", "primary_transcript", "pseudogenic_transcript"}
 
 
-def _status_name(it, confirmed) -> str:
+def _status_name(it, confirmed, names=None) -> str:
     """A model's name with its status: "… · Confirmed" for a confirmed gene's
-    approved transcript (the item says "… · Approved")."""
+    approved transcript (the item says "… · Approved"), then the team name the gene
+    shows, if any ("… · Anna", "… · Two versions: Anna, Bob"; qian 2026-11-26)."""
     name = it.name
-    if confirmed and it.info.get("Parent") in confirmed:
-        for tag in (" · Approved", " · Finished"):
+    parent = it.info.get("Parent")
+    if confirmed and parent in confirmed:
+        for tag in (", Approved", ", Finished"):
             if name.endswith(tag):
-                return name[:-len(tag)] + " · Confirmed"
+                name = name[:-len(tag)] + ", Confirmed"
+                break
+    tid = it.info.get("_tid")
+    if names and tid and tid in names:
+        # one transcript of a Sync conflict shown as two: whose version it is
+        name += ", " + names[tid]
+    elif names and parent in names:
+        name += ", " + names[parent]
     return name
 
 
@@ -692,6 +704,10 @@ def _shade(color: QColor, how: str, factor: int) -> QColor:
 def _type_color(kind: str, custom: dict[str, str]) -> QColor:
     if kind in custom:
         return QColor(custom[kind])
+    if kind == "peak":                  # ChIP / ATAC peaks: the colour scheme's peak colour
+        from genomebrowser.widgets.signal_extras import peak_color
+
+        return peak_color()
     from genomebrowser.backends.gff_features import _feature_color
 
     return QColor(_feature_color(kind or "feature"))
@@ -1713,7 +1729,8 @@ class GenomeTracksMixin:
             return
         a, b = self.bp_at(x0), max(self.bp_at(x0) + 1, self.bp_at(x1))
         vals = t.signal(m.ref_id, a, b, n)
-        lo, hi = self._signal_scale(t, vals)
+        # shared autoscale and the overlaid control count in the range
+        lo, hi = self._signal_scale(t, _sx.scale_values(self, t, vals, a, b, n))
         self._signal_range = getattr(self, "_signal_range", {})
         self._signal_range[id(t)] = (lo, hi)
         scale = str(t.settings.get("coverage_scale", "linear"))
@@ -1744,6 +1761,9 @@ class GenomeTracksMixin:
             pts.append(QPointF(x0 + r1, zero_y))
             p.drawPolygon(QPolygonF(pts))
         p.setBrush(Qt.BrushStyle.NoBrush)
+        # a control (input) track as a line over the bars, on the same axis
+        _sx.paint_overlay(self, p, t, x0, a, b, n, lambda u: bot_y - (
+            self._signal_fold(np.clip(u, lo, hi), scale) - flo) / (fhi - flo) * (bot_y - top_y))
         # the numbers again, over the bars (as the coverage strip draws them)
         self._paint_signal_ticks(p, x0, top, h, lo, hi, flo, fhi, scale)
 
@@ -2086,8 +2106,8 @@ class GenomeTracksMixin:
                 lines.append(f"{k} {it.info[k]}")
         if len(t.samples):
             counts = np.bincount(gts[i], minlength=5)
-            lines.append(f"het {counts[gt.GT_HET]:,} · hom var {counts[gt.GT_HOMALT]:,} · "
-                         f"hom ref {counts[gt.GT_HOMREF]:,} · no call {counts[gt.GT_NOCALL]:,}")
+            lines.append(f"het {counts[gt.GT_HET]:,}; hom var {counts[gt.GT_HOMALT]:,}; "
+                         f"hom ref {counts[gt.GT_HOMREF]:,}; no call {counts[gt.GT_NOCALL]:,}")
         return "\n".join(lines)
 
     # ---------------------------------------------------------------- save image
@@ -3786,6 +3806,13 @@ class GenomeTracksMixin:
                 confirmed = frozenset(got(t) or ()) if got is not None else frozenset()
             except Exception:  # noqa: BLE001 - only the word and colour are lost
                 confirmed = frozenset()
+        team_names: dict = {}
+        if editable and labels:
+            try:
+                got = getattr(self, "curator_labels", None)
+                team_names = dict(got(t) or {}) if got is not None else {}
+            except Exception:  # noqa: BLE001 - only the names are lost
+                team_names = {}
         x_of = self._x_mapper()
         cx0 = getattr(self, "_cx0", self.label_w)
         cx1 = getattr(self, "_cx1", None)
@@ -3803,6 +3830,8 @@ class GenomeTracksMixin:
             color = kind_color.get(it.kind)
             if color is None:
                 color = kind_color[it.kind] = _type_color(it.kind, colors)
+            if it.kind == "peak":
+                color = _sx.shaded(color, it, base)     # weak peaks lighter
             # Same strand colours as the editing track for gene / transcript models
             # (plain GFF used to keep type greens for mRNA / exon leftovers).
             geneish = (editable or _is_gene_model(it)
@@ -3820,6 +3849,8 @@ class GenomeTracksMixin:
                 self._draw_feature(p, it, x0, x1, y, body_h, color, squished,
                                    ticks=bool(st["arrows"]), x_of=x_of,
                                    editable=editable or geneish)
+                if it.kind == "peak":
+                    _sx.paint_summit(p, it, x_of, y, body_h)
             if shapes and it.info.get("_new_introns"):
                 # the grey model's introns the current model lacks: a blue band with
                 # end ticks, so where the isoform differs is plain to see (qian)
@@ -3841,7 +3872,7 @@ class GenomeTracksMixin:
                 p.setPen(QPen(GENE_SELECTED, 1.5, Qt.PenStyle.DashLine))
                 p.setBrush(Qt.BrushStyle.NoBrush)
                 p.drawRect(QRectF(x0 - 2, y, x1 - x0 + 4, body_h + 2))
-            name = _status_name(it, confirmed) if editable else it.name
+            name = _status_name(it, confirmed, team_names) if editable else it.name
             if not labels or squished or not name or (row, name) in named:
                 continue
             text_w = widths.get(name)
@@ -5200,7 +5231,7 @@ class GenomeTracksMixin:
             pen = self._note_pen(note, mid)
             if cov is None and isinstance(t, gt.IndexedBamTrack) and not note.startswith(
                     MISSING_SEQ_NOTE):
-                note += " · right-click the track name to compute whole-genome coverage"
+                note += "; right-click the track name to compute whole-genome coverage"
             p.setPen(pen)
             p.drawText(QRectF(self.label_w + 6, top + ALN_COV_H + 2, w - self.label_w - 12,
                               NOTE_H),
@@ -5813,7 +5844,7 @@ class GenomeTracksMixin:
             if cat == "Other":
                 rows.append((c, "Other"))
             else:
-                rows.append((c, cat + (" · " + ", ".join(names) if names else "")))
+                rows.append((c, cat + (" (" + ", ".join(names) + ")" if names else "")))
         return rows
 
     def _paint_legend_rows(self, p: QPainter, rows, y: float, y_end: float,
@@ -5921,7 +5952,7 @@ class GenomeTracksMixin:
                 continue                 # hidden, or drawn in the pinned overlay
             p.setFont(font)
             p.setPen(fg)
-            name = f"Pinned · {t.name}" if t.settings.get("frozen") else t.name
+            name = f"Pinned: {t.name}" if t.settings.get("frozen") else t.name
             # a tall track shows a long name on up to NAME_MAX_LINES lines
             fit = 1 + max(0, (h - TRACK_GAP - 16 - 14 - 4) // NAME_LINE_H)
             # a VCF's sample names sit right-aligned beside their rows, which start
@@ -5955,13 +5986,15 @@ class GenomeTracksMixin:
                 n_s = len(t.samples)
                 note = f"{n_s:,} samples" if n_s else "sites only"
                 if self.model is not None and t.count(self.model.ref_id):
-                    note += f" · {t.count(self.model.ref_id):,} variants"
+                    note += f"; {t.count(self.model.ref_id):,} variants"
             elif _is_signal(t):
                 note = "bigWig" if t.format == "bigwig" else "bedGraph"
                 if t.settings.get("range_max") is None:
-                    note += " · autoscale"
+                    note += "; autoscale"
+                    if t.settings.get("scale_group"):
+                        note += " (shared)"
                 if t.settings.get("coverage_scale") == "log":
-                    note += " · log"
+                    note += "; log"
             elif _is_coverage(t):
                 peak = getattr(self, "_cov_raw", {}).get(id(t))
                 if not peak:
@@ -5983,8 +6016,8 @@ class GenomeTracksMixin:
                 y_ = top + 14 + below
                 lines = [note]
                 if fm_small.horizontalAdvance(note) > room(y_ + 1, y_ + 11) \
-                        and " · " in note and h > 40 + below:
-                    lines = note.split(" · ", 1)
+                        and "; " in note and h > 40 + below:
+                    lines = note.split("; ", 1)
                 for j, text in enumerate(lines):
                     yy = y_ + 11 * j
                     text = fm_small.elidedText(text, Qt.TextElideMode.ElideRight,
@@ -6052,6 +6085,9 @@ class GenomeTracksMixin:
             if got is None or not len(got) or not np.isfinite(got[0]):
                 return i, [], f"Position {bp + 1:,}: no value"
             where = f"{a + 1:,}" if b - a <= 1 else f"{a + 1:,}–{b:,}"
+            ctrl = _sx.overlay_hover(self, t, a, b)
+            if ctrl:
+                return i, [], [f"Position {where}: {_fmt_value(float(got[0]))}", ctrl]
             return i, [], f"Position {where}: {_fmt_value(float(got[0]))}"
         if t.kind == gt.KIND_ANNOTATION:
             row = int((y - top) // self._row_h(t))
@@ -6125,7 +6161,7 @@ class GenomeTracksMixin:
         chrom = self.model.ref_id if self.model is not None else ""
         rows = style.details(hits[0], chrom=chrom)
         if len(hits) > 1:
-            rows = list(rows) + [("Also here", f"{len(hits) - 1} more · click for details")]
+            rows = list(rows) + [("Also here", f"{len(hits) - 1} more; click for details")]
         # Read details only — the BAM name made the hover card needlessly wide.
         return {"rows": rows, "track_name": "", "footer": "Click for details"}
 
@@ -7115,7 +7151,7 @@ class _RegionChip(QWidget):
         n = b - a
         size = f"{n / 1e6:.2f} Mb" if n >= 1e6 else f"{n / 1e3:.1f} kb" if n >= 1e3 \
             else f"{n} bp"
-        text = f"{chrom}:{a + 1:,}–{b:,}  ·  {size}"
+        text = f"{chrom}:{a + 1:,}–{b:,} ({size})"
         if self.label.text() != text:
             self.label.setText(text)
             self.adjustSize()
