@@ -451,9 +451,9 @@ class ProgressBar(QWidget):
         levels, checked (light) and confirmed (full)."""
         pct = (100 * done / total) if total else 0
         shown = f"{pct:.0f}%" if pct >= 1 or not done else "<1%"
-        text = f"Checked {done:,} of {total:,} genes · {shown}" if total else ""
+        text = f"Checked {done:,} of {total:,} genes; {shown}" if total else ""
         if text and confirmed is not None:
-            text += f" · {confirmed:,} confirmed"
+            text += f"; {confirmed:,} confirmed"
         confirmed = confirmed or 0
         if (done, total, text, confirmed) != (self.done, self.total, self.text,
                                               self.confirmed):
@@ -1046,7 +1046,7 @@ class GeneList(QWidget):
     def _label_show(self) -> None:
         where = _scope_text(self._scope)
         self.show_btn.setText("Show: " + _show_text(self._mode)
-                              + (" · " + where if where else "") + " ▾")
+                              + (" (" + where + ")" if where else "") + " ▾")
 
     def _rows(self, t) -> list[tuple]:
         """The rows for the mode and the filter, along the genome."""
@@ -1543,7 +1543,7 @@ class GeneDetails(QDialog):
         box.addWidget(rs.subhead("Exons, 5′ to 3′ (double-click a start or end to type it)",
                                  self))
         self.exons = QTableWidget(0, 4, self)
-        self.exons.setHorizontalHeaderLabels(["Start", "End", "bp", "Intron · reads"])
+        self.exons.setHorizontalHeaderLabels(["Start", "End", "bp", "Intron (reads)"])
         rs.flat_table(self.exons)
         self.exons.verticalHeader().setMinimumWidth(18)
         self.exons.horizontalHeader().setStretchLastSection(True)
@@ -1935,18 +1935,18 @@ class GenePanel(QWidget):
         self.legend.setText(
             "The state is the shape; the colour only adds the verdict."
             f"<br><span style='color:{green}'>○</span> approved"
-            f" · <span style='color:{red}'>✕</span> no read support or a splice site"
-            " not canonical" f" · <span style='color:{minor}'>□</span> alternative splice"
+            f"; <span style='color:{red}'>✕</span> no read support or a splice site"
+            " not canonical" f"; <span style='color:{minor}'>□</span> alternative splice"
             " site (GC-AG / AT-AC) or UTR not right"
-            f" · <span style='color:{red}'>⊗</span> approved although a check fails"
-            " · △ the gene has other isoforms · grey dot: the rest"
+            f"; <span style='color:{red}'>⊗</span> approved although a check fails"
+            "; △ the gene has other isoforms; grey dot: the rest"
             " (each turns into a green ○ once approved)"
             f"<br><br>Track: <span style='color:{red}'>▌</span> splice site not {pairs}"
-            f" · <span style='color:{minor}'>▌</span> alternative splice site (GC-AG, AT-AC)"
+            f"; <span style='color:{minor}'>▌</span> alternative splice site (GC-AG, AT-AC)"
             f"<br><span style='color:{red}'>- - -</span> dashed intron: no read spans it"
             " (shown when reads are loaded)"
             f"<br><span style='color:{palette.get('match')}'>▌</span> right splice edge"
-            f" ({pairs}) · <span style='color:{palette.get('match')}'>─</span> intron"
+            f" ({pairs}); <span style='color:{palette.get('match')}'>─</span> intron"
             " supported by reads"
             "<br>drag: ✓ junction reads or a sharp coverage step, ≈ annotation /"
             " isoform only, ✕ nothing there"
@@ -2041,8 +2041,8 @@ class GenePanel(QWidget):
                "one change": "This transcript with one change from the reads",
                "both": "This transcript with one change; the assembly finds it too"}
         lines = [f"{k + 1}. {cand.text}", how.get(src, src),
-                 f"{len(gm.merge_intervals(cand.exons))} exons · {cand.reads:,} reads "
-                 f"assigned to it · {cand.share * 100:.0f}% of the gene's reads"]
+                 f"{len(gm.merge_intervals(cand.exons))} exons; {cand.reads:,} reads "
+                 f"assigned to it; {cand.share * 100:.0f}% of the gene's reads"]
         lines += getattr(cand, "known", [])
         if cell.toolTip():
             lines.append(cell.toolTip())
@@ -2265,7 +2265,7 @@ class GenePanel(QWidget):
             self.hints.set_lines(
                 self.title, gsel.name,
                 f"{gsel.seqid}:{gsel.start + 1:,}–{gsel.end:,} ({gsel.strand})",
-                f"{gsel.kind} · {k} transcript{'' if k == 1 else 's'}: "
+                f"{gsel.kind}, {k} transcript{'' if k == 1 else 's'}: "
                 + ", ".join(x.name for x in gsel.transcripts), compact=False)
             return
         if got is None:
@@ -2288,10 +2288,10 @@ class GenePanel(QWidget):
         self.editor.team.dress_comments(self, g, t)    # in a team: 💬 Comment…
         cds = sum(e - s for s, e in t.cds)
         k = len(t.exons)
-        size = f"{k} exon{'' if k == 1 else 's'} · " + (
-            f"CDS {cds:,} bp · {cds // 3 - 1 if cds >= 3 else 0:,} aa" if t.cds else "no CDS")
+        size = f"{k} exon{'' if k == 1 else 's'}; " + (
+            f"CDS {cds:,} bp; {cds // 3 - 1 if cds >= 3 else 0:,} aa" if t.cds else "no CDS")
         if t.name != g.name:
-            size += f" · gene {g.name}"
+            size += f"; gene {g.name}"
         place = f"{g.seqid}:{t.start + 1:,}–{t.end:,} ({t.strand})"
         self.sub.setText(f"{place}\n{size}")
         who = gm.unescape(g.attrs.get("last_curator", ""))
@@ -2425,7 +2425,7 @@ class GenePanel(QWidget):
         blame = bool(authors)
         self.exons.setColumnCount(5 if blame else 4)
         self.exons.setHorizontalHeaderLabels(
-            ["Start", "End", "bp", "Intron · reads"] + (["Changed by"] if blame else []))
+            ["Start", "End", "bp", "Intron (reads)"] + (["Changed by"] if blame else []))
         self.exons.setRowCount(len(parts))
         red = QBrush(QColor(rs.RED))
         for r, (s, e) in enumerate(parts):
@@ -2441,7 +2441,7 @@ class GenePanel(QWidget):
                 bad = bool(site and not site.canonical)
                 if support is not None:
                     reads = support.get(intron, 0)
-                    text += f" · {reads:,}"
+                    text += f" ({reads:,})"
                     bad = bad or not reads
             for c, value in enumerate((f"{s + 1}", f"{e}", f"{e - s:,}", text)):
                 item = QTableWidgetItem(value)
@@ -2458,7 +2458,7 @@ class GenePanel(QWidget):
                 else:
                     from genomebrowser.widgets.team_ui import _day
 
-                    text = f"{who[0]} · {_day(who[1])}" + (" · start" if who[2] else "")
+                    text = f"{who[0]}, {_day(who[1])}" + (", start" if who[2] else "")
                     tip = (f"{who[0]} made this exon as it is, {who[1]}"
                            + (" (as it was when the team started)" if who[2] else ""))
                 item = QTableWidgetItem(text)
@@ -2772,7 +2772,7 @@ def flow_candidates(g, junctions: dict, cov, cov_start: int, chains=(),
         cand = gm.IsoformCandidate("read-based", f"read-based: {detail}", exons, reads,
                                    closest, strand, None, share=x["share"])
         cand.source = "assembled"
-        cand.label = f"{reads:,} reads · {x['share'] * 100:.0f}%"
+        cand.label = f"{reads:,} reads, {x['share'] * 100:.0f}%"
         cand.known = known
         out.append(cand)
     return out[:fl.MAX_ISOFORMS]
@@ -2905,7 +2905,7 @@ class IsoformDialog(QDialog):
         self.table.cellClicked.connect(self._toggle)
         self.table.cellDoubleClicked.connect(self._add_row)
         box.addWidget(self.table, 1)
-        self.hint = QLabel("Hover a row to see it on the track · click to tick · "
+        self.hint = QLabel("Hover a row to see it on the track; click to tick; "
                            "double-click to add it", self)
         self.hint.setFont(rs.small_font(self))
         self.hint.setStyleSheet("color: palette(placeholder-text);")
@@ -4141,7 +4141,7 @@ class GeneEditor(QObject):
                 bits.append("no stop")
             if now is not None and strand == tr.strand and gm.merge_intervals(cds) == now:
                 bits.append("the CDS now")
-            c.title = f"ORF{k + 1} · " + " · ".join(bits)
+            c.title = f"ORF{k + 1}: " + "; ".join(bits)
             cands.append(c)
         self.hide_orfs()
         self.panel._fix_preview = None          # the previews are the ORFs now

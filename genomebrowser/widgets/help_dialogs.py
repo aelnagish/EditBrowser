@@ -72,6 +72,17 @@ SHORTCUTS: list[tuple[str, str, list[tuple[str, tuple[str, ...]]]]] = [
         ("Split into two sides", ("Ctrl+\\",)),
         ("Keyboard shortcuts (this window)", ("Ctrl+/",)),
     ]),
+    ("Side panel", "Anywhere in the window", [
+        ("Browse tab", ("Ctrl+1",)),
+        ("Bookmarks tab", ("Ctrl+2",)),
+        ("Display tab", ("Ctrl+3",)),
+        ("Find tab", ("Ctrl+4",)),
+        ("Curate tab", ("Ctrl+5",)),
+        ("Team tab", ("Ctrl+6",)),
+        ("Fold the panel to its tabs, or open it (the tab in front, or its key)",
+         ("Click",)),
+        ("Next or previous tab (over the tabs)", ("Wheel",)),
+    ]),
     ("Moving around", "Over the tracks", [
         ("Zoom in and out at the mouse", ("Wheel", "Pinch")),
         ("Zoom with a trackpad or a sideways wheel", ("Shift+Scroll", "Ctrl+Scroll")),
@@ -632,7 +643,7 @@ def _button_qss(name: str, c: dict) -> str:
 
 class ShortcutsWindow(HelpWindow):
     def __init__(self, parent: QWidget | None = None) -> None:
-        mods = "⌘ Command · ⌥ Option · ⇧ Shift · ⌃ Control" if MAC else \
+        mods = "⌘ Command, ⌥ Option, ⇧ Shift, ⌃ Control" if MAC else \
             "Every key and mouse gesture the browser knows"
         super().__init__("Keyboard shortcuts", mods, parent)
         self.setObjectName("ShortcutsWindow")
@@ -874,7 +885,7 @@ class ColourSchemeWindow(HelpWindow):
             b.setFixedHeight(RAIL_FIELD_H + 2)     # as low as the Close button
             b.setProperty("scheme", key)
             fm = QFontMetrics(_px_font(self, 12, QFont.Weight.DemiBold))
-            b.setMinimumWidth(fm.horizontalAdvance(f"{label}  ·  in use") + 40)
+            b.setMinimumWidth(fm.horizontalAdvance(f"{label} (in use)") + 40)
             left = "5px" if i == 0 else "0px"
             right = "5px" if i == n - 1 else "0px"
             b.setStyleSheet(
@@ -900,7 +911,7 @@ class ColourSchemeWindow(HelpWindow):
     def _scheme_label(key: str, label: str) -> str:
         from genomebrowser.ui import palette
 
-        return f"{label}  ·  in use" if key == palette.current() else label
+        return f"{label} (in use)" if key == palette.current() else label
 
     def show_scheme(self, name: str) -> None:
         from genomebrowser.ui import palette
@@ -1045,9 +1056,9 @@ class ColourSchemeWindow(HelpWindow):
         bases = pal["bases"]
         full = {"A": "Adenine", "C": "Cytosine", "G": "Guanine", "T": "Thymine"}
         for b in "ACGT":
-            add(sec, "base", bases[b], f"{b} · {full[b]}",
+            add(sec, "base", bases[b], f"{b} ({full[b]})",
                 "A read base that differs from the reference.", text=b)
-        add(sec, "base", bases["N"], "N · Unknown", "An unknown or ambiguous base.", text="N")
+        add(sec, "base", bases["N"], "N (Unknown)", "An unknown or ambiguous base.", text="N")
         ins = pal["insertion"] if not live else tv._INS.name()
         add(sec, "insertion", ins, "Insertion", "Bases in the read, not in the reference.")
         add(sec, "line", tv._DEL_LINE, "Deletion or splice gap",
@@ -1177,7 +1188,7 @@ class GeneChecksWindow(HelpWindow):
                                         title, what, None)
         sec = self.add_section("TE checks", "Need a RepeatMasker .out track")
         checks = [
-            ("problem", "Overlaps TE: 45% of CDS (LTR · Ty3_gypsy)",
+            ("problem", "Overlaps TE: 45% of CDS (LTR/Ty3_gypsy)",
              "RepeatMasker TEs cover at least 30% of the CDS (of the exons when there "
              "is no CDS): the model may be a transposon gene. Named after the TE type "
              "covering most of it. Simple repeats and low complexity do not count. "
@@ -1208,7 +1219,7 @@ class GeneChecksWindow(HelpWindow):
         for kind, title, what in rows:
             ColourSchemeWindow._row(self, sec, Swatch("mark", [], mark=kind, scheme=name),
                                     title, what, None)
-        self.footer.setText("✕ a problem · □ worth a look · △ a predicted isoform "
+        self.footer.setText("✕ a problem; □ worth a look; △ a predicted isoform "
                             "(exons and introns counted 5′ to 3′ in the closest "
                             "transcript; several changes joined by ;).")
         self.finish()
@@ -1288,6 +1299,109 @@ MANUAL = [
          "transcript; one that only moves an intron a little is that intron's fix. "
          "Under 3 reads or 5% of the strongest: not shown. Ends the reads do not "
          "reach come from the closest transcript."),
+    ]),
+    ("Q&A: team gene curation", "Questions curators and managers ask", [
+        ("Two members change the same gene at the same time. What happens?",
+         "Each works on their own copy; nothing is lost. At Sync the two are merged "
+         "piece by piece: changes to different exons, the CDS or the notes are both "
+         "kept. Two transcripts with the same introns and CDS whose ends differ by "
+         "up to 30 bp (Team settings) are not a conflict: one is kept and the first "
+         "curator is credited. Only when both changed the same part differently is "
+         "it a Sync conflict."),
+        ("What is a Sync conflict and who solves it?",
+         "Both versions are shown in the gene as separate transcripts, labelled "
+         "\"Sync conflict: Anna's version\". Everyone sees them. Anyone in the team "
+         "can solve it: open the Sync conflict line in the Team panel and press Keep "
+         "mine or Keep Anna's, or simply delete the other transcript on the track. "
+         "Unsure? Ask a manager puts it on the managers' list. Curate › Show: Sync "
+         "conflicts lists them all. The next Sync shares the result."),
+        ("The same member works on two computers at once?",
+         "Each computer has its own copy, and they merge at Sync like two members "
+         "(same rules, same conflicts). The app warns when your name was opened on "
+         "another computer in the last 3 hours. Sync on one computer before you "
+         "start on the other."),
+        ("A member deleted many genes and synced. What now?",
+         "First, the Sync window shows a red warning when more than 20 genes are "
+         "deleted, and deleting more than 20 asks first; confirmed genes can only "
+         "be deleted by a manager. If it was synced anyway: the member can use "
+         "Curation › Undo last Sync right after it, before editing again. Later, a "
+         "manager opens History, picks the save point before that Sync and "
+         "restores the whole team to it. A single gene can be brought back from "
+         "History of this gene."),
+        ("Are my edits shared before I approve them?",
+         "Yes. Sync shares every change, approved or not, with its status. Nothing "
+         "moves between Syncs: genes and numbers only travel when someone presses "
+         "Sync."),
+        ("What is the difference between Approve and Confirm?",
+         "A curator approves a gene (✓): it is done for them. A manager confirms it "
+         "(✓✓): it is the team's official result; a manager's Approve confirms at "
+         "once. When someone changes an approved transcript (exons, CDS or "
+         "strand) it needs approving again and shows \"Edited by\"."),
+        ("Two members take the same block?",
+         "The one who took it first keeps it; the other is told it is taken. "
+         "Taking a block is written to the shared file at once."),
+        ("Can I edit a gene outside my block?",
+         "Yes, anyone may change any gene. In another member's block you get a "
+         "warning once per block; your name stays on the change. In a block nobody "
+         "has, you are asked whether to take it."),
+        ("How do I see who changed a gene?",
+         "Hover the gene for its curator and approval; History of this gene lists "
+         "each change in plain words; the Curation report shows every change with "
+         "pictures before and after."),
+        ("How do I read the lines in History?",
+         "Newest at the top, so read from the bottom up. Each dot is a save point; "
+         "the line under a dot goes to the save point it was built on. One straight "
+         "line means each step was built on the one before. Your changes not "
+         "synced yet are on top, with hollow dots. Save points already synced are "
+         "folded into the Sync row that shared them (click it to see them)."),
+        ("What does it mean when a line splits in two?",
+         "Read upwards: two save points were built on the same one. That is two "
+         "members (or two computers) who started from the same copy and worked at "
+         "the same time, each on their own. Example: Jiangzhao syncs, then Anna, "
+         "who has not synced since, makes her own save point from the older copy: "
+         "from the dot they share, one line goes up to each of them."),
+        ("And when two lines join again?",
+         "A Sync took both in: the dot where they meet is the Sync that combined "
+         "the two copies (merged gene by gene, conflicts kept as two transcripts). "
+         "In the example, Jiangzhao's next Sync brings in Anna's work, and from "
+         "there on it is one line again."),
+        ("What do the dot colours mean?",
+         "Each dot has the colour of the member who made that save point, the "
+         "same colour as in People and on the Blocks track. A hollow dot is a "
+         "change on your copy not synced yet. The lines themselves are grey."),
+        ("What are the orange dashed line and the grey rows?",
+         "A restore. The dashed line goes from the restore row down to the point "
+         "it went back to; pick the restore row and that point is shown in orange. "
+         "The grey italic rows between them are what the restore took back; "
+         "they are kept and can be restored again. Bold rows are team restore "
+         "points; violet rows with ⬆ are Syncs that brought a member's new work to "
+         "the team."),
+        ("Restore: my copy or the whole team?",
+         "In History, a save point not synced yet restores only your copy. A synced "
+         "point brings the whole team back, and only a manager can do that, after a "
+         "warning that names what will be taken back. Each restore first makes a "
+         "\"Before restore\" point, and the dashed line in History shows where it "
+         "went."),
+        ("How do I undo a restore?",
+         "A restore never deletes anything. In History pick the row just before the "
+         "restore (the details name it) and Restore again. Whether restore rows "
+         "themselves should be restorable is still being decided."),
+        ("Teammates are in other time zones?",
+         "Times are saved in world time and shown in your own: \"Today 13:36\" is "
+         "13:36 on your clock. Order and merging do not depend on the time zone."),
+        ("I work offline, or Dropbox made a \"conflicted copy\"?",
+         "Work offline as usual; Sync when the shared folder is back. Two Syncs "
+         "never run at once (a lock; one left by a crash frees itself after 3 "
+         "minutes). A Dropbox conflicted copy is moved into a folder next to the "
+         "shared file and nothing in it is lost."),
+        ("The shared file was moved or deleted?",
+         "Sync says Shared file not found. Find it… points to its new place; Make a "
+         "new one from my copy… rebuilds it from your copy, as of your last Sync."),
+        ("Two people on one computer?",
+         "Each member needs their own local folder, even on the same computer. Use "
+         "Curation › Switch member…: it asks twice and logs the switch, and it "
+         "asks for that member's own folder the first time (an empty folder that "
+         "already exists)."),
     ]),
     ("Compare two genomes (synteny)", "View › Synteny ribbons from PAF…", [
         ("1. Align the genomes",

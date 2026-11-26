@@ -722,9 +722,9 @@ def test_track_labels_name_the_curator_unless_it_is_their_block(qapp, tmp_path, 
     g.team._labels_key = None
     names = g.canvas.curator_labels(t)
     assert names["g2"] == "Sync conflict: Bob, Alice"
-    it = SimpleNamespace(name="t2 · Approved", info={"Parent": "g2"})
+    it = SimpleNamespace(name="t2, Approved", info={"Parent": "g2"})
     assert tv._status_name(it, frozenset({"g2"}), names) == \
-        "t2 · Confirmed · Sync conflict: Bob, Alice"
+        "t2, Confirmed, Sync conflict: Bob, Alice"
 
 
 def test_team_windows_name_a_gene_by_its_transcripts():
@@ -790,4 +790,266 @@ def test_history_shows_the_genes_of_each_sync(qapp, tmp_path, monkeypatch):
         "⬆ Bob's Sync shared 1 gene (1 modification) with the team"
     d.table.selectRow(r)
     text = d.details.toPlainText()
-    assert "Shared in this Sync:" in text and "g3" in text, text
+    assert "Every step in this Sync" in text and "g3" in text, text
+    assert ":0-0" not in text
+    # its save points are folded into the Sync's row; a step not synced yet shows
+    ids = {c.id for c in d.rows if not isinstance(c, dict)}
+    assert not (ids & d.synced) - set(d.shares) - set(d.point_of), ids
+    t.doc.set_exon_edge("t3", 0, "end", 2400)
+    t.sync()
+    g.save_track(t)
+    g.team._commit_pending(t, repo)
+    d2 = HistoryDialog(g.team, repo)
+    assert any(not isinstance(c, dict) and c.id not in d2.synced for c in d2.rows)
+
+
+def test_history_lists_each_gene_changed_since_the_last_sync(qapp, tmp_path, monkeypatch):
+    """qian 2026-11-26: History shows every gene changed since the last Sync, one row
+    each, and one of them can be put back alone; GFF3 escapes show plain."""
+    from genome_vcs import diff as vdiff
+    from genomebrowser.widgets.team_ui import HistoryDialog, PendingChange, pending_changes
+
+    g, _a, said, _texts, _keep = _team(qapp, tmp_path, monkeypatch)
+    t = g.track()
+    repo = g.team.repo(t)
+    assert g.team.sync(), said
+    t.doc.set_exon_edge("t3", 0, "end", 2500)
+    t.sync()
+    t.doc.set_exon_edge("t3", 0, "end", 2450)
+    t.sync()
+    g.save_track(t)
+    pending = pending_changes(t, repo)
+    assert [p.unit for p in pending] == ["g3"], pending
+    assert len(pending[0].edits) == 2 and pending[0].at
+    d = HistoryDialog(g.team, repo, pending=pending)
+    assert isinstance(d.rows[0], PendingChange)
+    assert d.table.item(0, 3).text() == "Not synced"
+    assert d.table.item(0, 2).text().startswith("Modified ")
+    d.table.selectRow(0)
+    text = d.details.toPlainText()
+    assert "Modified t3" in text and "Exon 1 end moved: 2,600 → 2,450" in text, text
+    assert "2 edits (last" in text and "->" not in text and "(none)" not in text, text
+    assert d.restore.isEnabled() and not d.export.isEnabled()
+    monkeypatch.setattr(g.team, "ask_yes", lambda *a, **k: True)
+    before = repo.log()
+    d._restore_any()
+    assert not [x for x in repo.status() if x.unit == "g3"], repo.status()
+    assert len(repo.log()) == len(before)          # no new save point: Undo takes it back
+    assert t.doc.done[-1].label == "Restore to last save point"
+    assert pending_changes(t, repo) == []
+    assert vdiff._plain("Anna%2C 2026-11-26", "-") == "Anna, 2026-11-26"
+
+
+def test_pending_edits_in_the_save_points_own_second(qapp, tmp_path, monkeypatch):
+    """Journal and save point times are whole seconds: an edit in the save point's
+    own second counts unless the save point already holds it (was flaky)."""
+    from genomebrowser.widgets import team_ui
+    from genomebrowser.widgets.team_ui import pending_changes
+
+    g, _a, said, _texts, _keep = _team(qapp, tmp_path, monkeypatch)
+    t = g.track()
+    repo = g.team.repo(t)
+    t.doc.set_exon_edge("t3", 0, "end", 2550)        # goes into the Sync below
+    t.sync()
+    assert g.team.sync(), said
+    t.doc.set_exon_edge("t3", 0, "end", 2500)
+    t.sync()
+    t.doc.set_exon_edge("t3", 0, "end", 2450)
+    t.sync()
+    g.save_track(t)
+    since = team_ui._entry_time(repo.get_commit(repo.head_commit()))
+    monkeypatch.setattr(team_ui, "_entry_time", lambda x: since)
+    pending = pending_changes(t, repo)
+    assert [p.unit for p in pending] == ["g3"], pending
+    assert [e.label for _k, e in pending[0].edits][-2:] == [e.label for e in t.doc.done[-2:]]
+    assert len(pending[0].edits) == 2, pending[0].edits
+
+
+def test_restore_says_what_it_takes_back_and_can_be_taken_back(qapp, tmp_path, monkeypatch):
+    """qian 2026-11-26: Restore is not Undo. It names the later changes it takes back,
+    and the restore's row says which point brings them back."""
+    from genomebrowser.widgets.team_ui import HistoryDialog
+
+    g, _a, said, _texts, _keep = _team(qapp, tmp_path, monkeypatch)
+    t = g.track()
+    repo = g.team.repo(t)
+    assert g.team.sync(), said
+    t.doc.set_exon_edge("t3", 0, "end", 2500)
+    t.sync()
+    g.save_track(t)
+    g.team._commit_pending(t, repo)
+    first = repo.head_commit()
+    t.doc.set_exon_edge("t3", 0, "end", 2400)
+    t.sync()
+    g.save_track(t)
+    g.team._commit_pending(t, repo)
+    later = repo.head_commit()
+    asked = []
+    monkeypatch.setattr(g.team, "ask_yes", lambda title, text, *a, **k:
+                        asked.append(text) or True)
+    d = HistoryDialog(g.team, repo)
+    d.table.selectRow(next(i for i, c in enumerate(d.rows)
+                           if getattr(c, "id", None) == first))
+    table = d.table
+    d._restore_any()
+    # the window stays open: the same window, its list built again (qian 2026-11-26)
+    assert d.again is None and d.table is not table
+    restored = repo.head_commit()
+    assert getattr(d.rows[0], "id", None) == restored, d.rows[:2]
+    assert "1 gene (t3)" in asked[-1] and "bring the changes back" in asked[-1], asked
+    assert repo.get_commit(restored).parent == later
+    d2 = HistoryDialog(g.team, repo)
+    d2.table.selectRow(next(i for i, c in enumerate(d2.rows)
+                            if getattr(c, "id", None) == restored))
+    assert f"Before this restore: save point {later[:8]}" in d2.details.toPlainText()
+    d2.table.selectRow(next(i for i, c in enumerate(d2.rows)
+                            if getattr(c, "id", None) == later))
+    d2._restore_any()
+    assert not repo.diff(later, None)        # the taken-back change is back
+
+
+def test_a_sync_with_nothing_to_do_says_so(qapp, tmp_path, monkeypatch):
+    """qian 2026-11-26: Sync with nothing to send or take shows a small window."""
+    g, _a, said, _texts, _keep = _team(qapp, tmp_path, monkeypatch)
+    assert g.team.sync(), said
+    said.clear()
+    assert g.team.sync(), said
+    assert any("Nothing to sync" in x for x in said), said
+    t = g.track()
+    t.doc.set_exon_edge("t3", 0, "end", 2500)
+    t.sync()
+    said.clear()
+    assert g.team.sync(), said
+    assert not any("Nothing to sync" in x for x in said), said
+
+
+def test_sync_window_keeps_a_gene_on_one_row():
+    """qian 2026-11-26: the same transcript together: "changed, confirmed" on one
+    row, genes in the order of their names."""
+    from genomebrowser.widgets.team_safety import group_rows
+
+    names = {"g29": "BLGH_02329-mRNA-1", "g28": "BLGH_02328-mRNA-1",
+             "g80": "BLGH_02480-mRNA-1"}
+    rows = [("g29", "changed", "Jiangzhao"), ("g28", "confirmed", "Jiangzhao"),
+            ("g29", "confirmed", "Jiangzhao"), ("g80", "confirmed", "Jiangzhao")]
+    assert group_rows(rows, names.get) == [
+        ("g28", "confirmed", "Jiangzhao"), ("g29", "changed, confirmed", "Jiangzhao"),
+        ("g80", "confirmed", "Jiangzhao")]
+
+
+def test_sync_window_names_transcripts_first_and_both_on_one_row():
+    """qian 2026-11-26: transcript first, then the gene's name; a gene changed by
+    you and a teammate is one row, not two; the conflict copy is not named."""
+    from types import SimpleNamespace as NS
+
+    from genomebrowser.widgets.team_safety import gene_title, join_both
+
+    g = NS(id="g80", name="bghG0000520", transcripts=[
+        NS(id="t1", name="BLGH_02480-mRNA-1"), NS(id="t1.Jiangzhao",
+                                                  name="BLGH_02480-mRNA-1.Jiangzhao")])
+    assert gene_title(g) == "BLGH_02480-mRNA-1 (bghG0000520)"
+    assert gene_title(NS(id="g", name="", transcripts=[])) == "g"
+    rows = [("g80", "changed", "you"), ("g80", "changed", "Jiangzhao"),
+            ("g81", "confirmed", "Anna")]
+    assert join_both(rows, {"g80"}) == [
+        ("g80", "changed by both", "you, Jiangzhao"), ("g81", "confirmed", "Anna")]
+
+
+def test_history_words_number_exons_and_say_the_approval():
+    """qian 2026-11-26: exons by number in transcript order, and the approval always
+    said, also one an edit took away."""
+    from genome_vcs import diff as vdiff
+
+    a = ("c\t.\tgene\t100\t900\t.\t-\t.\tID=g\n"
+         "c\t.\tmRNA\t100\t900\t.\t-\t.\tID=t;Parent=g\n"
+         "c\t.\texon\t100\t300\t.\t-\t.\tParent=t\n"
+         "c\t.\texon\t500\t900\t.\t-\t.\tParent=t\n")
+    b = a.replace("100\t300", "150\t300").replace(
+        "ID=t;Parent=g", "ID=t;Parent=g;approved_by=Anna;approved_at=2026-11-26T11:47:00Z")
+    got = vdiff.describe_plain(a, b)
+    assert got[0].startswith("Approved by Anna") and "approving again" in got[0], got
+    assert "Exon 2 end moved: 100 → 150 (now 150-300)" in got, got
+    c = b.replace("approved_by=Anna", "status=Approved;approved_by=Anna")
+    assert vdiff.describe_plain(a, c)[0].startswith("Approved by Anna, "), c
+
+
+def test_history_draws_a_restore_as_a_jump(qapp, tmp_path, monkeypatch):
+    """qian 2026-11-26: a restore jumps back to its point (dashed line, the point
+    tinted when the restore row is picked), the rows it took back are greyed, and
+    each dot has its member's colour."""
+    from genomebrowser.widgets.team_ui import DOT_ROLE, JUMP_ROLE, HistoryDialog
+
+    g, _a, said, _texts, _keep = _team(qapp, tmp_path, monkeypatch)
+    t = g.track()
+    repo = g.team.repo(t)
+    assert g.team.sync(), said
+    made = []
+    for end in (2500, 2400):
+        t.doc.set_exon_edge("t3", 0, "end", end)
+        t.sync()
+        g.save_track(t)
+        g.team._commit_pending(t, repo)
+        made.append(repo.head_commit())
+    mid, later = made
+    assert mid != later
+    monkeypatch.setattr(g.team, "ask_yes", lambda *a, **k: True)
+    d = HistoryDialog(g.team, repo)
+
+    def ids():
+        return [getattr(c, "id", None) or (c.get("commit") if isinstance(c, dict)
+                                           else None) for c in d.rows]
+
+    d.table.selectRow(ids().index(mid))
+    d._restore_any()
+    restored = repo.head_commit()
+    rows = ids()
+    top, back = rows.index(restored), rows.index(mid)
+    assert (top, back) in d._jumps, (d._jumps, top, back)
+    assert (0, "start") in d.table.item(top, 0).data(JUMP_ROLE)
+    assert any(k == "end" for _l, k in d.table.item(back, 0).data(JUMP_ROLE))
+    assert d.table.item(top, 0).data(DOT_ROLE) == g.team.color_of("Bob", repo)
+    between = rows.index(later)               # taken back by the restore: greyed
+    assert top < between < back and between in d._set_aside
+    assert d.table.item(between, 2).font().italic()
+    d.table.selectRow(between)
+    d.table.selectRow(top)
+    assert d._lit and d._lit[0] == back
+    assert "Went back to:" in d.details.toPlainText()
+    d.resize(900, 520)
+    d.show()
+    qapp.processEvents()
+    d.grab().save(os.environ.get("JUMP_SHOT", str(tmp_path / "j.png")))
+
+
+def test_history_draws_the_path_and_shows_ids(qapp, tmp_path, monkeypatch):
+    """qian 2026-11-26: History shows each save point's ID and the path of the
+    Syncs like a git tree (Bob's and Alice's lines meet at a Sync)."""
+    from genomebrowser.widgets.team_ui import GRAPH_ROLE, HistoryDialog, pending_changes
+
+    g, a, said, _texts, _keep = _team(qapp, tmp_path, monkeypatch)
+    t, at = g.track(), a.track()
+    assert g.team.sync(), said
+    t.doc.set_exon_edge("t3", 0, "end", 2500)
+    t.sync()
+    at.doc.set_exon_edge("t1", 0, "end", 1450) if at.doc.tx_gene.get("t1") else None
+    at.sync()
+    assert a.team.sync(), said
+    assert g.team.sync(), said
+    t.doc.set_exon_edge("t3", 0, "end", 2400)
+    t.sync()
+    g.save_track(t)
+    repo = g.team.repo(t)
+    d = HistoryDialog(g.team, repo, pending=pending_changes(t, repo))
+    ids = d.table.columnCount() - 1
+    assert d.table.horizontalHeaderItem(ids).text() == "ID"
+    first = next(r for r, c in enumerate(d.rows) if not isinstance(c, dict)
+                 and not c.id.startswith("pending:"))
+    assert d.table.item(first, ids).text() == d.rows[first].short
+    graph = [d.table.item(r, 0).data(GRAPH_ROLE) for r in range(len(d.rows))]
+    assert graph[0][0] == 0 and graph[0][4].startswith("pending:")
+    assert any(len(x[3]) == 2 for x in graph if x[0] is not None), graph   # a merge
+    assert max(len(x[1]) for x in graph) >= 2, graph                        # two lines
+    d.resize(900, 520)
+    d.show()
+    qapp.processEvents()
+    d.grab().save(os.environ.get("HISTORY_SHOT", str(tmp_path / "h.png")))

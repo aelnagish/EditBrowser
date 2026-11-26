@@ -188,7 +188,7 @@ def test_clips_insertions_and_qualities_from_sam(tmp_path):
     assert mm == [(110, mm[0][1], 10)]
     assert style.quality_alpha(q[10]) < 0.2 and style.quality_alpha(30) == 1.0
     rows = dict(style.details(it))
-    assert rows["Clipped"] == "0 bp left · 25 bp right"
+    assert rows["Clipped"] == "0 bp left; 25 bp right"
     assert rows["Insertions"].startswith("1 (largest 5 bp)")
 
 

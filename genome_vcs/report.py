@@ -564,7 +564,7 @@ def svg_compare(before: str | None, after: str | None, width: int = 760,
     for tid, a, b in rows:
         for k, (m, lab) in enumerate(((a, labels[0]), (b, labels[1]))):
             yy = y + k * row_h
-            name = html.escape(f"{tid} · {lab}")
+            name = html.escape(f"{tid} ({lab})")
             out.append(f'<text x="4" y="{yy + 11}" fill="{"#888" if k == 0 else "#222"}">'
                        f'{name}</text>')
             if m is None:
@@ -677,9 +677,9 @@ def to_html(rep: Report, title: str = "Curation report", max_pictures: int = 500
         "th{background:#2a2a2a}.tx{background:#262626}td,th{border-color:#333}}"
         "</style></head><body>",
         f"<h1>{esc(title)}</h1>",
-        f"<p class='muted'>Branch {esc(rep.branch)} · from {esc(_day(rep.first))} to "
-        f"{esc(_day(rep.last))} · {s['rows']:,} changes to {s['transcripts']:,} "
-        f"transcripts in {s['genes']:,} genes · {s['save_points']:,} save points · "
+        f"<p class='muted'>Branch {esc(rep.branch)}; from {esc(_day(rep.first))} to "
+        f"{esc(_day(rep.last))}; {s['rows']:,} changes to {s['transcripts']:,} "
+        f"transcripts in {s['genes']:,} genes; {s['save_points']:,} save points; "
         f"by {esc(', '.join(s['people']) or '-')}</p>",
         f"<p class='muted'>{esc(kinds)}</p>",
         "<p class='legend muted'><span>Grey: as the team started</span>"

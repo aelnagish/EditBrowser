@@ -1970,7 +1970,7 @@ def _te_name(family: str) -> str:
     cat = te_category(family) or "Other"
     skip = {"class_i", "class_ii", "subclass_1", "subclass_2", "repeat", cat.lower()}
     name = next((x for x in str(family).split("/") if x and x.lower() not in skip), "")
-    return f"{cat} · {name}" if name else cat
+    return f"{cat}/{name}" if name else cat
 
 
 _TE_KEEP: dict[str, bool] = {}       # class/family -> counted as a TE (asked once)
@@ -2185,7 +2185,7 @@ class Evidence:
             parts.append(f"{self.supported}/{self.introns} introns seen in reads")
         if self.edges:
             parts.append(f"{self.matched}/{self.edges} edges match evidence")
-        return " · ".join(parts) or "No evidence loaded here"
+        return "; ".join(parts) or "No evidence loaded here"
 
 
 def _pct(n: int, total: int) -> str:
@@ -2817,7 +2817,7 @@ class GeneEditTrack(gt.Track):
                                   for t in g.transcripts))
 
     def _item(self, g: Gene, t: Transcript) -> gt.TrackItem:
-        name = f"{t.name} · {t.tag}" if t.tag else t.name
+        name = f"{t.name}, {t.tag}" if t.tag else t.name
         info = {k: unescape(v) for k, v in t.attrs.items()}
         info.update(ID=t.id, Parent=g.id, _tid=t.id)
         return gt.TrackItem(t.start, t.end, t.strand, name, t.kind, info=info,

@@ -62,7 +62,7 @@ def session_tip_lines(path: Path) -> list[str]:
                                                time.localtime(path.stat().st_mtime)))
     except OSError:
         pass
-    lines.append("Click to open · middle-click: new tab · right-click: more")
+    lines.append("Click to open; middle-click: new tab; right-click: more")
     return lines
 
 

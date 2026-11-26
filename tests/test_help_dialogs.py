@@ -110,14 +110,33 @@ def test_help_menu_after_view(qapp, tmp_path):
         assert mw.isVisible() and win.show_manual() is mw
         assert [s.title for s in mw.sections] == ["Predict isoforms from reads",
                                                   "How isoforms are predicted",
+                                                  "Q&A: team gene curation",
                                                   "Compare two genomes (synteny)"]
         mw.search.setText("pre-mRNA")
         assert [s.title for s in mw.sections if not s.isHidden()] == [
             "How isoforms are predicted"]
+        # the team Q&A (qian 2026-11-26): the questions curators ask, searchable
+        mw.search.setText("deleted many genes")
+        assert [s.title for s in mw.sections if not s.isHidden()] == [
+            "Q&A: team gene curation"]
         mw.close()
     finally:
         win.close()
         win.deleteLater()
+
+
+def test_team_questions_answer_the_two_asked_and_use_no_dot_separator():
+    """qian 2026-11-26: two members on one gene, and many genes deleted and synced."""
+    from genomebrowser.widgets.help_dialogs import MANUAL
+
+    qa = next(steps for title, _n, steps in MANUAL if title.startswith("Q&A"))
+    questions = [q for q, _a in qa]
+    assert any("same gene at the same time" in q for q in questions)
+    assert any("deleted many genes" in q for q in questions)
+    assert any("lines in History" in q for q in questions)      # the tree (qian)
+    assert any("splits" in q for q in questions) and any("join" in q for q in questions)
+    assert all(q.endswith("?") and a for q, a in qa)
+    assert not any("·" in q + a for q, a in qa)
 
 
 @pytest.mark.parametrize("scheme", ["classic", "colorblind"])

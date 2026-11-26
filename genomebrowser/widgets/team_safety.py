@@ -66,6 +66,21 @@ def gene_label(g, most: int = 3) -> str:
     return ", ".join(names[:most]) + (f" +{more}" if more > 0 else "")
 
 
+def gene_title(g) -> str:
+    """A gene in the Sync and restore lists (qian 2026-11-26): its transcripts
+    first, then the gene's own name ("BLGH_02480-mRNA-1 (bghG0000520)"). A Sync
+    conflict's second copy ("<id>.<Name>") is the same transcript, so it is left out."""
+    if g is None:
+        return ""
+    names = [tr.name or tr.id for tr in (getattr(g, "transcripts", None) or [])]
+    names = [n for n in dict.fromkeys(names) if n]
+    names = [n for n in names if not any(n.startswith(m + ".") for m in names if m != n)]
+    own = g.name or g.id
+    if not names:
+        return own
+    return ", ".join(names) + (f" ({own})" if own and own not in names else "")
+
+
 def _point_when(p: dict) -> str:
     """When a restore point was made: "23 Nov 2026 19:35"."""
     from genomebrowser.widgets.team_ui import _when
@@ -183,6 +198,11 @@ class TeamSafety:
         t = self.editor.track()
         g = t.doc.genes.get(unit) if t is not None else None
         return gene_label(g) if g is not None else unit
+
+    def _gene_title(self, unit: str) -> str:
+        t = self.editor.track()
+        g = t.doc.genes.get(unit) if t is not None else None
+        return gene_title(g) if g is not None else unit
 
     def _names(self, units, n: int = 8) -> str:
         names = [self._gene_name(u) for u in units[:n]]
@@ -365,6 +385,7 @@ class TeamSafety:
             if not quiet:
                 self._say_damaged(repo, bad)
             return False
+        nothing = False
         if not quiet:
             self._hold_auto = False             # a Sync by hand: merging by itself again
             info, err = self._busy(lambda: self.sync_preview(repo))
@@ -374,6 +395,8 @@ class TeamSafety:
             if not getattr(self, "_preview_skip", False) and \
                     self._preview_wanted(info) and not self.ask_sync_preview(info):
                 return False
+            nothing = not (any(info["out"]) or info["inc"] or info.get("words_out")
+                           or info.get("words_in"))
         folder = self.folder(repo)
         token = self._take_lock(folder, repo, quiet) if folder is not None else "-"
         if not token:
@@ -402,6 +425,14 @@ class TeamSafety:
             self.auto_point(repo, shared=self.note_share(repo, sent_before))
             self.share_rows(repo)               # this computer's note, the point
             self.tidy_conflicted(repo)
+            try:                                # older conflicts drawn as two too
+                self.show_old_conflicts(t)
+            except Exception:                   # noqa: BLE001 - never stops a Sync
+                pass
+            if nothing:
+                # a click that changed nothing still says so (qian 2026-11-26)
+                self._say("Nothing to sync. You have no new changes to share, and the "
+                          "team has nothing new for you.")
         return ok
 
     def note_share(self, repo, sent_before: str | None) -> bool:
@@ -476,9 +507,11 @@ class TeamSafety:
                 base = row[0] if row else None
             old = repo.ancestors(base) if base else set()
             who = clean_name(sh.get("name", "")).lower()
-            mine = [c for c in repo.ancestors(commit) - old
-                    if clean_name(repo.get_commit(c).author or "").lower() == who
-                    and not repo.get_commit(c).parent2]
+            theirs = [repo.get_commit(c) for c in repo.ancestors(commit) - old]
+            theirs = sorted((c for c in theirs
+                             if clean_name(c.author or "").lower() == who),
+                            key=lambda c: (c.time, c.id))
+            mine = [c.id for c in theirs if not c.parent2]
             units: set = set()
             for i in range(0, len(mine), 400):
                 part = mine[i:i + 400]
@@ -494,6 +527,9 @@ class TeamSafety:
             out["changes"] = df.diff_states({u: s0[u] for u in genes if u in s0},
                                             {u: s1[u] for u in genes if u in s1},
                                             repo.blob)
+            # every save point of theirs this Sync carried, oldest first (History
+            # folds them into the Sync's row; qian 2026-11-26)
+            out["commits"] = theirs
             return out
         except (VCSError, OSError, sqlite3.Error, KeyError):
             return None
@@ -614,7 +650,7 @@ class TeamSafety:
 
     def ask_sync_preview(self, info: dict) -> bool:
         """The preview window; True: go on with the Sync."""
-        d = SyncPreviewDialog(self.owner, info, self._gene_name)
+        d = SyncPreviewDialog(self.owner, info, self._gene_title)
         return d.exec() == QDialog.DialogCode.Accepted
 
     def preview_sync(self) -> None:
@@ -625,7 +661,7 @@ class TeamSafety:
         info, err = self._busy(lambda: self.sync_preview(repo))
         if err:
             return self._say(err, True)
-        d = SyncPreviewDialog(self.owner, info, self._gene_name, go_text="Sync now")
+        d = SyncPreviewDialog(self.owner, info, self._gene_title, go_text="Sync now")
         if d.exec() == QDialog.DialogCode.Accepted:
             self._preview_skip = True          # just seen: no second preview
             try:
@@ -713,7 +749,12 @@ class TeamSafety:
         if p.get("kind") == "named":
             return f"★ {p.get('name', '')}"
         word = self.POINT_WORDS.get(p.get("kind", ""), "{by}")
-        return word.format(by=p.get("by", "?"), name=p.get("name", "") or "Before a restore")
+        name = p.get("name", "") or "Before a restore"
+        # older points named "Before restore to Before restore to …": once
+        # (qian 2026-11-26)
+        while name.startswith("Before restore to Before restore to "):
+            name = name[len("Before restore to "):]
+        return word.format(by=p.get("by", "?"), name=name)
 
     def restore_points(self, repo) -> list[dict]:
         folder = self.folder(repo)
@@ -931,7 +972,7 @@ class TeamSafety:
         if err:
             self._say(err, True)
             return False
-        d = RestorePreviewDialog(self.owner, label, p, info, self._gene_name)
+        d = RestorePreviewDialog(self.owner, label, p, info, self._gene_title)
         if d.exec() != QDialog.DialogCode.Accepted:
             return False
         folder = self.folder(repo)
@@ -944,8 +985,11 @@ class TeamSafety:
         def work():
             self._commit_pending(t, repo)
             repo.push()
+            # a short name, never "Before restore to Before restore to …"
+            target = (f"the point of {_point_when(p)}" if p.get("kind") == "undo"
+                      else label)
             undo = folder.add_point(repo.user, "undo", repo.head_commit(),
-                                    f"Before restore to {label}", this_computer()[1])
+                                    f"Before restore to {target}", this_computer()[1])
             repo.restore(p["commit"], None, repo.user)
             repo.push()
             if fp is not None:              # members and blocks: p's or the nearest before
@@ -1124,6 +1168,48 @@ class TeamSafety:
 PREVIEW_ROWS = 12            # the Sync preview's gene list: taller lists scroll
 
 
+def _natural_key(text: str):
+    """"BLGH_2" before "BLGH_10"."""
+    import re
+
+    return [int(p) if p.isdigit() else p.lower() for p in re.split(r"(\d+)", str(text))]
+
+
+def group_rows(rows, name_of) -> list[tuple[str, str, str]]:
+    """One row per gene and person, in the order of the genes' names: "changed,
+    confirmed" for a gene changed and confirmed (qian 2026-11-26: the same transcript
+    together)."""
+    got: dict[tuple[str, str], list[str]] = {}
+    for u, what, who in rows:
+        whats = got.setdefault((u, who), [])
+        if what not in whats:
+            whats.append(what)
+    out = [(u, ", ".join(whats), who) for (u, who), whats in got.items()]
+    return sorted(out, key=lambda x: (_natural_key(name_of(x[0])), x[2] != "you"))
+
+
+def join_both(rows, both: set) -> list[tuple[str, str, str]]:
+    """A gene changed by you and a teammate is one row, "changed by both" with
+    "you, Anna" (qian 2026-11-26: not the same gene twice)."""
+    out, seen = [], {}
+    for u, what, who in rows:
+        if u not in both:
+            out.append((u, what, who))
+            continue
+        if u not in seen:
+            seen[u] = len(out)
+            out.append((u, [], []))
+        _u, whats, whos = out[seen[u]]
+        for w in what.split(", "):
+            w = "changed by both" if w == "changed" else w
+            if w not in whats:
+                whats.append(w)
+        if who not in whos:
+            whos.append(who)
+    return [(u, ", ".join(w), ", ".join(sorted(p, key=lambda n: n != "you")))
+            if isinstance(w, list) else (u, w, p) for u, w, p in out]
+
+
 class SyncPreviewDialog(QDialog):
     """What a Sync will do: your genes going out, teammates' genes coming in, genes
     changed on both sides (merged piece by piece, or kept as two versions)."""
@@ -1192,12 +1278,13 @@ class SyncPreviewDialog(QDialog):
         if both:
             line(rs.AMBER, f"<b>{len(both)} gene{'' if len(both) == 1 else 's'} changed by "
                            "you and a teammate</b>: merged piece by piece where they do not "
-                           "touch, else kept as Two versions for you to settle")
+                           "touch, else both versions show as separate transcripts (a Sync conflict)")
         big = len(deleted) > BIG_CHANGE or any(len(x[3]) > BIG_CHANGE for x in info["inc"])
         if big:
             line(rs.RED, "<b>Many genes are deleted in this Sync.</b> Look at the list "
                          "before you go on; Undo last Sync takes it back.", True)
         both_set = set(both)
+        rows = join_both(group_rows(rows, name_of), both_set)
         self.table = QTableWidget(len(rows), 3, self)
         self.table.setHorizontalHeaderLabels(["Gene", "What", "Who"])
         rs.flat_table(self.table)
@@ -1209,21 +1296,21 @@ class SyncPreviewDialog(QDialog):
         head.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         head.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         for r, (u, what, who) in enumerate(rows):
-            for col, text in enumerate((name_of(u), what + (" · both" if u in both_set
-                                                            else ""), who)):
+            for col, text in enumerate((name_of(u), what, who)):
                 item = QTableWidgetItem(text)
                 if col == 2:                 # who: the colour of its dot above
-                    item.setForeground(QColor(MINE if who == "you" else THEIRS))
-                elif what == "deleted":
+                    item.setForeground(QColor(rs.AMBER if u in both_set else
+                                              MINE if who == "you" else THEIRS))
+                elif "deleted" in what.split(", "):
                     item.setForeground(QColor(rs.RED))
                 elif u in both_set:
                     item.setForeground(QColor(rs.AMBER))
                 self.table.setItem(r, col, item)
         self.table.setVisible(bool(rows))
         # as tall as its rows, up to MAX_ROWS; more scroll (qian 2026-11-24). One
-        # tight line per gene (qian 2026-11-26): no wrapping, long names elided
+        # tight line per gene (qian 2026-11-26): no wrapping, long names cut at the end
         self.table.setWordWrap(False)
-        self.table.setTextElideMode(Qt.TextElideMode.ElideMiddle)
+        self.table.setTextElideMode(Qt.TextElideMode.ElideRight)
         row_h = max(self.table.fontMetrics().height() + 6, 20)
         vh = self.table.verticalHeader()
         vh.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
@@ -1287,9 +1374,9 @@ class RestorePointsDialog(QDialog):
                     f = item.font()
                     f.setBold(True)
                     item.setFont(f)
-                item.setToolTip(f"{label_of(p)} · {p.get('by', '')}"
+                item.setToolTip(f"{label_of(p)}, {p.get('by', '')}"
                                 + (f" on {p['host']}" if p.get("host") else "")
-                                + f" · save point {p.get('commit', '')[:8]}")
+                                + f", save point {p.get('commit', '')[:8]}")
                 self.table.setItem(r, col, item)
         if rows:
             self.table.selectRow(0)
@@ -1370,6 +1457,7 @@ class RestorePreviewDialog(QDialog):
                                     f"before it: {info['files_from']}")
         line(c["muted"].name(), "Comments, photos and activity stay. Work a teammate has "
                                 "not synced yet stays theirs.")
+        rows = sorted(rows, key=lambda x: _natural_key(name_of(x[0])))
         self.table = QTableWidget(len(rows), 2, self)
         self.table.setHorizontalHeaderLabels(["Gene", "Becomes"])
         rs.flat_table(self.table)
@@ -1383,9 +1471,9 @@ class RestorePreviewDialog(QDialog):
             self.table.setItem(r, 1, QTableWidgetItem(what))
         self.table.setVisible(bool(rows))
         # as tall as its rows, up to MAX_ROWS; more scroll. One tight line per gene
-        # (qian 2026-11-26): no wrapping, long names elided
+        # (qian 2026-11-26): no wrapping, long names cut at the end
         self.table.setWordWrap(False)
-        self.table.setTextElideMode(Qt.TextElideMode.ElideMiddle)
+        self.table.setTextElideMode(Qt.TextElideMode.ElideRight)
         row_h = max(self.table.fontMetrics().height() + 6, 20)
         vh = self.table.verticalHeader()
         vh.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)

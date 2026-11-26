@@ -201,14 +201,15 @@ def semantic(text: str | None) -> str | None:
 
 
 def two_text(shown_by: str, kept_by: str, base: str | None, kept: str | None,
-             ask: str = "") -> str:
+             ask: str = "", both: str = "") -> str:
     """The unit that keeps the version of a gene that is not shown: one line saying
     whose is shown, whose is kept, the version both started from (a hash) and who
     asked a manager, then the kept version's lines (none: that curator deleted it)."""
     from urllib.parse import quote
 
     head = "#two\t" + "\t".join(f"{k}={quote(v, safe='')}" for k, v in (
-        ("shown", shown_by), ("kept", kept_by), ("base", base or ""), ("ask", ask)))
+        ("shown", shown_by), ("kept", kept_by), ("base", base or ""), ("ask", ask))
+        + ((("both", both),) if both else ()))
     return head + "\n" + (kept or "")
 
 

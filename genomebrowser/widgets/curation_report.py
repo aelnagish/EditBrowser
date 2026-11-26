@@ -167,7 +167,7 @@ class GeneCompareView(QWidget):
         for i, (tid, a, b) in enumerate(self.rows):
             for k, m in enumerate((a, b)):
                 y = self._row_y(i, k)
-                name = f"{tid} · {self.labels[k]}"
+                name = f"{tid} ({self.labels[k]})"
                 p.setFont(bold if tid == self.focus else small)
                 p.setPen(muted if k == 0 else self.palette().color(self.foregroundRole()))
                 fm = p.fontMetrics()
@@ -223,12 +223,12 @@ class GeneCompareView(QWidget):
                 for n, (s, e) in enumerate(m["exons"]):
                     if self.x(s - 0.5) - 2 <= pos.x() <= self.x(e + 0.5) + 2:
                         num = n + 1 if m["strand"] != "-" else len(m["exons"]) - n
-                        return (f"{tid} · {self.labels[k]}\nExon {num}: {s:,}-{e:,} "
+                        return (f"{tid} ({self.labels[k]})\nExon {num}: {s:,}-{e:,} "
                                 f"({e - s + 1:,} bp)")
                 if pos.x() >= self.LEFT:
                     cds = m["cds"]
                     more = (f"\nCDS {cds[0][0]:,}-{cds[-1][1]:,}" if cds else "")
-                    return (f"{tid} · {self.labels[k]}\n{m['start']:,}-{m['end']:,}, "
+                    return (f"{tid} ({self.labels[k]})\n{m['start']:,}-{m['end']:,}, "
                             f"{len(m['exons'])} exons" + more
                             + (f"\n{m['status']}" if m["status"] else ""))
         return ""
@@ -407,7 +407,7 @@ class ReportDialog(QDialog):
             return "No changes match." if self.full.rows else ""
         kinds = ", ".join(f"{k} {n:,}" for k, n in sorted(
             s["kinds"].items(), key=lambda kv: -kv[1]))
-        return f"{s['rows']:,} changes · {s['genes']:,} genes · {kinds}"
+        return f"{s['rows']:,} changes; {s['genes']:,} genes; {kinds}"
 
     # the list ---------------------------------------------------------------
 
@@ -565,7 +565,7 @@ class ReportDialog(QDialog):
                 self.view.set_gene(gene, a, b, ("Before", "After"), tx)
                 if rp.model_of(a) == rp.model_of(b):
                     self.view_title.setText(self.view_title.text()
-                                            + " · the model itself did not change")
+                                            + " (the model itself did not change)")
                 return
         self.view_title.setText(f"{gene}: as the team started and now")
         self.view.set_gene(gene, trail.start, trail.now, ("Start", "Now"), tx)

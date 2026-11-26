@@ -132,7 +132,7 @@ def progress_model(team, repo, t) -> dict:
             "transcripts": int(g.get("transcripts", 0)), "bp": int(g.get("bp", 0)),
             "joined": bool(p["joined"] or p["me"]), "new": p["new"],
             "live": bool(p["me"] or _recent(p["last"])),
-            "line": " · ".join(x for x in bits if x),
+            "line": ", ".join(x for x in bits if x),
             "incoming": None if p["me"] else incoming.get(clean_name(p["name"]).lower()),
             "to_confirm": len(confirm.get(clean_name(p["name"]).lower(), [])),
             "color": team.color_of(p["name"], repo), "person": p})
@@ -415,9 +415,9 @@ class MemberRow(QFrame):
             bits.append(f"{n} new gene{'' if n == 1 else 's'}")
         if k:
             bits.append(f"{k} to confirm")
-        if n and inc.get("when"):
-            bits.append(f"synced {inc['when']}")
-        return " · ".join(bits)
+        # no "synced just now" here (qian 2026-11-26); the hover card and the window
+        # behind the line say when
+        return ", ".join(bits)
 
     def tip(self) -> list[str]:
         r = self.row
@@ -448,7 +448,7 @@ class MemberRow(QFrame):
         if self.news is not None:
             lines.append("Click the line under the name to see the genes")
         lines.append("Click: blocks, progress and last actions. Right-click: more")
-        return [f"{r['name']} · {self.role_text()}", "\n".join(lines)]
+        return [f"{r['name']}, {self.role_text()}", "\n".join(lines)]
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         pos = event.globalPosition().toPoint()
@@ -636,7 +636,7 @@ class TeamSettingsDialog(QDialog):
                          f"{_n(len(managers), 'manager')}") if members else "",
              "Names and roles", "Manage…", "curator_names", shared),
             ("Block size", block_now, block_more, "Change…", "set_block_size", boss),
-            ("Working as", (f"{repo.user} · {'Manager' if boss else 'Curator'}"
+            ("Working as", (f"{repo.user}, {'Manager' if boss else 'Curator'}"
                             if shared else (repo.user if repo is not None else "")),
              f"Branch {repo.head}" if repo is not None else "",
              "Switch…", "switch_member", shared and len(members) > 1),
@@ -658,7 +658,7 @@ class TeamSettingsDialog(QDialog):
         now = (f"{_n(len(log), 'save point')}, last {_when(log[0].time)}"
                if log else "No save points yet")
         if points:
-            now += f" · {_n(len(points), 'team restore point')}"
+            now += f"; {_n(len(points), 'team restore point')}"
         rows.append(("History", now,
                      "Your save points and the whole team's restore points; restore "
                      "any of them", "Open…", "history", bool(log or points)))
@@ -873,7 +873,7 @@ class BlockGrid(QWidget):
 def block_tip(r: dict) -> str:
     who = (f"{r['curator']}" + (", finished" if r["finished"] else "")
            if r["curator"] else "Free")
-    return (f"Block {r['number']} · {r['where']}\n{who}\n"
+    return (f"Block {r['number']} ({r['where']})\n{who}\n"
             f"{r['approved']:,} of {r['genes']:,} genes approved"
             f" ({_share(r['approved'], r['genes']) or '0%'}), {r['confirmed']:,} confirmed")
 
@@ -981,7 +981,7 @@ class SwitchMemberDialog(QDialog):
         grey = QColor(rs.muted(self))
         for r, row in enumerate(rows):
             role = "Manager" if row["role"] == tf.MANAGER else "Curator"
-            cells = (row["name"], role + (" · you now" if row["me"] else ""), row["where"])
+            cells = (row["name"], role + (" (you now)" if row["me"] else ""), row["where"])
             for col, text in enumerate(cells):
                 it = QTableWidgetItem(text)
                 if row["me"]:
@@ -1567,7 +1567,7 @@ class ReportDialog(QDialog):
         if brows:
             bcolors = dict((m.get("block_rows") or {}).get("colors") or {})
             bcolors.update(colors)
-            head = QLabel(f"Blocks · {len(brows):,}", self)
+            head = QLabel(f"Blocks ({len(brows):,})", self)
             head.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
             f = QFont(head.font())
             f.setWeight(QFont.Weight.DemiBold)
@@ -1768,7 +1768,7 @@ class PersonDialog(QDialog):
         elif row.get("live"):
             bits.append("working now")
         bits.append("counted on your copy, up to your last Sync")
-        body, foot, c = tl._help_frame(self, m["name"], " · ".join(bits))
+        body, foot, c = tl._help_frame(self, m["name"], ", ".join(bits))
         muted = f"color: {c['muted'].name()};"
         base = m["own"] or m["genes_all"]
         tiles = QHBoxLayout()
@@ -1813,7 +1813,7 @@ class PersonDialog(QDialog):
             "not done yet")
         body.addWidget(self.bar)
         self.more = QLabel(
-            f"{_n(m['transcripts'], 'transcript')} approved · their approved genes cover "
+            f"{_n(m['transcripts'], 'transcript')} approved; their approved genes cover "
             f"{tl.mb(m['bp'])}"
             + (f" ({_share(m['bp'], m['genome_bp'])} of the genome)" if m["genome_bp"] else ""),
             self)
@@ -1858,7 +1858,7 @@ class PersonDialog(QDialog):
         self.no_blocks.setVisible(not m["blocks"])
         body.addWidget(self.no_blocks)
         head("LATELY")
-        self.lately = QLabel("\n".join(f"{text} · {ago}" if ago else text
+        self.lately = QLabel("\n".join(f"{text} ({ago})" if ago else text
                                        for text, ago in m["events"]) or "Nothing yet.", self)
         self.lately.setFont(rs.small_font(self))
         self.lately.setStyleSheet(muted)
@@ -2288,7 +2288,7 @@ QFrame#todoLine { background: palette(midlight); border: none; }
             self.hints.bind(row, *row.tip())
             self.mates.addWidget(row)
             self.member_rows.append(row)
-        self.members_head.setText(f"Members · {len(people)}")
+        self.members_head.setText(f"Members ({len(people)})")
 
     def _shared_menu(self, global_pos) -> None:
         """Right-click on your name: the shared file in Finder, or its path."""
@@ -2461,7 +2461,7 @@ QFrame#todoLine { background: palette(midlight); border: none; }
             bits.append("New work from " + ", ".join(names))
             if color == rs.GREEN:
                 color = rs.VIOLET
-        text = " · ".join(bits) or "Up to date"
+        text = "; ".join(bits) or "Up to date"
         self.status.setText(text)
         self.status_dot.setStyleSheet(f"background: {color}; border-radius: 3px;")
         more = []
@@ -2492,7 +2492,7 @@ QFrame#todoLine { background: palette(midlight); border: none; }
         self.percent.setText(f"{pct(m['done'], m['total'])}%")
         self.total.setText(f"{m['done']:,} of {m['total']:,} genes approved")
         wait = m["done"] - m["confirmed"]
-        self.total2.setText(f"{m['confirmed']:,} confirmed · {wait:,} waiting")
+        self.total2.setText(f"{m['confirmed']:,} confirmed; {wait:,} waiting")
         pieces = []
         for r in m["people"]:
             w = r["genes"] - r["confirmed"]

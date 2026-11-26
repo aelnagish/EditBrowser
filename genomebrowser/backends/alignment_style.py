@@ -413,7 +413,7 @@ def details(it, *, chrom: str = "") -> list[tuple[str, str]]:
         rows.append(("Read length", f"{s.query_length:,} bp"))
     left, right = clips(it)
     if left or right:
-        rows.append(("Clipped", f"{left:,} bp left · {right:,} bp right"))
+        rows.append(("Clipped", f"{left:,} bp left; {right:,} bp right"))
     big = [n for _p, n in insertions(it) if n >= 2]
     if big:
         rows.append(("Insertions", f"{len(insertions(it)):,} (largest {max(big):,} bp)"))

@@ -1265,6 +1265,17 @@ class GenomeBrowserWindow(QMainWindow):
         self.link_action.setToolTip("Zooming or scrolling one side takes the other to the "
                                     "same place (same sequence name)")
         self.link_action.toggled.connect(self._set_link)
+        # the side panel's tabs: ⌘1 … ⌘6 (the key of the tab in front folds the panel)
+        from genomebrowser.widgets.genome_navigator import RAIL_PAGE_KEYS, RAIL_PAGES
+
+        self.rail_actions: list[QAction] = []
+        for (key, title), keys in zip(RAIL_PAGES, RAIL_PAGE_KEYS):
+            act = QAction(title, self)
+            act.setShortcut(QKeySequence(keys))
+            act.setMenuRole(QAction.MenuRole.NoRole)
+            act.triggered.connect(lambda _on=False, k=key: self.press_rail_page(k))
+            self.addAction(act)
+            self.rail_actions.append(act)
         self.unload_action = QAction("Unload tabs hidden for 10 minutes", self)
         self.unload_action.setCheckable(True)
         self.unload_action.setChecked(QSettings().value(_UNLOAD_KEY, True, type=bool))
@@ -1286,12 +1297,32 @@ class GenomeBrowserWindow(QMainWindow):
 
         fill_view_menu(self, menu)
         menu.addSeparator()
+        side = menu.addMenu("Side panel")
+        side.setToolTipsVisible(True)
+        rail = self._front_rail()
+        for act in self.rail_actions:
+            act.setEnabled(rail is not None)
+            side.addAction(act)
+        menu.addSeparator()
         menu.addAction(self.unload_action)
         n = sum(1 for t in self.genome_tabs()
                 if t.panel is not None and t not in self._visible_tabs())
         act = menu.addAction(f"Unload hidden tabs now ({n})",
                              lambda: self.unload_idle_tabs(force=True))
         act.setEnabled(n > 0)
+
+    def _front_rail(self):
+        """The side panel (navigator rail) of the genome in front, if it is loaded."""
+        tab = self._tab()
+        panel = tab.panel if tab is not None else None
+        return getattr(panel, "_rail", None) if panel is not None else None
+
+    def press_rail_page(self, key: str) -> None:
+        """⌘1 … ⌘6: that tab of the side panel to the front (its own key folds the
+        panel to its tabs and opens it again)."""
+        rail = self._front_rail()
+        if rail is not None:
+            rail.press_page(key)
 
     def _fill_help_menu(self) -> None:
         menu = self.help_menu

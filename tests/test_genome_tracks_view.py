@@ -4643,7 +4643,7 @@ def test_repeat_track_shows_its_types_colours_under_its_name(qapp, genome, tmp_p
     rows = V()._repeat_legend(t)
     names = [n for _c, n in rows]
     # RepeatViewer's categories and colours: retrotransposons, DNA transposons, others
-    assert names == ["LTR · Ty3_gypsy", "Helitron", "Other"]
+    assert names == ["LTR (Ty3_gypsy)", "Helitron", "Other"]
     from genomebrowser.backends.te_classes import TE_CATEGORY_COLORS
 
     assert [c for c, _n in rows][:2] == [TE_CATEGORY_COLORS["LTR"],

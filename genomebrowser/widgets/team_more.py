@@ -48,7 +48,8 @@ from genomebrowser.widgets.team_safety import TeamSafety
 # the Gene editor list's team entries: (menu text, key, noun after "N genes")
 TEAM_SHOW = (("My region", "mine", "in my region"),
              ("Waiting for confirm", "confirm", "waiting for confirm"),
-             ("With comments", "comments", "with comments"))
+             ("With comments", "comments", "with comments"),
+             ("Sync conflicts", "conflicts", "in a Sync conflict"))
 IDLE_S = 20               # teammates' work is merged by itself after this long idle
 SHARE_S = 120             # (no longer used: genes move only on Sync, qian 2026-11-24)
 HEARTBEAT_S = 300         # "works from this computer now", for the two-computer warning
@@ -280,8 +281,8 @@ class TeamMore(TeamSafety):
             inside = any(set(e.get("blocks") or ()) & mine for e in evs)
             amber |= inside
             lines.append(f"{name}: " + "; ".join(texts) + (f" (+{more})" if more else "")
-                         + (" · in your region" if inside else "")
-                         + f" · {_ago(evs[0]['at'])}")
+                         + (" (in your region)" if inside else "")
+                         + f", {_ago(evs[0]['at'])}")
         return lines, amber
 
     def set_news(self, lines: list[str], amber: bool = False, can_get: bool = False,
@@ -388,7 +389,7 @@ class TeamMore(TeamSafety):
         # rises with each new one and goes once it is read); comments are not counted
         # (qian 2026-11-24)
         n = len(self.unread_news())
-        name = "Team" + (f" · {n}" if n else "")
+        name = "Team" + (f" ({n})" if n else "")
         if tabs.names[i] != name:
             tabs.names[i] = name
             tabs.updateGeometry()
@@ -669,11 +670,11 @@ class TeamMore(TeamSafety):
         d = tl.team_done(t.doc)
         blocks = self.blocks(repo)
         conf = len(self.approval(t, repo)["confirmed"])
-        out = (f"Team: {d['genes']:,} of {d['genes_all']:,} genes ✓ ({conf:,} ✓✓) · "
+        out = (f"Team: {d['genes']:,} of {d['genes_all']:,} genes ✓ ({conf:,} ✓✓); "
                f"{d['transcripts']:,} of {d['transcripts_all']:,} transcripts")
         if blocks is not None:
             claims = self.claims(repo)
-            out += f" · {len(claims)} of {len(blocks)} blocks taken"
+            out += f"; {len(claims)} of {len(blocks)} blocks taken"
         return out
 
     def progress_rows(self, repo) -> list[list[str]]:
@@ -1219,6 +1220,9 @@ class TeamMore(TeamSafety):
             b = blocks.get(int(mode[6:])) if blocks is not None and \
                 mode[6:].isdigit() else None
             return set(b.genes) & set(t.doc.genes) if b is not None else set()
+        if mode == "conflicts":
+            # genes in a Sync conflict (qian 2026-11-26)
+            return {x.unit for x in self.two_versions(repo)} & set(t.doc.genes)
         if mode == "comments":
             return {h["about"].get("id", "") for h in self.threads()
                     if (h.get("about") or {}).get("kind") == "gene" and not h.get("done")}
@@ -1253,7 +1257,7 @@ class TeamMore(TeamSafety):
                     if by:
                         note += "\t" + by
             if g.id in talked:
-                note += " · comment"
+                note += " (comment)"
             out.append((name, where, note, dot, note_c, tid, tip))
         return out
 
@@ -1574,7 +1578,7 @@ class TeamMore(TeamSafety):
             return []
         h = open_[0]
         text = h.get("text", "").replace("\n", " ")
-        return [("Comments", f"{len(open_)} open · {h.get('by', '?')}: "
+        return [("Comments", f"{len(open_)} open; {h.get('by', '?')}: "
                              f"{text[:60]}{'…' if len(text) > 60 else ''}")]
 
     # ------------------------------------------------------------------ tracks
@@ -1642,7 +1646,7 @@ class TeamMore(TeamSafety):
                 "Free to take"
             row.tip_lines = [f"Block {b.number}",
                              held["name"] if held else "Not assigned",
-                             f"{n:,} gene{'' if n == 1 else 's'} · {state}",
+                             f"{n:,} gene{'' if n == 1 else 's'}; {state}",
                              b.where()]
             if held and held.get("by"):
                 row.tip_lines.append(f"Given by {held['by']}")

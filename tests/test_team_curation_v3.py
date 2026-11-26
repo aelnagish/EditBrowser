@@ -416,13 +416,13 @@ def test_my_region_and_the_arrival_strip(qapp, tmp_path, monkeypatch):
     assert a.team._share_due
     assert a.team.quiet_share()
     assert arepo.remote
-    # Bob's panel: "1 new gene · synced …" under Alice, the same count as the preview
+    # Bob's panel: "1 new gene" under Alice, the same count as the preview
     b.team._arrived_now([str(shared)])
     b.team_panel._forget()
     b.team_panel.refresh()
     alice_row = next(r for r in b.team_panel.member_rows if r.name == "Alice")
     assert alice_row.news is not None
-    assert alice_row.news_text().startswith("1 new gene · synced"), alice_row.news_text()
+    assert alice_row.news_text() == "1 new gene", alice_row.news_text()
     info = b.team.sync_preview(b.team.repo())
     assert [sum(len(x) for x in i[1:]) for i in info["inc"]] == [1]
     assert b.track().doc.find("t2")[1].tag != "Approved"     # nothing moved yet
@@ -725,7 +725,7 @@ def test_blocks_band_on_the_edited_track_and_show_blocks(qapp, tmp_path, monkeyp
     assert [r._mark is not None for r in rows] == [False, True, False]
     assert not any(r._checked for r in rows)         # Whole genome (no "All blocks")
     assert isinstance(rows[0], team_more._BlockRow) and not rows[0].grab().isNull()
-    assert rows[1].tip_lines[:3] == ["Block 2", "Bob", "1 gene · In progress"]
+    assert rows[1].tip_lines[:3] == ["Block 2", "Bob", "1 gene; In progress"]
     rows[1]._show_tip()
     assert rows[1]._tip is not None and rows[1]._tip.lines[0] == "Block 2"
     rows[1]._hide_tip()
@@ -737,7 +737,7 @@ def test_blocks_band_on_the_edited_track_and_show_blocks(qapp, tmp_path, monkeyp
         qapp.processEvents()
     # the block is WHERE: it combines with the list (To fix in block 2)
     assert lst.mode() == "check" and lst.scope() == "block:2"
-    assert lst.show_btn.text() == "Show: With problem · Block 2 ▾"
+    assert lst.show_btn.text() == "Show: With problem (Block 2) ▾"
 
     def tids():
         return [lst.model.index(i).data(Qt.ItemDataRole.UserRole)
@@ -751,11 +751,11 @@ def test_blocks_band_on_the_edited_track_and_show_blocks(qapp, tmp_path, monkeyp
     assert tids() == ["t2"]
     lst.set_mode("all")                              # another list, same block
     assert lst.scope() == "block:2" and tids() == ["t2"]
-    assert lst.show_btn.text() == "Show: All genes · Block 2 ▾"
+    assert lst.show_btn.text() == "Show: All genes (Block 2) ▾"
     lst._scope_actions[""].trigger()                 # Whole genome
     assert lst.scope() == "" and tids() == ["t1", "t2", "t3"]
     lst._scope_actions["mine"].trigger()             # My region: Bob holds block 2
-    assert tids() == ["t2"] and lst.show_btn.text() == "Show: All genes · My region ▾"
+    assert tids() == ["t2"] and lst.show_btn.text() == "Show: All genes (My region) ▾"
     lst.set_scope("")
     lst.set_mode("check")
     assert lst._actions["check"].isChecked()

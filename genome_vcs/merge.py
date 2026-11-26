@@ -176,6 +176,156 @@ def merge_transcripts(base: str, ours: str, theirs: str) -> str | None:
     return "\n".join(out) + "\n"
 
 
+# ---- a Sync conflict shown as two transcripts (qian 2026-11-26) ---------------------
+
+CONFLICT_ATTR = "sync_conflict"      # on a transcript of a Sync conflict: whose version
+
+
+def _tag(f: ser.Feature, who: str) -> ser.Feature:
+    from urllib.parse import quote
+
+    attrs = [(k, v) for k, v in f.attrs if k != CONFLICT_ATTR]
+    return ser.Feature(**{**f.__dict__, "attrs": attrs + [(CONFLICT_ATTR,
+                                                           quote(who, safe=""))]})
+
+
+def conflict_name(f: ser.Feature) -> str:
+    """Whose version a transcript line is in a Sync conflict ("" when it is not)."""
+    from urllib.parse import unquote
+
+    return unquote(f.attr(CONFLICT_ATTR))
+
+
+def _write(root: ser.Feature, tx: dict[str, list[ser.Feature]]) -> str:
+    if tx:
+        root.start = min(f.start for v in tx.values() for f in v)
+        root.end = max(f.end for v in tx.values() for f in v)
+    out = [root.line()]
+    for _tid, lines in sorted(tx.items(), key=lambda kv: (kv[1][0].start, kv[0])):
+        out.append(lines[0].line())
+        out += [f.line() for f in sorted(lines[1:], key=lambda f: (f.start, f.type))]
+    return "\n".join(out) + "\n"
+
+
+def show_both(shown: str, kept: str, shown_by: str, kept_by: str) -> str | None:
+    """A gene two curators changed differently, with both versions in it: each
+    transcript that differs is there twice, as separate transcripts, each marked with
+    its curator (``sync_conflict``); the other version's copy gets its own ID
+    (``<id>.<name>``). Everyone sees both on the track; deleting one version's
+    transcripts settles it. None when the two cannot be put in one gene (another
+    strand or sequence, not a plain gene)."""
+    import re
+
+    sa, sk = df.structure(shown), df.structure(kept)
+    if sa is None or sk is None or sa.root.id != sk.root.id or \
+            sa.root.seqid != sk.root.seqid or sa.root.strand != sk.root.strand:
+        return None
+    differ = [tid for tid, lines in sk.transcripts.items()
+              if tid not in sa.transcripts or _key_tx(lines) != _key_tx(sa.transcripts[tid])]
+    only_shown = [tid for tid in sa.transcripts if tid not in sk.transcripts]
+    if not differ:
+        return None          # the other version only lacks transcripts: kept aside
+    root = ser.Feature(**sa.root.__dict__)
+    tx: dict[str, list[ser.Feature]] = {}
+    for tid, lines in sa.transcripts.items():
+        mark = tid in differ or tid in only_shown
+        tx[tid] = [_tag(f, shown_by) if mark and i == 0 else f for i, f in enumerate(lines)]
+    tag = _tag_of(kept_by)
+    taken = set(sa.transcripts) | {f.id for v in sa.transcripts.values() for f in v if f.id}
+    for tid in differ:
+        new = f"{tid}.{tag}" if tid in taken else tid
+        k = 2
+        while new in taken:
+            new, k = f"{tid}.{tag}{k}", k + 1
+        taken.add(new)
+        lines = []
+        for i, f in enumerate(sk.transcripts[tid]):
+            g = ser.Feature(**f.__dict__)
+            g.attrs = list(f.attrs)
+            if i == 0:
+                g.attrs = [("ID", new) if a == "ID" else (a, v) for a, v in g.attrs]
+                g = _tag(g, kept_by)
+            else:
+                g.attrs = [(a, new if a == "Parent" else v) for a, v in g.attrs]
+                if g.id:
+                    cid = f"{g.id}.{tag}"
+                    while cid in taken:
+                        cid += "_"
+                    taken.add(cid)
+                    g.attrs = [(a, cid if a == "ID" else v) for a, v in g.attrs]
+            lines.append(g)
+        tx[new] = lines
+    return _write(root, tx)
+
+
+def _tag_of(name: str) -> str:
+    import re
+
+    return re.sub(r"[^A-Za-z0-9_]+", "_", name).strip("_") or "other"
+
+
+def conflict_names(text: str | None) -> set[str]:
+    """The curators whose transcripts a gene still shows as a Sync conflict."""
+    return {conflict_name(f) for f in ser.features(text or "") if conflict_name(f)}
+
+
+def keep_one(text: str, who: str) -> str:
+    """A gene shown as two versions, with only ``who``'s transcripts (and those not
+    in the conflict) left, unmarked; a copy's ID goes back to the original one when
+    that is free."""
+    s = df.structure(text)
+    if s is None:
+        return text
+    tx: dict[str, list[ser.Feature]] = {}
+    copies = set()
+    for tid, lines in s.transcripts.items():
+        name = conflict_name(lines[0])
+        if name and name != who:
+            continue
+        if name and "." + _tag_of(who) in tid:
+            copies.add(tid)
+        tx[tid] = [ser.Feature(**{**f.__dict__, "attrs": [(k, v) for k, v in f.attrs
+                                                           if k != CONFLICT_ATTR]})
+                   for f in lines]
+    return _write(ser.Feature(**s.root.__dict__), _unmark_ids(tx, copies))
+
+
+def _unmark_ids(tx: dict[str, list[ser.Feature]], copies: set[str]) -> dict[str, list[ser.Feature]]:
+    """A kept copy (``<id>.<name>``) gets its original ID back when that is free."""
+    out: dict[str, list[ser.Feature]] = {}
+    for tid, lines in tx.items():
+        base = tid.rsplit(".", 1)[0] if tid in copies else ""
+        if base and base not in tx and base not in out and not any(
+                f.id == base for v in tx.values() for f in v):
+            suffix = tid[len(base):]
+            fixed = []
+            for i, f in enumerate(lines):
+                attrs = []
+                for k, v in f.attrs:
+                    if i == 0 and k == "ID":
+                        v = base
+                    elif k == "Parent" and v == tid:
+                        v = base
+                    elif i and k == "ID" and v.endswith(suffix):
+                        v = v[:-len(suffix)]
+                    attrs.append((k, v))
+                fixed.append(ser.Feature(**{**f.__dict__, "attrs": attrs}))
+            out[base] = fixed
+        else:
+            out[tid] = lines
+    return out
+
+
+def settled_text(text: str | None) -> str | None:
+    """A gene shown as two versions once one version's transcripts were deleted (by
+    anyone; qian 2026-11-26): unmarked, so the conflict is over. None while both are
+    still there (or it never was one)."""
+    names = conflict_names(text)
+    if len(names) != 1:
+        return None
+    return keep_one(text, next(iter(names)))
+
+
 # ---- the same model, the ends a little apart ---------------------------------------
 
 UTR_TOLERANCE = 30          # bp the 5' / 3' end of a transcript may differ (team default)
@@ -347,9 +497,21 @@ def merge_states(base: dict[str, str], ours: dict[str, str], theirs: dict[str, s
                 side = prefer(key, texts[1], texts[2])
                 shown, kept = (1, 2) if side == "ours" else (2, 1)
                 who = [ser.author_of(texts[i]) or names[i - 1] or "?" for i in (shown, kept)]
-                twos[key] = ser.two_text(who[0], who[1], b, texts[kept])
+                # both versions in the gene, as separate transcripts everyone sees
+                # (qian 2026-11-26); a deleted gene cannot be shown: kept aside
+                both = show_both(texts[shown], texts[kept], who[0], who[1]) \
+                    if texts[shown] and texts[kept] and who[0] != who[1] else None
+                twos[key] = ser.two_text(who[0], who[1], b, texts[kept],
+                                         both="1" if both else "")
+                if both is not None:
+                    h = ser.digest(both)
+                    result.new_blobs[h] = both
+                    merged[key] = h
+                    side = None
                 result.two.append(key)
                 touched.append(key)
+                if both is not None:
+                    continue
             elif side is None:
                 result.conflicts.append((key, b, o, t))
                 touched.append(key)

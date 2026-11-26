@@ -5099,6 +5099,10 @@ def track_kind_for(path: Path) -> str | None:
     name = Path(path).name.lower()
     if name.endswith(VCF_SUFFIXES):
         return "vcf"
+    from .peaks import is_peak_file      # ChIP / ATAC / CUT&RUN peaks (narrowPeak…)
+
+    if is_peak_file(Path(path)):
+        return "peaks"
     if name.endswith(BIGWIG_SUFFIXES):
         return "bigwig"
     if name.endswith(BEDGRAPH_SUFFIXES):
@@ -5198,6 +5202,12 @@ def open_track(path: Path, *, reference_names: Iterable[str] = (),
         track = BedGraphTrack(path)
         if progress is not None:
             progress("Done", 1.0)
+    elif kind == "peaks":
+        from .peaks import PeakTrack
+
+        track = PeakTrack(path)
+        if progress is not None:
+            progress("Done", 1.0)
     elif kind == "repeatmasker":
         track = RepeatMaskerTrack(path)
         if progress is not None:
@@ -5209,10 +5219,12 @@ def open_track(path: Path, *, reference_names: Iterable[str] = (),
             progress("Done", 1.0)
     else:
         raise TrackError(f"{path.name}: unknown track format. Use GFF/GTF/BED/VCF, PAF, SAM, "
-                         "BAM, bigWig, bedGraph, RepeatMasker (.out) or BLAST tabular "
+                         "BAM, bigWig, bedGraph, narrowPeak / broadPeak, RepeatMasker (.out) or BLAST tabular "
                          "output (-outfmt 6).")
     if settings:
         track.settings.update(settings)
+        if kind == "peaks":
+            track.shade()               # a saved "Shade peaks by"
     return track
 
 

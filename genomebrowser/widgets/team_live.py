@@ -202,10 +202,10 @@ def progress_line(p: dict) -> str:
     if not p:
         return "no numbers yet"
     out = f"{p.get('genes', 0):,} genes ✓ ({p.get('confirmed', 0):,} ✓✓)" \
-          f" · {p.get('transcripts', 0):,} transcripts"
+          f"; {p.get('transcripts', 0):,} transcripts"
     bp, total = int(p.get("bp", 0)), int(p.get("genome_bp", 0))
     if bp or total:
-        out += f" · {mb(bp)}" + (f" ({100 * bp / total:.1f} %)" if total else "")
+        out += f"; {mb(bp)}" + (f" ({100 * bp / total:.1f} %)" if total else "")
     return out
 
 
@@ -568,7 +568,7 @@ class ThreadDialog(QDialog):
         cl.setSpacing(3)
         top = QHBoxLayout()
         top.setSpacing(6)
-        when = _ago(e.get("at", "")) + (" · edited" if e.get("edited") else "")
+        when = _ago(e.get("at", "")) + (" (edited)" if e.get("edited") else "")
         who = QLabel(f"<b>{escape(e.get('by', '?'))}</b>&nbsp;&nbsp;<span style="
                      f"'color:{c['muted'].name()}'>{escape(when)}</span>", card)
         who.setTextFormat(Qt.TextFormat.RichText)

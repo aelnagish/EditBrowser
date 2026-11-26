@@ -63,12 +63,12 @@ def test_the_team_page_is_about_people(qapp, tmp_path, monkeypatch):
     assert rows["Bob"]["live"] and rows["Bob"]["line"].endswith("you")
     assert p.percent.text() == "33%"
     assert p.total.full_text() == "1 of 3 genes approved"
-    assert p.total2.full_text() == "0 confirmed · 1 waiting"
+    assert p.total2.full_text() == "0 confirmed; 1 waiting"
     # members: photo, name and role; no bars and no numbers (qian 2026-11-23)
     assert not hasattr(p, "person_rows") and not hasattr(tp, "PersonBar")
     assert [(r.name, r.role.text()) for r in p.member_rows] == [("Bob", "Manager"),
                                                                ("Alice", "Curator")]
-    assert p.members_head.text() == "Members · 2" and not p.members_head.isHidden()
+    assert p.members_head.text() == "Members (2)" and not p.members_head.isHidden()
     assert not p.member_rows[1].findChildren(tp.ProgressBar)
     assert "1 block taken" in p.member_rows[1].tip()[1]
     # where the shared database is: file name and folder; a click shows it
@@ -108,7 +108,7 @@ def test_the_team_page_is_about_people(qapp, tmp_path, monkeypatch):
     a.team._heartbeat(force=True)
     b.refresh()
     assert p.model["confirmed"] == 1
-    assert p.total2.full_text() == "1 confirmed · 0 waiting"
+    assert p.total2.full_text() == "1 confirmed; 0 waiting"
     assert not any("to confirm" in x for x in p.waiting_lines())
     assert next(r for r in p.member_rows if r.name == "Alice").news is None
 
@@ -137,7 +137,7 @@ def test_team_settings_window_and_menu(qapp, tmp_path, monkeypatch):
                                "set_block_size", "switch_member", "history"]
     assert d.values["change_local"].startswith(b.track().path.name)
     assert d.values["local_db"].startswith(b.track().path.name + ".gvcs")
-    assert d.values["switch_member"] == "Bob · Manager\nBranch curator/Bob"
+    assert d.values["switch_member"] == "Bob, Manager\nBranch curator/Bob"
     assert d.buttons["switch_member"].text() == "Switch…"
     assert all(x.objectName() == "helpButton" for x in d.buttons.values())
     assert d.close_btn.objectName() == "helpButton"
@@ -351,7 +351,7 @@ def test_history_window_in_the_comment_style(qapp, tmp_path, monkeypatch):
     bob, alice, said, shared = _two(qapp, tmp_path, monkeypatch)
     d = team_ui.HistoryDialog(bob.genes.team, bob.genes.team.repo())
     assert d.rows and d.table.rowCount() == len(d.rows)
-    assert d.table.columnCount() == 4 and not d.table.showGrid()    # + Shared
+    assert d.table.columnCount() == 5 and not d.table.showGrid()    # + Shared, ID
     assert d.table.item(0, 0).text().startswith("Today ")
     assert "rgba(61,123,224,0.18)" in d.table.styleSheet()
     for b in (d.restore, d.export, d.close_btn):
@@ -360,7 +360,7 @@ def test_history_window_in_the_comment_style(qapp, tmp_path, monkeypatch):
     assert not hasattr(d, "revert")
     assert d.restore.text() == "Restore…"
     assert d.rows[0].short in d.details.toPlainText()
-    assert "T" not in d.details.toPlainText().split("\n")[1].split("·")[1]
+    assert "T" not in d.details.toPlainText().split("\n")[1].split(", ")[1]
 
 
 def test_a_new_block_size_keeps_the_taken_blocks(tmp_path):
@@ -762,7 +762,7 @@ def test_works_from_names_the_computer_account_and_folder(tmp_path):
     [c] = team.computers("Anna")
     assert c["login"] == "qian" and c["folder"].endswith("Anna_work")
     text = team_ui.works_from(c)
-    assert text.startswith("Qian's MacBook Pro · qian · Anna_work, ")
+    assert text.startswith("Qian's MacBook Pro, qian, Anna_work, ")
     assert team_ui.works_from({"host": "Mac"}, "") == "Mac"
     assert team_ui.computer_name()
 
@@ -893,11 +893,16 @@ def test_history_shows_team_points_and_syncs_that_brought_work(qapp, tmp_path, m
     monkeypatch.setattr(type(b.team), "ask_yes", lambda self, t, x: asked.append(x))
     d._restore_any()
     assert "Only your copy changes" in asked[0]
-    # a curator cannot restore a synced point
+    # a curator cannot restore a synced point: the click says why (qian 2026-11-26)
     da = team_ui.HistoryDialog(a.team, a.team.repo())
     row = next(r for r, x in enumerate(da.rows) if da.is_synced(x))
     da.table.selectRow(row)
-    assert not da.restore.isEnabled() and "only a manager" in da.restore.toolTip()
+    assert da.restore.isEnabled() and "only a manager" in da.restore.toolTip()
+    told = []
+    monkeypatch.setattr(a.team, "_say", lambda text, warn=False: told.append(text))
+    monkeypatch.setattr(a.team, "restore_point", lambda *x: told.append("restored"))
+    da._restore_any()
+    assert len(told) == 1 and "only a manager can restore it" in told[0], told
     assert bt is not None
 
 
@@ -1052,7 +1057,7 @@ def test_member_row_role_beside_the_name_and_news_on_three_lines(qapp):
            "color": "#3d7be0", "blocks": [2], "line": "", "person": {},
            "incoming": {"genes": 2, "when": "just now"}, "to_confirm": 3}
     r = tp.MemberRow(row)
-    text = "2 new genes · 3 to confirm · synced just now"
+    text = "2 new genes, 3 to confirm"        # no "synced just now" (qian 2026-11-26)
     assert r.news_text() == text and isinstance(r.news, tp.WrapLines)
     r.resize(300, r.sizeHint().height())
     r.show()
@@ -1113,7 +1118,7 @@ def test_team_tab_counts_unread_new_work_and_clears_when_read(qapp, tmp_path, mo
     assert a.team.sync()
     b.team._arrived_now([str(shared)])
     assert [m["name"] for m in b.team.unread_news()] == ["Alice"]
-    assert tabs.names[i] == "Team · 1"
+    assert tabs.names[i] == "Team (1)"
     # Bob opens her line: read, the number goes; her line stays until he Syncs
     monkeypatch.setattr(QMessageBox, "exec", lambda self: 0)
     b.team_panel._forget()
@@ -1132,7 +1137,7 @@ def test_team_tab_counts_unread_new_work_and_clears_when_read(qapp, tmp_path, mo
     a.toggle_approve()
     assert a.team.sync()
     b.team._arrived_now([str(shared)])
-    assert tabs.names[i] == "Team · 1"
+    assert tabs.names[i] == "Team (1)"
     # a Sync takes her genes: nothing left to read
     assert b.team.sync()
     b.team_panel._forget()

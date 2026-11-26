@@ -361,10 +361,10 @@ class SyntenyStrip(QWidget):
         if not out:
             others = smap.other_names(s0, tchr)[:3]
             if others:
-                note += " · no blocks here; " + tchr + " aligns to " + ", ".join(
+                note += "; no blocks here; " + tchr + " aligns to " + ", ".join(
                     n for n, _bp in others)
             else:
-                note += " · " + tchr + " has no aligned blocks"
+                note += "; " + tchr + " has no aligned blocks"
         return out, note
 
     # ---------------------------------------------------------------- painting
@@ -416,7 +416,7 @@ class SyntenyStrip(QWidget):
         tchr, s, e, bchr, os_, oe, st, ident = info
         return (f"{tchr}:{s + 1:,}–{e:,}\n{bchr}:{os_ + 1:,}–{oe:,} "
                 f"({'same orientation' if st > 0 else 'inverted'})\n"
-                f"{ident * 100:.1f}% identity · click to show both")
+                f"{ident * 100:.1f}% identity; click to show both")
 
     @_no_raise
     def mouseMoveEvent(self, event) -> None:  # noqa: N802

@@ -1,0 +1,1040 @@
+[
+[
+"genome_vcs/report.py",
+567,
+"            name = html.escape(f\"{tid} · {lab}\")",
+"            name = html.escape(f\"{tid} ({lab})\")"
+],
+[
+"genome_vcs/report.py",
+680,
+"        f\"<p class='muted'>Branch {esc(rep.branch)} · from {esc(_day(rep.first))} to \"",
+"        f\"<p class='muted'>Branch {esc(rep.branch)}; from {esc(_day(rep.first))} to \""
+],
+[
+"genome_vcs/report.py",
+681,
+"        f\"{esc(_day(rep.last))} · {s['rows']:,} changes to {s['transcripts']:,} \"",
+"        f\"{esc(_day(rep.last))}; {s['rows']:,} changes to {s['transcripts']:,} \""
+],
+[
+"genome_vcs/report.py",
+682,
+"        f\"transcripts in {s['genes']:,} genes · {s['save_points']:,} save points · \"",
+"        f\"transcripts in {s['genes']:,} genes; {s['save_points']:,} save points; \""
+],
+[
+"genomebrowser/backends/alignment_style.py",
+416,
+"        rows.append((\"Clipped\", f\"{left:,} bp left · {right:,} bp right\"))",
+"        rows.append((\"Clipped\", f\"{left:,} bp left; {right:,} bp right\"))"
+],
+[
+"genomebrowser/backends/gene_models.py",
+1973,
+"    return f\"{cat} · {name}\" if name else cat",
+"    return f\"{cat}/{name}\" if name else cat"
+],
+[
+"genomebrowser/backends/gene_models.py",
+2188,
+"        return \" · \".join(parts) or \"No evidence loaded here\"",
+"        return \"; \".join(parts) or \"No evidence loaded here\""
+],
+[
+"genomebrowser/backends/gene_models.py",
+2820,
+"        name = f\"{t.name} · {t.tag}\" if t.tag else t.name",
+"        name = f\"{t.name}, {t.tag}\" if t.tag else t.name"
+],
+[
+"genomebrowser/backends/gff_features.py",
+573,
+"  <p class=\"sub\">Sequence: <code>{html.escape(fasta_path.name)}</code> ·",
+"  <p class=\"sub\">Sequence: <code>{html.escape(fasta_path.name)}</code>;"
+],
+[
+"genomebrowser/widgets/contig_view.py",
+2354,
+"                lines[0] += f\" · {ctx} context\"",
+"                lines[0] += f\"; {ctx} context\""
+],
+[
+"genomebrowser/widgets/contig_view.py",
+2356,
+"            lines[0] += f\" · reference {m.reference[bp]}\"",
+"            lines[0] += f\"; reference {m.reference[bp]}\""
+],
+[
+"genomebrowser/widgets/contig_view.py",
+2359,
+"            lines[0] += f\" · consensus {cons[bp]}\"",
+"            lines[0] += f\"; consensus {cons[bp]}\""
+],
+[
+"genomebrowser/widgets/contig_view.py",
+2367,
+"                line += f\" · {k} differ ({k / cov:.0%})\"",
+"                line += f\"; {k} differ ({k / cov:.0%})\""
+],
+[
+"genomebrowser/widgets/contig_view.py",
+2370,
+"                line += \" · \" + \" \".join(f\"{b} {n}\" for b, n in counts)",
+"                line += \"; \" + \" \".join(f\"{b} {n}\" for b, n in counts)"
+],
+[
+"genomebrowser/widgets/contig_view.py",
+2787,
+"                third += f\" · mapping quality {int(mapq)}\"",
+"                third += f\"; mapping quality {int(mapq)}\""
+],
+[
+"genomebrowser/widgets/contig_view.py",
+2789,
+"                    f\"{r.start + 1:,}–{r.end:,} · identity {r.identity:.1%}\", third)",
+"                    f\"{r.start + 1:,}–{r.end:,}; identity {r.identity:.1%}\", third)"
+],
+[
+"genomebrowser/widgets/contig_view.py",
+2948,
+"            label(ys[\"reference\"], fm_ref.elidedText(f\"Reference · {m.ref_id}\",",
+"            label(ys[\"reference\"], fm_ref.elidedText(f\"Reference: {m.ref_id}\","
+],
+[
+"genomebrowser/widgets/contig_view.py",
+2957,
+"            ref_text = m.ref_id if m.browser else f\"Sequence · {m.ref_id}\"",
+"            ref_text = m.ref_id if m.browser else f\"Sequence: {m.ref_id}\""
+],
+[
+"genomebrowser/widgets/contig_view.py",
+3073,
+"            text = f\"{f.name} · {status}\" if status else f.name",
+"            text = f\"{f.name} ({status})\" if status else f.name"
+],
+[
+"genomebrowser/widgets/contig_view.py",
+3482,
+"        label = f.name if status == mr.STATUS_INTACT else f\"{f.name} · \" + (",
+"        label = f.name if status == mr.STATUS_INTACT else f\"{f.name}, \" + ("
+],
+[
+"genomebrowser/widgets/contig_view.py",
+3713,
+"                       f\"{m.ref_id} · {text}\")",
+"                       f\"{m.ref_id}: {text}\")"
+],
+[
+"genomebrowser/widgets/contig_view.py",
+3755,
+"                   f\"Whole reference · {m.length:,} bp\")",
+"                   f\"Whole reference ({m.length:,} bp)\")"
+],
+[
+"genomebrowser/widgets/contig_view.py",
+5019,
+"                   + (f\" · mean identity {mean:.1%}\" if mean is not None else \"\")",
+"                   + (f\"; mean identity {mean:.1%}\" if mean is not None else \"\")"
+],
+[
+"genomebrowser/widgets/contig_view.py",
+5020,
+"                   + f\" · {engine} {d.get('engine_version', '')}\")",
+"                   + f\"; {engine} {d.get('engine_version', '')}\")"
+],
+[
+"genomebrowser/widgets/contig_view.py",
+5834,
+"        self._title.setText(f\"<b>{ref.name}</b> · genome browser\")",
+"        self._title.setText(f\"<b>{ref.name}</b>, genome browser\")"
+],
+[
+"genomebrowser/widgets/contig_view.py",
+5963,
+"        hint = height.addAction(\"Or drag the track's bottom line · ⋯ marks rows \"",
+"        hint = height.addAction(\"Or drag the track's bottom line; ⋯ marks rows \""
+],
+[
+"genomebrowser/widgets/contig_view.py",
+7154,
+"                            f\"Coverage ready · {n:,} splice junction read\"",
+"                            f\"Coverage ready; {n:,} splice junction read\""
+],
+[
+"genomebrowser/widgets/contig_view.py",
+7849,
+"        what = {gt.KIND_SIGNAL: \" · signal\"}",
+"        what = {gt.KIND_SIGNAL: \" (signal)\"}"
+],
+[
+"genomebrowser/widgets/contig_view.py",
+7905,
+"                    detail = f\"{detail} · {t.name}\" if detail else t.name",
+"                    detail = f\"{detail}; {t.name}\" if detail else t.name"
+],
+[
+"genomebrowser/widgets/curation_report.py",
+170,
+"                name = f\"{tid} · {self.labels[k]}\"",
+"                name = f\"{tid} ({self.labels[k]})\""
+],
+[
+"genomebrowser/widgets/curation_report.py",
+226,
+"                        return (f\"{tid} · {self.labels[k]}\\nExon {num}: {s:,}-{e:,} \"",
+"                        return (f\"{tid} ({self.labels[k]})\\nExon {num}: {s:,}-{e:,} \""
+],
+[
+"genomebrowser/widgets/curation_report.py",
+231,
+"                    return (f\"{tid} · {self.labels[k]}\\n{m['start']:,}-{m['end']:,}, \"",
+"                    return (f\"{tid} ({self.labels[k]})\\n{m['start']:,}-{m['end']:,}, \""
+],
+[
+"genomebrowser/widgets/curation_report.py",
+410,
+"        return f\"{s['rows']:,} changes · {s['genes']:,} genes · {kinds}\"",
+"        return f\"{s['rows']:,} changes; {s['genes']:,} genes; {kinds}\""
+],
+[
+"genomebrowser/widgets/curation_report.py",
+568,
+"                                            + \" · the model itself did not change\")",
+"                                            + \" (the model itself did not change)\")"
+],
+[
+"genomebrowser/widgets/gene_editor.py",
+454,
+"        text = f\"Checked {done:,} of {total:,} genes · {shown}\" if total else \"\"",
+"        text = f\"Checked {done:,} of {total:,} genes; {shown}\" if total else \"\""
+],
+[
+"genomebrowser/widgets/gene_editor.py",
+456,
+"            text += f\" · {confirmed:,} confirmed\"",
+"            text += f\"; {confirmed:,} confirmed\""
+],
+[
+"genomebrowser/widgets/gene_editor.py",
+1049,
+"                              + (\" · \" + where if where else \"\") + \" ▾\")",
+"                              + (\" (\" + where + \")\" if where else \"\") + \" ▾\")"
+],
+[
+"genomebrowser/widgets/gene_editor.py",
+1546,
+"        self.exons.setHorizontalHeaderLabels([\"Start\", \"End\", \"bp\", \"Intron · reads\"])",
+"        self.exons.setHorizontalHeaderLabels([\"Start\", \"End\", \"bp\", \"Intron (reads)\"])"
+],
+[
+"genomebrowser/widgets/gene_editor.py",
+1938,
+"            f\" · <span style='color:{red}'>✕</span> no read support or a splice site\"",
+"            f\"; <span style='color:{red}'>✕</span> no read support or a splice site\""
+],
+[
+"genomebrowser/widgets/gene_editor.py",
+1939,
+"            \" not canonical\" f\" · <span style='color:{minor}'>□</span> alternative splice\"",
+"            \" not canonical\" f\"; <span style='color:{minor}'>□</span> alternative splice\""
+],
+[
+"genomebrowser/widgets/gene_editor.py",
+1941,
+"            f\" · <span style='color:{red}'>⊗</span> approved although a check fails\"",
+"            f\"; <span style='color:{red}'>⊗</span> approved although a check fails\""
+],
+[
+"genomebrowser/widgets/gene_editor.py",
+1942,
+"            \" · △ the gene has other isoforms · grey dot: the rest\"",
+"            \"; △ the gene has other isoforms; grey dot: the rest\""
+],
+[
+"genomebrowser/widgets/gene_editor.py",
+1945,
+"            f\" · <span style='color:{minor}'>▌</span> alternative splice site (GC-AG, AT-AC)\"",
+"            f\"; <span style='color:{minor}'>▌</span> alternative splice site (GC-AG, AT-AC)\""
+],
+[
+"genomebrowser/widgets/gene_editor.py",
+1949,
+"            f\" ({pairs}) · <span style='color:{palette.get('match')}'>─</span> intron\"",
+"            f\" ({pairs}); <span style='color:{palette.get('match')}'>─</span> intron\""
+],
+[
+"genomebrowser/widgets/gene_editor.py",
+2044,
+"                 f\"{len(gm.merge_intervals(cand.exons))} exons · {cand.reads:,} reads \"",
+"                 f\"{len(gm.merge_intervals(cand.exons))} exons; {cand.reads:,} reads \""
+],
+[
+"genomebrowser/widgets/gene_editor.py",
+2045,
+"                 f\"assigned to it · {cand.share * 100:.0f}% of the gene's reads\"]",
+"                 f\"assigned to it; {cand.share * 100:.0f}% of the gene's reads\"]"
+],
+[
+"genomebrowser/widgets/gene_editor.py",
+2268,
+"                f\"{gsel.kind} · {k} transcript{'' if k == 1 else 's'}: \"",
+"                f\"{gsel.kind}, {k} transcript{'' if k == 1 else 's'}: \""
+],
+[
+"genomebrowser/widgets/gene_editor.py",
+2291,
+"        size = f\"{k} exon{'' if k == 1 else 's'} · \" + (",
+"        size = f\"{k} exon{'' if k == 1 else 's'}; \" + ("
+],
+[
+"genomebrowser/widgets/gene_editor.py",
+2292,
+"            f\"CDS {cds:,} bp · {cds // 3 - 1 if cds >= 3 else 0:,} aa\" if t.cds else \"no CDS\")",
+"            f\"CDS {cds:,} bp; {cds // 3 - 1 if cds >= 3 else 0:,} aa\" if t.cds else \"no CDS\")"
+],
+[
+"genomebrowser/widgets/gene_editor.py",
+2294,
+"            size += f\" · gene {g.name}\"",
+"            size += f\"; gene {g.name}\""
+],
+[
+"genomebrowser/widgets/gene_editor.py",
+2428,
+"            [\"Start\", \"End\", \"bp\", \"Intron · reads\"] + ([\"Changed by\"] if blame else []))",
+"            [\"Start\", \"End\", \"bp\", \"Intron (reads)\"] + ([\"Changed by\"] if blame else []))"
+],
+[
+"genomebrowser/widgets/gene_editor.py",
+2444,
+"                    text += f\" · {reads:,}\"",
+"                    text += f\" ({reads:,})\""
+],
+[
+"genomebrowser/widgets/gene_editor.py",
+2461,
+"                    text = f\"{who[0]} · {_day(who[1])}\" + (\" · start\" if who[2] else \"\")",
+"                    text = f\"{who[0]}, {_day(who[1])}\" + (\", start\" if who[2] else \"\")"
+],
+[
+"genomebrowser/widgets/gene_editor.py",
+2775,
+"        cand.label = f\"{reads:,} reads · {x['share'] * 100:.0f}%\"",
+"        cand.label = f\"{reads:,} reads, {x['share'] * 100:.0f}%\""
+],
+[
+"genomebrowser/widgets/gene_editor.py",
+2908,
+"        self.hint = QLabel(\"Hover a row to see it on the track · click to tick · \"",
+"        self.hint = QLabel(\"Hover a row to see it on the track; click to tick; \""
+],
+[
+"genomebrowser/widgets/gene_editor.py",
+4144,
+"            c.title = f\"ORF{k + 1} · \" + \" · \".join(bits)",
+"            c.title = f\"ORF{k + 1}: \" + \"; \".join(bits)"
+],
+[
+"genomebrowser/widgets/gene_review.py",
+239,
+"                name = g.name if len(g.transcripts) == 1 else f\"{g.name} · {tr.name}\"",
+"                name = g.name if len(g.transcripts) == 1 else f\"{g.name} ({tr.name})\""
+],
+[
+"genomebrowser/widgets/genome_navigator.py",
+464,
+"        lines = [f\"{chrom} · {n:,} bp\"]",
+"        lines = [f\"{chrom} ({n:,} bp)\"]"
+],
+[
+"genomebrowser/widgets/genome_navigator.py",
+1822,
+"            under = f\"{chrom}:{a + 1:,}\" + (f\"  ·  {detail}\" if detail else \"\")",
+"            under = f\"{chrom}:{a + 1:,}\" + (f\" ({detail})\" if detail else \"\")"
+],
+[
+"genomebrowser/widgets/genome_tracks_view.py",
+606,
+"        for tag in (\" · Approved\", \" · Finished\"):",
+"        for tag in (\", Approved\", \", Finished\"):"
+],
+[
+"genomebrowser/widgets/genome_tracks_view.py",
+608,
+"                name = name[:-len(tag)] + \" · Confirmed\"",
+"                name = name[:-len(tag)] + \", Confirmed\""
+],
+[
+"genomebrowser/widgets/genome_tracks_view.py",
+611,
+"        name += \" · \" + names[parent]",
+"        name += \", \" + names[parent]"
+],
+[
+"genomebrowser/widgets/genome_tracks_view.py",
+2094,
+"            lines.append(f\"het {counts[gt.GT_HET]:,} · hom var {counts[gt.GT_HOMALT]:,} · \"",
+"            lines.append(f\"het {counts[gt.GT_HET]:,}; hom var {counts[gt.GT_HOMALT]:,}; \""
+],
+[
+"genomebrowser/widgets/genome_tracks_view.py",
+2095,
+"                         f\"hom ref {counts[gt.GT_HOMREF]:,} · no call {counts[gt.GT_NOCALL]:,}\")",
+"                         f\"hom ref {counts[gt.GT_HOMREF]:,}; no call {counts[gt.GT_NOCALL]:,}\")"
+],
+[
+"genomebrowser/widgets/genome_tracks_view.py",
+5215,
+"                note += \" · right-click the track name to compute whole-genome coverage\"",
+"                note += \"; right-click the track name to compute whole-genome coverage\""
+],
+[
+"genomebrowser/widgets/genome_tracks_view.py",
+5828,
+"                rows.append((c, cat + (\" · \" + \", \".join(names) if names else \"\")))",
+"                rows.append((c, cat + (\" (\" + \", \".join(names) + \")\" if names else \"\")))"
+],
+[
+"genomebrowser/widgets/genome_tracks_view.py",
+5936,
+"            name = f\"Pinned · {t.name}\" if t.settings.get(\"frozen\") else t.name",
+"            name = f\"Pinned: {t.name}\" if t.settings.get(\"frozen\") else t.name"
+],
+[
+"genomebrowser/widgets/genome_tracks_view.py",
+5970,
+"                    note += f\" · {t.count(self.model.ref_id):,} variants\"",
+"                    note += f\"; {t.count(self.model.ref_id):,} variants\""
+],
+[
+"genomebrowser/widgets/genome_tracks_view.py",
+5974,
+"                    note += \" · autoscale\"",
+"                    note += \"; autoscale\""
+],
+[
+"genomebrowser/widgets/genome_tracks_view.py",
+5976,
+"                    note += \" · log\"",
+"                    note += \"; log\""
+],
+[
+"genomebrowser/widgets/genome_tracks_view.py",
+5998,
+"                        and \" · \" in note and h > 40 + below:",
+"                        and \"; \" in note and h > 40 + below:"
+],
+[
+"genomebrowser/widgets/genome_tracks_view.py",
+5999,
+"                    lines = note.split(\" · \", 1)",
+"                    lines = note.split(\"; \", 1)"
+],
+[
+"genomebrowser/widgets/genome_tracks_view.py",
+6140,
+"            rows = list(rows) + [(\"Also here\", f\"{len(hits) - 1} more · click for details\")]",
+"            rows = list(rows) + [(\"Also here\", f\"{len(hits) - 1} more; click for details\")]"
+],
+[
+"genomebrowser/widgets/genome_tracks_view.py",
+7130,
+"        text = f\"{chrom}:{a + 1:,}–{b:,}  ·  {size}\"",
+"        text = f\"{chrom}:{a + 1:,}–{b:,} ({size})\""
+],
+[
+"genomebrowser/widgets/help_dialogs.py",
+646,
+"        mods = \"⌘ Command · ⌥ Option · ⇧ Shift · ⌃ Control\" if MAC else \\",
+"        mods = \"⌘ Command, ⌥ Option, ⇧ Shift, ⌃ Control\" if MAC else \\"
+],
+[
+"genomebrowser/widgets/help_dialogs.py",
+888,
+"            b.setMinimumWidth(fm.horizontalAdvance(f\"{label}  ·  in use\") + 40)",
+"            b.setMinimumWidth(fm.horizontalAdvance(f\"{label} (in use)\") + 40)"
+],
+[
+"genomebrowser/widgets/help_dialogs.py",
+914,
+"        return f\"{label}  ·  in use\" if key == palette.current() else label",
+"        return f\"{label} (in use)\" if key == palette.current() else label"
+],
+[
+"genomebrowser/widgets/help_dialogs.py",
+1059,
+"            add(sec, \"base\", bases[b], f\"{b} · {full[b]}\",",
+"            add(sec, \"base\", bases[b], f\"{b} ({full[b]})\","
+],
+[
+"genomebrowser/widgets/help_dialogs.py",
+1061,
+"        add(sec, \"base\", bases[\"N\"], \"N · Unknown\", \"An unknown or ambiguous base.\", text=\"N\")",
+"        add(sec, \"base\", bases[\"N\"], \"N (Unknown)\", \"An unknown or ambiguous base.\", text=\"N\")"
+],
+[
+"genomebrowser/widgets/help_dialogs.py",
+1191,
+"            (\"problem\", \"Overlaps TE: 45% of CDS (LTR · Ty3_gypsy)\",",
+"            (\"problem\", \"Overlaps TE: 45% of CDS (LTR/Ty3_gypsy)\","
+],
+[
+"genomebrowser/widgets/help_dialogs.py",
+1222,
+"        self.footer.setText(\"✕ a problem · □ worth a look · △ a predicted isoform \"",
+"        self.footer.setText(\"✕ a problem; □ worth a look; △ a predicted isoform \""
+],
+[
+"genomebrowser/widgets/sessions_panel.py",
+65,
+"    lines.append(\"Click to open · middle-click: new tab · right-click: more\")",
+"    lines.append(\"Click to open; middle-click: new tab; right-click: more\")"
+],
+[
+"genomebrowser/widgets/synteny_view.py",
+364,
+"                note += \" · no blocks here; \" + tchr + \" aligns to \" + \", \".join(",
+"                note += \"; no blocks here; \" + tchr + \" aligns to \" + \", \".join("
+],
+[
+"genomebrowser/widgets/synteny_view.py",
+367,
+"                note += \" · \" + tchr + \" has no aligned blocks\"",
+"                note += \"; \" + tchr + \" has no aligned blocks\""
+],
+[
+"genomebrowser/widgets/synteny_view.py",
+419,
+"                f\"{ident * 100:.1f}% identity · click to show both\")",
+"                f\"{ident * 100:.1f}% identity; click to show both\")"
+],
+[
+"genomebrowser/widgets/team_live.py",
+205,
+"          f\" · {p.get('transcripts', 0):,} transcripts\"",
+"          f\"; {p.get('transcripts', 0):,} transcripts\""
+],
+[
+"genomebrowser/widgets/team_live.py",
+208,
+"        out += f\" · {mb(bp)}\" + (f\" ({100 * bp / total:.1f} %)\" if total else \"\")",
+"        out += f\"; {mb(bp)}\" + (f\" ({100 * bp / total:.1f} %)\" if total else \"\")"
+],
+[
+"genomebrowser/widgets/team_live.py",
+571,
+"        when = _ago(e.get(\"at\", \"\")) + (\" · edited\" if e.get(\"edited\") else \"\")",
+"        when = _ago(e.get(\"at\", \"\")) + (\" (edited)\" if e.get(\"edited\") else \"\")"
+],
+[
+"genomebrowser/widgets/team_more.py",
+283,
+"                         + (\" · in your region\" if inside else \"\")",
+"                         + (\" (in your region)\" if inside else \"\")"
+],
+[
+"genomebrowser/widgets/team_more.py",
+284,
+"                         + f\" · {_ago(evs[0]['at'])}\")",
+"                         + f\", {_ago(evs[0]['at'])}\")"
+],
+[
+"genomebrowser/widgets/team_more.py",
+391,
+"        name = \"Team\" + (f\" · {n}\" if n else \"\")",
+"        name = \"Team\" + (f\" ({n})\" if n else \"\")"
+],
+[
+"genomebrowser/widgets/team_more.py",
+672,
+"        out = (f\"Team: {d['genes']:,} of {d['genes_all']:,} genes ✓ ({conf:,} ✓✓) · \"",
+"        out = (f\"Team: {d['genes']:,} of {d['genes_all']:,} genes ✓ ({conf:,} ✓✓); \""
+],
+[
+"genomebrowser/widgets/team_more.py",
+676,
+"            out += f\" · {len(claims)} of {len(blocks)} blocks taken\"",
+"            out += f\"; {len(claims)} of {len(blocks)} blocks taken\""
+],
+[
+"genomebrowser/widgets/team_more.py",
+1256,
+"                note += \" · comment\"",
+"                note += \" (comment)\""
+],
+[
+"genomebrowser/widgets/team_more.py",
+1577,
+"        return [(\"Comments\", f\"{len(open_)} open · {h.get('by', '?')}: \"",
+"        return [(\"Comments\", f\"{len(open_)} open; {h.get('by', '?')}: \""
+],
+[
+"genomebrowser/widgets/team_more.py",
+1645,
+"                             f\"{n:,} gene{'' if n == 1 else 's'} · {state}\",",
+"                             f\"{n:,} gene{'' if n == 1 else 's'}; {state}\","
+],
+[
+"genomebrowser/widgets/team_panel.py",
+135,
+"            \"line\": \" · \".join(x for x in bits if x),",
+"            \"line\": \", \".join(x for x in bits if x),"
+],
+[
+"genomebrowser/widgets/team_panel.py",
+420,
+"        return \" · \".join(bits)",
+"        return \", \".join(bits)"
+],
+[
+"genomebrowser/widgets/team_panel.py",
+451,
+"        return [f\"{r['name']} · {self.role_text()}\", \"\\n\".join(lines)]",
+"        return [f\"{r['name']}, {self.role_text()}\", \"\\n\".join(lines)]"
+],
+[
+"genomebrowser/widgets/team_panel.py",
+639,
+"            (\"Working as\", (f\"{repo.user} · {'Manager' if boss else 'Curator'}\"",
+"            (\"Working as\", (f\"{repo.user}, {'Manager' if boss else 'Curator'}\""
+],
+[
+"genomebrowser/widgets/team_panel.py",
+661,
+"            now += f\" · {_n(len(points), 'team restore point')}\"",
+"            now += f\"; {_n(len(points), 'team restore point')}\""
+],
+[
+"genomebrowser/widgets/team_panel.py",
+876,
+"    return (f\"Block {r['number']} · {r['where']}\\n{who}\\n\"",
+"    return (f\"Block {r['number']} ({r['where']})\\n{who}\\n\""
+],
+[
+"genomebrowser/widgets/team_panel.py",
+984,
+"            cells = (row[\"name\"], role + (\" · you now\" if row[\"me\"] else \"\"), row[\"where\"])",
+"            cells = (row[\"name\"], role + (\" (you now)\" if row[\"me\"] else \"\"), row[\"where\"])"
+],
+[
+"genomebrowser/widgets/team_panel.py",
+1570,
+"            head = QLabel(f\"Blocks · {len(brows):,}\", self)",
+"            head = QLabel(f\"Blocks ({len(brows):,})\", self)"
+],
+[
+"genomebrowser/widgets/team_panel.py",
+1771,
+"        body, foot, c = tl._help_frame(self, m[\"name\"], \" · \".join(bits))",
+"        body, foot, c = tl._help_frame(self, m[\"name\"], \", \".join(bits))"
+],
+[
+"genomebrowser/widgets/team_panel.py",
+1816,
+"            f\"{_n(m['transcripts'], 'transcript')} approved · their approved genes cover \"",
+"            f\"{_n(m['transcripts'], 'transcript')} approved; their approved genes cover \""
+],
+[
+"genomebrowser/widgets/team_panel.py",
+1861,
+"        self.lately = QLabel(\"\\n\".join(f\"{text} · {ago}\" if ago else text",
+"        self.lately = QLabel(\"\\n\".join(f\"{text} ({ago})\" if ago else text"
+],
+[
+"genomebrowser/widgets/team_panel.py",
+2291,
+"        self.members_head.setText(f\"Members · {len(people)}\")",
+"        self.members_head.setText(f\"Members ({len(people)})\")"
+],
+[
+"genomebrowser/widgets/team_panel.py",
+2464,
+"        text = \" · \".join(bits) or \"Up to date\"",
+"        text = \"; \".join(bits) or \"Up to date\""
+],
+[
+"genomebrowser/widgets/team_panel.py",
+2495,
+"        self.total2.setText(f\"{m['confirmed']:,} confirmed · {wait:,} waiting\")",
+"        self.total2.setText(f\"{m['confirmed']:,} confirmed; {wait:,} waiting\")"
+],
+[
+"genomebrowser/widgets/team_safety.py",
+1224,
+"            for col, text in enumerate((name_of(u), what + (\" · both\" if u in both_set",
+"            for col, text in enumerate((name_of(u), what + (\" (both)\" if u in both_set"
+],
+[
+"genomebrowser/widgets/team_safety.py",
+1302,
+"                item.setToolTip(f\"{label_of(p)} · {p.get('by', '')}\"",
+"                item.setToolTip(f\"{label_of(p)}, {p.get('by', '')}\""
+],
+[
+"genomebrowser/widgets/team_safety.py",
+1304,
+"                                + f\" · save point {p.get('commit', '')[:8]}\")",
+"                                + f\", save point {p.get('commit', '')[:8]}\")"
+],
+[
+"genomebrowser/widgets/team_ui.py",
+111,
+"    return \" · \".join(parts) + (f\", {day}\" if day else \"\")",
+"    return \", \".join(parts) + (f\", {day}\" if day else \"\")"
+],
+[
+"genomebrowser/widgets/team_ui.py",
+444,
+"                detail = \" \\u00b7 \".join(bits)",
+"                detail = \", \".join(bits)"
+],
+[
+"genomebrowser/widgets/team_ui.py",
+982,
+"                f\" by {info['by']}\" if info.get(\"by\") else \"\") + \" · their work is kept\"",
+"                f\" by {info['by']}\" if info.get(\"by\") else \"\") + \"; their work is kept\""
+],
+[
+"genomebrowser/widgets/team_ui.py",
+1392,
+"                    what = f\"changed since {rv.by} {rv.state} it · \" + what",
+"                    what = f\"changed since {rv.by} {rv.state} it; \" + what"
+],
+[
+"genomebrowser/widgets/team_ui.py",
+1785,
+"                         if sh else \"Team restore point · \" + team_menu.point_label(cm))",
+"                         if sh else \"Team restore point: \" + team_menu.point_label(cm))"
+],
+[
+"genomebrowser/widgets/team_ui.py",
+1787,
+"                tip = (f\"{team_menu.point_label(cm)} · {cm.get('by', '')}\"",
+"                tip = (f\"{team_menu.point_label(cm)}, {cm.get('by', '')}\""
+],
+[
+"genomebrowser/widgets/team_ui.py",
+1789,
+"                       + f\" · save point {str(cm.get('commit', ''))[:8]}\")",
+"                       + f\", save point {str(cm.get('commit', ''))[:8]}\")"
+],
+[
+"genomebrowser/widgets/team_ui.py",
+1796,
+"                    words = \"Team restore point · \" + team_menu.point_label(point)",
+"                    words = \"Team restore point: \" + team_menu.point_label(point)"
+],
+[
+"genomebrowser/widgets/team_ui.py",
+1808,
+"                                    else f\"{_when(cm.time, full=True)}  ·  save point {cm.short}\")",
+"                                    else f\"{_when(cm.time, full=True)}, save point {cm.short}\")"
+],
+[
+"genomebrowser/widgets/team_ui.py",
+1890,
+"        when = (f\" · {n} edit{'' if n == 1 else 's'}, last {_when(c.at)}\" if n else \"\")",
+"        when = (f\"; {n} edit{'' if n == 1 else 's'}, last {_when(c.at)}\" if n else \"\")"
+],
+[
+"genomebrowser/widgets/team_ui.py",
+1892,
+"            self._plain_block(c.change) + f\"\\n\\n{c.user}{when} · not synced yet\"",
+"            self._plain_block(c.change) + f\"\\n\\n{c.user}{when}; not synced yet\""
+],
+[
+"genomebrowser/widgets/team_ui.py",
+1908,
+"            (f\" · {x.where()}\" if x.where() else \"\")",
+"            (f\"; {x.where()}\" if x.where() else \"\")"
+],
+[
+"genomebrowser/widgets/team_ui.py",
+1959,
+"            steps.append(f\"{_when(cm.time)} · {_commit_words(cm)}\"",
+"            steps.append(f\"{_when(cm.time)}; {_commit_words(cm)}\""
+],
+[
+"genomebrowser/widgets/team_ui.py",
+1991,
+"                f\"Team restore point · {self.team.point_label(c)}\\n\"",
+"                f\"Team restore point: {self.team.point_label(c)}\\n\""
+],
+[
+"genomebrowser/widgets/team_ui.py",
+1993,
+"                + f\" · {_when(c.get('at', ''), full=True)}\"",
+"                + f\", {_when(c.get('at', ''), full=True)}\""
+],
+[
+"genomebrowser/widgets/team_ui.py",
+1994,
+"                + f\" · save point {str(c.get('commit', ''))[:8]}\\n\\n\"",
+"                + f\", save point {str(c.get('commit', ''))[:8]}\\n\\n\""
+],
+[
+"genomebrowser/widgets/team_ui.py",
+2006,
+"                f\"{self.shares[c.id].get('name', c.author)} · \"",
+"                f\"{self.shares[c.id].get('name', c.author)}, \""
+],
+[
+"genomebrowser/widgets/team_ui.py",
+2007,
+"                f\"{_when(c.time, full=True)} · save point {c.short} · synced\"",
+"                f\"{_when(c.time, full=True)}, save point {c.short}, synced\""
+],
+[
+"genomebrowser/widgets/team_ui.py",
+2013,
+"        head = (f\"{_commit_words(c)}\\n{c.author} · {_when(c.time, full=True)} · \"",
+"        head = (f\"{_commit_words(c)}\\n{c.author}, {_when(c.time, full=True)}, \""
+],
+[
+"genomebrowser/widgets/team_ui.py",
+2015,
+"                + ((\" · synced\" if shared else \" · not synced yet\") if self._team_mode",
+"                + ((\", synced\" if shared else \", not synced yet\") if self._team_mode"
+],
+[
+"genomebrowser/widgets/team_ui.py",
+2576,
+"                rows.append((\"Block\", f\"{k} · {held['name']}\" if held else f\"{k} · {BLOCK_FREE}\"))",
+"                rows.append((\"Block\", f\"{k} ({held['name']})\" if held else f\"{k} ({BLOCK_FREE})\"))"
+],
+[
+"genomebrowser/widgets/team_ui.py",
+2771,
+"            label = f\"{repo.user or '?'} · branch {repo.head}\" + (",
+"            label = f\"{repo.user or '?'}, branch {repo.head}\" + ("
+],
+[
+"genomebrowser/widgets/team_ui.py",
+2772,
+"                f\" · shared copy: {Path(repo.remote).name}\" if repo.remote",
+"                f\", shared copy: {Path(repo.remote).name}\" if repo.remote"
+],
+[
+"genomebrowser/widgets/team_ui.py",
+2773,
+"                else \" · not shared yet\")",
+"                else \", not shared yet\")"
+],
+[
+"genomebrowser/widgets/team_ui.py",
+2858,
+"            out.append({\"label\": \"Original\" if original else f\"{_day(first_c.time)} · {who}\",",
+"            out.append({\"label\": \"Original\" if original else f\"{_day(first_c.time)}, {who}\","
+],
+[
+"genomebrowser/widgets/team_ui.py",
+2888,
+"                    name = v[\"label\"] + (f\" · {tid}\" if len(txs) > 1 else \"\")",
+"                    name = v[\"label\"] + (f\" ({tid})\" if len(txs) > 1 else \"\")"
+],
+[
+"genomebrowser/widgets/team_ui.py",
+4908,
+"                label += f\" · on {_who(repo.head)}\"",
+"                label += f\" (on {_who(repo.head)})\""
+],
+[
+"genomebrowser/widgets/track_item_popup.py",
+37,
+"HOVER_LOCUS_SAMPLE = \"Position 12,345,678,901 · scaffold_6:12,345,678–12,456,789\"",
+"HOVER_LOCUS_SAMPLE = \"Position 12,345,678,901; scaffold_6:12,345,678–12,456,789\""
+],
+[
+"genomebrowser/widgets/track_item_popup.py",
+332,
+"                sub_text = \" · \".join(p for p in (sub_text, track_name) if p)",
+"                sub_text = \"; \".join(p for p in (sub_text, track_name) if p)"
+],
+[
+"genomebrowser/widgets/track_item_popup.py",
+804,
+"        sub_text = \" · \".join(sub_parts)",
+"        sub_text = \"; \".join(sub_parts)"
+],
+[
+"tests/test_alignment_style.py",
+191,
+"    assert rows[\"Clipped\"] == \"0 bp left · 25 bp right\"",
+"    assert rows[\"Clipped\"] == \"0 bp left; 25 bp right\""
+],
+[
+"tests/test_gene_editor.py",
+2233,
+"    assert [it.name.split(\" ·\")[0] for it in shown] == [f\"ORF{k + 1}\" for k in range(len(want))]",
+"    assert [it.name.split(\":\")[0] for it in shown] == [f\"ORF{k + 1}\" for k in range(len(want))]"
+],
+[
+"tests/test_gene_editor.py",
+2305,
+"    assert \"Overlaps TE: 50% of exons (LTR · Copia)\" in rows",
+"    assert \"Overlaps TE: 50% of exons (LTR/Copia)\" in rows"
+],
+[
+"tests/test_gene_editor.py",
+2318,
+"    assert issue_kind(rows[rows.index(\"Overlaps TE: 50% of exons (LTR · Copia)\")]) == \"te\"",
+"    assert issue_kind(rows[rows.index(\"Overlaps TE: 50% of exons (LTR/Copia)\")]) == \"te\""
+],
+[
+"tests/test_gene_editor.py",
+2328,
+"    assert \"Overlaps TE: 50% of exons (LTR · Copia)\" in rows",
+"    assert \"Overlaps TE: 50% of exons (LTR/Copia)\" in rows"
+],
+[
+"tests/test_gene_editor.py",
+2346,
+"    assert it.name.endswith(\"· Approved\")",
+"    assert it.name.endswith(\", Approved\")"
+],
+[
+"tests/test_gene_editor.py",
+2351,
+"    assert tv._status_name(it, frozenset({\"g1\"})).endswith(\"· Confirmed\")",
+"    assert tv._status_name(it, frozenset({\"g1\"})).endswith(\", Confirmed\")"
+],
+[
+"tests/test_gene_editor.py",
+2366,
+"    assert (\"t1 · Confirmed\", green.name()) in drawn",
+"    assert (\"t1, Confirmed\", green.name()) in drawn"
+],
+[
+"tests/test_gene_models.py",
+913,
+"    assert \"Overlaps TE: 40% of CDS (LTR · Ty3_gypsy)\" in texts",
+"    assert \"Overlaps TE: 40% of CDS (LTR/Ty3_gypsy)\" in texts"
+],
+[
+"tests/test_gene_models.py",
+919,
+"    assert gm.te_overlap(nc, hits).text == \"Overlaps TE: 100% of exons (LTR · Ty3_gypsy)\"",
+"    assert gm.te_overlap(nc, hits).text == \"Overlaps TE: 100% of exons (LTR/Ty3_gypsy)\""
+],
+[
+"tests/test_genome_tracks_view.py",
+4646,
+"    assert names == [\"LTR · Ty3_gypsy\", \"Helitron\", \"Other\"]",
+"    assert names == [\"LTR (Ty3_gypsy)\", \"Helitron\", \"Other\"]"
+],
+[
+"tests/test_team.py",
+658,
+"    assert hover[\"Block\"] == f\"{other} · Alice\"",
+"    assert hover[\"Block\"] == f\"{other} (Alice)\""
+],
+[
+"tests/test_team.py",
+760,
+"    assert g.panel.progress.text.endswith(\"· 1 confirmed\"), g.panel.progress.text",
+"    assert g.panel.progress.text.endswith(\"; 1 confirmed\"), g.panel.progress.text"
+],
+[
+"tests/test_team.py",
+837,
+"    assert [v[\"label\"].split(\" · \")[-1] for v in versions] == [\"Bob\", \"Original\"]",
+"    assert [v[\"label\"].split(\", \")[-1] for v in versions] == [\"Bob\", \"Original\"]"
+],
+[
+"tests/test_team.py",
+846,
+"    assert items[1].name == \"Original\" and items[0].name.endswith(\"· Bob\")",
+"    assert items[1].name == \"Original\" and items[0].name.endswith(\", Bob\")"
+],
+[
+"tests/test_team_curation_v3.py",
+728,
+"    assert rows[1].tip_lines[:3] == [\"Block 2\", \"Bob\", \"1 gene · In progress\"]",
+"    assert rows[1].tip_lines[:3] == [\"Block 2\", \"Bob\", \"1 gene; In progress\"]"
+],
+[
+"tests/test_team_curation_v3.py",
+740,
+"    assert lst.show_btn.text() == \"Show: With problem · Block 2 ▾\"",
+"    assert lst.show_btn.text() == \"Show: With problem (Block 2) ▾\""
+],
+[
+"tests/test_team_curation_v3.py",
+754,
+"    assert lst.show_btn.text() == \"Show: All genes · Block 2 ▾\"",
+"    assert lst.show_btn.text() == \"Show: All genes (Block 2) ▾\""
+],
+[
+"tests/test_team_curation_v3.py",
+758,
+"    assert tids() == [\"t2\"] and lst.show_btn.text() == \"Show: All genes · My region ▾\"",
+"    assert tids() == [\"t2\"] and lst.show_btn.text() == \"Show: All genes (My region) ▾\""
+],
+[
+"tests/test_team_panel.py",
+66,
+"    assert p.total2.full_text() == \"0 confirmed · 1 waiting\"",
+"    assert p.total2.full_text() == \"0 confirmed; 1 waiting\""
+],
+[
+"tests/test_team_panel.py",
+71,
+"    assert p.members_head.text() == \"Members · 2\" and not p.members_head.isHidden()",
+"    assert p.members_head.text() == \"Members (2)\" and not p.members_head.isHidden()"
+],
+[
+"tests/test_team_panel.py",
+111,
+"    assert p.total2.full_text() == \"1 confirmed · 0 waiting\"",
+"    assert p.total2.full_text() == \"1 confirmed; 0 waiting\""
+],
+[
+"tests/test_team_panel.py",
+140,
+"    assert d.values[\"switch_member\"] == \"Bob · Manager\\nBranch curator/Bob\"",
+"    assert d.values[\"switch_member\"] == \"Bob, Manager\\nBranch curator/Bob\""
+],
+[
+"tests/test_team_panel.py",
+363,
+"    assert \"T\" not in d.details.toPlainText().split(\"\\n\")[1].split(\"·\")[1]",
+"    assert \"T\" not in d.details.toPlainText().split(\"\\n\")[1].split(\", \")[1]"
+],
+[
+"tests/test_team_panel.py",
+765,
+"    assert text.startswith(\"Qian's MacBook Pro · qian · Anna_work, \")",
+"    assert text.startswith(\"Qian's MacBook Pro, qian, Anna_work, \")"
+],
+[
+"tests/test_team_panel.py",
+1060,
+"    text = \"2 new genes · 3 to confirm\"        # no \"synced just now\" (qian 2026-11-26)",
+"    text = \"2 new genes, 3 to confirm\"        # no \"synced just now\" (qian 2026-11-26)"
+],
+[
+"tests/test_team_panel.py",
+1121,
+"    assert tabs.names[i] == \"Team · 1\"",
+"    assert tabs.names[i] == \"Team (1)\""
+],
+[
+"tests/test_team_panel.py",
+1140,
+"    assert tabs.names[i] == \"Team · 1\"",
+"    assert tabs.names[i] == \"Team (1)\""
+],
+[
+"tests/test_team_safety.py",
+725,
+"    it = SimpleNamespace(name=\"t2 · Approved\", info={\"Parent\": \"g2\"})",
+"    it = SimpleNamespace(name=\"t2, Approved\", info={\"Parent\": \"g2\"})"
+],
+[
+"tests/test_team_safety.py",
+727,
+"        \"t2 · Confirmed · Sync conflict: Bob, Alice\"",
+"        \"t2, Confirmed, Sync conflict: Bob, Alice\""
+]
+]
