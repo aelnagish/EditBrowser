@@ -1620,7 +1620,7 @@ class CurateEmpty(QWidget):
             if w is not None:
                 w.deleteLater()
         for t in can:
-            b = rs.button(f"Edit {t.name}", self)
+            b = rs.button(f"Edit {t.name}", self, elide=True)
             b.setToolTip(f"Edit the gene models of {t.name} on a copy "
                          f"({gm.curated_path(t.path).name}); the file stays as it is")
             b.clicked.connect(lambda _c=False, path=t.path: self._edit(path))

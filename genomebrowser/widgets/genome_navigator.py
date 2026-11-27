@@ -1460,17 +1460,11 @@ class NavigatorRail(QWidget):
         self.find_box.textChanged.connect(lambda _t: self._find_timer.start())
         # Enter searches even with one character; typing waits for FIND_MIN_CHARS.
         self.find_box.returnPressed.connect(lambda: self._find_now(force=True))
-        # the search box on top, full width; under it the track searched ("In"),
+        # the search box on top, full width; under it the track searched, the same
+        # width and left edge (no "In" label beside it: it pushed the box out of line),
         # then the count and the results, which fill the rest of the page
         self.find_section.content.addWidget(self.find_box)
-        in_row = QHBoxLayout()
-        in_row.setContentsMargins(0, 0, 0, 0)
-        in_row.setSpacing(6)
-        fl = QLabel("In", body)
-        fl.setStyleSheet(f"color: {muted};")
-        in_row.addWidget(fl)
-        in_row.addWidget(self.find_track, 1)
-        self.find_section.content.addLayout(in_row)
+        self.find_section.content.addWidget(self.find_track)
         self.find_section.content.addSpacing(2)
         self.find_section.content.addWidget(self.find_count)
         find_body = QWidget(body)
