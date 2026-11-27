@@ -3886,8 +3886,8 @@ class BamItem:
     when the tile is decoded; blocks, identity, bases and tags come from the record
     when first needed, so a tile of 10,000 reads decodes in a few milliseconds."""
 
-    __slots__ = ("_clip", "_gp", "_ia", "_ins", "_layout", "_mk", "_mm", "_nst", "_rb", "end",
-                 "mapq", "secondary",
+    __slots__ = ("_clip", "_gp", "_ia", "_ins", "_layout", "_mk", "_mm", "_mod", "_nst",
+                 "_rb", "end", "mapq", "secondary",
                  "seg", "start", "strand")
     kind = "alignment"
     cs = ""
@@ -3907,6 +3907,7 @@ class BamItem:
         self._mm = None
         self._clip = None       # alignment_style.clips / insertions, kept once read
         self._ins = None
+        self._mod = None        # base modifications (MM / ML), kept once read
 
     def _lay(self):
         if self._layout is None:
@@ -3968,7 +3969,7 @@ def _rs_item(rec, start: int, end: int, flag: int, mapq: int) -> BamItem:
     it.strand = "-" if flag & 16 else "+"
     it.mapq = mapq
     it.secondary = bool(flag & 0x900)
-    it._layout = it._rb = it._mm = it._clip = it._ins = None
+    it._layout = it._rb = it._mm = it._clip = it._ins = it._mod = None
     return it
 
 
@@ -4849,6 +4850,85 @@ def _sorted(arr: np.ndarray) -> bool:
     return len(arr) < 2 or bool((arr[1:] >= arr[:-1]).all())
 
 
+class MethylationTrack(SignalTrack):
+    """Percent methylated along the sequence, one cytosine context (CG, CHG or CHH)
+    and one modification (5mC, 5hmC…) per track, from a modkit bedMethyl or a Bismark
+    file (``backends.methylation``). The scale is fixed at 0 to 100 %.
+
+    A file added by hand opens as its first context; ``more_tracks`` gives the
+    others, so one file becomes a track per context. A session names the context
+    of each (``settings["context"]``, ``settings["mod"]``)."""
+
+    format = "methylation"
+    zero_is_data = True            # 0 % is a measurement, drawn apart from "no data"
+
+    def __init__(self, path: Path, name: str | None = None, *, context: str | None = None,
+                 code: str | None = None, reference_fasta: Path | None = None,
+                 progress=None, cancel=None, _file=None) -> None:
+        super().__init__(path, name)
+        from . import methylation as me
+
+        try:
+            self._file = _file or me.open_file(self.path, reference_fasta, progress, cancel)
+        except me.MethylationError as exc:
+            raise TrackError(str(exc)) from exc
+        pairs = self._file.pairs
+        self._first = context is None
+        if context is None:
+            code, context = pairs[0]
+        self.context = str(context)
+        self.code = str(code or "m")
+        mod = me.MOD_NAMES.get(self.code, self.code)
+        what = mod if self.context == me.ALL else f"{self.context} {mod}"
+        if name is None:
+            self.name = f"{self.path.name} · {what}"
+        self.settings.update({
+            "context": self.context, "mod": self.code, "range_min": 0.0,
+            "range_max": 100.0,
+            "color": me.CONTEXT_COLORS.get(self.context, me.CONTEXT_COLORS[me.ALL])})
+        if self.context != me.ALL and self._file.needs_reference() \
+                and not self._file.has_reference():
+            self.warnings.append(
+                "This file does not say each site's context and no reference is open "
+                "to work it out.")
+
+    def more_tracks(self) -> list["MethylationTrack"]:
+        """The file's other contexts and modifications, for a file opened without
+        naming one."""
+        if not self._first:
+            return []
+        return [MethylationTrack(self.path, context=ctx, code=code, _file=self._file)
+                for code, ctx in self._file.pairs[1:]]
+
+    def chrom_names(self) -> list[str]:
+        return self._file.contigs()
+
+    def min_cov(self) -> int:
+        try:
+            return max(1, int(self.settings.get("min_cov", 1)))
+        except (TypeError, ValueError):
+            return 1
+
+    def signal(self, ref_id: str, start: int, end: int, n: int) -> np.ndarray | None:
+        key = self.resolve(ref_id)
+        if key is None or n <= 0:
+            return None
+        return self._file.signal(key, ref_id, int(start), int(end), int(n),
+                                 context=self.context, code=self.code,
+                                 min_cov=self.min_cov())
+
+    def sampled(self, start: int, end: int) -> bool:
+        """True when a view this wide shows a sample of the sites."""
+        return self._file.sampled(int(start), int(end))
+
+    def region_totals(self, ref_id: str, start: int, end: int) -> dict:
+        key = self.resolve(ref_id)
+        if key is None:
+            return {}
+        return self._file.region_totals(key, ref_id, int(start), int(end),
+                                        code=self.code, min_cov=self.min_cov())
+
+
 # --------------------------------------------------------------------------
 # Variant tracks: VCF sites and per-sample genotypes
 # --------------------------------------------------------------------------
@@ -5099,6 +5179,13 @@ def track_kind_for(path: Path) -> str | None:
     name = Path(path).name.lower()
     if name.endswith(VCF_SUFFIXES):
         return "vcf"
+    from . import methylation as me
+
+    # modkit bedMethyl and Bismark files are told by their columns, not their names
+    # (a bedMethyl is often called .bed, a cytosine report .txt)
+    if name.endswith(me.SNIFF_SUFFIXES) and me.sniff(Path(path)) is not None:
+        return "methylation"
+
     from .peaks import is_peak_file      # ChIP / ATAC / CUT&RUN peaks (narrowPeak…)
 
     if is_peak_file(Path(path)):
@@ -5208,6 +5295,13 @@ def open_track(path: Path, *, reference_names: Iterable[str] = (),
         track = PeakTrack(path)
         if progress is not None:
             progress("Done", 1.0)
+    elif kind == "methylation":
+        st = settings or {}
+        track = MethylationTrack(path, context=st.get("context"), code=st.get("mod"),
+                                 reference_fasta=reference_fasta, progress=progress,
+                                 cancel=cancel)
+        if progress is not None:
+            progress("Done", 1.0)
     elif kind == "repeatmasker":
         track = RepeatMaskerTrack(path)
         if progress is not None:
@@ -5219,7 +5313,8 @@ def open_track(path: Path, *, reference_names: Iterable[str] = (),
             progress("Done", 1.0)
     else:
         raise TrackError(f"{path.name}: unknown track format. Use GFF/GTF/BED/VCF, PAF, SAM, "
-                         "BAM, bigWig, bedGraph, narrowPeak / broadPeak, RepeatMasker (.out) or BLAST tabular "
+                         "BAM, bigWig, bedGraph, narrowPeak / broadPeak, methylation calls "
+                         "(modkit bedMethyl, Bismark), RepeatMasker (.out) or BLAST tabular "
                          "output (-outfmt 6).")
     if settings:
         track.settings.update(settings)
@@ -5237,7 +5332,10 @@ def write_session(path: Path, reference: Path, tracks: list[Track] | list[dict],
     those not given are kept from the file as it is."""
     data = {"format": SESSION_FORMAT, "version": 1, "reference": str(reference),
             "tracks": [t.to_json() if isinstance(t, Track) else t for t in tracks],
-            "locus": locus}
+            "locus": locus,
+            # where the session was when written: after the folder is moved or
+            # copied to another computer, its files are found from here
+            "written_in": str(Path(path).resolve().parent)}
     old: dict = {}
     if Path(path).is_file():
         try:
@@ -5275,10 +5373,26 @@ def read_session(path: Path) -> dict:
     if data.get("format") != SESSION_FORMAT:
         raise TrackError(f"{Path(path).name} is not a genome browser session.")
     base = Path(path).parent
+    old_base = data.get("written_in") or ""
 
     def resolve(p: str) -> str:
         q = Path(p)
-        return str(q if q.is_absolute() else (base / q))
+        if not q.is_absolute():
+            return str(base / q)
+        if not p or q.exists():
+            return p
+        # the file is not where the session says: the session's folder was moved
+        # (or sent to someone). Look in the same place under the new folder, then
+        # beside the session.
+        if old_base:
+            try:
+                moved = base / q.relative_to(old_base)
+            except ValueError:
+                moved = None
+            if moved is not None and moved.exists():
+                return str(moved)
+        beside = base / q.name
+        return str(beside) if beside.exists() else p
 
     data["reference"] = resolve(data.get("reference", ""))
     for t in data.get("tracks", []):
@@ -5414,4 +5528,8 @@ def fetch_sequence(path: Path, entry: FaiEntry, start: int = 0, end: int | None 
     with Path(path).open("rb") as fh:
         fh.seek(first)
         raw = fh.read(last - first + 1)
-    return raw.replace(b"\n", b"").replace(b"\r", b"").decode("ascii", errors="replace").upper()
+    # one step at a time, each dropping the copy before it: a whole 669 Mb scaffold
+    # peaks at two copies in memory, not four
+    raw = raw.translate(None, b"\r\n")
+    raw = raw.upper()
+    return raw.decode("ascii", errors="replace")

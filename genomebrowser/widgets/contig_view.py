@@ -684,10 +684,7 @@ def _no_raise(handler):
     return run
 
 
-# A view's sideways scroll position is in pixels, in a 32-bit QScrollBar: a whole
-# sequence drawn wider than this overflowed it (OverflowError inside the double-click
-# zoom to the bases of a 231 Mb chromosome, and PySide crashed the app reporting it).
-SCROLL_PX_MAX = 2**31 - 1 - 65_536
+_SEQ_FIND_JOBS: set = set()        # sequence searches still running (see _nav_find_sequence)
 
 
 class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
@@ -697,15 +694,10 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         return self._ppb
 
     def _set_ppb(self, value: float) -> None:
-        # zoom never makes the sequence wider than the scroll bar can hold: on a very
-        # long chromosome the closest zoom stops there (letters still show up to about
-        # 350 Mb sequences)
-        m = getattr(self, "model", None)
-        n = getattr(m, "length", 0) if m is not None else 0
-        value = float(value)
-        if n and value * n > SCROLL_PX_MAX:
-            value = SCROLL_PX_MAX / n
-        self._ppb = value
+        # no upper limit from the sequence's length: the scroll bar counts in units of
+        # several pixels once the sequence is wider than it can hold (_hunit), so even
+        # a 700 Mb scaffold zooms to its bases
+        self._ppb = float(value)
 
     ppb = property(_get_ppb, _set_ppb)        # pixels per base (zoom)
     readClicked = Signal(int)
@@ -1272,9 +1264,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             v.setPageStep(max(1, self.viewport().height()))
             v.setSingleStep(max(1, self.read_h()))
             return
-        if m.length * self.ppb > SCROLL_PX_MAX:
-            self.ppb = self.ppb           # a longer sequence came in at this zoom: cap it
-        content = min(int(m.length * self.ppb) + 20, SCROLL_PX_MAX)
+        content = int(m.length * self.ppb) + 20
         h = self.horizontalScrollBar()
         # QScrollBar holds a 32-bit int: a long contig at base zoom is billions of
         # pixels wide, so one scrollbar step then stands for several pixels
@@ -1422,7 +1412,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             return False
         hist = self.__dict__.setdefault("_view_history", [])
         i = int(getattr(self, "_view_hist_i", len(hist)))
-        here = (m.ref_id, float(self.ppb), int(self.horizontalScrollBar().value()))
+        here = (m.ref_id, float(self.ppb), int(self._hpx()))
         # Park the live view at the tip once, so the first Back leaves it behind and
         # further Backs can walk the older stops (pop-based history only allowed one).
         if i >= len(hist) and (not hist or hist[-1] != here):
@@ -1535,7 +1525,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         # While nothing else moved the view, the same anchor (base and x) is reused.
         h = self.horizontalScrollBar()
         keep = getattr(self, "_zoom_keep", None)
-        if (keep is not None and keep[0] == self.model.ref_id and keep[3] == h.value()
+        if (keep is not None and keep[0] == self.model.ref_id and keep[3] == self._hpx()
                 and keep[4] == self.ppb and abs(keep[1] - bp) * self.ppb <= 1.5
                 and abs(keep[2] - anchor_x) <= 1.5):
             bp, anchor_x = keep[1], keep[2]
@@ -1551,8 +1541,9 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         else:
             want = int(round(bp * self.ppb - (anchor_x - self.label_w)))
             self._scroll_to(want)
-            if h.value() == want:                  # not stopped by the sequence's end
-                self._zoom_keep = (self.model.ref_id, bp, anchor_x, want, self.ppb)
+            got = self._hpx()                      # pixels; a scroll-bar unit may be several
+            if abs(got - want) < getattr(self, "_hunit", 1):   # not stopped by the end
+                self._zoom_keep = (self.model.ref_id, bp, anchor_x, got, self.ppb)
         # Crossing from coverage into reads: start the BAM workers now. Waiting
         # for the settled paint left the window frozen until every tile was in.
         kick = getattr(self, "_kick_bam_reads", None)
@@ -5020,11 +5011,8 @@ class ContigViewPanel(QWidget):
                    + f"; {engine} {d.get('engine_version', '')}")
         self._title.setToolTip("\n".join([summary.strip(), *d.get("warnings", [])]))
         self._contig_models.clear()
-        self._contig.blockSignals(True)
-        self._contig.clear()
-        for c in d.get("contigs", []):
-            self._contig.addItem(f"{c['id']} ({c['n_reads']:,})", c["id"])
-        self._contig.blockSignals(False)
+        self._fill_contig_box((f"{c['id']} ({c['n_reads']:,})", c["id"])
+                              for c in d.get("contigs", []))
         self._contig.setVisible(self._contig.count() > 1)
         self._build_files_menu()
         self._fill_unused()
@@ -5815,6 +5803,28 @@ class ContigViewPanel(QWidget):
             p = self._path.parent / p
         return p if p.is_file() else None
 
+    def _fill_contig_box(self, rows) -> None:
+        """The sequence list, replaced in one step. ``rows``: (text, id) pairs.
+
+        The rows go into a model that no widget shows yet and the box takes it whole.
+        Adding them to the box one by one made it work on every row once its window
+        was up, so a genome of 81,000 scaffolds opened as a second tab never finished
+        (macOS; opened first, before the window showed, it took a moment)."""
+        from PySide6.QtGui import QStandardItem, QStandardItemModel
+
+        model = QStandardItemModel(self._contig)
+        root = model.invisibleRootItem()
+        items = []
+        for text, key in rows:
+            it = QStandardItem(text)
+            it.setData(key, Qt.ItemDataRole.UserRole)
+            items.append(it)
+        if items:
+            root.appendRows(items)
+        self._contig.blockSignals(True)
+        self._contig.setModel(model)      # the box deletes its old model (it was its parent)
+        self._contig.blockSignals(False)
+
     def _load_session(self, path: Path) -> None:
         """A genome browser session (``.rvgb``): a reference FASTA plus tracks."""
         try:
@@ -5834,11 +5844,8 @@ class ContigViewPanel(QWidget):
         self._title.setText(f"<b>{ref.name}</b>, genome browser")
         self._title.setToolTip(f"{path}\nReference: {ref}")
         self._contig_models.clear()
-        self._contig.blockSignals(True)
-        self._contig.clear()
-        for e in index.values():
-            self._contig.addItem(f"{e.name} ({e.length:,} bp)", e.name)
-        self._contig.blockSignals(False)
+        self._fill_contig_box((f"{e.name} ({e.length:,} bp)", e.name)
+                              for e in index.values())
         self._contig.setVisible(self._contig.count() > 1)
         self._build_files_menu()
         self._fill_unused()
@@ -5860,8 +5867,9 @@ class ContigViewPanel(QWidget):
             self.canvas.set_model(None)
         self._refresh_sessions_panel(path)
 
-    # one chromosome is held in memory; longer ones are drawn without bases
-    BROWSER_SEQ_LIMIT = 400_000_000
+    # one chromosome is held in memory (a byte a base); longer ones are drawn without
+    # bases. 1 Gb covers the long scaffolds of large plant genomes (saffron: 669 Mb).
+    BROWSER_SEQ_LIMIT = 1_000_000_000
 
     def _browser_model(self, entry: dict) -> ContigModel:
         seq = ""
@@ -6008,6 +6016,7 @@ class ContigViewPanel(QWidget):
             marks = menu.addMenu("Marks on reads")
             for label, key in (("Show mismatches", "show_mismatches"),
                                ("Show insertions", "show_insertions"),
+                               ("Show base modifications (5mC…)", "show_mods"),
                                ("Highlight gap", "show_gaps"),
                                ("Shade MAPQ 0 reads", "shade_mapq"),
                                ("Shade secondary alignments", "shade_secondary"),
@@ -6442,7 +6451,7 @@ class ContigViewPanel(QWidget):
         files, _f = QFileDialog.getOpenFileNames(
             self, "Add tracks", start,
             "Track files (*.gff *.gff3 *.gtf *.bed *.vcf *.gz *.paf *.sam *.bam *.cram "
-            "*.bw *.bigwig *.bedgraph *.bdg *.narrowPeak *.broadPeak *.gappedPeak "
+            "*.bw *.bigwig *.bedgraph *.bdg *.narrowPeak *.broadPeak *.gappedPeak *.bedmethyl *.cov "
             "*.out *.tabular *.outfmt6 *.m8 *.blast *.blastn *.tsv *.txt *.tab);;"
             "RepeatMasker (*.out *.out.gz *.tabular);;All files (*)")
         if files:
@@ -6681,10 +6690,15 @@ class ContigViewPanel(QWidget):
                         self_inner.tick.emit(fname, status, b + s * max(0.0, min(1.0, frac)))
 
                     try:
-                        ok.append(gt.open_track(
+                        got = gt.open_track(
                             pth, reference_names=names, reference_fasta=ref,
                             settings=st, progress=on_prog,
-                            cancel=lambda: self_inner._cancel))
+                            cancel=lambda: self_inner._cancel)
+                        ok.append(got)
+                        # a methylation file added by hand: a track per context
+                        more = getattr(got, "more_tracks", None)
+                        if more is not None and "context" not in (st or {}):
+                            ok.extend(more())
                         self_inner.tick.emit(name, "Done", base + span)
                     except (gt.TrackError, OSError, ValueError) as exc:
                         if str(exc) == "Cancelled." or self_inner._cancel:
@@ -7475,6 +7489,7 @@ class ContigViewPanel(QWidget):
         r.set_sort(_read_text("rail_sort", "file"))
         r.sortChanged.connect(lambda key: _write("rail_sort", key))
         r.findRequested.connect(self._nav_find)
+        r.findSaveRequested.connect(self._nav_save_sequence_hits)
         self._density_track = None             # None: the first annotation track
         self.canvas.bookmarkRequested.connect(self._add_bookmark)
         self.canvas.sequenceContextMenu.connect(self._sequence_menu)
@@ -7853,7 +7868,8 @@ class ContigViewPanel(QWidget):
         self._rail.set_density_tracks([(str(t.path), t.name + what.get(t.kind, ""))
                                        for t in tracks], str(src[0].path) if src else "")
         self._rail.set_find_tracks([(str(t.path), t.name) for t in tracks
-                                    if t.kind == gt.KIND_ANNOTATION])
+                                    if t.kind == gt.KIND_ANNOTATION],
+                                   sequence=getattr(self, "_fai", None) is not None)
         chroms = self._nav_chroms()
         if not src or len(chroms) > 5000:
             self._rail.set_density({})
@@ -7884,8 +7900,12 @@ class ContigViewPanel(QWidget):
     def _nav_find(self, path: str, text: str) -> None:
         """Find in the rail: features of one annotation track (or all) whose name,
         type or attributes hold ``text``; listed with the reference's sequence names."""
-        from genomebrowser.widgets.genome_navigator import FIND_LIMIT
+        from genomebrowser.widgets.genome_navigator import FIND_LIMIT, FIND_SEQUENCE
 
+        self._stop_sequence_find()
+        if path == FIND_SEQUENCE:
+            self._nav_find_sequence(text)
+            return
         tracks = [t for t in self.canvas.tracks if t.kind == gt.KIND_ANNOTATION
                   and (not path or str(t.path) == path)]
         to_ref: dict[str, str] = {}
@@ -7908,6 +7928,129 @@ class ContigViewPanel(QWidget):
                     detail = f"{detail}; {t.name}" if detail else t.name
                 hits.append((it.name or it.kind or "feature", ref, it.start, it.end, detail))
         self._rail.set_find_results(hits[:FIND_LIMIT], max(total, len(hits[:FIND_LIMIT])))
+
+    # find: the bases of the sequence in view (a motif, a primer, a monomer)
+
+    def _stop_sequence_find(self) -> None:
+        job = getattr(self, "_seq_find_job", None)
+        if job is not None:
+            job.stop = True
+            self._seq_find_job = None
+
+    def _nav_find_sequence(self, text: str) -> None:
+        """Search the loaded sequence for ``text`` on a worker thread; the hits are
+        listed in the rail (a click goes there) and can be saved as BED."""
+        from PySide6.QtCore import QThread
+
+        from genomebrowser.backends import seq_search as ss
+        from genomebrowser.widgets.genome_navigator import FIND_LIMIT
+
+        rail = self._rail
+        self._seq_hits = None
+        m = self.canvas.model
+        seq = getattr(m, "reference", "") if m is not None else ""
+        if not seq:
+            rail.set_find_message("The bases of this sequence are not loaded, so they "
+                                  "cannot be searched.")
+            return
+        try:
+            query = ss.clean_query(text)
+        except ss.QueryError as exc:
+            rail.set_find_message(str(exc))
+            return
+        allowed = ss.max_mismatches(query)
+        mismatches = min(int(rail.find_mismatches.value()), allowed)
+        both = bool(rail.find_both.isChecked())
+        ref_id = m.ref_id
+
+        class _Job(QThread):
+            tick = Signal(int)
+            found = Signal(object, bool)
+
+            def __init__(self_inner, parent) -> None:
+                super().__init__(parent)
+                self_inner.stop = False
+
+            def run(self_inner) -> None:
+                last = [-1]
+
+                def on_progress(done: int, total: int) -> None:
+                    pct = int(100 * done / max(1, total))
+                    if pct != last[0]:
+                        last[0] = pct
+                        self_inner.tick.emit(pct)
+
+                hits, cut = ss.find_all(seq, query, mismatches=mismatches,
+                                        both_strands=both, limit=FIND_LIMIT,
+                                        progress=on_progress,
+                                        cancel=lambda: self_inner.stop)
+                if not self_inner.stop:
+                    self_inner.found.emit(hits, cut)
+
+        # no parent: the thread outlives a panel closed while it runs (it is kept
+        # in _SEQ_FIND_JOBS until it ends, a few megabases after it is told to stop)
+        job = _Job(None)
+        _SEQ_FIND_JOBS.add(job)
+
+        def on_tick(pct: int) -> None:
+            try:
+                if self._seq_find_job is job:
+                    rail.set_find_status(f"Searching {ref_id}… {pct} %")
+            except RuntimeError:                     # the panel is gone
+                job.stop = True
+
+        def on_found(hits: list, cut: bool) -> None:
+            try:
+                show_found(hits, cut)
+            except RuntimeError:                     # the panel is gone
+                pass
+
+        def show_found(hits: list, cut: bool) -> None:
+            if self._seq_find_job is not job:
+                return                               # a newer search took over
+            self._seq_find_job = None
+            self._seq_hits = (ref_id, query, hits)
+            rows = []
+            for h in hits:
+                here = seq[h.start:h.end]
+                shown = here if len(here) <= 36 else here[:33] + "…"
+                detail = "forward" if h.strand == "+" else "reverse"
+                if h.mismatches:
+                    detail += f" · {h.mismatches} mismatch" + ("es" if h.mismatches > 1 else "")
+                rows.append((shown, ref_id, h.start, h.end, detail))
+            rail.set_find_results(rows, len(rows), more=cut)
+            if not rows:
+                note = "Not found on this sequence"
+                if mismatches < allowed:
+                    note += f" with {mismatches} mismatch" + ("" if mismatches == 1 else "es")
+                rail.find_note.setText(note + ".")
+
+        job.tick.connect(on_tick)
+        job.found.connect(on_found)
+        job.finished.connect(lambda: _SEQ_FIND_JOBS.discard(job))
+        self._seq_find_job = job
+        rail.set_find_status(f"Searching {ref_id}…")
+        job.start()
+
+    def _nav_save_sequence_hits(self) -> None:
+        """Save BED… in the Find page: the places the bases were found."""
+        from PySide6.QtWidgets import QFileDialog, QMessageBox
+
+        from genomebrowser.backends import seq_search as ss
+
+        got = getattr(self, "_seq_hits", None)
+        if not got or not got[2]:
+            return
+        ref_id, query, hits = got
+        start = str(self._path.parent / f"{ref_id}_{query[:16]}.bed") if self._path else ""
+        path, _ = QFileDialog.getSaveFileName(self, "Save the places found", start,
+                                              "BED (*.bed);;All files (*)")
+        if not path:
+            return
+        try:
+            Path(path).write_text(ss.hits_as_bed(hits, ref_id, query), encoding="utf-8")
+        except OSError as exc:
+            QMessageBox.warning(self, "Save BED", f"Could not write {path}:\n{exc}")
 
     # bookmarks
 

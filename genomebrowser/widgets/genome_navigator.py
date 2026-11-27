@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QSpacerItem,
+    QSpinBox,
     QStackedWidget,
     QStyle,
     QStyleOptionComboBox,
@@ -72,6 +73,13 @@ TRACK_ROW_H = 24
 BOOKMARK_ROW_H = 40
 FIND_ROW_H = 40
 FIND_EMPTY_HINT = "Type a gene name, ID or note. Enter searches right away."
+# the Find page also searches the bases of the sequence in view (a motif, a primer,
+# a monomer): this entry of the "what to search" list stands for it
+FIND_SEQUENCE = "::sequence::"
+FIND_SEQUENCE_NAME = "Sequence (bases)"
+FIND_SEQUENCE_HINT = ("Type or paste bases (IUPAC codes allowed), then press Enter. "
+                      "Both strands of the sequence in view are searched.")
+FIND_SEQUENCE_MIN_TYPED = 8   # typing searches from this length on; Enter from 4
 # Slim pill scrollbars (rail sets its own sheet, so repeat the app look here).
 _SCROLLBAR_QSS = """
 QScrollBar:vertical {
@@ -1045,17 +1053,22 @@ class _SideTabs(QWidget):
         p.fillRect(self.rect(), pal.color(pal.ColorRole.Window))
         col = QRectF(0, 0, SIDE_COL_W, self.height())
         p.fillRect(col, pal.color(pal.ColorRole.Base))
-        p.setPen(QPen(QColor(SIDE_TAB_EDGE), 0.5))
+        # RepeatViewer's colours are for a light window. On a dark one the names were
+        # dark on dark (only the tab in front could be read): take them from the palette.
+        dark = pal.color(pal.ColorRole.Base).lightness() < 128
+        edge = pal.color(pal.ColorRole.Mid) if dark else QColor(SIDE_TAB_EDGE)
+        text = pal.color(pal.ColorRole.WindowText) if dark else QColor(SIDE_TAB_TEXT)
+        p.setPen(QPen(edge, 0.5))
         p.drawLine(QPointF(0.25, 0), QPointF(0.25, self.height()))
         for i, (name, r) in enumerate(zip(self.names, self._rects())):
             on = i == self.current and not getattr(self, "folded", False)
             # rounded tabs close together; the one in front filled blue
-            p.setPen(QPen(QColor(SIDE_TAB_ON_EDGE if on else SIDE_TAB_EDGE), 1))
+            p.setPen(QPen(QColor(SIDE_TAB_ON_EDGE) if on else edge, 1))
             p.setBrush(QColor(SIDE_TAB_ON) if on else pal.color(pal.ColorRole.Base))
             radius = 5.0
             p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
             p.setFont(self._tab_font(on))
-            p.setPen(QColor("white") if on else QColor(SIDE_TAB_TEXT))
+            p.setPen(QColor("white") if on else text)
             p.save()
             p.translate(r.center())
             p.rotate(-90)
@@ -1153,6 +1166,7 @@ class NavigatorRail(QWidget):
     densityTrackChanged = Signal(str)              # a track path, "" for none
     sortChanged = Signal(str)                      # how the sequence list is ordered
     findRequested = Signal(str, str)               # track path ("" = all), text
+    findSaveRequested = Signal()                   # save the sequence hits as BED
     sectionToggled = Signal(str, bool)             # "genome" / "bookmarks", open
     trackShown = Signal(int, bool)                 # track index, shown (one at a time)
     tracksShown = Signal(list)                     # [(index, shown), ...] Shift range
@@ -1445,7 +1459,7 @@ class NavigatorRail(QWidget):
             self.find_track,
             "Which annotation track to search (GFF, GTF, BED…); "
             "mapped reads are not searched")
-        self.find_track.currentIndexChanged.connect(lambda _i: self._find_now())
+        self.find_track.currentIndexChanged.connect(lambda _i: self._find_mode_changed())
         self.find_box = QLineEdit(body)
         self.find_box.setPlaceholderText("Gene name, ID or note…")
         self.find_box.setFixedHeight(RAIL_FIELD_H)
@@ -1460,17 +1474,46 @@ class NavigatorRail(QWidget):
         self.find_box.textChanged.connect(lambda _t: self._find_timer.start())
         # Enter searches even with one character; typing waits for FIND_MIN_CHARS.
         self.find_box.returnPressed.connect(lambda: self._find_now(force=True))
-        # the search box on top, full width; under it the track searched ("In"),
+        # the search box on top, full width; under it the track searched, the same
+        # width and left edge (no "In" label beside it: it pushed the box out of line),
         # then the count and the results, which fill the rest of the page
         self.find_section.content.addWidget(self.find_box)
-        in_row = QHBoxLayout()
-        in_row.setContentsMargins(0, 0, 0, 0)
-        in_row.setSpacing(6)
-        fl = QLabel("In", body)
-        fl.setStyleSheet(f"color: {muted};")
-        in_row.addWidget(fl)
-        in_row.addWidget(self.find_track, 1)
-        self.find_section.content.addLayout(in_row)
+        self.find_section.content.addWidget(self.find_track)
+        # searching the bases: how many differences are allowed, one strand or both
+        self.find_opts = QWidget(body)
+        opts = QHBoxLayout(self.find_opts)
+        opts.setContentsMargins(0, 0, 0, 0)
+        opts.setSpacing(6)
+        ml = QLabel("Mismatches", self.find_opts)
+        ml.setFont(sf)
+        ml.setStyleSheet(f"color: {muted};")
+        self.find_mismatches = QSpinBox(self.find_opts)
+        self.find_mismatches.setRange(0, 20)
+        self.find_mismatches.setFixedHeight(RAIL_FIELD_H)
+        self.find_mismatches.setFont(sf)
+        self.find_mismatches.setToolTip(
+            "Positions of the query that may differ from the sequence (at most a "
+            "third of its bases)")
+        self.find_both = QCheckBox("Both strands", self.find_opts)
+        self.find_both.setFont(sf)
+        self.find_both.setChecked(True)
+        self.find_save = QToolButton(self.find_opts)
+        self.find_save.setText("Save BED…")
+        self.find_save.setAutoRaise(True)
+        self.find_save.setFont(sf)
+        self.find_save.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.find_save.setToolTip("Save the places found as a BED file")
+        self.find_save.setEnabled(False)
+        self.find_save.clicked.connect(self.findSaveRequested.emit)
+        opts.addWidget(ml)
+        opts.addWidget(self.find_mismatches)
+        opts.addWidget(self.find_both)
+        opts.addStretch(1)
+        opts.addWidget(self.find_save)
+        self.find_opts.setVisible(False)
+        self.find_mismatches.valueChanged.connect(lambda _v: self._find_now(force=True))
+        self.find_both.toggled.connect(lambda _on: self._find_now(force=True))
+        self.find_section.content.addWidget(self.find_opts)
         self.find_section.content.addSpacing(2)
         self.find_section.content.addWidget(self.find_count)
         find_body = QWidget(body)
@@ -1769,54 +1812,100 @@ class NavigatorRail(QWidget):
 
     # ------------------------------------------------ find
 
-    def set_find_tracks(self, tracks: list[tuple[str, str]]) -> None:
-        """The annotation tracks that can be searched: (path, name)."""
+    def set_find_tracks(self, tracks: list[tuple[str, str]], sequence: bool = False) -> None:
+        """The annotation tracks that can be searched: (path, name). ``sequence``:
+        the bases of the sequence in view can be searched too (the last entry)."""
         combo = self.find_track
-        current = combo.currentData()
+        # what the user chose stays chosen; nothing chosen yet: the first entry (the
+        # bases are the last one, so they are not searched by default)
+        current = getattr(self, "_find_pick", None)
         combo.blockSignals(True)
         combo.clear()
         if len(tracks) > 1:
             combo.addItem("All annotation tracks", "")
         for path, name in tracks:
             combo.addItem(name, path)
-        k = combo.findData(current)
+        if sequence:
+            combo.addItem(FIND_SEQUENCE_NAME, FIND_SEQUENCE)
+        k = combo.findData(current) if current is not None else 0
         combo.setCurrentIndex(max(k, 0))
         combo.blockSignals(False)
-        has = bool(tracks)
+        has = bool(tracks) or sequence
         self.find_track.setEnabled(has)
         self.find_box.setEnabled(has)
+        self._find_mode_changed(search=False)
         if has and self.find_note.text().startswith("Add a GFF"):
-            self.find_note.setText(FIND_EMPTY_HINT)     # a feature track was added since
+            self.find_note.setText(self._find_hint())   # a feature track was added since
             self.find_note.setVisible(not self.find_box.text().strip())
         if not has:
             self.set_find_results([], 0)
             self.find_note.setText("Add a GFF, GTF or BED track to search its features.")
             self.find_note.setVisible(True)
 
+    def find_sequence_mode(self) -> bool:
+        """True when the Find page searches the bases, not the annotation."""
+        return self.find_track.currentData() == FIND_SEQUENCE
+
+    def _find_hint(self) -> str:
+        return FIND_SEQUENCE_HINT if self.find_sequence_mode() else FIND_EMPTY_HINT
+
+    def _find_mode_changed(self, search: bool = True) -> None:
+        """Annotation or bases: the box's hint and the options under it follow."""
+        if search:                                   # chosen by hand, not by a refill
+            self._find_pick = self.find_track.currentData()
+        seq = self.find_sequence_mode()
+        self.find_opts.setVisible(seq)
+        self.find_box.setPlaceholderText("Bases, e.g. GGATCCNNRY…" if seq
+                                         else "Gene name, ID or note…")
+        if not self.find_box.text().strip() and self.find_box.isEnabled():
+            self.find_note.setText(self._find_hint())
+        if search:
+            self._find_last = ("", "")
+            self._find_now(force=seq)
+
+    def set_find_status(self, text: str) -> None:
+        """A line under the box while a long search runs ("Searching… 40 %")."""
+        self.find_count.setText(text)
+        self.find_count.setVisible(bool(text))
+        if text:
+            self.find_note.setVisible(False)
+
+    def set_find_message(self, text: str) -> None:
+        """No results, and why (a query that cannot be searched)."""
+        self.set_find_results([], 0)
+        self.find_note.setText(text)
+        self.find_note.setVisible(True)
+
     def _find_now(self, force: bool = False) -> None:
         self._find_timer.stop()
         text = self.find_box.text().strip()
         path = str(self.find_track.currentData() or "")
+        seq = path == FIND_SEQUENCE
         if not text:
             self._find_last = ("", "")
             self.set_find_results([], 0)
             return
-        # While typing, wait for a couple of characters so each keystroke is not a search.
-        if not force and len(text) < FIND_MIN_CHARS:
+        # While typing, wait for a couple of characters so each keystroke is not a
+        # search (bases: for a query long enough to be worth a pass over the sequence).
+        if not force and len(text) < (FIND_SEQUENCE_MIN_TYPED if seq else FIND_MIN_CHARS):
             if self._find_last != ("", ""):
                 self._find_last = ("", "")
                 self.set_find_results([], 0)
             self.find_count.setText("")
             self.find_note.setVisible(False)
             return
-        if (path, text) == self._find_last:
+        key = text
+        if seq:
+            key = f"{text}|{self.find_mismatches.value()}|{int(self.find_both.isChecked())}"
+        if (path, key) == self._find_last:
             return
-        self._find_last = (path, text)
+        self._find_last = (path, key)
         self.findRequested.emit(path, text)
 
-    def set_find_results(self, hits: list, total: int) -> None:
+    def set_find_results(self, hits: list, total: int, more: bool = False) -> None:
         """``hits``: (name, chrom, start, end, detail); ``total`` found (more may exist
-        than are listed)."""
+        than are listed). ``more``: the search stopped at these, how many more is
+        not known."""
         self._clear(self.find_results)
         self.find_hits = list(hits)
         for name, chrom, a, b, detail in hits:
@@ -1837,6 +1926,8 @@ class NavigatorRail(QWidget):
         text = self.find_box.text().strip()
         if not text:
             self.find_count.setText("")
+        elif more and hits:
+            self.find_count.setText(f"first {len(hits):,} found, there are more")
         elif total > len(hits):
             self.find_count.setText(f"first {len(hits):,} of {total:,}")
         else:
@@ -1847,11 +1938,12 @@ class NavigatorRail(QWidget):
             self.find_note.setText("Nothing matches.")
             self.find_note.setVisible(True)
         elif not text:
-            self.find_note.setText(FIND_EMPTY_HINT)
+            self.find_note.setText(self._find_hint())
             self.find_note.setVisible(True)
         else:
             self.find_note.setVisible(False)
         self.find_count.setVisible(bool(self.find_count.text()))
+        self.find_save.setEnabled(bool(hits) and self.find_sequence_mode())
 
 
     def set_density_tracks(self, tracks: list[tuple[str, str]], current: str) -> None:
