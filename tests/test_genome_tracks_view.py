@@ -2342,9 +2342,9 @@ def test_rail_sorts_sequences_and_finds_features(qapp, genome):
     r.set_sort("file")                   # back to file order (it is remembered)
     assert r._sort_actions["file"].isChecked()
     r.set_chroms(panel._nav_chroms())
-    # Find: only the annotation track is offered; mapped reads are not searched
+    # Find: the annotation track and the bases are offered; mapped reads are not searched
     names = [r.find_track.itemText(i) for i in range(r.find_track.count())]
-    assert names == ["a.gff3"]
+    assert names == ["a.gff3", gn.FIND_SEQUENCE_NAME]
     r.find_box.setText("genea")
     r._find_now()
     assert [h[0] for h in r.find_hits] == ["GeneA"] and r.find_hits[0][1] == "chr1"
@@ -4828,20 +4828,29 @@ def test_zoom_to_bases_on_a_very_long_chromosome_keeps_the_scroll_bar_in_range(
         qapp, genome, monkeypatch):
     """On a 231 Mb chromosome the bases at 12 px each are wider than a scroll bar can
     hold (2^31 px): the double-click zoom to the bases raised OverflowError and PySide
-    crashed the app. The closest zoom now stops where the sequence still fits."""
+    crashed the app. The scroll bar now counts in units of several pixels there, so
+    the zoom is not capped: a 669 Mb scaffold reaches its bases and the closest zoom."""
     session = gt.session_path_for(genome)
     gt.write_session(session, genome, [])
     panel = cv.ContigViewPanel(session)
     panel.resize(1300, 600)
+    panel.show()
+    qapp.processEvents()
     c = panel.canvas
-    monkeypatch.setattr(c.model, "length", 231_497_844, raising=False)
-    c.show_base(200_000_000, zoom_to_letters=True)
     h = c.horizontalScrollBar()
-    assert c.ppb * c.model.length <= cv.SCROLL_PX_MAX and c.ppb >= cv.LETTER_PPB
-    assert h.maximum() <= 2**31 - 1
-    assert abs(c.bp_at(c.label_w + c._data_w() / 2) - 200_000_000) <= 2
-    c.zoom(4.0)                                    # stays at the cap, no error
-    assert c.ppb * c.model.length <= cv.SCROLL_PX_MAX
+    for length, bp in ((231_497_844, 200_000_000), (668_890_000, 600_000_000)):
+        monkeypatch.setattr(c.model, "length", length, raising=False)
+        c.fit()
+        c.show_base(bp, zoom_to_letters=True)
+        assert c.ppb >= cv.LETTER_PPB and c.ppb * length > 2**31     # wider than 32 bits
+        assert c._hunit > 1 and h.maximum() <= 2**31 - 1
+        mid = c.label_w + c._data_w() / 2
+        assert abs(c.bp_at(mid) - bp) <= c._hunit / c.ppb + 2
+        c.zoom(4.0, mid)                           # on to the closest zoom, no error
+        assert c.ppb == cv.MAX_PPB and h.maximum() <= 2**31 - 1
+        assert abs(c.bp_at(mid) - bp) <= c._hunit / c.ppb + 2
+        c._set_hpx(10 ** 13)                       # the far end is reachable
+        assert c.visible_span()[1] >= length - 2
     monkeypatch.undo()
     panel.close()
 

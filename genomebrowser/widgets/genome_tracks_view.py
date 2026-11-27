@@ -383,6 +383,26 @@ def _mismatch_arrays(it, ref: str, by_quality: bool):
     return arr
 
 
+def _mod_arrays(it):
+    """A read's base modifications (MM / ML tags) on the reference: (positions,
+    index into codes, probability 0-255, codes), worked out once per read; None
+    when it has none."""
+    got = getattr(it, "_mod", None)
+    if got is not None:
+        return got[0]
+    arr = None
+    seg = getattr(it, "seg", None)
+    if seg is not None and hasattr(it, "_lay"):
+        from genomebrowser.backends import modbases as mb
+
+        try:
+            arr = mb.read_marks(seg, it._lay()[0])
+        except (ValueError, TypeError, AttributeError):
+            arr = None
+    _keep_on(it, "_mod", (arr,))
+    return arr
+
+
 def _ins_tick_width(n: float) -> float:
     """Screen width of an insertion mark when zoomed out, by length class.
 
@@ -1749,6 +1769,16 @@ class GenomeTracksMixin:
         ys = bot_y - (v - flo) / (fhi - flo) * (bot_y - top_y)
         has = np.isfinite(vals) & (vals != 0)
         color = QColor(t.settings.get("color", SIGNAL_COLOR))
+        if getattr(t, "zero_is_data", False):
+            # methylation: a measured 0 % is not "no data". Every measured column
+            # gets a mark on the zero line, so an unmethylated stretch shows as a
+            # thin line and an uncovered one as nothing.
+            covered = np.isfinite(vals)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(color)
+            edge = np.flatnonzero(np.diff(np.concatenate(([0], covered.view(np.int8), [0]))))
+            for r0, r1 in zip(edge[::2].tolist(), edge[1::2].tolist()):
+                p.drawRect(QRectF(x0 + r0, zero_y - 1.5, r1 - r0, 1.5))
         # columns with data in runs, each run one filled step outline
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(color)
@@ -2247,7 +2277,7 @@ class GenomeTracksMixin:
             if cache is None or m is None:
                 return
             tw = self.TILE_PX
-            hval = self.horizontalScrollBar().value()
+            hval = self._hpx()                 # pixels (the scroll bar may count in units)
             k0 = max(0, int(hval // tw))
             k1 = int((hval + self._data_w()) // tw)
             for t in list(self.tracks):
@@ -5263,6 +5293,9 @@ class GenomeTracksMixin:
         mism_off = int(getattr(self, "mismatch_window_bp", MISMATCH_WINDOW_BP) or 0) <= 0
         show_mism = marks and not mism_off and bool(st.get("show_mismatches", True))
         show_ins = bool(st.get("show_insertions", True))
+        # base modifications of a modBAM (5mC, 5hmC, 6mA…): where mismatches show
+        show_mods = marks and bool(st.get("show_mods", True))
+        mod_parts: list = []      # per read: (positions, code index, probability, codes, y)
         ins_over = max(0, int(getattr(self, "ins_over", INDEL_OVER) or 0))
         # Gaps longer than the size are highlighted: deletions (dark line), splices
         # (thin blue line; a blue block in collapsed mode). Shorter ones stay open.
@@ -5344,6 +5377,13 @@ class GenomeTracksMixin:
                 arr = _insertion_arrays(it)
                 if arr is not None:
                     ins_parts.append((arr[0], arr[1], y))
+            if show_mods:
+                arr = _mod_arrays(it)
+                if arr is not None:
+                    i0, i1 = np.searchsorted(arr[0], (a, b + 1))
+                    if i1 > i0:
+                        mod_parts.append((arr[0][i0:i1], arr[1][i0:i1], arr[2][i0:i1],
+                                          arr[3], y))
             rev = it.strand == "-"
             faint = (shade_sec and it.secondary) or (
                 shade and it.mapq is not None and it.mapq == 0)
@@ -5560,6 +5600,8 @@ class GenomeTracksMixin:
                 p.fillRect(box, QColor("#ffffff"))
                 p.setPen(_DEL_LINE)
                 p.drawText(box, Qt.AlignmentFlag.AlignCenter, label)
+        if mod_parts:
+            self._paint_read_mods(p, mod_parts, body)       # under the mismatches
         if mis_parts or ins_parts:
             self._paint_read_details(p, t, mis_parts, ins_parts, a, b, body, font,
                                      letters, min_ins=ins_over + 1)
@@ -5581,6 +5623,48 @@ class GenomeTracksMixin:
                 p.drawLines(ok)
         if alleles:
             self._paint_allele_bars(p, t, rows_top - 2 - ALN_COV_H, a, b, alleles)
+
+    def _paint_read_mods(self, p, mod_parts, body) -> None:
+        """Base modifications over the read bars: a called base is the colour of its
+        modification when likely modified (5mC red, 5hmC purple, 6mA orange…) and
+        blue when likely not, stronger the surer the call. Every mark at once."""
+        from genomebrowser.backends import modbases as mb
+
+        ppb = self.ppb
+        x_base = self.x_of(0)
+        w = max(1.0, ppb)
+        xs_all, ys_all, argb_all = [], [], []
+        for pos, code, prob, codes, y in mod_parts:
+            prob = prob.astype(np.float64)
+            on = prob >= 128
+            # 0.3 at an even call, 1 at a certain one, on either side
+            alpha = np.where(on, 0.3 + 0.7 * (prob - 128) / 127.0,
+                             0.3 + 0.7 * (127 - prob) / 127.0)
+            rgb = np.empty(len(pos), dtype=np.uint32)
+            off = QColor(mb.UNMODIFIED_COLOR).rgb() & 0xFFFFFF
+            rgb[:] = off
+            for k, name in enumerate(codes):
+                col = QColor(mb.MOD_COLORS.get(name, mb.OTHER_COLOR)).rgb() & 0xFFFFFF
+                rgb[on & (code == k)] = col
+            argb = (np.rint(alpha * 255).astype(np.uint32) << 24) | rgb
+            xs_all.append(x_base + pos * ppb)
+            ys_all.append(np.full(len(pos), float(y)))
+            argb_all.append(argb)
+        xs, ys, argb = (np.concatenate(v) for v in (xs_all, ys_all, argb_all))
+        n = len(xs)
+        p.setPen(Qt.PenStyle.NoPen)
+        if not _fill_rects_fast(p, xs, ys, np.full(n, w), np.full(n, float(body)), argb):
+            # one drawRects per colour (the alpha in eight steps keeps them few)
+            step = (argb >> 24) // 32
+            key = (argb & 0xFFFFFF).astype(np.uint64) * 8 + step
+            for k in np.unique(key).tolist():
+                sel = key == k
+                c = QColor.fromRgb(int(k // 8))
+                c.setAlpha(min(255, int(k % 8) * 32 + 31))
+                p.setBrush(c)
+                p.drawRects([QRectF(x, y_, w, body) for x, y_ in
+                             zip(xs[sel].tolist(), ys[sel].tolist())])
+            p.setBrush(Qt.BrushStyle.NoBrush)
 
     def _paint_read_details(self, p, t, mis_parts, ins_parts, a, b, body, font,
                             letters, *, min_ins: int = 1) -> None:
@@ -5988,7 +6072,10 @@ class GenomeTracksMixin:
                 if self.model is not None and t.count(self.model.ref_id):
                     note += f"; {t.count(self.model.ref_id):,} variants"
             elif _is_signal(t):
-                note = "bigWig" if t.format == "bigwig" else "bedGraph"
+                note = {"bigwig": "bigWig", "methylation": "% methylated"}.get(
+                    t.format, "bedGraph")
+                if t.format == "methylation" and t.sampled(*self.visible_span()):
+                    note += " (sampled)"       # a wide view of an indexed file
                 if t.settings.get("range_max") is None:
                     note += "; autoscale"
                     if t.settings.get("scale_group"):

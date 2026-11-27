@@ -2749,11 +2749,20 @@ def start_curation(source: Path, target: Path | None = None) -> Path:
     if target.exists():
         return target
     plain = source.suffix.lower() in (".gff", ".gff3")
-    if plain:
-        GeneDocument(source, journal=False)     # refuses a file without gene models
-        shutil.copyfile(source, target)
-    else:
-        GeneDocument(source, journal=False).save(target)
+    try:
+        if plain:
+            GeneDocument(source, journal=False)     # refuses a file without gene models
+            shutil.copyfile(source, target)
+        else:
+            GeneDocument(source, journal=False).save(target)
+    except gt.TrackError as exc:
+        # no gene models: a file of plain features (repeats, satellites, TEs). Its
+        # working copy holds each feature as a one-part model, so it can be curated
+        # and shared like genes (see feature_curation).
+        from genomebrowser.backends import feature_curation as fc
+
+        if not str(exc).startswith("No gene models") or not fc.wrap_features(source, target):
+            raise
     return target
 
 
