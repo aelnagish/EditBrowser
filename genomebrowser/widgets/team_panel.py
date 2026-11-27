@@ -147,6 +147,13 @@ def progress_model(team, repo, t) -> dict:
             "blocks": len(blocks) if blocks is not None else 0}
 
 
+def _two_pcs(row: dict) -> list[dict]:
+    """The computers a member opened or Synced on in the last 3 hours."""
+    from genomebrowser.widgets.team_ui import active_computers
+
+    return active_computers((row.get("person") or {}).get("computers") or {})
+
+
 def pct(a: int, b: int) -> int:
     return min(100, round(100 * a / b)) if b else 0
 
@@ -380,6 +387,17 @@ class MemberRow(QFrame):
         self.role.setStyleSheet(f"color: {rs.muted(self)};")
         self.role.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
         top.addWidget(self.role, 0, Qt.AlignmentFlag.AlignBaseline)
+        # active on two computers: the red sign (qian 2026-11-26)
+        self.two_pc = None
+        live = _two_pcs(row)
+        if len(live) >= 2:
+            from genomebrowser.widgets.team_ui import two_pc_text, warn_pixmap
+
+            self.two_pc = QLabel(self)
+            self.two_pc.setPixmap(warn_pixmap(12, self))
+            title, text = two_pc_text(row["name"], live, bool(row.get("me")))
+            self.two_pc.setToolTip(f"{title}\n{text}")
+            top.addWidget(self.two_pc, 0, Qt.AlignmentFlag.AlignVCenter)
         top.addStretch(1)
         col.addLayout(top)
         # what they synced and you have not got yet, under their name (qian 2026-11-24:
@@ -744,7 +762,8 @@ class BlockGrid(QWidget):
     """The blocks in the Progress window (qian 2026-11-25): one rectangle per block
     in block-number order, wrapping; filled from the left in its curator's colour
     as its genes are approved, the curator's name under it. A click goes to the
-    block, hover tells where it is."""
+    block, hover tells where it is, a right-click opens the block's menu (take it,
+    give it back, …; qian 2026-11-27)."""
 
     W = 58
     H = 22
@@ -758,6 +777,7 @@ class BlockGrid(QWidget):
         self.rows = sorted(rows, key=lambda r: r["number"])
         self.colors = colors
         self.on_pick = None
+        self.on_menu = None                 # (row, global position): the block's menu
         self.selected = 0
         self._cells: list[tuple[QRectF, dict]] = []
         self.setMouseTracking(True)
@@ -804,13 +824,32 @@ class BlockGrid(QWidget):
         self.setCursor(Qt.CursorShape.PointingHandCursor if r is not None
                        else Qt.CursorShape.ArrowCursor)
 
+    def set_rows(self, rows: list[dict], colors: dict[str, str]) -> None:
+        """The blocks again, after one was taken or given back."""
+        self.rows = sorted(rows, key=lambda r: r["number"])
+        self.colors = colors
+        self._layout(self.width() if self.width() > 0 else 900)
+        self.update()
+
     def mousePressEvent(self, event) -> None:  # noqa: N802
         r = self.cell_at(event.position())
         if r is not None:
             self.selected = r["number"]
             self.update()
-            if self.on_pick is not None:
+            # a right-click only picks the block: its menu follows (contextMenuEvent)
+            if event.button() == Qt.MouseButton.LeftButton and self.on_pick is not None:
                 self.on_pick(r)
+
+    def contextMenuEvent(self, event) -> None:  # noqa: N802
+        try:
+            r = self.cell_at(QPointF(event.pos()))
+            if r is None or self.on_menu is None:
+                return
+            self.selected = r["number"]
+            self.update()
+            self.on_menu(r, event.globalPos())
+        except Exception:                    # noqa: BLE001 - a Qt handler never raises
+            pass
 
     def paintEvent(self, _event) -> None:  # noqa: N802
         from PySide6.QtGui import QPen
@@ -1575,6 +1614,7 @@ class ReportDialog(QDialog):
             body.addWidget(head)
             self.blocks = BlockGrid(brows, bcolors, self)
             self.blocks.on_pick = self.go_to_block
+            self.blocks.on_menu = self.block_menu
             from PySide6.QtWidgets import QScrollArea
 
             area = QScrollArea(self)
@@ -1609,6 +1649,65 @@ class ReportDialog(QDialog):
     def go_to_block(self, r: dict) -> None:
         if self.team is not None and r.get("block") is not None and r["block"].spans:
             self.team._go_to_block(r["block"])
+
+    def block_menu_for(self, r: dict):
+        """A block's right-click menu (qian 2026-11-27): go to it, list its genes in
+        Curate, then what the track's block menu offers: take a free one, give yours
+        back or mark it finished; a manager gives it to a member or clears it."""
+        from PySide6.QtWidgets import QMenu
+
+        menu = QMenu(self)
+        team = self.team
+        if team is None:
+            return menu
+        k = r["number"]
+        if r.get("block") is not None and r["block"].spans:
+            menu.addAction(f"Go to block {k}", lambda: self.go_to_block(r))
+            menu.addAction(f"Show the genes of block {k} in Curate",
+                           lambda: self.show_block_genes(r))
+            menu.addSeparator()
+        if hasattr(team, "fill_block_entries"):
+            team.fill_block_entries(menu, k)
+        return menu
+
+    def block_menu(self, r: dict, pos) -> None:
+        menu = self.block_menu_for(r)
+        if menu.actions():
+            menu.exec(pos)
+            self.refresh_blocks()
+
+    def show_block_genes(self, r: dict) -> None:
+        """The Curate list shows this block's genes, and the view goes to it."""
+        lst = getattr(getattr(self.team.editor, "panel", None), "list", None)
+        if lst is not None and hasattr(lst, "set_scope"):
+            lst.set_scope(f"block:{r['number']}")
+        self.go_to_block(r)
+
+    def refresh_blocks(self) -> None:
+        """After a block changed hands: the grid and the Blocks column again."""
+        team = self.team
+        if team is None or self.blocks is None:
+            return
+        try:
+            t = team._track()
+            repo = team.repo()
+            if t is None or repo is None:
+                return
+            got = blocks_model(team, repo, t)
+            colors = dict(self.blocks.colors)
+            colors.update(got.get("colors") or {})
+            self.blocks.set_rows(got.get("rows") or [], colors)
+            self.people = {x["name"]: x for x in progress_model(team, repo, t)["people"]}
+            m = self.model
+            col = [h for h, _tip in self.HEAD].index("Blocks")
+            rows = [self.cells(x) for x in m["people"]] + [self.cells(m["team"])]
+            for i, cells in enumerate(rows):
+                self.rows[i][col] = cells[col]
+                it = self.table.item(i, col)
+                if it is not None:
+                    it.setText(cells[col])
+        except (VCSError, OSError, KeyError, ValueError, AttributeError, RuntimeError):
+            pass
 
     def person_at(self, r: int) -> dict | None:
         """The person of a table row (None: the Team row, or work with no name)."""
@@ -1953,7 +2052,20 @@ class TeamPanel(QWidget):
         f = QFont(self.me.font())
         f.setWeight(QFont.Weight.DemiBold)
         self.me.setFont(f)
-        col.addWidget(self.me)
+        name_row = QHBoxLayout()
+        name_row.setContentsMargins(0, 0, 0, 0)
+        name_row.setSpacing(5)
+        # as wide as the name (cut in the middle when the panel is narrow), so the
+        # sign sits right after it
+        self.me.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
+        name_row.addWidget(self.me, 1)
+        # your name active on two computers: a red sign after it (qian 2026-11-26)
+        self.two_pc = QLabel(self)
+        self.two_pc.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.two_pc.hide()
+        name_row.addWidget(self.two_pc, 0, Qt.AlignmentFlag.AlignVCenter)
+        name_row.addStretch(1)
+        col.addLayout(name_row)
         self.role = _ElidedLabel("", self)
         self.role.setFont(rs.small_font(self))
         self.role.setStyleSheet(f"color: {rs.muted(self)};")
@@ -2108,7 +2220,9 @@ class TeamPanel(QWidget):
         bb.addWidget(self.shared_box)
         # your own files on this computer, the same look (qian 2026-11-24)
         self.local_boxes: dict[str, tuple] = {}
-        for key, head in (("gff", "Your local annotation"), ("db", "Your local database")):
+        # no card for the local database: it is always the annotation's file name plus
+        # ".gvcs" in the same folder (qian 2026-11-27); the annotation's hover says so
+        for key, head in (("gff", "Your local annotation"),):
             got = self._file_box(head)
             bb.addWidget(got[0])
             self.local_boxes[key] = got
@@ -2173,6 +2287,19 @@ QFrame#todoLine { background: palette(midlight); border: none; }
         if path and Path(path).exists():
             reveal_in_file_manager(Path(path))
 
+    def _photo_press(self, event) -> None:
+        """Your photo in the header: a click chooses a photo, a right-click (or
+        Control-click) shows the shared file (qian 2026-11-26: the hover says so)."""
+        right = event.button() == Qt.MouseButton.RightButton or (
+            event.button() == Qt.MouseButton.LeftButton
+            and event.modifiers() & Qt.KeyboardModifier.MetaModifier)
+        if right:
+            self._shared_menu(event.globalPosition().toPoint())
+            return
+        self.team.my_photo()
+        self._forget()
+        self.refresh()
+
     def _shared_press(self, event) -> None:
         if event.button() == Qt.MouseButton.RightButton:
             self._shared_menu(event.globalPosition().toPoint())
@@ -2222,8 +2349,11 @@ QFrame#todoLine { background: palette(midlight); border: none; }
 
     def _fill_local(self, repo) -> None:
         files = {"gff": getattr(repo, "working", None), "db": getattr(repo, "path", None)}
+        db = files["db"]
         tips = {"gff": "The annotation you edit on this computer. Changes reach the team "
-                       "only when you Sync.",
+                       "only when you Sync."
+                       + (f"\nIts database ({Path(str(db)).name}) is always kept in the "
+                          "same folder." if db else ""),
                 "db": "All save points of your annotation and the team records from your "
                       "last Sync, stored on this computer."}
         for key, (box_, name_, dir_) in self.local_boxes.items():
@@ -2267,7 +2397,7 @@ QFrame#todoLine { background: palette(midlight); border: none; }
         key = repr([(r["name"], r["role"], r["me"], r["joined"], r["live"], r["color"],
                      r["blocks"], r["line"],
                      (r["incoming"] or {}).get("genes"), (r["incoming"] or {}).get("when"),
-                     r["to_confirm"])
+                     r["to_confirm"], len(_two_pcs(r)))
                     for r in people]) + repr(sorted(team_ui._PHOTOS))
         if key == self._members_key:
             return
@@ -2290,25 +2420,67 @@ QFrame#todoLine { background: palette(midlight); border: none; }
             self.member_rows.append(row)
         self.members_head.setText(f"Members ({len(people)})")
 
+    def contextMenuEvent(self, event) -> None:  # noqa: N802
+        """A right-click anywhere on the Team page that has no menu of its own (the
+        space round Sync, the numbers): the Team menu of your name, not the rail's
+        Expand all / Collapse all, which fold nothing here (qian 2026-11-27)."""
+        try:
+            self._shared_menu(event.globalPos())
+        except Exception:                    # noqa: BLE001 - a Qt handler never raises
+            pass
+        event.accept()
+
     def _shared_menu(self, global_pos) -> None:
-        """Right-click on your name: the shared file in Finder, or its path."""
+        """Right-click on your name or photo (qian 2026-11-26)."""
+        menu = self.header_menu()
+        if menu is not None:
+            menu.exec(global_pos)
+
+    def header_menu(self):
+        """Your photo, the shared file and your own folder, and the team's everyday
+        windows (the menu, not shown yet)."""
         import platform as _platform
 
         from genomebrowser.ui.platform import reveal_in_file_manager
+        from genomebrowser.widgets.team_ui import _PHOTOS
 
-        repo = self.team.repo()
-        if repo is None or not repo.remote:
-            return
-        path = Path(repo.remote)
+        team = self.team
+        repo = team.repo()
+        if repo is None:
+            return None
         menu = QMenu(self)
         system = _platform.system()
-        reveal = ("Reveal the shared file in Finder" if system == "Darwin" else
-                  "Show the shared file in Explorer" if system == "Windows" else
-                  "Show the shared file in File Manager")
-        menu.addAction(reveal, lambda: reveal_in_file_manager(path)).setEnabled(path.exists())
-        menu.addAction("Copy the shared file's path",
-                       lambda: QGuiApplication.clipboard().setText(str(path)))
-        menu.exec(global_pos)
+        finder = ("Finder" if system == "Darwin" else "Explorer" if system == "Windows"
+                  else "the file manager")
+
+        def then(fn):
+            def go() -> None:
+                fn()
+                self._forget()
+                self.refresh()
+            return go
+
+        team_on = bool(repo.remote)
+        if team_on:
+            menu.addAction("Choose a photo…", then(team.my_photo))
+            if repo.user in _PHOTOS:
+                menu.addAction("Remove my photo", then(lambda: team.remove_photo(repo.user)))
+            menu.addSeparator()
+            path = Path(repo.remote)
+            menu.addAction(f"Show the shared file in {finder}",
+                           lambda: reveal_in_file_manager(path)).setEnabled(path.exists())
+            menu.addAction("Copy the shared file's path",
+                           lambda: QGuiApplication.clipboard().setText(str(path)))
+        mine = Path(repo.path)
+        menu.addAction(f"Show my local folder in {finder}",
+                       lambda: reveal_in_file_manager(mine)).setEnabled(mine.exists())
+        if team_on:
+            menu.addSeparator()
+            menu.addAction("Sync with team", then(team.sync))
+            menu.addAction("History…", then(team.history))
+            menu.addAction("Members…", then(team.curator_names))
+            menu.addAction("Team settings…", then(team.settings_window))
+        return menu
 
     @staticmethod
     def _clear(lay) -> None:
@@ -2388,9 +2560,8 @@ QFrame#todoLine { background: palette(midlight); border: none; }
                             act(team.approval_dialog)))
         # comments show only on the card of the gene or transcript selected
         # (qian 2026-11-24), never as a row here
-        pc = team.two_pc_line()
-        if pc:
-            out.append((pc, None, rs.AMBER, None))
+        # your name on two computers: the red sign after your name says it now
+        # (qian 2026-11-26), not a row here
         missing = team.missing_evidence(repo) if repo.remote else []
         if missing:
             out.append(("Add the team's evidence tracks: "
@@ -2483,6 +2654,7 @@ QFrame#todoLine { background: palette(midlight); border: none; }
         m = progress_model(team, repo, team._track())
         key = repr([(k, v) for k, v in m.items() if k != "people"]) + repr(
             [{k: v for k, v in r.items() if k != "person"} for r in m["people"]]) + repr(
+            [len(_two_pcs(r)) for r in m["people"]]) + repr(
             sorted(__import__("genomebrowser.widgets.team_ui", fromlist=["_PHOTOS"])._PHOTOS))
         if key == self._people_key:
             return
@@ -2521,6 +2693,19 @@ QFrame#todoLine { background: palette(midlight); border: none; }
                 self.intro.show()
         super().showEvent(e)
 
+    def _fill_two_pc(self, team, solo: bool) -> None:
+        """The red sign after your name while it is also active on another computer
+        (as read at app open and at Sync)."""
+        from genomebrowser.widgets.team_ui import two_pc_text, warn_pixmap
+
+        others = [] if solo else list(getattr(team, "_other_pcs", None) or [])
+        self.two_pc.setVisible(bool(others))
+        if others:
+            self.two_pc.setPixmap(warn_pixmap(14, self))
+            title, text = two_pc_text("", others, True)
+            self.hints.bind(self.two_pc, title, text)
+            self.two_pc.tip_title = title
+
     def refresh(self) -> None:
         from genomebrowser.widgets.team_ui import set_photos
 
@@ -2543,6 +2728,7 @@ QFrame#todoLine { background: palette(midlight); border: none; }
         solo = not repo.remote
         boss = not solo and team.is_manager(repo)
         self.me.setText(info["me"])
+        self._fill_two_pc(team, solo)
         self.role.setText("only you (no team yet)" if solo else
                           ("Manager" if boss else "Curator"))
         tip = [info["me"],
@@ -2551,8 +2737,9 @@ QFrame#todoLine { background: palette(midlight); border: none; }
                 "Make it a team to share the work and add curators")]
         if not solo:
             tip.append(f"Shared file: {repo.remote}\nBranch: {repo.head}\n"
-                       "Click the photo to choose a photo of you. Right-click: show the "
-                       "shared file")
+                       "Click the photo to choose a photo of you. Right-click the name "
+                       "or the photo for more: your photo, the shared file, Sync, "
+                       "History, Members and Team settings")
         for w in (self.me, self.role):
             self.hints.bind(w, *tip)
         folder = team.folder(repo)
@@ -2565,7 +2752,7 @@ QFrame#todoLine { background: palette(midlight); border: none; }
                    False)
         if not solo:
             a.setCursor(Qt.CursorShape.PointingHandCursor)
-            a.mousePressEvent = lambda _e: (team.my_photo(), self._forget(), self.refresh())
+            a.mousePressEvent = self._photo_press
             self.hints.bind(a, *tip)
         self.avatar_host.addWidget(a)
         self.solo_box.setVisible(solo)

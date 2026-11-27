@@ -16,8 +16,8 @@ import os
 import sqlite3
 from pathlib import Path
 
-from PySide6.QtCore import QPointF, QSettings, Qt, QTimer
-from PySide6.QtGui import (QColor, QFont, QGuiApplication, QImage, QPainter, QPainterPath,
+from PySide6.QtCore import QPointF, QRectF, QSettings, Qt, QTimer
+from PySide6.QtGui import (QColor, QFont, QGuiApplication, QIcon, QImage, QPainter, QPainterPath,
                            QPen, QPixmap)
 from PySide6.QtWidgets import (
     QApplication,
@@ -115,6 +115,53 @@ def works_from(c: dict, when: str = "last") -> str:
         parts.append(Path(c["folder"]).name or c["folder"])
     day = _day(c.get(when, "")) if c.get(when) else ""
     return ", ".join(parts) + (f", {day}" if day else "")
+
+
+TWO_PC_S = 3 * 3600          # a computer that opened or Synced a name in the last 3 h
+
+
+def active_computers(comps) -> list[dict]:
+    """A member's computers that opened the team or Synced in the last 3 hours,
+    newest first (read at app open and at Sync only; nothing on a timer)."""
+    from genomebrowser.widgets.team_more import _age_s
+
+    rows = ([dict(v, id=k) for k, v in comps.items()] if isinstance(comps, dict)
+            else list(comps or []))
+    live = [c for c in rows if _age_s(str(c.get("last", ""))) < TWO_PC_S]
+    return sorted(live, key=lambda c: str(c.get("last", "")), reverse=True)
+
+
+def two_pc_text(name: str, others: list[dict], me: bool) -> tuple[str, str]:
+    """The warning for one name active on two computers: (title, text)."""
+    where = "; ".join(f"{c.get('host') or 'another computer'} ({_ago(c.get('last', ''))})"
+                      for c in others)
+    who = "Your name" if me else name
+    return (f"{who} is active on two computers",
+            f"{'Also active on' if me else 'Active on'}: {where}. Each computer keeps its own copy and they merge "
+            "only at Sync, so edits to the same gene can become Sync conflicts. Sync on "
+            "the other computer first, then Sync here, and work on one computer at a "
+            "time.")
+
+
+def warn_pixmap(size: int = 14, parent=None) -> QPixmap:
+    """A small red round warning sign with "!" (qian 2026-11-26)."""
+    dpr = parent.devicePixelRatioF() if parent is not None else 2.0
+    pm = QPixmap(int(size * dpr), int(size * dpr))
+    pm.setDevicePixelRatio(dpr)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor(rs.RED))
+    p.drawEllipse(QPointF(size / 2, size / 2), size / 2 - 0.5, size / 2 - 0.5)
+    p.setPen(QColor("#ffffff"))
+    f = QFont()
+    f.setPixelSize(int(size * 0.78))
+    f.setBold(True)
+    p.setFont(f)
+    p.drawText(QRectF(0, 0, size, size), Qt.AlignmentFlag.AlignCenter, "!")
+    p.end()
+    return pm
 
 
 def _day(stamp: str) -> str:
@@ -998,6 +1045,15 @@ class MembersDialog(QDialog):
             role = "Manager" if members[name].get("role") == tf.MANAGER else "Curator"
             for col, text in enumerate((name, role, where)):
                 self.table.setItem(r, col, QTableWidgetItem(text))
+            live = active_computers(comps)
+            if len(live) >= 2:            # one name on two computers (qian 2026-11-26)
+                item = self.table.item(r, 0)
+                item.setIcon(QIcon(warn_pixmap(14, self)))
+                mine = name == self.me
+                cid, _host = this_computer()
+                title, text = two_pc_text(
+                    name, [c for c in live if not mine or c.get("id") != cid] or live, mine)
+                item.setToolTip(f"{title}\n{text}")
             if name == keep:
                 self.table.selectRow(r)
         self._update()

@@ -1679,8 +1679,12 @@ class NavigatorRail(QWidget):
         """Right-click on the rail (a header or empty space): open or fold every
         section at once. Rows and lists with menus of their own keep those."""
         self._hints.hide()
-        menu = QMenu(self)
         page = self.current_page()
+        if not self.sections(page):
+            # a page with nothing to fold (Team): no Expand all / Collapse all
+            event.accept()
+            return
+        menu = QMenu(self)
         menu.addAction("Expand all", lambda: self.set_all_open(True, page))
         menu.addAction("Collapse all", lambda: self.set_all_open(False, page))
         menu.exec(event.globalPos())

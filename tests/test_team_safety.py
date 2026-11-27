@@ -1053,3 +1053,79 @@ def test_history_draws_the_path_and_shows_ids(qapp, tmp_path, monkeypatch):
     d.show()
     qapp.processEvents()
     d.grab().save(os.environ.get("HISTORY_SHOT", str(tmp_path / "h.png")))
+
+
+def test_one_name_on_two_computers_shows_a_red_sign(qapp, tmp_path, monkeypatch):
+    """qian 2026-11-26: a member active on two computers gets a red sign after the
+    name (Team panel header and Members), with which computer and what to do."""
+    import datetime as dt
+
+    from genomebrowser.widgets import team_ui
+
+    g, _a, said, _texts, _keep = _team(qapp, tmp_path, monkeypatch)
+    assert g.team.sync(), said
+    now = dt.datetime.now(dt.timezone.utc).isoformat()
+    old = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=5)).isoformat()
+    g.team._other_pcs = [{"id": "lab", "host": "Lab iMac", "last": now}]
+    g.refresh()
+    panel = g.team_panel
+    assert not panel.two_pc.isHidden()
+    tip = " ".join(panel.two_pc.tip_lines)
+    assert "Your name is active on two computers" in tip and "Lab iMac" in tip, tip
+    assert "Sync on the other computer first" in tip
+    if os.environ.get("TWO_PC_SHOT"):
+        panel.resize(320, 200)
+        panel.show()
+        qapp.processEvents()
+        panel.grab().save(os.environ["TWO_PC_SHOT"])
+    g.team._other_pcs = []
+    g.refresh()
+    assert panel.two_pc.isHidden()
+    assert [c["id"] for c in team_ui.active_computers(
+        {"a": {"last": now}, "b": {"last": old}})] == ["a"]      # 3 hours at most
+    repo = g.team.repo(g.track())
+    folder = g.team.folder(repo)
+    folder.seen("Alice", "pc1", "Alice's Mac")
+    folder.seen("Alice", "pc2", "Lab iMac")
+    g.team_panel._members_key = None
+    g.refresh()
+    rows_ = {r.name: r for r in g.team_panel.member_rows}
+    assert rows_["Alice"].two_pc is not None and rows_["Bob"].two_pc is None
+    assert "Lab iMac" in rows_["Alice"].two_pc.toolTip()
+    dlg = team_ui.MembersDialog(g.team, folder, "Bob")
+    rows = {dlg.table.item(r, 0).text(): r for r in range(dlg.table.rowCount())}
+    alice = dlg.table.item(rows["Alice"], 0)
+    assert not alice.icon().isNull() and "Lab iMac" in alice.toolTip()
+    assert dlg.table.item(rows["Bob"], 0).icon().isNull()
+
+
+def test_right_click_on_name_or_photo_shows_the_shared_file(qapp, tmp_path, monkeypatch):
+    """qian 2026-11-26: the header's hover says right-click shows the shared file;
+    it does, on the name and on the photo."""
+    from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+    from PySide6.QtGui import QContextMenuEvent, QMouseEvent
+
+    g, _a, said, _texts, _keep = _team(qapp, tmp_path, monkeypatch)
+    assert g.team.sync(), said
+    g.refresh()
+    panel = g.team_panel
+    shown = []
+    monkeypatch.setattr(panel, "_shared_menu", lambda pos: shown.append(pos))
+    panel.show()
+    qapp.processEvents()
+    qapp.sendEvent(panel.me, QContextMenuEvent(QContextMenuEvent.Reason.Mouse,
+                                               QPoint(3, 3)))
+    assert len(shown) == 1
+    photo = panel.avatar_host.itemAt(0).widget()
+    press = QMouseEvent(QEvent.Type.MouseButtonPress, QPointF(5, 5), QPointF(5, 5),
+                        Qt.MouseButton.RightButton, Qt.MouseButton.RightButton,
+                        Qt.KeyboardModifier.NoModifier)
+    photo.mousePressEvent(press)
+    assert len(shown) == 2
+    assert "Right-click the name or the photo" in " ".join(panel.me.tip_lines)
+    # the menu itself (qian 2026-11-26): photo first, then files, then the windows
+    words = [a.text() for a in panel.header_menu().actions() if a.text()]
+    assert words[0] == "Choose a photo…"
+    assert "Copy the shared file's path" in words and "Sync with team" in words
+    assert {"History…", "Members…", "Team settings…"} <= set(words), words
+    assert any(w.startswith("Show my local folder in ") for w in words)

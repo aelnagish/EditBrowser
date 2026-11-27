@@ -658,7 +658,8 @@ class TeamMore(TeamSafety):
                         "open": [k for k in held if not claims[k]["done"]],
                         "last": max(stamps) if any(stamps) else "",
                         "me": mine, "new": new_by.get(clean_name(name).lower(), 0),
-                        "joined": bool(data.get("computers"))})
+                        "joined": bool(data.get("computers")),
+                        "computers": dict(data.get("computers") or {})})
             _who  # noqa: B018
         out.sort(key=lambda p: (p["role"] != tf.MANAGER, not p["me"], p["name"].lower()))
         return out

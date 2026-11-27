@@ -46,7 +46,7 @@ from genome_vcs import team_files as tf
 from genome_vcs.repository import SHARED, check_file, clean_name
 from genomebrowser.widgets import rail_style as rs
 
-PREVIEW_KEY = "team/sync_preview"     # show the preview before every Sync (default on)
+PREVIEW_KEY = "team/sync_preview"     # no longer read: the preview is always shown
 BIG_CHANGE = 20                       # more deletions than this: always previewed
 LOCK_WAIT_S = 15                      # how long a Sync waits for someone else's
 _LAST_SYNC = "last_sync"              # repo config: {before, after, branch, at, got}
@@ -643,10 +643,7 @@ class TeamSafety:
         if not (any(info["out"]) or info["inc"] or info.get("words_out")
                 or info.get("words_in")):
             return False                       # nothing to share, nothing to get
-        if len(info["out"][2]) > BIG_CHANGE or \
-                any(len(x[3]) > BIG_CHANGE for x in info["inc"]):
-            return True                        # a big deletion is always shown
-        return str(QSettings().value(PREVIEW_KEY, "true")).lower() != "false"
+        return True          # always shown; it has no "show this" tick (qian 2026-11-27)
 
     def ask_sync_preview(self, info: dict) -> bool:
         """The preview window; True: go on with the Sync."""
@@ -1322,12 +1319,7 @@ class SyncPreviewDialog(QDialog):
             Qt.ScrollBarPolicy.ScrollBarAsNeeded if len(rows) > PREVIEW_ROWS
             else Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         body.addWidget(self.table)
-        self.always = QCheckBox("Show this before every Sync", self)
-        self.always.setChecked(str(QSettings().value(PREVIEW_KEY, "true")).lower()
-                               != "false")
-        self.always.toggled.connect(
-            lambda on: QSettings().setValue(PREVIEW_KEY, "true" if on else "false"))
-        foot.addWidget(self.always)
+        # no "Show this before every Sync" tick: always shown (qian 2026-11-27)
         foot.addStretch(1)
         cancel = tl._help_button("Cancel", self, c)
         cancel.clicked.connect(self.reject)

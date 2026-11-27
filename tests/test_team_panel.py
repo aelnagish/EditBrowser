@@ -1143,3 +1143,151 @@ def test_team_tab_counts_unread_new_work_and_clears_when_read(qapp, tmp_path, mo
     b.team_panel._forget()
     b.team_panel.refresh()
     assert tabs.names[i] == "Team"
+
+
+def test_right_click_on_a_block_in_progress_takes_it(qapp, tmp_path, monkeypatch):
+    """qian 2026-11-27: a right-click on a block of the Progress window opens the
+    block's menu: go to it, show its genes, take it; yours: finished / give back;
+    a manager gives it to a member or clears it."""
+    from PySide6.QtCore import QPoint
+
+    from genomebrowser.widgets import team_panel as tp
+    from genomebrowser.widgets import team_ui
+
+    bob, alice, said, shared = _two(qapp, tmp_path, monkeypatch)
+    b, a = bob.genes, alice.genes
+    went = []
+    monkeypatch.setattr(team_ui.TeamMenu, "_go_to_block", lambda self, blk: went.append(blk))
+    reports = []
+    monkeypatch.setattr(tp.ReportDialog, "exec", lambda self: reports.append(self))
+    tp.open_report(a.team)
+    [rep] = reports
+    assert rep.blocks is not None and rep.blocks.on_menu is not None
+    rows = {r["number"]: r for r in rep.blocks.rows}
+    k = sorted(rows)[0]
+    assert rows[k]["curator"] == ""
+
+    def texts(menu):
+        return [x.text() for x in menu.actions() if not x.isSeparator()]
+
+    def click(menu, text):
+        next(x for x in menu.actions() if x.text() == text).trigger()
+
+    # Alice, a curator, on a free block
+    menu = rep.block_menu_for(rows[k])
+    assert texts(menu) == [f"Go to block {k}", f"Show the genes of block {k} in Curate",
+                           f"Take block {k}"], texts(menu)
+    col = [h for h, _t in rep.HEAD].index("Blocks")
+    row_a = [r["name"] for r in rep.model["people"]].index("Alice")
+    assert rep.table.item(row_a, col).text() == "0 blocks"
+    click(menu, f"Take block {k}")
+    rep.refresh_blocks()
+    rows = {r["number"]: r for r in rep.blocks.rows}
+    assert rows[k]["curator"] == "Alice"
+    assert a.team.my_blocks(a.team.repo()) == [k]
+    assert rep.table.item(row_a, col).text() == "1 block"
+    assert rep.rows[row_a][col] == "1 block"
+    # her own block: finished / give back, and the Curate list shows its genes
+    menu = rep.block_menu_for(rows[k])
+    assert texts(menu)[2:] == [f"Mark block {k} finished", f"Give back block {k}"]
+    went.clear()
+    click(menu, f"Show the genes of block {k} in Curate")
+    assert a.panel.list.scope() == f"block:{k}" and [x.number for x in went] == [k]
+    a.panel.list.set_scope("")               # the scope is remembered: not for later tests
+    click(menu, f"Mark block {k} finished")
+    rep.refresh_blocks()
+    assert {r["number"]: r for r in rep.blocks.rows}[k]["finished"]
+    # the right-click itself picks the block and asks for its menu
+    asked = []
+    rep.blocks.on_menu = lambda r, pos: asked.append(r["number"])
+    rep.resize(980, 760)
+    rep.show()
+    qapp.processEvents()
+    rect = next(rc for rc, r in rep.blocks._cells if r["number"] == k)
+    from PySide6.QtGui import QContextMenuEvent
+
+    pos = rect.center().toPoint()
+    rep.blocks.contextMenuEvent(QContextMenuEvent(
+        QContextMenuEvent.Reason.Mouse, pos, rep.blocks.mapToGlobal(pos)))
+    rep.blocks.contextMenuEvent(QContextMenuEvent(
+        QContextMenuEvent.Reason.Mouse, QPoint(2, 2), rep.blocks.mapToGlobal(QPoint(2, 2))))
+    assert asked == [k] and rep.blocks.selected == k
+    rep.close()
+    # Bob, a manager, on her block: he can give it to someone or clear it
+    reports.clear()
+    tp.open_report(b.team)
+    [rep_b] = reports
+    rows = {r["number"]: r for r in rep_b.blocks.rows}
+    assert rows[k]["curator"] == "Alice"
+    menu = rep_b.block_menu_for(rows[k])
+    got = texts(menu)
+    assert f"Block {k} is Alice's" in got and f"Give block {k} to" in got
+    click(menu, f"Clear block {k} (Not assigned)")
+    rep_b.refresh_blocks()
+    assert {r["number"]: r for r in rep_b.blocks.rows}[k]["curator"] == ""
+
+
+def test_right_click_on_the_team_page_and_the_sync_window_is_always_shown(
+        qapp, tmp_path, monkeypatch):
+    """qian 2026-11-27: a right-click on empty space of the Team page opens the Team
+    menu (never the rail's Expand all / Collapse all, which fold nothing there), and
+    the Sync window has no "Show this before every Sync" tick: it always shows."""
+    from PySide6.QtCore import QPoint, QSettings
+    from PySide6.QtGui import QContextMenuEvent
+    from PySide6.QtWidgets import QMenu
+
+    from genomebrowser.widgets import team_panel as tp
+    from genomebrowser.widgets import team_safety
+
+    bob, alice, said, shared = _two(qapp, tmp_path, monkeypatch)
+    b = bob.genes
+    p = b.team_panel
+    shown = []
+    monkeypatch.setattr(tp.TeamPanel, "_shared_menu", lambda self, pos: shown.append(pos))
+    ev = QContextMenuEvent(QContextMenuEvent.Reason.Mouse, QPoint(5, 5), QPoint(50, 50))
+    ev.ignore()
+    p.contextMenuEvent(ev)
+    assert shown == [QPoint(50, 50)] and ev.isAccepted()
+    # the rail itself: no menu on a page with nothing to fold
+    rail = bob._rail
+    rail.show_page("team")
+    assert rail.sections("team") == []
+    ev = QContextMenuEvent(QContextMenuEvent.Reason.Mouse, QPoint(5, 5), QPoint(50, 50))
+    ev.ignore()
+    before = len(rail.findChildren(QMenu))
+    rail.contextMenuEvent(ev)                # returns at once: no menu was made
+    assert ev.isAccepted() and len(rail.findChildren(QMenu)) == before
+    assert rail.sections("browse")           # the Browse page still has what to fold
+    # the Sync window: no tick, and an old "do not show" setting no longer hides it
+    info = {"out": (["g1"], [], []), "inc": [], "confirm": 0}
+    QSettings().setValue(team_safety.PREVIEW_KEY, "false")
+    assert team_safety.TeamSafety._preview_wanted(info)
+    assert not team_safety.TeamSafety._preview_wanted({"out": ([], [], []), "inc": []})
+    QSettings().remove(team_safety.PREVIEW_KEY)
+    info = b.team.sync_preview(b.team.repo())
+    dlg = team_safety.SyncPreviewDialog(None, info, str)
+    assert not hasattr(dlg, "always")
+    from PySide6.QtWidgets import QCheckBox
+
+    assert dlg.findChildren(QCheckBox) == []
+
+
+def test_no_local_database_card_on_the_team_page(qapp, tmp_path, monkeypatch):
+    """qian 2026-11-27: the local database is always beside the annotation (its name
+    plus ".gvcs"), so the Team page shows only the annotation; its hover names the
+    database, and the Team menu still opens the local folder."""
+    from genome_vcs.repository import Repository
+
+    bob, alice, said, shared = _two(qapp, tmp_path, monkeypatch)
+    b = bob.genes
+    p = b.team_panel
+    b.refresh()
+    repo = b.team.repo()
+    assert repo.path == Repository.path_for(b.track().path)      # same folder, + ".gvcs"
+    assert list(p.local_boxes) == ["gff"]
+    box, name, _dir = p.local_boxes["gff"]
+    assert not box.isHidden() and name.text() == b.track().path.name
+    from PySide6.QtWidgets import QLabel
+
+    assert "Your local database" not in [x.text() for x in p.findChildren(QLabel)]
+    assert any(x.text().startswith("Show my local folder") for x in p.header_menu().actions())
