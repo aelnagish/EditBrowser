@@ -249,7 +249,7 @@ def _paint_dot_or_mark(p, value, x: float, y: float, size: float, ink) -> float:
 
 _MINOR = "#5b2a86"          # GC–AG / AT–AC: alternative splice sites, violet (not red)
 _KIND_COLOR = {"splice": "#d7191c", "minor": _MINOR, "reads": "#d7191c", "cds": "#d7191c",
-               "marked": "#d7191c", "te": "#d7191c"}
+               "marked": "#d7191c", "te": "#d7191c", "protein": "#d7191c"}
 
 
 def _dot_icon(color: str, size: int = 8) -> QIcon:
@@ -309,6 +309,9 @@ def short_issue(text: str, t=None) -> str:
     m = re.match(r"Intron ([\d,]+)–[\d,]+ has weak read support", text)
     if m:
         return f"Intron{intron_no(m.group(1))}: reads splice elsewhere"
+    m = re.match(r"Intron ([\d,]+)–[\d,]+ not in protein (\S+)", text)
+    if m:
+        return f"Intron{intron_no(m.group(1))}: not in protein {m.group(2)}"
     m = re.match(r"Intron ([\d,]+)–[\d,]+ has no read support", text)
     if m:
         return f"Intron{intron_no(m.group(1))}: no reads"
@@ -928,6 +931,16 @@ class GeneList(QWidget):
             self._group.addAction(act)
             self._actions[key] = act
         self._group.triggered.connect(lambda a: self.set_mode(str(a.data())))
+        from genomebrowser.widgets import gene_review as _gr
+
+        menu.addSeparator()
+        self.worst = menu.addAction("Worst problems first")
+        self.worst.setCheckable(True)
+        self.worst.setChecked(_gr.worst_first())
+        self.worst.setToolTip("With problem: the genes with the most serious problems "
+                              "first (broken protein, then splice sites and reads); › "
+                              "goes on in that order")
+        self.worst.toggled.connect(self.set_worst_first)
         menu.aboutToShow.connect(self._fill_blocks_menu)
         self.show_btn.setMenu(menu)
         panel.hints.bind(self.show_btn, "Which genes the list shows; Approve and › go on "
@@ -1013,6 +1026,15 @@ class GeneList(QWidget):
         self._blocks_menu.menuAction().setVisible(bool(ok))
         if self._scope.startswith("block:") and not ok:
             self.set_scope("")                      # the team has no blocks now
+
+    def set_worst_first(self, on: bool) -> None:
+        from genomebrowser.widgets import gene_review as _gr
+
+        QSettings().setValue(_gr.WORST_FIRST_KEY, bool(on))
+        if self.worst.isChecked() != bool(on):
+            self.worst.setChecked(bool(on))
+        self.fill()
+        self.editor.update_position()
 
     def set_scope(self, scope: str) -> None:
         if scope and not _is_scope(scope):
@@ -1910,6 +1932,15 @@ class GenePanel(QWidget):
             act.setToolTip("Annotations now open "
                            + ("for viewing and editing" if kept == "edit" else "for viewing only")
                            + " without asking")
+        prot = menu.addMenu("Proteins")
+        act = prot.addAction("Export proteins…", e.export_proteins)
+        act.setEnabled(t is not None)
+        act.setToolTip("Every transcript with a CDS as a protein FASTA, named by "
+                       "transcript ID: the input for InterProScan")
+        act = prot.addAction("Show domains from InterProScan…", e.load_domains)
+        act.setEnabled(t is not None)
+        act.setToolTip("Read InterProScan's TSV for those proteins: the domains show "
+                       "as a track over the exons, and an edit that loses one gets a ✕")
         act = menu.addAction("Check every gene again", e.recheck)
         act.setEnabled(t is not None)
 
@@ -2228,6 +2259,7 @@ class GenePanel(QWidget):
                                  "a moment after you make it")
         self.issues.clear()
         self._moves = {}
+        self._prot_best = None
         self.exons.setRowCount(0)
         self.history.clear()
         self.fixes.clear()
@@ -2330,9 +2362,19 @@ class GenePanel(QWidget):
             item.setToolTip("Open them all in a window, with the reads to use")
             self.fixes.addItem(item)
         want = allowed_canonical_sites()
+        prot = canvas_protein_hits(self.editor.canvas, t.start, t.end)
         raw = gm.check_transcript(t, fetch, support, allowed=want,
                                   te=canvas_te_hits(self.editor.canvas, t.start, t.end),
-                                  te_share=te_overlap_share())
+                                  te_share=te_overlap_share(), prot=prot,
+                                  domains=canvas_domains(self.editor.canvas))
+        raw = name_split_partner(t, g, prot, track, raw)
+        from genomebrowser.backends import protein_evidence
+
+        # a ✕ protein line's double click adds the best protein's model as an isoform
+        self._prot_best = (g.id, protein_evidence.best_match(t, prot or ()))
+        line = protein_summary(t, prot)
+        if line:
+            self.evidence.setText(f"{self.evidence.text()}\n{line}")
         found = gm.with_curator_flag(t, raw)      # the curator's word on them
         # an intron the reads splice elsewhere: its fix goes on its own ✕ line
         # ("Intron 1: reads splice a–b (24 reads)"), not a second blue-dot line
@@ -2389,6 +2431,17 @@ class GenePanel(QWidget):
                        f"({fix.reads:,} reads, {round(100 * fix.share)}% of the reads "
                        f"splicing across this intron): {_shift_text(s0, e0, fix.start, fix.end)}"
                        "\nClick to go there, double-click to move the intron there")
+            best = (getattr(self, "_prot_best", None) or (None, None))[1]
+            if issue_kind(issue.text) == "protein" and best is not None:
+                from genomebrowser.backends import protein_evidence
+
+                span = protein_evidence.cds_fix(t, best, fetch)
+                if span is not None:
+                    tip += (f"\nDouble-click to take the CDS from protein {best.protein}: "
+                            f"{span[0] + 1:,}–{span[1]:,} (Undo takes it back)")
+                else:
+                    tip += (f"\nDouble-click to add protein {best.protein}'s model as "
+                            "an isoform, to compare (Undo takes it back)")
             item = QListWidgetItem(_dot_icon(_KIND_COLOR[issue_kind(issue.text)]), text)
             item.setData(_DOT, _issue_mark(issue_kind(issue.text)))
             item.setToolTip(tip)
@@ -2540,6 +2593,46 @@ class GenePanel(QWidget):
         fix = self._move_fix_for(item.data(Qt.ItemDataRole.UserRole))
         if fix is not None:
             self._apply_move(fix)
+            return
+        from genomebrowser.widgets.gene_review import issue_kind
+
+        if issue_kind(item.toolTip().split("\n", 1)[0]) == "protein":
+            if not self._protein_cds_fix():
+                self._add_protein_isoform()
+
+    def _protein_cds_fix(self) -> bool:
+        """The CDS start / end taken from the best protein, when only they differ
+        (the protein lies on this transcript's exons). False when there is no such fix."""
+        from genomebrowser.backends import protein_evidence
+
+        _gid, hit = getattr(self, "_prot_best", None) or (None, None)
+        track = self.editor.track()
+        if hit is None or track is None or track.primary() is None:
+            return False
+        tr = track.primary()[1]
+        fetch = self.editor._fetch()
+        span = protein_evidence.cds_fix(tr, hit, fetch)
+        if span is None:
+            return False
+        self.editor.run(lambda: track.doc.set_cds(tr.id, span[0], span[1]), track)
+        return True
+
+    def _add_protein_isoform(self) -> None:
+        """The best protein's alignment, copied into the gene as a new isoform (its
+        exons are the protein's CDS parts; no UTRs)."""
+        gid, hit = getattr(self, "_prot_best", None) or (None, None)
+        if hit is None or hit.source is None or gid is None:
+            return
+        from genomebrowser.backends import gene_copy
+
+        try:
+            got = gene_copy.source_gene(hit.source, hit.item)
+        except Exception:            # noqa: BLE001 - an odd file: nothing to copy
+            got = None
+        if got is None:
+            return
+        gene, tr = got
+        self.editor.team.copy_gene(hit.source, gene, tr, "isoform", gid)
 
     def _go_to_issue(self, item: QListWidgetItem) -> None:
         pos = item.data(Qt.ItemDataRole.UserRole)
@@ -2621,14 +2714,24 @@ GOOD_COLOR = "#1a7f37"       # every check passes
 MINOR_COLOR = "#5b2a86"      # only an alternative (GC-AG / AT-AC) splice site
 
 
-def candidate_checks(cand, fetch, support) -> None:
+def candidate_checks(cand, fetch, support, prot=None, domains=None,
+                     base_ids=()) -> None:
     """Run a clicked transcript's checks on a predicted isoform: ``cand.issues`` (a
     list of gm.Issue), ``cand.checked_as`` (the transcript checked) and
-    ``cand.introns_in_reads`` (None without reads)."""
+    ``cand.introns_in_reads`` (None without reads). ``prot`` / ``domains``: the
+    protein checks, an isoform judged by the domains of the transcript it is based on
+    (else the first of ``base_ids`` that has some)."""
     tx = gm.Transcript("candidate", strand=cand.strand,
                        exons=gm.merge_intervals(cand.exons), cds=list(cand.cds or []))
     cand.checked_as = tx
-    cand.issues = gm.check_transcript(tx, fetch, support, allowed=allowed_canonical_sites())
+    note = None
+    for k in (getattr(cand, "based_on", None), *base_ids):
+        if domains and k and k in domains:
+            note = domains[k]
+            break
+    cand.issues = gm.check_transcript(tx, fetch, support, allowed=allowed_canonical_sites(),
+                                      prot=prot,
+                                      domains={"candidate": note} if note else None)
     cand.introns_in_reads = (None if support is None else
                              sum(1 for s, e in tx.introns() if gm.intron_supported(support, s, e)))
 
@@ -2791,6 +2894,64 @@ def te_overlap_share() -> float:
     except (TypeError, ValueError):
         pct = round(100 * gm.TE_OVERLAP_SHARE)
     return max(0, min(100, pct)) / 100
+
+
+def canvas_protein_hits(canvas, start: int, end: int, seqid: str | None = None):
+    """Proteins aligned over [start, end) in the protein tracks (miniprot GFF) on
+    ``canvas``; None when there are none (the protein checks are off then)."""
+    from genomebrowser.backends import protein_evidence
+
+    if seqid is None:
+        m = getattr(canvas, "model", None)
+        seqid = m.ref_id if m is not None else None
+    try:
+        return protein_evidence.protein_hits(getattr(canvas, "tracks", ()), seqid,
+                                             start, end)
+    except Exception:                 # noqa: BLE001 - a broken track only loses this check
+        return None
+
+
+def canvas_domains(canvas):
+    """Transcript ID -> domain note from the open domain tracks (Genes › Protein
+    domains…), or None when none is open."""
+    from genomebrowser.backends import protein_domains
+
+    try:
+        return protein_domains.notes(getattr(canvas, "tracks", ()))
+    except Exception:                 # noqa: BLE001 - a broken file only loses this check
+        return None
+
+
+def name_split_partner(t, g, hits, track, issues):
+    """The card's protein warnings naming the next gene when the best protein goes on
+    into it ("… or gene split: it covers GeneB too")."""
+    from genomebrowser.backends import protein_evidence
+
+    if not hits or track is None:
+        return issues
+    try:
+        hit = protein_evidence.best_match(t, hits)
+        if hit is None:
+            return issues
+        genes = [x for x in track.doc.genes_on(g.seqid)
+                 if x is not None and x.id != g.id and x.start < hit.end and x.end > hit.start]
+        name = protein_evidence.split_partner(t, hits, genes)
+    except Exception:                 # noqa: BLE001 - never break the card
+        return issues
+    if not name:
+        return issues
+    return [gm.Issue(i.text.replace("or gene split)", f"or gene split: it covers {name} too)"),
+                     i.pos) for i in issues]
+
+
+def protein_summary(t, hits) -> str | None:
+    """The card's protein line ("Protein P1: 96% of it aligned, …"), or None."""
+    from genomebrowser.backends import protein_evidence
+
+    try:
+        return protein_evidence.summary(t, hits)
+    except Exception:                 # noqa: BLE001 - never break the card
+        return None
 
 
 def canvas_te_hits(canvas, start: int, end: int, seqid: str | None = None):
@@ -3581,8 +3742,13 @@ class GeneEditor(QObject):
             # the checks a clicked transcript gets (splice sites, intron reads, CDS),
             # for the table's Checks column (qian)
             support = c.read_introns(g.start, g.end, strand=g.strand)
+            # and the protein checks: an isoform that loses a domain says so
+            prot = canvas_protein_hits(c, g.start, g.end)
+            doms = canvas_domains(c)
+            ids = [x.id for x in g.transcripts]
             for cand in found:
-                candidate_checks(cand, fetch, support)
+                candidate_checks(cand, fetch, support, prot=prot, domains=doms,
+                                 base_ids=ids)
             return found
         return compute
 
@@ -3800,7 +3966,10 @@ class GeneEditor(QObject):
             return gm.check_transcript(tr, self._fetch(), support,
                                        allowed=allowed_canonical_sites(),
                                        te=canvas_te_hits(self.canvas, tr.start, tr.end),
-                                       te_share=te_overlap_share())
+                                       te_share=te_overlap_share(),
+                                       prot=canvas_protein_hits(self.canvas, tr.start,
+                                                                tr.end),
+                                       domains=canvas_domains(self.canvas))
         except Exception:                 # noqa: BLE001 - a Qt handler must not raise
             return []
 
@@ -4390,6 +4559,22 @@ class GeneEditor(QObject):
         if mode == "check":
             self.review.schedule()
             self.review.finish_now()
+            from genomebrowser.widgets import gene_review as _gr
+
+            if _gr.worst_first():                # the list's order, worst first
+                ids = list(dict.fromkeys(t.doc.tx_gene[f.tid] for f in self.review.ordered()
+                                         if f.tid in t.doc.tx_gene))
+                got = t.primary()
+                cur = got[0].id if got is not None else None
+                k = ids.index(cur) + step if cur in ids else (0 if step > 0 else len(ids) - 1)
+                if not ids or not 0 <= k < len(ids):
+                    self.panel.list.count.setText("No more genes with problems" if step > 0
+                                                  else "This is the first")
+                    return False
+                gid = ids[k]
+                flags = sorted(self.review.flags.get(gid) or [], key=lambda f: -_gr.severity(f))
+                self._show_gene(t, t.doc.genes[gid], flags[0].tid if flags else None)
+                return True
         order = self._gene_order(t)
         queue = self._queue(t, mode)
         here = self._current_place(t)
@@ -4649,6 +4834,89 @@ class GeneEditor(QObject):
         self._select(t, tid)
 
     # menus --------------------------------------------------------------------
+
+    def export_proteins(self, path=None) -> Path | None:
+        """Genes › Proteins › Export proteins…: the edit track's proteins as FASTA."""
+        from genomebrowser.backends import protein_domains
+
+        t = self.track()
+        if t is None:
+            return None
+        if path is None:
+            start = str(Path(t.path).with_suffix("")) + ".proteins.fa"
+            name, _f = QFileDialog.getSaveFileName(self.owner, "Export proteins", start,
+                                                   "FASTA (*.fa *.faa *.fasta)")
+            if not name:
+                return None
+            path = Path(name)
+        text, n = protein_domains.proteins_fasta(t.doc, self._fetch())
+        try:
+            Path(path).write_text(text)
+        except OSError as exc:
+            QMessageBox.warning(self.owner, "Export proteins", f"Could not save it.\n\n{exc}")
+            return None
+        if path is not None and not getattr(self, "_quiet", False):
+            QMessageBox.information(
+                self.owner, "Export proteins",
+                f"{n:,} proteins written to {Path(path).name}.\n\nRun InterProScan on "
+                "it (for example interproscan.sh -i proteins.fa -f tsv -appl Pfam,Phobius), "
+                "then "
+                "Genes › Proteins › Show domains from InterProScan….")
+        return Path(path)
+
+    def load_domains(self, path=None) -> Path | None:
+        """Genes › Proteins › Show domains from InterProScan…: match the TSV with
+        the edit track's transcripts and open the domains as a track."""
+        from genomebrowser.backends import protein_domains
+
+        t = self.track()
+        if t is None:
+            return None
+        if path is None:
+            name, _f = QFileDialog.getOpenFileName(
+                self.owner, "InterProScan results", str(Path(t.path).parent),
+                "InterProScan TSV (*.tsv *.tsv.gz *.txt);;All files (*)")
+            if not name:
+                return None
+            path = Path(name)
+        path = Path(path)
+        try:
+            table = protein_domains.read_interproscan(path)
+            got = protein_domains.load(t.doc, table, self._fetch())
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self.owner, "Protein domains", f"Could not read it.\n\n{exc}")
+            return None
+        if not got.matched:
+            QMessageBox.information(
+                self.owner, "Protein domains",
+                "No protein in the file matches a transcript here (by ID and sequence)."
+                f"\n\n{got.missing:,} IDs not found; {got.changed:,} changed since. Export "
+                "the proteins with Genes › Proteins › Export proteins… and run "
+                "InterProScan on that file.")
+            return None
+        name = path.name
+        for ext in (".gz", ".tsv", ".txt"):
+            if name.lower().endswith(ext):
+                name = name[: -len(ext)]
+        out = path.with_name(name + protein_domains.DOMAINS_SUFFIX)
+        try:
+            out.write_text("\n".join(got.lines) + "\n")
+        except OSError as exc:
+            QMessageBox.warning(self.owner, "Protein domains", f"Could not save it.\n\n{exc}")
+            return None
+        canvas = self.canvas
+        for x in list(getattr(canvas, "tracks", ())):   # read again when loaded twice
+            if str(getattr(x, "path", "")) == str(out):
+                x.__dict__.pop("_domain_notes", None)
+        if not any(str(getattr(x, "path", "")) == str(out) for x in canvas.tracks):
+            self.owner._load_tracks([out])
+        self.recheck()
+        if got.changed and not getattr(self, "_quiet", False):
+            QMessageBox.information(
+                self.owner, "Protein domains",
+                f"Domains of {got.matched:,} transcripts shown. {got.changed:,} proteins "
+                "changed since InterProScan read them, so their domains were left out.")
+        return out
 
     def _make_actions(self) -> None:
         def act(key: str, text: str, slot, *keys) -> None:

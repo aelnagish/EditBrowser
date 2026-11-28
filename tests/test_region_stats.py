@@ -80,11 +80,11 @@ def test_dialog_rows_for_the_selection_with_methylation(qapp, tmp_path):
     assert d["GC"] == f"{comp.gc_percent:.2f} %"
     assert d["features"] == "1" and d["covered"] == "500 bp (50.0 %)"
     # one block for the file although two of its contexts are shown
-    assert [a for a, b in rows if "CX_report" in a] == ["s.CX_report.txt · 5mC"]
+    assert [a for a, b in rows if "CX_report" in a] == ["s.CX_report.txt (5mC)"]
     for ctx in ("CG", "CHG", "CHH"):
         mine = [(m, t) for p, _s, c, m, t in CALLS if 1000 <= p < 2000 and c == ctx]
         pct = 100 * sum(m for m, _ in mine) / sum(t for _, t in mine)
-        assert d[ctx] == f"{pct:.1f} % methylated · {len(mine):,} sites"
+        assert d[ctx] == f"{pct:.1f} % methylated ({len(mine):,} sites)"
     assert ("not counted", f"the region is longer than {rs.MAX_SEQUENCE:,} bp") in \
         rv.region_rows(panel, region, None)
     dlg = rv.RegionStatsDialog(lambda: rows)

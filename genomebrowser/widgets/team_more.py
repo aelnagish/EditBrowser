@@ -1666,7 +1666,13 @@ class TeamMore(TeamSafety):
 
         if getattr(t, "editable", False):
             repo = self.repo(t)
-            if repo is not None and repo.remote and self.blocks(repo) is not None:
+            # not a second time: inside the track's right-click menu, the menu above
+            # this "Track" submenu has Show blocks already (qian 2026-11-27)
+            outer = menu.parentWidget()
+            twice = outer is not None and hasattr(outer, "actions") and any(
+                a.text() == "Show blocks" for a in outer.actions())
+            if repo is not None and repo.remote and self.blocks(repo) is not None \
+                    and not twice:
                 act = menu.addAction("Show blocks")
                 act.setCheckable(True)
                 act.setChecked(self.blocks_shown())

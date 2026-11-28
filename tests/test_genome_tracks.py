@@ -598,11 +598,34 @@ def test_coverage_peak_is_remembered_per_region(tmp_path):
     t.fetch("c1", 10000, 12000)
     r = t._region
     calls = []
-    real = r.depth
-    r.depth = lambda a, b: calls.append((a, b)) or real(a, b)
+    real = r.peak
+    r.peak = lambda a, b: calls.append((a, b)) or real(a, b)
     p1 = t.coverage_peak("c1", 9000, 13000)
     p2 = t.coverage_peak("c1", 9000, 13000)
     assert p1 == p2 > 0 and len(calls) == 1
+    assert p1 == float(r.depth(*calls[0]).max())     # per-tile depths: the same peak
+
+
+def test_region_peak_and_rows_match_a_full_scan_at_any_window(tmp_path):
+    """The per-tile peak and row counts used while scrolling give what summing the
+    whole window gives, at windows of every size and position."""
+    import random
+
+    t = gt.IndexedBamTrack(_many_reads_bam(tmp_path, n=8000, length=100_000))
+    t.fetch("c1", 0, 100_000)
+    r = t._region
+    rng = random.Random(3)
+    lo, hi = r.lo * r.tile, r.hi * r.tile
+    for _ in range(300):
+        a = rng.randrange(lo, hi - 1)
+        b = min(hi, a + rng.choice([1, 77, 5_000, r.tile, 3 * r.tile]))
+        assert r.peak(a, b) == float(r.depth(a, b).max())
+        top = -1
+        for ix in r._chunks_for(a, b):
+            i0, i1 = ix.query_range(a, b)
+            got = [int(r._lanes_of(ix)[i]) for i in range(i0, i1) if ix.ends[i] > a]
+            top = max([top] + got)
+        assert r.max_row(a, b) == top
 
 
 def test_worker_prepares_tile_blocks_and_depth(tmp_path):

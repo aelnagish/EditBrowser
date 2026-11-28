@@ -1,8 +1,9 @@
 """The dot plot window: a region of the genome against itself.
 
 Forward matches are drawn in the text colour, reverse-complement matches in red.
-A click moves the genome view to that base; the window stays open, so the next
-region is one press of "Plot the view" away.
+A click moves the genome view to that base; a dragged box zooms the genome view
+to the bases it spans across (as in RepeatViewer). The plot follows the genome
+view by itself: it is drawn again shortly after the view moves.
 
 Developer: Abdullah Yusuf
 """
@@ -10,15 +11,14 @@ Developer: Abdullah Yusuf
 from __future__ import annotations
 
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPen
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
-    QDialog,
+    QFrame,
     QHBoxLayout,
     QLabel,
-    QPushButton,
     QSpinBox,
     QVBoxLayout,
     QWidget,
@@ -56,10 +56,13 @@ def counts_image(fwd: np.ndarray, rev: np.ndarray | None, ink: QColor,
 
 
 class DotPlotCanvas(QWidget):
-    """The picture with its two axes. ``clicked(x_bp, y_bp)``, ``hovered(x_bp, y_bp)``."""
+    """The picture with its two axes. ``clicked(x_bp, y_bp)``, ``hovered(x_bp, y_bp)``,
+    ``boxed(x0, x1, y0, y1)`` for a box dragged on the picture (bases, ends excluded)."""
 
     clicked = Signal(int, int)
     hovered = Signal(int, int)
+    boxed = Signal(int, int, int, int)
+    DRAG_MIN = 4                  # pixels moved before a press becomes a box
     MARGIN_L, MARGIN_T, MARGIN_R, MARGIN_B = 78, 12, 14, 30
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -70,6 +73,9 @@ class DotPlotCanvas(QWidget):
         self.end = 0
         self.image: QImage | None = None
         self.message = "Nothing plotted yet."
+        self._press: QPointF | None = None
+        self._drag: QPointF | None = None
+        self.setCursor(Qt.CursorShape.CrossCursor)
 
     def set_counts(self, fwd: np.ndarray, rev: np.ndarray | None, start: int,
                    end: int) -> None:
@@ -142,90 +148,170 @@ class DotPlotCanvas(QWidget):
         p.setPen(QPen(mid, 1))
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawRect(r)
+        box = self._box()
+        if box is not None:
+            sel = QColor("#3d7be0")
+            fill = QColor(sel)
+            fill.setAlpha(40)
+            p.setPen(QPen(sel, 1))
+            p.setBrush(fill)
+            p.drawRect(box)
         p.end()
 
+    def _box(self) -> QRectF | None:
+        """The dragged box, kept inside the picture; None while not dragging."""
+        if self._press is None or self._drag is None:
+            return None
+        r = self.plot_rect()
+        a, b = self._press, self._drag
+        if abs(a.x() - b.x()) < self.DRAG_MIN and abs(a.y() - b.y()) < self.DRAG_MIN:
+            return None
+        return QRectF(a, b).normalized().intersected(r)
+
     def mouseMoveEvent(self, event) -> None:       # noqa: N802 (Qt name)
+        if self._press is not None:
+            self._drag = event.position()
+            self.update()
         at = self.bp_at(event.position())
         if at is not None:
             self.hovered.emit(*at)
 
     def mousePressEvent(self, event) -> None:      # noqa: N802 (Qt name)
-        if event.button() == Qt.MouseButton.LeftButton:
-            at = self.bp_at(event.position())
+        if event.button() == Qt.MouseButton.LeftButton and \
+                self.bp_at(event.position()) is not None:
+            self._press = event.position()
+            self._drag = None
+
+    def mouseReleaseEvent(self, event) -> None:    # noqa: N802 (Qt name)
+        if event.button() != Qt.MouseButton.LeftButton or self._press is None:
+            return
+        box = self._box()
+        press = self._press
+        self._press = self._drag = None
+        self.update()
+        if box is None:                    # a click: go to that base
+            at = self.bp_at(press)
             if at is not None:
                 self.clicked.emit(*at)
+            return
+        eps = 0.01                         # the box edge itself is inside the picture
+        a = self.bp_at(QPointF(box.left() + eps, box.top() + eps))
+        b = self.bp_at(QPointF(box.right() - eps, box.bottom() - eps))
+        if a is not None and b is not None:
+            self.boxed.emit(a[0], b[0] + 1, a[1], b[1] + 1)
 
 
-class DotPlotDialog(QDialog):
+_CARD_QSS = ("QFrame#dotplotCard { border: 1px solid palette(midlight); border-radius: 8px;"
+             " background: palette(base); }")
+_HINT = ("Drag a box to zoom the genome view to it, or click a dot to go there. Forward "
+         "matches are dark, reverse-complement matches red.")
+REPLOT_MS = 400               # wait after the genome view moves before plotting again
+
+
+def _base():
+    from genomebrowser.widgets.dialogs import Dialog
+
+    return Dialog
+
+
+class DotPlotDialog(_base()):
     """Tools > Dot plot of the view. ``source()`` gives (name, start, end, sequence)
     of the region to plot (the selection, or what the genome view shows); ``go(bp)``
-    moves the genome view."""
+    moves the genome view, ``zoom(start, end)`` zooms it to a range. The plot
+    follows the genome view: call ``view_moved()`` when it moves. In the app's
+    dialog look (widgets/dialogs.py)."""
 
-    def __init__(self, source, go, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setWindowTitle("Dot plot")
+    def __init__(self, source, go, parent: QWidget | None = None, zoom=None) -> None:
+        super().__init__(parent, "Dot plot", width=0)
         self.setModal(False)
         self._source = source
         self._go = go
+        self._zoom = zoom
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(REPLOT_MS)
+        self._timer.timeout.connect(self._follow_view)
         self.region: tuple[str, int, int] | None = None
         self._seq = ""
-        box = QVBoxLayout(self)
         row = QHBoxLayout()
-        self.refresh = QPushButton("Plot the view", self)
-        self.refresh.setToolTip("Plot the selected region, or the part of the sequence "
-                                "the genome view shows now")
-        self.refresh.clicked.connect(self.plot_view)
-        row.addWidget(self.refresh)
-        row.addSpacing(10)
+        row.setSpacing(8)
         row.addWidget(QLabel("Word", self))
         self.word = QSpinBox(self)
         self.word.setRange(dp.MIN_WORD, dp.MAX_WORD)
         self.word.setSuffix(" bp")
         self.word.setToolTip("Bases that must be alike for a dot. Longer: fewer chance "
                              "dots, but diverged repeats fade.")
-        self.word.valueChanged.connect(lambda _v: self._replot())
+        self._own_word = False           # the user set the word: keep it for new regions
+        self.word.valueChanged.connect(self._word_changed)
         row.addWidget(self.word)
+        row.addSpacing(12)
         self.both = QCheckBox("Reverse strand too", self)
         self.both.setChecked(True)
         self.both.toggled.connect(lambda _on: self._replot())
         row.addWidget(self.both)
         row.addStretch(1)
-        box.addLayout(row)
+        self.body.addLayout(row)
+        self.hint("Bases that must be alike for a dot. A longer word gives fewer chance "
+                  "dots.")
         self.where = QLabel("", self)
-        box.addWidget(self.where)
-        self.canvas = DotPlotCanvas(self)
-        box.addWidget(self.canvas, 1)
-        self.status = QLabel("Click a dot to go there. Forward matches are dark, "
-                             "reverse-complement matches red.", self)
-        self.status.setWordWrap(True)
-        box.addWidget(self.status)
+        f = self.where.font()
+        f.setBold(True)
+        self.where.setFont(f)
+        self.body.addWidget(self.where)
+        card = QFrame(self)
+        card.setObjectName("dotplotCard")
+        card.setStyleSheet(_CARD_QSS)
+        inner = QVBoxLayout(card)
+        inner.setContentsMargins(4, 8, 8, 4)
+        self.canvas = DotPlotCanvas(card)
+        inner.addWidget(self.canvas)
+        self.body.addWidget(card, 1)
+        self.status = self.hint(_HINT)
         self.canvas.hovered.connect(self._on_hover)
         self.canvas.clicked.connect(self._on_click)
-        self.resize(640, 700)
+        self.canvas.boxed.connect(self._on_box)
+        self.button("Close", self.close, default=True)
+        self.resize(640, 760)
 
-    def plot_view(self) -> None:
+    def view_moved(self) -> None:
+        """The genome view moved or its selection changed: plot again soon."""
+        if self.isVisible():
+            self._timer.start()
+
+    def _follow_view(self) -> None:
         got = self._source()
+        if got is None or self.region is None or got[:3] != self.region:
+            self.plot_view(got)
+
+    def plot_view(self, got=None) -> None:
+        """Plot the selected region, or what the genome view shows now."""
+        got = got if got is not None else self._source()
         if got is None:
             self.canvas.set_message("No sequence is open.")
             self.where.setText("")
             return
         name, start, end, seq = got
         self.region = (name, start, end)
-        self.where.setText(f"{name}:{start + 1:,}-{end:,}  ·  {end - start:,} bp")
+        self.where.setText(f"{name}:{start + 1:,}-{end:,} ({end - start:,} bp)")
         if end - start > MAX_REGION:
             self._seq = ""
             self.canvas.set_message(
                 f"This region is {end - start:,} bp. The largest plotted is "
-                f"{MAX_REGION:,} bp: zoom in or select a part, then press Plot the view.")
+                f"{MAX_REGION:,} bp. Zoom in or select a part of the genome view.")
             return
         if not seq:
             self._seq = ""
             self.canvas.set_message("The bases of this region could not be read.")
             return
         self._seq = seq
-        self.word.blockSignals(True)
-        self.word.setValue(dp.suggested_word(len(seq)))
-        self.word.blockSignals(False)
+        if not self._own_word:
+            self.word.blockSignals(True)
+            self.word.setValue(dp.suggested_word(len(seq)))
+            self.word.blockSignals(False)
+        self._replot()
+
+    def _word_changed(self, _v: int) -> None:
+        self._own_word = True
         self._replot()
 
     def _replot(self) -> None:
@@ -244,8 +330,16 @@ class DotPlotDialog(QDialog):
         self.canvas.set_counts(fwd, rev, start, end)
 
     def _on_hover(self, x: int, y: int) -> None:
-        self.status.setText(f"across {x + 1:,}  ·  down {y + 1:,}  ·  "
-                            f"{abs(x - y):,} bp apart")
+        self.status.setText(f"Across {x + 1:,}, down {y + 1:,} ({abs(x - y):,} bp "
+                            "apart)")
 
     def _on_click(self, x: int, _y: int) -> None:
         self._go(x)
+
+    def _on_box(self, x0: int, x1: int, _y0: int, _y1: int) -> None:
+        """Zoom the genome view to the bases the box spans across (the plot then
+        follows it)."""
+        if self._zoom is not None and x1 - x0 > 1:
+            self._zoom(x0, x1)
+        else:
+            self._go(x0)

@@ -266,6 +266,62 @@ def _bar_arrays(it, gap_over):
     return (bs, be), gaps
 
 
+def _in_clip_pieces(p: QPainter, rect: QRectF, draw) -> None:
+    """Call ``draw()`` once for each piece of the painter's clip inside ``rect``, with
+    that piece alone as the clip. A paint during a sideways scroll is clipped to an
+    uneven region (the strip that came into view, the names, the ruler), and Qt draws
+    through such a region about four times slower than through one rectangle; the
+    pixels come out the same."""
+    if not p.hasClipping():
+        draw()
+        return
+    from PySide6.QtCore import QRect
+
+    r = QRect(int(rect.x()) - 1, int(rect.y()) - 1, int(rect.width()) + 3,
+              int(rect.height()) + 3)
+    part = p.clipRegion().intersected(r)
+    if part.isEmpty():
+        return
+    for piece in part:
+        p.save()
+        p.setClipRect(piece, Qt.ClipOperation.ReplaceClip)
+        draw()
+        p.restore()
+
+
+def _blit(p: QPainter, x: float, y: float, pm) -> None:
+    """``p.drawPixmap(QPointF(x, y), pm)``, only where the clip lets it draw."""
+    d = max(pm.devicePixelRatioF(), 1e-9)
+    _in_clip_pieces(p, QRectF(x, y, pm.width() / d, pm.height() / d),
+                    lambda: p.drawPixmap(QPointF(x, y), pm))
+
+
+class _TileStrip:
+    """A zoom snapshot kept as its tiles: put together into one pixmap on first use."""
+
+    __slots__ = ("_parts", "_w", "_h", "_dpr", "_pm")
+
+    def __init__(self, parts, w: int, h: int, dpr: float) -> None:
+        self._parts, self._w, self._h, self._dpr, self._pm = parts, w, h, dpr, None
+
+    def isNull(self) -> bool:  # noqa: N802 - like QPixmap
+        return False
+
+    def pixmap(self):
+        if self._pm is None:
+            from PySide6.QtGui import QPixmap
+
+            pm = QPixmap(int(self._w * self._dpr), int(self._h * self._dpr))
+            pm.setDevicePixelRatio(self._dpr)
+            pm.fill(Qt.GlobalColor.transparent)
+            tp = QPainter(pm)
+            for dx, tile in self._parts:
+                tp.drawPixmap(QPointF(dx, 0), tile)
+            tp.end()
+            self._pm, self._parts = pm, ()
+        return self._pm
+
+
 _FROM_RECORD = object()     # ``_gp`` of a read whose marks came from ``_prime_marks``
 
 
@@ -396,7 +452,10 @@ def _mod_arrays(it):
         from genomebrowser.backends import modbases as mb
 
         try:
-            arr = mb.read_marks(seg, it._lay()[0])
+            # the tags first: laying out the read's CIGAR (in Python) for every read
+            # of a file without them was most of a long-read tile's drawing time
+            if mb.read_tags(seg)[0]:
+                arr = mb.read_marks(seg, it._lay()[0])
         except (ValueError, TypeError, AttributeError):
             arr = None
     _keep_on(it, "_mod", (arr,))
@@ -759,14 +818,21 @@ def _wrap(text: str) -> list[str]:
 _DRAW_STATE = threading.local()
 
 
-def _per_thread(name: str):
+_UNSET = object()
+
+
+def _per_thread(name: str, default=_UNSET):
     """A drawing field (visible x span, coverage peak) kept per thread, so tile
-    workers and the window can draw at the same time without sharing a lock."""
+    workers and the window can draw at the same time without sharing a lock. With a
+    ``default``, an unset field reads as it (raising instead sends the lookup through
+    the Qt widget's slow attribute search, about 5 us, on every frame)."""
 
     def get(self):
         try:
             return getattr(_DRAW_STATE, name)[id(self)]
         except (AttributeError, KeyError):
+            if default is not _UNSET:
+                return default
             raise AttributeError(name) from None
 
     def set_(self, value):
@@ -782,13 +848,17 @@ def _per_thread(name: str):
 class GenomeTracksMixin:
     """Extra tracks stacked under the reference, above the placed sequences."""
 
+    _label_blocks = None     # id(track) -> (spec key, name-column picture)
+    _frame_hidden = None     # id(track) -> hidden rows, while one frame is drawn
+    _exporting = False
+
     # set while a tile or the view is drawn; each thread has its own
     _cx0 = _per_thread("cx0")
     _cx1 = _per_thread("cx1")
     _tile_peak = _per_thread("tile_peak")
     # a tile worker draws at the scroll position the tile was asked for: the scrollbar
     # moves on while it draws, and the reads came out shifted against their coverage
-    _hval_pin = _per_thread("hval_pin")
+    _hval_pin = _per_thread("hval_pin", None)
     # a tile being baked: the read labels it would draw (insertion lengths, deletion
     # lengths), kept in bases and drawn over the tiles at screen size instead (see
     # _paint_read_labels), so zooming never stretches their text
@@ -1597,6 +1667,24 @@ class GenomeTracksMixin:
         return QColor("#5c636c" if dark else "#a9b1bb")
 
     def _paint_extra_tracks(self, p: QPainter, bp0: int, bp1: int, w: int) -> None:
+        # the hidden rows of a track are asked for twice a frame (the shifted area
+        # and the "more rows" mark): worked out once, and the two always agree
+        self._frame_hidden = {}
+        try:
+            self._paint_extra_tracks_body(p, bp0, bp1, w)
+        finally:
+            self._frame_hidden = None
+
+    def _hidden_rows_now(self, t) -> int:
+        memo = self._frame_hidden
+        if memo is None:
+            return self._hidden_rows(t)
+        n = memo.get(id(t))
+        if n is None:
+            n = memo[id(t)] = self._hidden_rows(t)
+        return n
+
+    def _paint_extra_tracks_body(self, p: QPainter, bp0: int, bp1: int, w: int) -> None:
         m = self.model
         only = getattr(self, "_frozen_pin_i", None)
         if m is None or (getattr(self, "_pinned_pass", False) and only is None):
@@ -2215,7 +2303,7 @@ class GenomeTracksMixin:
     def _paint_more_mark(self, p, t, top, h, w) -> None:
         """A track too short for all its rows: "⋯ N more rows" at its bottom right
         (taller via Track height, Show all, or a drag of its bottom line)."""
-        n = self._hidden_rows(t)
+        n = self._hidden_rows_now(t)
         if n <= 0:
             return
         pal = self.palette()
@@ -2232,14 +2320,23 @@ class GenomeTracksMixin:
         self._more_marks[id(t)] = QRectF(r)
         bg = QColor(pal.color(pal.ColorRole.Base))
         bg.setAlpha(235)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        p.setPen(QPen(pal.color(pal.ColorRole.Mid), 1))
-        p.setBrush(bg)
-        p.drawRoundedRect(r, 6, 6)
+        edge, ink = pal.color(pal.ColorRole.Mid), pal.color(pal.ColorRole.Text)
+
+        def draw() -> None:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            p.setPen(QPen(edge, 1))
+            p.setBrush(bg)
+            p.drawRoundedRect(r, 6, 6)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+            p.setPen(ink)
+            p.drawText(r, Qt.AlignmentFlag.AlignCenter, text)
+
+        _in_clip_pieces(p, r, draw)
+        # as the drawing left the painter (save / restore undo it per piece)
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
-        p.setPen(pal.color(pal.ColorRole.Text))
-        p.drawText(r, Qt.AlignmentFlag.AlignCenter, text)
+        p.setPen(ink)
 
     def _tile_ready_soon(self) -> None:
         """A BAM tile was decoded (called from its worker thread): draw again, once
@@ -2280,6 +2377,7 @@ class GenomeTracksMixin:
             hval = self._hpx()                 # pixels (the scroll bar may count in units)
             k0 = max(0, int(hval // tw))
             k1 = int((hval + self._data_w()) // tw)
+            swapped = False
             for t in list(self.tracks):
                 if getattr(t, "fixed_rows", None) is None:
                     continue
@@ -2305,15 +2403,75 @@ class GenomeTracksMixin:
                     cache[key] = pm
                 self._trim_tile_cache(cache)
                 keys[id(t)] = new
-            self.viewport().update()             # all of it: no shifted old pixels
+                swapped = True
+            if swapped:
+                self.viewport().update()         # all of it: no shifted old pixels
         except Exception:  # noqa: BLE001, S110 - a Qt handler must never raise
             pass
 
     def _tracks_changed_light(self) -> None:
         """Rows may have grown with the new reads: lay out and draw again."""
+        before = tuple(self._extra_spans) if hasattr(self, "_extra_spans") else None
         if hasattr(self, "_update_scrollbars"):
             self._update_scrollbars()
-        self.viewport().update()
+        vp = self.viewport()
+        try:
+            region = self._reads_came_region(before)
+        except Exception:  # noqa: BLE001 - a Qt handler must never raise
+            region = None
+        if region is None:
+            vp.update()
+        elif not region.isEmpty():
+            vp.update(region)
+
+    def _reads_came_region(self, before):
+        """Where new reads change the picture: the name column, the "more rows"
+        marks and the tile columns still missing or out of date (drawing them asks a
+        worker for the tile). None: everything (a track's height or rows changed, or
+        a track drawn without tiles is in view). Reads come in all through a scroll,
+        and a full redraw each time undid the sideways pixel shift."""
+        from PySide6.QtCore import QRect
+        from PySide6.QtGui import QRegion
+
+        m = self.model
+        cache = self.__dict__.get("_tile_cache")
+        keys = self.__dict__.get("_col_keys")
+        geom = self.__dict__.get("_swap_geom")
+        if (m is None or not m.browser or cache is None or keys is None or geom is None
+                or self.wrap_active() or self._zoom_live
+                or self.verticalScrollBar().value() > 0):
+            return None
+        self._track_y()
+        if before is None or tuple(self._extra_spans) != before:
+            return None
+        vp = self.viewport()
+        w, vh = vp.width(), vp.height()
+        tw = self.TILE_PX
+        hval = self._hpx()
+        k0, k1 = max(0, int(hval // tw)), int((hval + self._data_w()) // tw)
+        region = QRegion(QRect(0, 0, self.label_w, vh))
+        for t, (top, h) in zip(self.tracks, self._extra_spans):
+            if h <= 0 or top > vh or top + h < 0:
+                continue
+            if t.kind == gt.KIND_ANNOTATION and not _is_gene_edit(t) and not _is_custom(t):
+                continue                       # genes do not change with reads
+            key, g = keys.get(id(t)), geom.get(id(t))
+            if key is None or g is None or _is_custom(t) or _is_signal(t) \
+                    or _is_variant(t) or _is_junction(t) or t.kind == gt.KIND_ANNOTATION:
+                return None
+            bp0, bp1 = g[5], g[6]
+            if (key[2] != self.ppb or key[4] != self._shown_rows(t)
+                    or key[8] != self._view_layout_version(t, bp0, bp1 + 1)):
+                return None
+            region += QRect(self.label_w, int(top + h - TRACK_GAP - self.MORE_H - 1),
+                            w - self.label_w, self.MORE_H + 2)
+            for k in range(k0, k1 + 1):
+                tk = (*key, k)
+                if tk in cache and self._tile_fresh(tk, t):
+                    continue
+                x = int(self.label_w + k * tw - hval)
+                region += QRect(x, int(top), tw, int(h))
+        return region
 
     def _paint_aln_track(self, p, t, top, h, bp0, bp1, w, mid) -> None:
         # Past BAM_READ_WINDOW the view must not touch BAM tiles at all: even a
@@ -2350,7 +2508,7 @@ class GenomeTracksMixin:
             if not t.grouped:
                 # always pixel-shift on pan (do not wait for tile_complete — otherwise
                 # every scroll is a full wipe + coverage LOD and the track goes white)
-                cut = self.MORE_H if self._hidden_rows(t) else 0
+                cut = self.MORE_H if self._hidden_rows_now(t) else 0
                 self._blit_rects.append((top, body_h - cut))
             # the depth scale is only drawn in an embedded coverage strip: without one
             # it stays out of the tile key (a scroll changing the view's peak redrew
@@ -2369,7 +2527,7 @@ class GenomeTracksMixin:
         # Loading / too-many: keep the last-good reads stretched (zoom flash was
         # coverage + "Loading…" wiping the mapping strip until BAM caught up)
         if not t.grouped:
-            cut = self.MORE_H if self._hidden_rows(t) else 0
+            cut = self.MORE_H if self._hidden_rows_now(t) else 0
             self._blit_rects.append((top, body_h - cut))
         if self._keep_mapping_preview(p, t, top, body_h):
             if not self._view_busy() and cov_band:
@@ -2805,7 +2963,7 @@ class GenomeTracksMixin:
                         if pm is None:
                             continue
                         x = self.label_w + k * tw - hval
-                        p.drawPixmap(QPointF(x, top), pm)
+                        _blit(p, x, top, pm)
                     return
             # settled with a stretch: workers draw the new tiles and each one that
             # arrives repaints (no refine loop redrawing the page meanwhile)
@@ -2911,7 +3069,7 @@ class GenomeTracksMixin:
                     self._trim_tile_cache(cache)
             else:
                 cache.move_to_end(key)
-            p.drawPixmap(QPointF(x, top), pm)
+            _blit(p, x, top, pm)
             drew_tiles = True
         # neighbours beyond the visible strip: worker-only (do not block this paint)
         if pan_live and prefetch > extra:
@@ -2966,7 +3124,7 @@ class GenomeTracksMixin:
         for key in reversed(cache):
             if (len(key) > 9 and key[0] == tid and key[-1] == k and key[1] == want[0]
                     and key[2] == want[1] and key[5] == want[2] and key[9] == want[3]):
-                p.drawPixmap(QPointF(x, top), cache[key])
+                _blit(p, x, top, cache[key])
                 return True
         return False
 
@@ -3207,7 +3365,29 @@ class GenomeTracksMixin:
         self._keep_tile_version(key, ver)
         self._keep_tile_labels(key, labels)
         self._trim_tile_cache(cache)
-        self.viewport().update()
+        self._update_tile_column(key)
+
+    def _update_tile_column(self, key) -> None:
+        """Draw again where one new tile goes: its column (a little wider, for the
+        labels drawn over it). A redraw of the whole view per tile undid the sideways
+        pixel shift while reads came in."""
+        vp = self.viewport()
+        try:
+            k = key[-1]
+            if (self.model is None or not isinstance(k, int) or self.wrap_active()
+                    or key[2] != self.ppb):
+                vp.update()
+                return
+            tw = self.TILE_PX
+            x = int(self.label_w + k * tw - self._hpx())
+            lo = max(self.label_w, x - 64)
+            hi = min(vp.width(), x + tw + 64)
+            if hi > lo:
+                from PySide6.QtCore import QRect
+
+                vp.update(QRect(lo, 0, hi - lo, vp.height()))
+        except Exception:  # noqa: BLE001 - a Qt handler must never raise
+            vp.update()
 
     # A read tile's own rows version. The tile key holds the whole view's version,
     # which changes only when every read may move (``layout_base``); reads packed
@@ -3526,28 +3706,23 @@ class GenomeTracksMixin:
         return drew
 
     def _store_zoom_snapshot(self, t, cache, base_key, top, height, hval, k0, k1) -> None:
-        """Remember the visible mapping strip at this zoom for stretch-on-zoom."""
-        from PySide6.QtGui import QPixmap
-
+        """Remember the visible mapping strip at this zoom for stretch-on-zoom. Only the
+        tiles are kept (Qt pixmaps are shared, so this is cheap); they are put together
+        into one picture when a zoom first needs it. Doing that on every frame took
+        about a seventh of each sideways scroll step."""
         tw = self.TILE_PX
         dpr = self.viewport().devicePixelRatioF()
-        dw = max(1, int(self._data_w()))
-        pm = QPixmap(int(dw * dpr), int(max(1, height) * dpr))
-        pm.setDevicePixelRatio(dpr)
-        pm.fill(Qt.GlobalColor.transparent)
-        tp = QPainter(pm)
+        parts = []
         for k in range(k0, k1 + 1):
             tile = cache.get((*base_key, k))
             if tile is None:
-                tp.end()
                 return
-            x = self.label_w + k * tw - hval
-            tp.drawPixmap(QPointF(x - self.label_w, 0), tile)
-        tp.end()
-        snaps = getattr(self, "_zoom_snaps", None)
+            parts.append((k * tw - hval, tile))
+        snaps = self._zoom_snaps
         if snaps is None:
             snaps = self._zoom_snaps = {}
-        snaps[id(t)] = (self.ppb, hval, height, self.model.ref_id if self.model else "", pm)
+        strip = _TileStrip(parts, max(1, int(self._data_w())), max(1, height), dpr)
+        snaps[id(t)] = (self.ppb, hval, height, self.model.ref_id if self.model else "", strip)
 
     def _capture_zoom_snapshots_from_tiles(self) -> None:
         """Build mapping-track zoom snapshots from the tile cache only.
@@ -3613,6 +3788,8 @@ class GenomeTracksMixin:
         if not got or self.model is None:
             return False
         old_ppb, old_hval, old_h, ref, pm = got
+        if isinstance(pm, _TileStrip):
+            pm = pm.pixmap()
         if ref != self.model.ref_id or old_ppb <= 0 or pm is None or pm.isNull():
             return False
         # Zoom only: a different track height must not vertically smear the strip
@@ -4029,7 +4206,13 @@ class GenomeTracksMixin:
         want = self._canonical_sites()
         # RepeatMasker tracks and the TE share (Genes › TE overlap…) count too
         rm = tuple(id(x) for x in self.tracks if getattr(x, "format", "") == "repeatmasker")
-        key = (tid, t.revision, id(self.model), frozenset(want), rm,
+        from genomebrowser.backends import protein_evidence as pe
+
+        from genomebrowser.backends import protein_domains as pd
+
+        pt = tuple(id(x) for x in pe.protein_tracks(self.tracks))   # miniprot GFF
+        dt = tuple(id(x) for x in self.tracks if pd.is_domain_track(x))   # InterProScan
+        key = (tid, t.revision, id(self.model), frozenset(want), rm + pt + dt,
                getattr(self, "te_share", None),
                None if support is None else
                (getattr(self, "_tiles_epoch", 0), getattr(self, "_reads_epoch", 0),
@@ -4047,7 +4230,10 @@ class GenomeTracksMixin:
                     tr, self._reference_bases(), support, allowed=want,
                     te=gm.te_hits(self.tracks, self.model.ref_id, tr.start, tr.end)
                     if rm and self.model is not None else None,
-                    te_share=getattr(self, "te_share", gm.TE_OVERLAP_SHARE)))
+                    te_share=getattr(self, "te_share", gm.TE_OVERLAP_SHARE),
+                    prot=pe.protein_hits(self.tracks, self.model.ref_id, tr.start, tr.end)
+                    if pt and tr.cds and self.model is not None else None,
+                    domains=pd.notes(self.tracks) if dt else None))
             got = cache[key] = bool(found)
             # the kinds, for the mark before the name (□ GC-AG / AT-AC, ✕ the rest)
             kinds = t.__dict__.setdefault("_flag_kinds", {})
@@ -5889,6 +6075,10 @@ class GenomeTracksMixin:
                             font: QFont, mid: QColor, track_h: int = 0) -> None:
         """'Colour by' mode and its key, in the name column under the track name; then
         Group, Display and Height for a mapping track (lines that do not fit go)."""
+        self._paint_legend_rows(p, self._color_legend_rows(t, track_h), y, y_end, font, mid)
+
+    def _color_legend_rows(self, t, track_h: int = 0) -> list[tuple[str, str]]:
+        """The rows of ``_paint_color_legend``: (colour or "", text)."""
         mode = t.settings.get("color_by", style.COLOR_STRAND)
         tag_name = t.settings.get("color_tag", "")
         rows = [("", "Colour: " + style.mode_label(mode, tag_name))]
@@ -5899,7 +6089,7 @@ class GenomeTracksMixin:
         info = self._track_info_rows(t, track_h)
         if info:
             rows += [("", "")] + info          # a little air after the colour key
-        self._paint_legend_rows(p, rows, y, y_end, font, mid)
+        return rows
 
     def _repeat_legend(self, t) -> list[tuple[str, str]]:
         """A RepeatMasker track's colour key, as RepeatViewer groups and colours TEs: one
@@ -6029,108 +6219,163 @@ class GenomeTracksMixin:
             v = self.verticalScrollBar().value()
             if v > 0:
                 stuck = {i for i, *_rest in self.stuck_frozen_tracks(v)}
+        # On screen, each track's block of the name column is kept as a picture and
+        # only drawn again when something in it changes: drawing the names, notes and
+        # colour keys took about a sixth of every sideways scroll step. Exports draw
+        # directly (vector text in SVG / PDF).
+        dev = p.device()
+        cached = dev is self.viewport() and not self._exporting
+        dpr = dev.devicePixelRatioF() if cached else 1.0
+        store = self._label_blocks
+        if store is None:
+            store = self._label_blocks = {}
+        rule = self._track_rule_color()
         for k, (t, (top, h)) in enumerate(zip(self.tracks, self._extra_spans)):
             if only is not None and k != only:
                 continue
             if h <= 0 or k in stuck:
                 continue                 # hidden, or drawn in the pinned overlay
-            p.setFont(font)
-            p.setPen(fg)
-            name = f"Pinned: {t.name}" if t.settings.get("frozen") else t.name
-            # a tall track shows a long name on up to NAME_MAX_LINES lines
-            fit = 1 + max(0, (h - TRACK_GAP - 16 - 14 - 4) // NAME_LINE_H)
-            # a VCF's sample names sit right-aligned beside their rows, which start
-            # under the variant band: the name and note lines beside them stop short
-            # (the name wraps in the room left, the note goes on two lines)
-            samples = self._sample_label_rows(t, top, h, fm_small)
+            spec = self._label_spec(t, h, fm, fm_small, k < last)
+            if not cached:
+                self._paint_label_block(p, t, top, h, spec, font, small,
+                                        fg=fg, mid=mid, rule=rule, fm=fm, fm_small=fm_small)
+                continue
+            # drawn on the column's own colour (what is under it on screen), so the
+            # text is the same pixels as when drawn directly; the column's right edge
+            # stays outside the block, the line under the track is drawn after it
+            col = self.palette().color(self.palette().ColorRole.Window)
+            key = (spec[:-1], h, self.label_w, dpr, font.key(), fg.rgba(), mid.rgba(),
+                   col.rgba())
+            got = store.get(id(t))
+            if got is None or got[0] != key:
+                from PySide6.QtGui import QPixmap
 
-            def room(y0: float, y1: float) -> float:
-                taken = [w_ for ya, yb, _s, w_ in samples if ya < y1 and yb > y0]
-                return self.label_w - 10 - (max(taken) + 8 if taken else 0)
-
-            name_w = self.label_w - 12
-            if samples:
-                name_w = min(name_w, int(room(top + NAME_LINE_H, top + 3 * NAME_LINE_H)))
-            name_lines = wrap_track_name(fm, name, name_w, min(NAME_MAX_LINES, fit))
-
-            for j, line in enumerate(name_lines):
-                y_ = top + j * NAME_LINE_H
-                line = fm.elidedText(line, Qt.TextElideMode.ElideRight,
-                                     int(min(self.label_w - 10, room(y_ + 2, y_ + 14))))
-                p.drawText(QRectF(6, y_, self.label_w - 10, 16),
-                           Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, line)
-            below = (len(name_lines) - 1) * NAME_LINE_H     # the note and legend move down
-            note = ""
-            if _is_junction(t):
-                # no "most reads" line; only a filter that hides junctions is noted
-                least = int(t.settings.get("min_junction", 1))
-                if least > 1:
-                    note = f"junctions with ≥ {least} reads"
-            elif _is_variant(t):
-                n_s = len(t.samples)
-                note = f"{n_s:,} samples" if n_s else "sites only"
-                if self.model is not None and t.count(self.model.ref_id):
-                    note += f"; {t.count(self.model.ref_id):,} variants"
-            elif _is_signal(t):
-                note = {"bigwig": "bigWig", "methylation": "% methylated"}.get(
-                    t.format, "bedGraph")
-                if t.format == "methylation" and t.sampled(*self.visible_span()):
-                    note += " (sampled)"       # a wide view of an indexed file
-                if t.settings.get("range_max") is None:
-                    note += "; autoscale"
-                    if t.settings.get("scale_group"):
-                        note += " (shared)"
-                if t.settings.get("coverage_scale") == "log":
-                    note += "; log"
-            elif _is_coverage(t):
-                peak = getattr(self, "_cov_raw", {}).get(id(t))
-                if not peak:
-                    peak = getattr(self, "_cov_max", {}).get(id(t))
-                note = f"depth max {peak:,.0f}" if peak else "coverage"
-            elif t.kind != gt.KIND_ANNOTATION:
-                peak = getattr(self, "_cov_raw", {}).get(id(t))
-                if not peak:
-                    peak = getattr(self, "_cov_max", {}).get(id(t))
-                if peak and self._aln_cov_band(t):
-                    note = f"depth max {peak:,.0f}"
-            elif self.model is not None:
-                n = t.count(self.model.ref_id)
-                note = f"{n:,} features" if n else "none on this sequence"
-            noted = bool(note) and h > 28 + below
-            if noted:
-                p.setFont(small)
-                p.setPen(mid)
-                y_ = top + 14 + below
-                lines = [note]
-                if fm_small.horizontalAdvance(note) > room(y_ + 1, y_ + 11) \
-                        and "; " in note and h > 40 + below:
-                    lines = note.split("; ", 1)
-                for j, text in enumerate(lines):
-                    yy = y_ + 11 * j
-                    text = fm_small.elidedText(text, Qt.TextElideMode.ElideRight,
-                                               int(room(yy + 1, yy + 11)))
-                    p.drawText(QRectF(6, yy, self.label_w - 10, 12),
-                               Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
-            if samples:
-                # sample names beside their rows
-                p.setFont(small)
-                p.setPen(fg)
-                for ya, yb, text, _w in samples:
-                    p.drawText(QRectF(14, ya, self.label_w - 18, yb - ya),
-                               Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, text)
-            if t.kind != gt.KIND_ANNOTATION and not _is_custom(t):
-                # the key sits just under the name, or under the note when there is one
-                key_y = top + (28 if noted else 18) + below
-                self._paint_color_legend(p, t, key_y, top + h - 4, small, mid, h)
-            elif getattr(t, "format", "") == "repeatmasker":
-                # the repeat types' colours, as many as the track's height holds
-                key_y = top + (28 if noted else 18) + below
-                self._paint_legend_rows(p, self._repeat_legend(t), key_y, top + h - 4,
-                                        small, mid)
-            if k < last:
-                p.setPen(QPen(self._track_rule_color(), 1))
+                pm = QPixmap(max(1, int((self.label_w - 1) * dpr)), max(1, int(h * dpr)))
+                pm.setDevicePixelRatio(dpr)
+                pm.fill(col)
+                bp = QPainter(pm)
+                bp.setRenderHints(p.renderHints())
+                self._paint_label_block(bp, t, 0, h, spec[:-1] + (False,), font, small,
+                                        fg=fg, mid=mid, rule=rule, fm=fm, fm_small=fm_small)
+                bp.end()
+                got = store[id(t)] = (key, pm)
+            _blit(p, 0, top, got[1])
+            if spec[-1]:
+                p.setPen(QPen(rule, 1))
                 p.drawLine(QPointF(0, top + h - 2), QPointF(self.label_w, top + h - 2))
         p.setFont(font)
+
+    def _label_spec(self, t, h: int, fm, fm_small, rule_below: bool) -> tuple:
+        """What a track's block of the name column shows (all of it, so that the same
+        spec always draws the same picture)."""
+        name = f"Pinned: {t.name}" if t.settings.get("frozen") else t.name
+        samples = tuple(self._sample_label_rows(t, 0, h, fm_small))
+        note = self._label_note(t)
+        legend: tuple = ()
+        if t.kind != gt.KIND_ANNOTATION and not _is_custom(t):
+            legend = tuple(self._color_legend_rows(t, h))
+        elif getattr(t, "format", "") == "repeatmasker":
+            legend = tuple(self._repeat_legend(t))
+        return (name, samples, note, legend, rule_below)
+
+    def _label_note(self, t) -> str:
+        """The small grey line under a track's name."""
+        note = ""
+        if _is_junction(t):
+            # no "most reads" line; only a filter that hides junctions is noted
+            least = int(t.settings.get("min_junction", 1))
+            if least > 1:
+                note = f"junctions with ≥ {least} reads"
+        elif _is_variant(t):
+            n_s = len(t.samples)
+            note = f"{n_s:,} samples" if n_s else "sites only"
+            if self.model is not None and t.count(self.model.ref_id):
+                note += f"; {t.count(self.model.ref_id):,} variants"
+        elif _is_signal(t):
+            note = {"bigwig": "bigWig", "methylation": "% methylated"}.get(
+                t.format, "bedGraph")
+            if t.format == "methylation" and t.sampled(*self.visible_span()):
+                note += " (sampled)"       # a wide view of an indexed file
+            if t.settings.get("range_max") is None:
+                note += "; autoscale"
+                if t.settings.get("scale_group"):
+                    note += " (shared)"
+            if t.settings.get("coverage_scale") == "log":
+                note += "; log"
+        elif _is_coverage(t):
+            peak = getattr(self, "_cov_raw", {}).get(id(t))
+            if not peak:
+                peak = getattr(self, "_cov_max", {}).get(id(t))
+            note = f"depth max {peak:,.0f}" if peak else "coverage"
+        elif t.kind != gt.KIND_ANNOTATION:
+            peak = getattr(self, "_cov_raw", {}).get(id(t))
+            if not peak:
+                peak = getattr(self, "_cov_max", {}).get(id(t))
+            if peak and self._aln_cov_band(t):
+                note = f"depth max {peak:,.0f}"
+        elif self.model is not None:
+            n = t.count(self.model.ref_id)
+            note = f"{n:,} features" if n else "none on this sequence"
+        return note
+
+    def _paint_label_block(self, p: QPainter, t, top: float, h: int, spec, font, small, *,
+                           fm, fm_small, fg: QColor, mid: QColor, rule: QColor) -> None:
+        """One track's name, note, colour key and the line under it, in the name column."""
+        name, samples, note, legend, rule_below = spec
+        p.setFont(font)
+        p.setPen(fg)
+        # a tall track shows a long name on up to NAME_MAX_LINES lines
+        fit = 1 + max(0, (h - TRACK_GAP - 16 - 14 - 4) // NAME_LINE_H)
+        # a VCF's sample names sit right-aligned beside their rows, which start
+        # under the variant band: the name and note lines beside them stop short
+        # (the name wraps in the room left, the note goes on two lines)
+        samples = [(ya + top, yb + top, s_, w_) for ya, yb, s_, w_ in samples]
+
+        def room(y0: float, y1: float) -> float:
+            taken = [w_ for ya, yb, _s, w_ in samples if ya < y1 and yb > y0]
+            return self.label_w - 10 - (max(taken) + 8 if taken else 0)
+
+        name_w = self.label_w - 12
+        if samples:
+            name_w = min(name_w, int(room(top + NAME_LINE_H, top + 3 * NAME_LINE_H)))
+        name_lines = wrap_track_name(fm, name, name_w, min(NAME_MAX_LINES, fit))
+
+        for j, line in enumerate(name_lines):
+            y_ = top + j * NAME_LINE_H
+            line = fm.elidedText(line, Qt.TextElideMode.ElideRight,
+                                 int(min(self.label_w - 10, room(y_ + 2, y_ + 14))))
+            p.drawText(QRectF(6, y_, self.label_w - 10, 16),
+                       Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, line)
+        below = (len(name_lines) - 1) * NAME_LINE_H     # the note and legend move down
+        noted = bool(note) and h > 28 + below
+        if noted:
+            p.setFont(small)
+            p.setPen(mid)
+            y_ = top + 14 + below
+            lines = [note]
+            if fm_small.horizontalAdvance(note) > room(y_ + 1, y_ + 11) \
+                    and "; " in note and h > 40 + below:
+                lines = note.split("; ", 1)
+            for j, text in enumerate(lines):
+                yy = y_ + 11 * j
+                text = fm_small.elidedText(text, Qt.TextElideMode.ElideRight,
+                                           int(room(yy + 1, yy + 11)))
+                p.drawText(QRectF(6, yy, self.label_w - 10, 12),
+                           Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
+        if samples:
+            # sample names beside their rows
+            p.setFont(small)
+            p.setPen(fg)
+            for ya, yb, text, _w in samples:
+                p.drawText(QRectF(14, ya, self.label_w - 18, yb - ya),
+                           Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, text)
+        if legend:
+            # the key sits just under the name, or under the note when there is one
+            key_y = top + (28 if noted else 18) + below
+            self._paint_legend_rows(p, legend, key_y, top + h - 4, small, mid)
+        if rule_below:
+            p.setPen(QPen(rule, 1))
+            p.drawLine(QPointF(0, top + h - 2), QPointF(self.label_w, top + h - 2))
 
     # ---------------------------------------------------------------- hover
 

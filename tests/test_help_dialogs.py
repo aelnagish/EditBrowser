@@ -101,7 +101,8 @@ def test_help_menu_after_view(qapp, tmp_path):
         cw.close()
         gc = win.show_gene_checks()
         assert [s.title for s in gc.sections] == ["Intron checks", "CDS checks",
-                                                  "TE checks", "Predicted isoforms"]
+                                                  "TE checks", "Protein checks",
+                                                  "Predicted isoforms"]
         gc.search.setText("deletes intron")
         assert [s.title for s in gc.sections if not s.isHidden()] == ["Predicted isoforms"]
         gc.close()
@@ -110,6 +111,7 @@ def test_help_menu_after_view(qapp, tmp_path):
         assert mw.isVisible() and win.show_manual() is mw
         assert [s.title for s in mw.sections] == ["Predict isoforms from reads",
                                                   "How isoforms are predicted",
+                                                  "Check genes against proteins",
                                                   "Q&A: team gene curation",
                                                   "Compare two genomes (synteny)"]
         mw.search.setText("pre-mRNA")

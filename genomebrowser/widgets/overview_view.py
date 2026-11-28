@@ -13,15 +13,16 @@ from PySide6.QtGui import QColor, QImage, QPainter, QPen
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
-    QDialog,
     QHBoxLayout,
     QLabel,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QPushButton,
     QScrollArea,
     QVBoxLayout,
     QWidget,
+    QWidgetAction,
 )
 
 from genomebrowser.backends import overview as ov
@@ -80,7 +81,7 @@ class OverviewCanvas(QWidget):
         bp = int((pos.x() - bar.left()) / bar.width() * length)
         return name, min(length - 1, max(0, bp))
 
-    def paintEvent(self, _event) -> None:          # noqa: N802 (Qt name)
+    def paintEvent(self, _event) -> None:
         p = QPainter(self)
         pal = self.palette()
         text, mid = pal.color(pal.ColorRole.WindowText), pal.color(pal.ColorRole.Mid)
@@ -98,11 +99,12 @@ class OverviewCanvas(QWidget):
             p.setBrush(pal.color(pal.ColorRole.Base))
             p.drawRoundedRect(bar, 4, 4)
             if self.view is not None and self.view[0] == name:
-                x0 = bar.left() + self.view[1] / length * bar.width()
-                x1 = bar.left() + self.view[2] / length * bar.width()
-                p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(QColor(209, 73, 91, 190))
-                p.drawRect(QRectF(x0, bar.top() - 2, max(2.0, x1 - x0), bar.height() + 4))
+                # a thin red line where the genome view is, never a filled bar
+                # (qian 2026-11-27: a wide view turned the whole sequence pink)
+                mid_bp = (self.view[1] + self.view[2]) / 2
+                x = bar.left() + mid_bp / length * bar.width()
+                p.setPen(QPen(QColor(209, 73, 91), 2))
+                p.drawLine(QPointF(x, bar.top() - 3), QPointF(x, bar.bottom() + 3))
             for k, (_tname, color, values) in enumerate(self.strips):
                 arr = values.get(name)
                 if arr is None or not len(arr):
@@ -117,61 +119,107 @@ class OverviewCanvas(QWidget):
                                    bar.width(), self.STRIP_H - 1), img)
         p.end()
 
-    def mouseMoveEvent(self, event) -> None:       # noqa: N802 (Qt name)
+    def mouseMoveEvent(self, event) -> None:
         at = self.place_at(event.position())
         self.hovered.emit(f"{at[0]}:{at[1] + 1:,}" if at else "")
 
-    def mousePressEvent(self, event) -> None:      # noqa: N802 (Qt name)
+    def mousePressEvent(self, event) -> None:
         at = self.place_at(event.position())
         if at is not None and event.button() == Qt.MouseButton.LeftButton:
             self.clicked.emit(*at)
 
 
-class OverviewDialog(QDialog):
+def _base():
+    from genomebrowser.widgets.dialogs import Dialog
+
+    return Dialog
+
+
+_NO_ARROW_QSS = "QPushButton::menu-indicator { image: none; width: 0px; }"
+_CARD_QSS = ("QFrame#overviewCard { border: 1px solid palette(midlight); border-radius: 8px;"
+             " background: palette(base); }")
+
+
+class OverviewDialog(_base()):
     """``chroms()`` -> [(name, length)], ``tracks()`` -> [(key, name, colour or None)],
     ``density(key, name, length, bins)`` -> values or None, ``view()`` -> (name,
-    start, end) of the genome view, ``go(name, bp)`` moves it."""
+    start, end) of the genome view, ``go(name, bp)`` moves it. In the app's dialog
+    look (widgets/dialogs.py, qian 2026-11-27): title band, rounded cards, grey
+    hints, grey footer buttons."""
 
     def __init__(self, chroms, tracks, density, view, go, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setWindowTitle("Genome overview")
+        from PySide6.QtWidgets import QFrame
+
+
+        super().__init__(parent, "Genome overview", width=0)
         self.setModal(False)
         self._chroms, self._tracks, self._density = chroms, tracks, density
         self._view, self._go = view, go
-        box = QHBoxLayout(self)
-        left = QVBoxLayout()
-        left.addWidget(QLabel(f"Shade by (up to {MAX_TRACKS})", self))
+        # one column: a slim row of choices above the bars, which get the full
+        # width (qian 2026-11-27: a side list split the window in two)
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        head = QLabel("Shade by", self)
+        top.addWidget(head)
         self.track_list = QListWidget(self)
-        self.track_list.setMaximumWidth(250)
+        # no style sheet on the list: with one Qt draws the tick boxes black
+        self.track_list.setFrameShape(QFrame.Shape.NoFrame)
+        self.track_list.setSpacing(2)
+        self.track_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.track_list.setWordWrap(True)          # long track names wrap, full name on hover
+        self.track_list.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.track_list.itemChanged.connect(lambda _it: self._changed())
-        left.addWidget(self.track_list, 1)
+        self.track_list.setFixedWidth(340)
+        from genomebrowser.widgets.dialogs import restyle
+
+        self.tracks_btn = QPushButton("", self)
+        restyle(self.tracks_btn, self.c)
+        self.tracks_btn.setStyleSheet(self.tracks_btn.styleSheet() + _NO_ARROW_QSS)
+        self.tracks_btn.setToolTip(f"Tick up to {MAX_TRACKS} tracks")
+        menu = QMenu(self.tracks_btn)
+        holder = QWidgetAction(menu)
+        holder.setDefaultWidget(self.track_list)
+        menu.addAction(holder)
+        menu.aboutToShow.connect(self._fit_list)
+        self.tracks_btn.setMenu(menu)
+        top.addWidget(self.tracks_btn)
+        top.addStretch(1)
         self.all_seqs = QCheckBox("Small sequences too", self)
         self.all_seqs.setToolTip("Also draw sequences that hold less than half a percent "
                                  f"of the genome ({ov.MAX_SEQUENCES} rows at most)")
         self.all_seqs.toggled.connect(lambda _on: self.refresh())
-        left.addWidget(self.all_seqs)
-        self.update_btn = QPushButton("Update", self)
-        self.update_btn.clicked.connect(self.reload)
-        left.addWidget(self.update_btn)
-        box.addLayout(left)
-        right = QVBoxLayout()
+        top.addWidget(self.all_seqs)
+        self.body.addLayout(top)
         self.legend = QLabel("", self)
         self.legend.setWordWrap(True)
         self.legend.setTextFormat(Qt.TextFormat.RichText)
-        right.addWidget(self.legend)
+        self.body.addWidget(self.legend)
+        # the bars, in a card
         self.canvas = OverviewCanvas(self)
-        scroll = QScrollArea(self)
+        bars = QFrame(self)
+        bars.setObjectName("overviewCard")
+        bars.setStyleSheet(_CARD_QSS)
+        inner = QVBoxLayout(bars)
+        inner.setContentsMargins(2, 2, 2, 2)
+        scroll = QScrollArea(bars)
         scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setStyleSheet("QScrollArea { background: transparent; }")
+        scroll.viewport().setAutoFillBackground(False)
+        self.canvas.setAutoFillBackground(False)
         scroll.setWidget(self.canvas)
-        right.addWidget(scroll, 1)
-        self.status = QLabel("Click a place to go there.", self)
-        right.addWidget(self.status)
-        box.addLayout(right, 1)
+        inner.addWidget(scroll)
+        self.body.addWidget(bars, 1)
+        self.status = self.hint("Click a place to go there.")
         self.canvas.hovered.connect(lambda t: self.status.setText(t or "Click a place "
                                                                   "to go there."))
         self.canvas.clicked.connect(lambda name, bp: self._go(name, bp))
+        self.update_btn = self.button("Update", self.reload, left=True)
+        self.update_btn.setToolTip("List the tracks again and redraw (after tracks were "
+                                   "added or removed)")
+        self.button("Close", self.close, default=True)
         self._filling = False
-        self.resize(980, 560)
+        self.resize(820, 640)
 
     def reload(self) -> None:
         """The tracks may have changed: list them again (the ticked ones stay
@@ -185,6 +233,7 @@ class OverviewDialog(QDialog):
         for k, (key, name, _color) in enumerate(self._tracks()):
             it = QListWidgetItem(name)
             it.setData(Qt.ItemDataRole.UserRole, key)
+            it.setToolTip(name)
             it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             on = (k < 2) if first else key in ticked
             it.setCheckState(Qt.CheckState.Checked if on else Qt.CheckState.Unchecked)
@@ -195,6 +244,25 @@ class OverviewDialog(QDialog):
     def _changed(self) -> None:
         if not self._filling:
             self.refresh()
+
+    def _fit_list(self) -> None:
+        """The pop-up list as tall as its rows (scrolls past about 12)."""
+        from PySide6.QtCore import QRect
+
+        lw = self.track_list
+        fm = lw.fontMetrics()
+        room = QRect(0, 0, lw.width() - 44, 10_000)     # minus the tick box and scroll bar
+        h = 0
+        for i in range(lw.count()):
+            text_h = fm.boundingRect(room, Qt.TextFlag.TextWordWrap, lw.item(i).text()).height()
+            h += max(lw.sizeHintForRow(i), text_h + 4) + 2 * lw.spacing()
+        lw.setFixedHeight(max(28, min(h + 6, 360)))
+
+    def _name_button(self) -> None:
+        n = len(self.chosen())
+        total = self.track_list.count()
+        self.tracks_btn.setText(f"{n} of {total} tracks  \u25be" if total else
+                                "No tracks  \u25be")
 
     def chosen(self) -> list[tuple[object, str, QColor]]:
         info = {key: (name, color) for key, name, color in self._tracks()}
@@ -220,6 +288,7 @@ class OverviewDialog(QDialog):
         finally:
             QApplication.restoreOverrideCursor()
         self.canvas.set_data(seqs, strips, self._view())
+        self._name_button()
         total = len([c for c in self._chroms() if c[1] > 0])
         note = f"{len(seqs)} of {total:,} sequences" if len(seqs) < total else \
             f"{len(seqs)} sequences"

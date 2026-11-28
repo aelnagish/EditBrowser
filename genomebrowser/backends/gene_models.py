@@ -2044,14 +2044,27 @@ def te_overlap(t: Transcript, hits, share: float = TE_OVERLAP_SHARE) -> Issue | 
 
 def check_transcript(t: Transcript, fetch, support: dict | None = None, *,
                      allowed=None, te=None,
-                     te_share: float = TE_OVERLAP_SHARE) -> list[Issue]:
+                     te_share: float = TE_OVERLAP_SHARE, prot=None,
+                     domains=None) -> list[Issue]:
     """What looks wrong with a gene model. ``fetch`` may be None: no sequence checks.
     ``support`` is ``{(intron start, end): read count}`` when RNA is loaded, or None
     when no alignment track is present (then missing read support is not an issue).
     ``allowed`` is passed to ``splice_sites`` (default: GT–AG only). ``te``: TE hits
     over the transcript (``te_hits``; None when no RepeatMasker track is loaded),
-    flagged when they cover ``te_share`` of its CDS (see ``te_overlap``)."""
+    flagged when they cover ``te_share`` of its CDS (see ``te_overlap``). ``prot``:
+    proteins aligned over it (``protein_evidence.protein_hits``; None when no protein
+    track is loaded), compared with its CDS (``protein_evidence.check``).
+    ``domains``: transcript ID -> domain note from the open domain tracks
+    (``protein_domains.notes``); a domain its protein no longer has is flagged."""
     out: list[Issue] = []
+    if prot and t.cds:
+        from genomebrowser.backends import protein_evidence
+
+        out.extend(protein_evidence.check(t, prot))
+    if domains and fetch is not None and t.cds and t.id in domains:
+        from genomebrowser.backends import protein_domains
+
+        out.extend(protein_domains.check(t, fetch, domains))
     if te:
         got = te_overlap(t, te, te_share)
         if got is not None:
@@ -2134,8 +2147,8 @@ def issue_key(issue: Issue) -> str:
     import re
 
     text = issue.text
-    kind = "reads" if "read support" in text else "splice" if text.startswith(
-        "Intron") else "cds"
+    kind = "reads" if "read support" in text else "protein" if "protein" in \
+        text.lower() else "splice" if text.startswith("Intron") else "cds"
     if issue.pos is not None:
         return f"{kind}:{issue.pos}"
     return f"{kind}:" + re.sub(r"[\d,]+", "#", text).replace(" ", "_")

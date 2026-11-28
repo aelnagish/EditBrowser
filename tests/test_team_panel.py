@@ -1291,3 +1291,28 @@ def test_no_local_database_card_on_the_team_page(qapp, tmp_path, monkeypatch):
 
     assert "Your local database" not in [x.text() for x in p.findChildren(QLabel)]
     assert any(x.text().startswith("Show my local folder") for x in p.header_menu().actions())
+
+
+def test_show_blocks_is_once_in_the_track_right_click_menu(qapp, tmp_path, monkeypatch):
+    """qian 2026-11-27: the edited track's right-click menu has Show blocks at the top
+    level; its Track submenu does not repeat it. A Track menu on its own (the track's
+    name, the Tracks menu) still has it."""
+    from PySide6.QtWidgets import QMenu
+
+    bob, alice, said, shared = _two(qapp, tmp_path, monkeypatch)
+    b = bob.genes
+    t = b.track()
+    assert b.team.blocks(b.team.repo()) is not None
+
+    def texts(menu):
+        return [a.text() for a in menu.actions() if not a.isSeparator()]
+
+    outer = QMenu()
+    b.team.fill_block_menu(outer, t)
+    assert texts(outer).count("Show blocks") == 1
+    sub = outer.addMenu("Track")
+    b.team.fill_track_entries(sub, t)
+    assert "Show blocks" not in texts(sub)
+    alone = QMenu()
+    b.team.fill_track_entries(alone, t)
+    assert texts(alone) == ["Show blocks"]

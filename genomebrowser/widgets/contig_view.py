@@ -690,6 +690,26 @@ _SEQ_FIND_JOBS: set = set()        # sequence searches still running (see _nav_f
 class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
     INFO_H = 48          # details of the selected sequence, foot of the name column
 
+    # Defaults for state read with getattr(self, name, default) on every frame (never a
+    # name the mixin keeps per thread, such as _hval_pin: this would hide it). A name
+    # missing on a Qt widget costs about 5 us to look up (PySide searches the Qt
+    # properties first), 60 times a plain attribute; scrolling asked ~100k a second.
+    _hunit = 1
+    _exporting = False
+    _zoom_live = False
+    _ty_painting = False     # inside paintEvent: _track_y is worked out once
+    _ty_frame = None
+    _view_live = False
+    _frozen_pin_i = None
+    _pinned_pass = False
+    menu_track = None
+    _ruler_hover = None
+    _interactive_at = 0.0
+    _track_hover_timer = None
+    _holding = False
+    _extra_tiles = 0
+    _zoom_snaps = None
+
     def _get_ppb(self) -> float:
         return self._ppb
 
@@ -1203,6 +1223,14 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         return self._track_y()["reads"]
 
     def _track_y(self) -> dict[str, int]:
+        if self._ty_painting:
+            got = self._ty_frame
+            if got is None:
+                got = self._ty_frame = self._track_y_now()
+            return dict(got)
+        return self._track_y_now()
+
+    def _track_y_now(self) -> dict[str, int]:
         m = self.model
         detailed = bool(m and m.detailed)
         y = RULER_H
@@ -2592,6 +2620,17 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         vp.update(rest)
 
     def paintEvent(self, event) -> None:  # noqa: N802
+        # the track layout is asked for several times a frame (about 0.25 ms each
+        # with six tracks): worked out once per frame
+        self._ty_frame = None
+        self._ty_painting = True
+        try:
+            self._paint_event(event)
+        finally:
+            self._ty_painting = False
+            self._ty_frame = None
+
+    def _paint_event(self, event) -> None:
         p = QPainter(self.viewport())
         pal = self.palette()
         bg = pal.color(pal.ColorRole.Base)
@@ -4786,6 +4825,9 @@ class ContigViewPanel(QWidget):
             chip = OVERVIEW_SELECT_FIT_HEIGHT
         # ~80% of the left box: shorter than the chips, taller than a bare text row.
         h = max(18, min(chip - 1, round(chip * 0.8)))
+        if h == self.__dict__.get("_nav_ctl_h"):
+            return            # unchanged: setting the style sheets again cost ~1 ms a call
+        self._nav_ctl_h = h
         style_compact_button(self._select_btn, h)
         style_compact_button(self._nav_fit_btn, h)
         style_compact_button(self._mark_btn, h)
@@ -8056,9 +8098,14 @@ class ContigViewPanel(QWidget):
 
     def _nav_flags(self) -> None:
         m = self.canvas.model
-        self.canvas.bookmark_flags = [
+        flags = [
             (b.start, b.end, b.name or b.locus(), b.color)
             for b in self._bookmarks if m is not None and b.chrom == m.ref_id]
+        # Called on every move of the view: draw again only when the flags changed.
+        # A full redraw here undid the sideways pixel shift on every frame.
+        if flags == getattr(self.canvas, "bookmark_flags", None):
+            return
+        self.canvas.bookmark_flags = flags
         self.canvas.viewport().update()
 
     def _add_bookmark(self, whole_view: bool = False) -> None:

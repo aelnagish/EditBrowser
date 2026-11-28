@@ -74,10 +74,20 @@ def open_dot_plot(window) -> None:
         seq = region_sequence(window.panel, a, b) if b - a <= MAX_REGION else ""
         return name, a, b, seq
 
+    def zoom(a: int, b: int) -> None:
+        canvas = window.panel.canvas
+        canvas.show_range(a, b)
+        canvas.viewport().update()
+
     dlg = getattr(window, "_dot_plot", None)
     if dlg is None:
         dlg = window._dot_plot = DotPlotDialog(
-            source, lambda bp: _go_to_base(window.panel, bp), window)
+            source, lambda bp: _go_to_base(window.panel, bp), window, zoom=zoom)
+    canvas = panel.canvas
+    if getattr(dlg, "_followed", None) is not canvas:   # the plot follows this view
+        canvas.viewChanged.connect(dlg.view_moved)
+        canvas.regionSelectionChanged.connect(dlg.view_moved)
+        dlg._followed = canvas
     dlg.show()
     dlg.raise_()
     dlg.plot_view()

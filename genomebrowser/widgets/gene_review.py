@@ -24,7 +24,7 @@ from genomebrowser.backends import genome_tracks as gt
 SLICE_MS = 12          # work per timer tick, so the window stays responsive
 KINDS = (("All problems", ""), ("Splice sites", "splice"), ("Read support", "reads"),
          ("CDS, start, stop", "cds"),
-         ("TE overlap", "te"))
+         ("TE overlap", "te"), ("Protein match", "protein"))
 
 
 def issue_kind(text: str) -> str:
@@ -38,12 +38,35 @@ def issue_kind(text: str) -> str:
         return "reads"
     if text.startswith(gm.TE_OVERLAP_PREFIX):
         return "te"
+    if "protein" in text.lower():       # the best matching protein disagrees
+        return "protein"
     if text.startswith("Intron"):
         m = re.search(r" is (\w+)…(\w+), not", text)
         if m and gm.is_minor_site(m.group(1), m.group(2)):
             return "minor"
         return "splice"
     return "cds"
+
+
+WORST_FIRST_KEY = "gene_editor/worst_first"
+# how much each kind of problem weighs when the list puts the worst first: a broken
+# protein (CDS, protein match, lost domain) or a marked problem most, a splice site,
+# missing read support or TEs next, an alternative splice site least
+SEVERITY = {"marked": 3.0, "protein": 3.0, "cds": 3.0, "splice": 2.0, "reads": 2.0,
+            "te": 2.0, "minor": 0.5}
+
+
+def worst_first() -> bool:
+    """Genes › Show ▾ › Worst problems first (kept between sessions)."""
+    from PySide6.QtCore import QSettings
+
+    v = QSettings().value(WORST_FIRST_KEY, False)
+    return v is True or str(v).lower() in ("true", "1")
+
+
+def severity(flag) -> float:
+    """How bad a flagged transcript is: its problems weighed by kind (SEVERITY)."""
+    return sum(SEVERITY.get(issue_kind(i.text), 1.0) for i in flag.issues)
 
 
 @dataclass
@@ -99,12 +122,17 @@ class GeneReview(QObject):
         return set(self.flags)
 
     def ordered(self, kind: str = "") -> list[Flag]:
-        """Flagged transcripts along the genome (sequence order of the annotation)."""
+        """Flagged transcripts along the genome (sequence order of the annotation),
+        or the worst first (``worst_first``), then along the genome."""
         t = self.editor.track()
         order = {s: i for i, s in enumerate(t.doc.seqids())} if t is not None else {}
         out = [f for fl in self.flags.values() for f in fl
                if not kind or kind in f.kinds]
-        out.sort(key=lambda f: (order.get(f.seqid, 1 << 30), f.seqid, f.start, f.tid))
+        if worst_first():
+            out.sort(key=lambda f: (-severity(f), order.get(f.seqid, 1 << 30), f.seqid,
+                                    f.start, f.tid))
+        else:
+            out.sort(key=lambda f: (order.get(f.seqid, 1 << 30), f.seqid, f.start, f.tid))
         return out
 
     # ------------------------------------------------------------------ scheduling
@@ -142,6 +170,12 @@ class GeneReview(QObject):
         # a RepeatMasker track loaded / closed, or the TE share changed: check again
         rm = tuple(id(x) for x in getattr(self.editor.canvas, "tracks", ())
                    if getattr(x, "format", "") == "repeatmasker")
+        from genomebrowser.backends import protein_evidence as pe   # miniprot GFF too
+        rm += tuple(id(x) for x in pe.protein_tracks(getattr(self.editor.canvas,
+                                                             "tracks", ())))
+        from genomebrowser.backends import protein_domains as pd   # InterProScan
+        rm += tuple(id(x) for x in getattr(self.editor.canvas, "tracks", ())
+                    if pd.is_domain_track(x))
         key = (id(t), id(t.doc), frozenset(allowed_canonical_sites()),
                tuple(id(x) for x in support), str(self.editor.owner._reference_fasta()),
                rm, te_overlap_share())
@@ -220,21 +254,27 @@ class GeneReview(QObject):
         return out
 
     def check_gene(self, t, g, want, tracks) -> list[Flag]:
-        from genomebrowser.widgets.gene_editor import canvas_te_hits, te_overlap_share
+        from genomebrowser.widgets.gene_editor import (canvas_domains,
+                                                       canvas_protein_hits,
+                                                       canvas_te_hits, te_overlap_share)
 
         fetch = self._fetch_for(t, g)
         out = []
         rm = any(getattr(x, "format", "") == "repeatmasker"
                  for x in getattr(self.editor.canvas, "tracks", ()))
         share = te_overlap_share()
+        doms = canvas_domains(self.editor.canvas)
         for tr in g.transcripts:
             sup = self._support(tracks, g, tr.strand) if tracks and tr.introns() else (
                 {} if tracks else None)
             # the curator's ✕ Problem / not a problem is part of the answer
             te = canvas_te_hits(self.editor.canvas, tr.start, tr.end, g.seqid) \
                 if rm else None
+            prot = canvas_protein_hits(self.editor.canvas, tr.start, tr.end, g.seqid) \
+                if tr.cds else None
             found = gm.with_curator_flag(tr, gm.check_transcript(
-                tr, fetch, sup, allowed=want, te=te, te_share=share))
+                tr, fetch, sup, allowed=want, te=te, te_share=share, prot=prot,
+                domains=doms))
             if found:
                 name = g.name if len(g.transcripts) == 1 else f"{g.name} ({tr.name})"
                 out.append(Flag(g, tr.id, name, g.seqid, tr.start, tr.end, found,

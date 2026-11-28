@@ -1,36 +1,23 @@
-"""Apply (file, line, old, new) by the exact old line, from the repo root.
-python3 tmp_middot_apply.py patch.json [--write]. Lines not found are listed."""
-import ast, hashlib, json, sys
-rows = json.load(open(sys.argv[1], encoding="utf-8"))
-write = "--write" in sys.argv
-by = {}
-for f, i, a, b in rows:
-    by.setdefault(f, []).append((i, a, b))
-for f, pairs in sorted(by.items()):
-    try:
-        src = open(f, encoding="utf-8").read()
-    except OSError as e:
-        print("MISSING FILE", f, e)
-        continue
-    lines = src.split("\n")
-    miss, done = [], 0
-    for i, a, b in pairs:
-        hit = [k for k, x in enumerate(lines) if x == a]
-        if not hit:
-            if not any(x == b for x in lines):
-                miss.append((i, a.strip()[:110]))
-            continue
-        for k in hit:
-            lines[k] = b
-            done += 1
-    new = "\n".join(lines)
-    try:
-        ast.parse(new)
-    except SyntaxError as e:
-        print("SYNTAX, not written", f, e)
-        continue
-    if write and new != src:
-        open(f, "w", encoding="utf-8").write(new)
-    print("ok" if not miss else "PART", f, done, "lines", hashlib.md5(new.encode("utf-8")).hexdigest())
-    for m in miss:
-        print("   not found:", m)
+"""In place, from the repo root: "Show blocks" once in the edited track's right-click
+menu (not again in its Track submenu)."""
+import ast, hashlib, sys
+f = "genomebrowser/widgets/team_more.py"
+old = '''            if repo is not None and repo.remote and self.blocks(repo) is not None:
+                act = menu.addAction("Show blocks")
+'''
+new = '''            # not a second time: inside the track's right-click menu, the menu above
+            # this "Track" submenu has Show blocks already (qian 2026-11-27)
+            outer = menu.parentWidget()
+            twice = outer is not None and hasattr(outer, "actions") and any(
+                a.text() == "Show blocks" for a in outer.actions())
+            if repo is not None and repo.remote and self.blocks(repo) is not None \\
+                    and not twice:
+                act = menu.addAction("Show blocks")
+'''
+s = open(f, encoding="utf-8").read()
+assert s.count(old) == 1, "not found"
+s = s.replace(old, new)
+ast.parse(s)
+if "--write" in sys.argv:
+    open(f, "w", encoding="utf-8").write(s)
+print("ok", f, hashlib.md5(s.encode("utf-8")).hexdigest())

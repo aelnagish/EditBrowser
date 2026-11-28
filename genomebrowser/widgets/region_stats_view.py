@@ -6,16 +6,12 @@ Developer: Abdullah Yusuf
 
 from __future__ import annotations
 
-from PySide6.QtGui import QFont, QGuiApplication
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor, QFont, QGuiApplication
 from PySide6.QtWidgets import (
-    QDialog,
-    QHBoxLayout,
     QHeaderView,
-    QLabel,
-    QPushButton,
     QTableWidget,
     QTableWidgetItem,
-    QVBoxLayout,
     QWidget,
 )
 
@@ -59,7 +55,7 @@ def region_rows(panel, region: tuple[str, int, int], sequence: str | None) -> li
         rows.append(("covered", f"{cov.covered:,} bp ({_pct(100.0 * cov.covered / span)})"))
         if len(cov.by_kind) > 1 or (cov.by_kind and cov.by_kind[0][0] != "feature"):
             for kind, n, bases in cov.by_kind:
-                rows.append((f"  {kind}", f"{n:,} · {bases:,} bp ({_pct(100.0 * bases / span)})"))
+                rows.append((f"  {kind}", f"{n:,}, {bases:,} bp ({_pct(100.0 * bases / span)})"))
     seen_files = set()
     for t in tracks:
         if getattr(t, "format", "") != "methylation":
@@ -71,7 +67,7 @@ def region_rows(panel, region: tuple[str, int, int], sequence: str | None) -> li
         seen_files.add(key)
         from genomebrowser.backends.methylation import MOD_NAMES
 
-        rows.append((f"{t.path.name} · {MOD_NAMES.get(t.code, t.code)}", ""))
+        rows.append((f"{t.path.name} ({MOD_NAMES.get(t.code, t.code)})", ""))
         if t.sampled(start, end):
             rows.append(("not counted", "zoom in to 1 Mb or less for exact values"))
             continue
@@ -79,55 +75,61 @@ def region_rows(panel, region: tuple[str, int, int], sequence: str | None) -> li
         if not got:
             rows.append(("calls", "none in this region"))
         for ctx, sites, pct in got:
-            rows.append((ctx, f"{pct:.1f} % methylated · {sites:,} sites"))
+            rows.append((ctx, f"{pct:.1f} % methylated ({sites:,} sites)"))
     return rows
 
 
-class RegionStatsDialog(QDialog):
-    """``source()`` gives (region, rows) for the genome view as it is now."""
+def _base():
+    from genomebrowser.widgets.dialogs import Dialog
+
+    return Dialog
+
+
+class RegionStatsDialog(_base()):
+    """``source()`` gives (region, rows) for the genome view as it is now. In the
+    app's dialog look (widgets/dialogs.py, qian 2026-11-27)."""
 
     def __init__(self, source, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setWindowTitle("Statistics of the view")
+        from genomebrowser.widgets import rail_style as rs_
+
+        super().__init__(parent, "Statistics of the view", width=0)
         self.setModal(False)
         self._source = source
         self.rows: list[tuple[str, str]] = []
-        box = QVBoxLayout(self)
         self.table = QTableWidget(0, 2, self)
+        rs_.flat_table(self.table, row_h=24)
+        self.table.setAlternatingRowColors(False)
         self.table.horizontalHeader().setVisible(False)
         self.table.verticalHeader().setVisible(False)
-        self.table.setShowGrid(False)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.table.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
+        self.table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.table.horizontalHeader().setSectionResizeMode(
             0, QHeaderView.ResizeMode.ResizeToContents)
         self.table.horizontalHeader().setStretchLastSection(True)
-        box.addWidget(self.table, 1)
-        self.note = QLabel("Overlapping features are counted once. Methylation is reads "
-                           "modified over all reads at the sites of the region.", self)
-        self.note.setWordWrap(True)
-        box.addWidget(self.note)
-        foot = QHBoxLayout()
-        self.refresh = QPushButton("Update from the view", self)
-        self.refresh.clicked.connect(self.update_from_view)
-        self.copy = QPushButton("Copy", self)
+        self.body.addWidget(self.table, 1)
+        self.note = self.hint("Overlapping features are counted once. Methylation is the "
+                              "share of reads modified at the sites of the region.")
+        self.refresh = self.button("Update from the view", self.update_from_view, left=True)
+        self.copy = self.button("Copy", self.copy_table)
         self.copy.setToolTip("Copy the table as tab-separated text")
-        self.copy.clicked.connect(self.copy_table)
-        foot.addWidget(self.refresh)
-        foot.addStretch(1)
-        foot.addWidget(self.copy)
-        box.addLayout(foot)
-        self.resize(520, 560)
+        self.button("Close", self.close, default=True)
+        self.resize(520, 600)
 
     def update_from_view(self) -> None:
         self.rows = self._source() or [("No sequence is open.", "")]
+        self.table.clearSpans()
         self.table.setRowCount(len(self.rows))
         bold = QFont(self.font())
         bold.setBold(True)
+        muted = QColor(self.c["muted"])
         for r, (what, value) in enumerate(self.rows):
             a, b = QTableWidgetItem(what), QTableWidgetItem(value)
             if not value:
-                a.setFont(bold)
+                a.setFont(bold)              # a section heading, as in the other windows
+                self.table.setSpan(r, 0, 1, 2)
+            else:
+                a.setForeground(muted)
             self.table.setItem(r, 0, a)
             self.table.setItem(r, 1, b)
 

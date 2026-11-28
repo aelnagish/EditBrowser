@@ -40,7 +40,7 @@ import re
 import shutil
 import struct
 import zlib
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import OrderedDict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -225,8 +225,11 @@ class ChromIndex:
 
     def query_range(self, start: int, end: int) -> tuple[int, int]:
         """Index range [lo, hi) holding every item that may overlap [start, end)."""
-        hi = int(np.searchsorted(self.starts, end, side="left"))
-        lo = int(np.searchsorted(self._max_end, start, side="right"))
+        # bisect, not np.searchsorted: searchsorted lets go of the interpreter lock
+        # on every call, and on the screen thread each call then waited for a
+        # loading thread (about 60 us instead of 1, many times per frame)
+        hi = bisect_left(self.starts, end)
+        lo = bisect_right(self._max_end, start)
         return lo, max(lo, hi)
 
     def query(self, start: int, end: int) -> list[int]:
@@ -2361,9 +2364,24 @@ class _BamRegion:
 
     def max_row(self, start: int, end: int) -> int:
         """The lowest row used by the reads overlapping [start, end) (-1: none),
-        without making a Python object per read."""
+        without making a Python object per read. A tile whose reads all start inside
+        the window counts with its own highest row, worked out once (asked on every
+        frame of a scroll)."""
         top = -1
-        for ix in self._chunks_for(start, end):
+        T = self.tile
+        chunks = self.chunks
+        first = max(self.lo, (start - self.max_len) // T)
+        for t in range(first, min(self.hi, end // T + 1)):
+            ix = chunks.get(t)
+            if ix is None:
+                continue
+            if t * T >= start and (t + 1) * T <= end:
+                lanes = self._lanes_of(ix)
+                got = getattr(ix, "_lane_top", None)
+                if got is None or got[0] is not lanes:
+                    got = ix._lane_top = (lanes, int(lanes.max()) if len(lanes) else -1)
+                top = max(top, got[1])
+                continue
             lo, hi = ix.query_range(start, end)
             if hi <= lo:
                 continue
@@ -2389,6 +2407,45 @@ class _BamRegion:
             e0 = max(s0 + self.tile, int(ix.ends.max()) if len(ix) else s0 + self.tile)
             got = ix._depth = (s0, ix.window_depth(s0, e0))
         return got
+
+    def peak(self, start: int, end: int) -> float:
+        """The highest depth in [start, end): ``depth(start, end).max()``, from depths
+        kept per tile (each frame of a scroll asked for a new window, which summed the
+        whole view again)."""
+        T = self.tile
+        best = 0.0
+        for t in range(max(self.lo, start // T), min(self.hi, (end - 1) // T + 1)):
+            arr, top = self._tile_depth(t)
+            a, b = max(start, t * T) - t * T, min(end, (t + 1) * T) - t * T
+            if b <= a:
+                continue
+            best = max(best, top if (a == 0 and b == T) else float(arr[a:b].max()))
+        return best
+
+    def _tile_depth(self, t: int) -> tuple[np.ndarray, float]:
+        """Depth per base across tile t from every loaded tile reaching into it, and its
+        maximum; kept until those tiles change."""
+        T = self.tile
+        s0 = t * T
+        chunks = self.chunks
+        parts = tuple((t2, chunks[t2]) for t2 in range(max(self.lo, (s0 - self.max_len) // T),
+                                                       t + 1) if t2 in chunks)
+        key = tuple(id(ix) for _t2, ix in parts)
+        store = self.__dict__.setdefault("_tile_depths", {})
+        got = store.get(t)
+        if got is not None and got[0] == key:
+            return got[1], got[2]
+        arr = np.zeros(T, dtype=np.float32)
+        for t2, _ix in parts:
+            c0, d = self._chunk_depth(t2)
+            a, b = max(s0, c0), min(s0 + T, c0 + d.size)
+            if b > a:
+                arr[a - s0:b - s0] += d[a - c0:b - c0]
+        if len(store) > 96:
+            store.clear()
+        top = float(arr.max()) if arr.size else 0.0
+        store[t] = (key, arr, top)
+        return arr, top
 
     def depth(self, start: int, end: int) -> np.ndarray:
         total = np.zeros(max(1, end - start), dtype=np.float32)
@@ -3785,7 +3842,7 @@ class IndexedBamTrack(Track):
         if k not in memo:
             if len(memo) > 64:
                 memo.clear()
-            memo[k] = float(r.depth(a, b).max())
+            memo[k] = r.peak(a, b)
         return memo[k]
 
     def tile_complete(self, ref_id: str, start: int, end: int) -> bool:

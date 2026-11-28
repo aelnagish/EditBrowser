@@ -1197,6 +1197,38 @@ class GeneChecksWindow(HelpWindow):
         for kind, title, what in checks:
             ColourSchemeWindow._row(self, sec, Swatch("mark", [], mark=kind, scheme=name),
                                         title, what, None)
+        sec = self.add_section("Protein checks", "Need a protein track (miniprot "
+                               "--gff); compared with the best protein on the strand")
+        checks = [
+            ("problem", "Protein P1 starts 20 aa earlier (start missing, or gene split)",
+             "The protein aligns on past the 5′ end of the CDS: the start codon may "
+             "be too late, a first exon missing, or the gene cut in two."),
+            ("problem", "Protein P1 goes on 20 aa further (end missing, or gene split)",
+             "The same at the 3′ end."),
+            ("problem", "CDS starts 33 aa before protein P1 (start too early?)",
+             "The whole protein aligns, from its first amino acid, but the CDS starts "
+             "earlier. Also at the 3′ end: ‘CDS goes on … past the end of protein’."),
+            ("problem", "Protein P1 splices 1,201–1,400; the model does not",
+             "An intron in the protein's alignment that the model lacks."),
+            ("problem", "Intron 1,201–1,400 not in protein P1",
+             "An intron of the model inside the protein's alignment that the protein "
+             "does not have."),
+            ("problem", "Proteins PA and PB match separate parts: maybe two genes",
+             "Two different proteins each cover a separate part of the CDS: the model "
+             "may be two genes joined."),
+            ("problem", "Protein domain Protein kinase (PF00069) lost or changed",
+             "With domains shown from InterProScan (Genes › Proteins): the protein "
+             "had this domain when InterProScan read it, and after the edits it is no "
+             "longer in the protein, at any place."),
+            ("problem", "Signal peptide lost: no longer at the start of the protein",
+             "InterProScan found a signal peptide (SignalP or Phobius) and after the "
+             "edits it no longer starts the protein (more than 4 amino acids in front "
+             "of it, or gone): a secreted protein, such as an effector, may have lost "
+             "its signal."),
+        ]
+        for kind, title, what in checks:
+            ColourSchemeWindow._row(self, sec, Swatch("mark", [], mark=kind, scheme=name),
+                                        title, what, None)
         sec = self.add_section("Predicted isoforms", "Isoform N: what differs (reads, share)")
         rows = [
             ("isoform", "skips exon 3",
@@ -1299,6 +1331,39 @@ MANUAL = [
          "transcript; one that only moves an intron a little is that intron's fix. "
          "Under 3 reads or 5% of the strongest: not shown. Ends the reads do not "
          "reach come from the closest transcript."),
+    ]),
+    ("Check genes against proteins", "Proteins of related species as evidence", [
+        ("1. Align the proteins",
+         "Outside GenomeBrowser, align proteins of related species (a close "
+         "relative's proteome, or UniProt Swiss-Prot) with miniprot: "
+         "miniprot -t8 --gff genome.fa proteins.faa > proteins.gff. Keep the ##PAF "
+         "lines it writes: they give each protein's full length."),
+        ("2. Open the result",
+         "Tracks › open proteins.gff. Each alignment is drawn like a gene, named "
+         "after its protein. Any GFF3 whose features carry Target= and a CDS "
+         "(spaln, GenomeThreader) works the same way."),
+        ("3. Read the card",
+         "Click a transcript with a CDS on the editing track. When the best "
+         "protein on its strand disagrees, the card shows ✕ lines (Help › Gene "
+         "checks › Protein checks): the protein starts earlier, goes on further, "
+         "has another intron, or two proteins cover two halves."),
+        ("4. Find the genes to fix",
+         "Curate › Show: With problem lists them with the other checks. The "
+         "problem kind is Protein match. Genes no protein matches get no warning: "
+         "many genes have no known relative."),
+        ("5. Fix it from the protein",
+         "Double-click a ✕ protein line. When the protein lies on the transcript's "
+         "own exons and only the CDS start or end differs, the CDS is taken from the "
+         "protein (its stop codon included). Otherwise the protein's alignment joins "
+         "the gene as a new isoform (exons = its CDS parts), to compare with yours. "
+         "Undo takes either back."),
+        ("6. Protein domains",
+         "Genes › Proteins › Export proteins… writes every transcript's protein. Run "
+         "InterProScan on it (interproscan.sh -i proteins.fa -f tsv -appl "
+         "Pfam,Phobius; Phobius or SignalP adds signal peptides), then "
+         "Genes › Proteins › Show domains from InterProScan…: the domains show as a "
+         "track over the exons, and while it is open an edit that loses a domain "
+         "gets a ✕ \"Protein domain … lost or changed\"."),
     ]),
     ("Q&A: team gene curation", "Questions curators and managers ask", [
         ("Two members change the same gene at the same time. What happens?",

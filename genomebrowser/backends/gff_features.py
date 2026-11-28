@@ -47,6 +47,9 @@ class GffFeature:
         return max(0, self.end - self.start + 1)
 
     def label(self) -> str:
+        if "Name" not in self.attributes and self.attributes.get("Target"):
+            # a protein / EST aligned to the genome (miniprot): named after it
+            return str(self.attributes["Target"]).split()[0]
         for key in ("Name", "ID", "gene", "locus_tag", "product"):
             if key in self.attributes:
                 return self.attributes[key]
