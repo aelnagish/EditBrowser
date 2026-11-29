@@ -12,7 +12,7 @@ sequence). While the track is open, the checks tell after any edit whether each
 domain is still in the protein, wherever it moved ("Protein domain Protein kinase
 (PF00069) lost or changed"). Nothing is written into the gene models.
 
-The proteins InterProScan reads come from Genes › Export proteins…: one FASTA record
+The proteins InterProScan reads come from Curation › Export proteins…: one FASTA record
 per transcript with a CDS, named by transcript ID.
 """
 
@@ -151,8 +151,11 @@ DOMAINS_SUFFIX = ".domains.gff3"
 
 
 def is_domain_track(track) -> bool:
+    """An InterProScan domain track, or a BUSCO track (``busco``): both carry notes."""
+    from genomebrowser.backends.busco import BUSCO_SUFFIX
+
     return getattr(track, "format", "") == "annotation" and \
-        str(getattr(track, "path", "")).endswith(DOMAINS_SUFFIX)
+        str(getattr(track, "path", "")).endswith((DOMAINS_SUFFIX, BUSCO_SUFFIX))
 
 
 def read_notes(path) -> dict[str, str]:
@@ -165,6 +168,11 @@ def read_notes(path) -> dict[str, str]:
                     f = ln.rstrip("\n").split("\t")
                     if len(f) >= 3:
                         out[f[1]] = f[2]
+                elif ln.startswith("##busco-lineage\t"):      # a BUSCO track
+                    from genomebrowser.backends import busco
+
+                    out[busco.LINEAGE_KEY] = busco.current_lineage = \
+                        ln.rstrip("\n").split("\t", 1)[1]
                 elif not ln.startswith("#"):
                     break                  # the notes come first
     except OSError:
@@ -184,11 +192,12 @@ def notes(tracks) -> dict[str, str] | None:
             n = x.__dict__["_domain_notes"] = read_notes(x.path)
         return n
     out: dict[str, str] = {}
-    for x in got:
+    for x in got:                      # domains and BUSCO: one note per transcript
         n = x.__dict__.get("_domain_notes")
         if n is None:
             n = x.__dict__["_domain_notes"] = read_notes(x.path)
-        out.update(n)
+        for k, v in n.items():
+            out[k] = v if k not in out or k.startswith("##") else out[k] + "|" + v
     return out
 
 
@@ -210,11 +219,18 @@ def check(t, fetch, table: dict[str, str] | None) -> list:
     """✕ for each domain noted for the transcript that its protein no longer has."""
     from genomebrowser.backends.gene_models import Issue
 
-    kept = decode((table or {}).get(t.id, ""))
-    if not kept or fetch is None or not t.cds:
+    value = (table or {}).get(t.id, "")
+    if fetch is None or not t.cds:
         return []
-    protein = t.protein(fetch)
     out = []
+    from genomebrowser.backends import busco
+
+    if busco.has_busco(value):         # BUSCO notes (a BUSCO track is open)
+        out.extend(busco.check(t, fetch, table))
+    kept = decode(value)
+    if not kept:
+        return out
+    protein = t.protein(fetch)
     for k in kept:
         at = find(protein, k)
         if k.acc == SIGNAL:
@@ -246,9 +262,10 @@ class Loaded:
     missing: int           # protein IDs in the file with no transcript
 
 
-def load(doc, table: dict[str, list[Domain]], fetch) -> Loaded:
+def load(doc, table: dict[str, list[Domain]], fetch, fetch_of=None) -> Loaded:
     """Match the file's proteins with the edit track's transcripts (by ID, then
-    name) and work out the notes and the domain GFF3."""
+    name) and work out the notes and the domain GFF3. ``fetch_of(t, g)``: the bases
+    for a gene on any sequence (else ``fetch``, the shown one)."""
     from genomebrowser.backends.gene_models import escape
 
     by_name: dict[str, tuple] = {}
@@ -272,7 +289,11 @@ def load(doc, table: dict[str, list[Domain]], fetch) -> Loaded:
         if not t.cds:
             changed += 1
             continue
-        protein = t.protein(fetch)
+        f = fetch_of(t, g) if fetch_of is not None else fetch
+        if f is None:
+            changed += 1
+            continue
+        protein = t.protein(f)
         if ds[0].md5 and ds[0].md5 != protein_md5(protein):
             changed += 1
             continue
@@ -302,9 +323,10 @@ def load(doc, table: dict[str, list[Domain]], fetch) -> Loaded:
     return Loaded(notes, head + lines[1:], matched, changed, missing)
 
 
-def proteins_fasta(doc, fetch) -> tuple[str, int]:
+def proteins_fasta(doc, fetch, fetch_of=None) -> tuple[str, int]:
     """Every transcript with a CDS as a protein FASTA record named by its ID (stops
-    inside left as *, the last one dropped), for InterProScan."""
+    inside left as *, the last one dropped), for InterProScan. ``fetch_of(t, g)``:
+    the bases for a gene on any sequence (else ``fetch``)."""
     out = []
     n = 0
     for g in doc.genes.values():
@@ -313,7 +335,10 @@ def proteins_fasta(doc, fetch) -> tuple[str, int]:
         for t in g.transcripts:
             if not t.cds:
                 continue
-            p = t.protein(fetch).rstrip("*")
+            f = fetch_of(t, g) if fetch_of is not None else fetch
+            if f is None:
+                continue
+            p = t.protein(f).rstrip("*")
             if not p:
                 continue
             out.append(f">{t.id}")

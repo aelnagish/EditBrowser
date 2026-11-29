@@ -282,6 +282,9 @@ def _in_clip_pieces(p: QPainter, rect: QRectF, draw) -> None:
     part = p.clipRegion().intersected(r)
     if part.isEmpty():
         return
+    if part.rectCount() == 1 and part.boundingRect() == r:
+        draw()                     # all of it is inside the clip: as it is
+        return
     for piece in part:
         p.save()
         p.setClipRect(piece, Qt.ClipOperation.ReplaceClip)
@@ -292,8 +295,14 @@ def _in_clip_pieces(p: QPainter, rect: QRectF, draw) -> None:
 def _blit(p: QPainter, x: float, y: float, pm) -> None:
     """``p.drawPixmap(QPointF(x, y), pm)``, only where the clip lets it draw."""
     d = max(pm.devicePixelRatioF(), 1e-9)
-    _in_clip_pieces(p, QRectF(x, y, pm.width() / d, pm.height() / d),
-                    lambda: p.drawPixmap(QPointF(x, y), pm))
+    if x == int(x) and y == int(y):
+        # the int form: PySide lets go of the interpreter lock for the QPointF one,
+        # and getting it back waited for a loading thread on every tile
+        ix, iy = int(x), int(y)
+        draw = lambda: p.drawPixmap(ix, iy, pm)  # noqa: E731
+    else:
+        draw = lambda: p.drawPixmap(QPointF(x, y), pm)  # noqa: E731
+    _in_clip_pieces(p, QRectF(x, y, pm.width() / d, pm.height() / d), draw)
 
 
 class _TileStrip:
@@ -2300,6 +2309,13 @@ class GenomeTracksMixin:
                 return hold[3]
         return 0
 
+    def _more_cut(self, t) -> int:
+        """Pixels at a track's bottom kept out of the sideways pixel shift for its
+        "more rows" mark: the mark and the row above it. Its top edge is drawn
+        half a pixel into that row; shifted with the reads, it stayed on screen as a
+        grey line beside the mark (qian, 2026-11-29)."""
+        return self.MORE_H + 2 if self._hidden_rows_now(t) else 0
+
     def _paint_more_mark(self, p, t, top, h, w) -> None:
         """A track too short for all its rows: "⋯ N more rows" at its bottom right
         (taller via Track height, Show all, or a drag of its bottom line)."""
@@ -2463,8 +2479,8 @@ class GenomeTracksMixin:
             if (key[2] != self.ppb or key[4] != self._shown_rows(t)
                     or key[8] != self._view_layout_version(t, bp0, bp1 + 1)):
                 return None
-            region += QRect(self.label_w, int(top + h - TRACK_GAP - self.MORE_H - 1),
-                            w - self.label_w, self.MORE_H + 2)
+            region += QRect(self.label_w, int(top + h - TRACK_GAP - self.MORE_H - 3),
+                            w - self.label_w, self.MORE_H + 4)
             for k in range(k0, k1 + 1):
                 tk = (*key, k)
                 if tk in cache and self._tile_fresh(tk, t):
@@ -2508,7 +2524,7 @@ class GenomeTracksMixin:
             if not t.grouped:
                 # always pixel-shift on pan (do not wait for tile_complete — otherwise
                 # every scroll is a full wipe + coverage LOD and the track goes white)
-                cut = self.MORE_H if self._hidden_rows_now(t) else 0
+                cut = self._more_cut(t)
                 self._blit_rects.append((top, body_h - cut))
             # the depth scale is only drawn in an embedded coverage strip: without one
             # it stays out of the tile key (a scroll changing the view's peak redrew
@@ -2527,7 +2543,7 @@ class GenomeTracksMixin:
         # Loading / too-many: keep the last-good reads stretched (zoom flash was
         # coverage + "Loading…" wiping the mapping strip until BAM caught up)
         if not t.grouped:
-            cut = self.MORE_H if self._hidden_rows_now(t) else 0
+            cut = self._more_cut(t)
             self._blit_rects.append((top, body_h - cut))
         if self._keep_mapping_preview(p, t, top, body_h):
             if not self._view_busy() and cov_band:
@@ -4087,6 +4103,15 @@ class GenomeTracksMixin:
                 text_w = widths[name] = fm.horizontalAdvance(name)
             vis0 = max(x0, cx0)
             vis1 = min(x1, cx1)
+            if getattr(self, "_label_sink", None) is not None:
+                # a baked tile: the name goes where every tile puts it (centred on its
+                # visible part, a feature crossing tiles was named once per tile); a
+                # long feature is named every few tiles, a short one once
+                seg = max(3.0 * (cx1 - cx0), 1200.0)
+                n_seg = max(1, round((x1 - x0) / seg))
+                part = (x1 - x0) / n_seg
+                j = min(n_seg - 1, max(0, int(((cx0 + cx1) / 2 - x0) // max(part, 1.0))))
+                vis0, vis1 = x0 + j * part, x0 + (j + 1) * part
             if below:
                 # the name under the model, plain text, centred on its visible part
                 if vis1 - vis0 < 4:

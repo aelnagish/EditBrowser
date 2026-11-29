@@ -1152,11 +1152,10 @@ class GeneChecksWindow(HelpWindow):
         checks = [
             ("problem", "Intron 2: CT-AC",
              "Splice site not allowed: the intron does not start and end with an "
-             "allowed pair (GT…AG; GC…AG and AT…AC only when ticked in Genes › "
-             "Splice rules)."),
+             "allowed pair (GT…AG; GC…AG and AT…AC show as alternative)."),
             ("star", "Intron 2: GC-AG (alternative)",
-             "A rare but real splice site (GC…AG or AT…AC) not ticked in Genes › "
-             "Splice rules. Worth a look, not an error."),
+             "A rare but real splice site (GC…AG or AT…AC), marked □ in the list and "
+             "with a violet tick on the track. Worth a look, not an error."),
             ("problem", "Intron 2: no reads",
              "RNA reads are loaded, but no read splices exactly this intron."),
             ("problem", "Intron 2: reads splice elsewhere",
@@ -1192,7 +1191,7 @@ class GeneChecksWindow(HelpWindow):
              "RepeatMasker TEs cover at least 30% of the CDS (of the exons when there "
              "is no CDS): the model may be a transposon gene. Named after the TE type "
              "covering most of it. Simple repeats and low complexity do not count. "
-             "Change the % or turn it off in Genes › TE overlap…"),
+             "Change the % or turn it off in Curation › TE overlap…"),
         ]
         for kind, title, what in checks:
             ColourSchemeWindow._row(self, sec, Swatch("mark", [], mark=kind, scheme=name),
@@ -1217,7 +1216,7 @@ class GeneChecksWindow(HelpWindow):
              "Two different proteins each cover a separate part of the CDS: the model "
              "may be two genes joined."),
             ("problem", "Protein domain Protein kinase (PF00069) lost or changed",
-             "With domains shown from InterProScan (Genes › Proteins): the protein "
+             "With domains shown from InterProScan (Curation › Proteins): the protein "
              "had this domain when InterProScan read it, and after the edits it is no "
              "longer in the protein, at any place."),
             ("problem", "Signal peptide lost: no longer at the start of the protein",
@@ -1225,6 +1224,29 @@ class GeneChecksWindow(HelpWindow):
              "edits it no longer starts the protein (more than 4 amino acids in front "
              "of it, or gone): a secreted protein, such as an effector, may have lost "
              "its signal."),
+            ("problem", "BUSCO Ornithine aminotransferase (10024at147548) fragmented: "
+             "the protein matches 210 of about 450 aa",
+             "After a BUSCO run (Tools › BUSCO genes…): this conserved "
+             "single-copy "
+             "gene's protein is much shorter than in related species (BUSCO's own "
+             "rule, shorter than the mean less 2 standard deviations). A start, an end "
+             "or an exon may be missing, or the gene is cut in two."),
+            ("problem", "BUSCO … (…): protein 900 aa, about 450 expected (two genes "
+             "joined?)",
+             "The protein is far longer than this BUSCO gene usually is (twice as "
+             "long, and 6 standard deviations more): it may be two genes joined."),
+            ("problem", "BUSCO … (…): the same protein is also in GeneB",
+             "A single-copy gene found complete in two genes: a duplicated model, or a "
+             "real second copy."),
+            ("problem", "BUSCO … (…) matches the genome here, but not this protein "
+             "(wrong exons or frame?)",
+             "After Find missing genes in the BUSCO window: a missing BUSCO gene "
+             "matches the genome inside this gene, but its protein does not: an exon "
+             "may be missing or wrong, or the frame is off."),
+            ("problem", "BUSCO … (…) lost: the protein no longer matches it",
+             "The protein was a BUSCO gene, and after the edits it no longer reaches "
+             "BUSCO's score (a frame shift, a wrong exon). Edited proteins are searched "
+             "with their BUSCO gene again."),
         ]
         for kind, title, what in checks:
             ColourSchemeWindow._row(self, sec, Swatch("mark", [], mark=kind, scheme=name),
@@ -1293,7 +1315,7 @@ MANUAL = [
          "Hover a △ row: the isoform shows on the track under the gene. A double "
          "click adds it to the gene as a new transcript."),
         ("4. Or open the window",
-         "Genes › Predict isoform from reads… (⌥⇧I), or right-click the transcript. "
+         "Curation › Predict isoform from reads… (⌥⇧I), or right-click the transcript. "
          "Tick the BAMs to read under Reads from; the list is worked out again."),
         ("5. Read the table",
          "Change says how each isoform differs from the closest transcript (Help › "
@@ -1358,12 +1380,34 @@ MANUAL = [
          "the gene as a new isoform (exons = its CDS parts), to compare with yours. "
          "Undo takes either back."),
         ("6. Protein domains",
-         "Genes › Proteins › Export proteins… writes every transcript's protein. Run "
+         "Curation › Proteins › Export proteins… writes every transcript's protein. Run "
          "InterProScan on it (interproscan.sh -i proteins.fa -f tsv -appl "
          "Pfam,Phobius; Phobius or SignalP adds signal peptides), then "
-         "Genes › Proteins › Show domains from InterProScan…: the domains show as a "
+         "Curation › Proteins › Show domains from InterProScan…: the domains show as a "
          "track over the exons, and while it is open an edit that loses a domain "
          "gets a ✕ \"Protein domain … lost or changed\"."),
+        ("7. BUSCO genes",
+         "Tools › BUSCO genes…, then Run BUSCO… and choose a lineage (the "
+         "lineage folder, or the busco_downloads folder BUSCO made; get one with "
+         "busco --download fungi_odb10). Every protein is searched with the "
+         "lineage's HMMs, as BUSCO's protein mode does (pyhmmer; it offers to "
+         "install it). The window lists every BUSCO gene as the models are now: "
+         "fix a fragment, delete a duplicate or add a missing gene and its call "
+         "changes at once, as does the BUSCO line on the Curate page. Click a row "
+         "to go to the gene. Fragments, duplicates and proteins much too long get "
+         "a ✕ on the gene."),
+        ("8. Missing BUSCO genes",
+         "In the BUSCO window, Find missing genes searches the whole genome (all six "
+         "frames) with the missing BUSCO genes. Each Missing row then says where: "
+         "'Inside this gene' (Gene column) means the genome has it there but that "
+         "model's exons or frame are wrong, and the gene gets a ✕; 'Just under the "
+         "cutoff' means the model's protein matches the whole BUSCO gene but its "
+         "score misses BUSCO's strict score cutoff by a little (BUSCO itself calls "
+         "it missing too), so the model is fine; 'No gene here "
+         "yet' (a position) means the match shows on a track, to add the gene; "
+         "'Not found in the genome' means it is truly absent or too broken to see. "
+         "Click a row to go there. Right-click a row to save the missing proteins "
+         "for miniprot."),
     ]),
     ("Q&A: team gene curation", "Questions curators and managers ask", [
         ("Two members change the same gene at the same time. What happens?",

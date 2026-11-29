@@ -5497,12 +5497,13 @@ class TeamMenu(TeamMore):
             if key in ("join", "sync", "resolve", "gene"):
                 menu.addSeparator()
 
-    def fill_curation(self, menu: QMenu) -> None:
+    def fill_curation(self, menu: QMenu, part: str = "all") -> None:
         """The Curation menu of the window, after Bookmarks (qian 2026-11-25): every
         Curate and Team command in one place. The gene's status and stepping first,
         then Sync, history and progress, then blocks, members and the rest."""
         e = self.editor
-        menu.clear()
+        if part == "all":
+            menu.clear()
         e._update_actions()
         state = self.state()
         on = state["repo"] is not None
@@ -5515,16 +5516,20 @@ class TeamMenu(TeamMore):
                 label = f"Resolve conflicts ({state['conflicts']})…"
             m.addAction(text or label, getattr(self, slot)).setEnabled(en[key])
 
-        # the selected gene
-        e._add(menu, "approve", "weak", "confirm", "return")
-        menu.addAction("Clear status", lambda: e.set_tag(""))
-        menu.addSeparator()
-        if on:
-            add(menu, "comment", "Comment on this gene…")
-        add(menu, "gene")
-        menu.addSeparator()
-        e._add(menu, "next", "prev")
-        menu.addSeparator()
+        # the selected gene ("gene": its status, comment, history and stepping, first
+        # in the window's Curation menu; "team": the rest, last)
+        if part in ("all", "gene"):
+            e._add(menu, "approve", "weak", "confirm", "return")
+            menu.addAction("Clear status", lambda: e.set_tag(""))
+            menu.addSeparator()
+            if on:
+                add(menu, "comment", "Comment on this gene…")
+            add(menu, "gene")
+            menu.addSeparator()
+            e._add(menu, "next", "prev")
+            if part == "gene":
+                return
+            menu.addSeparator()
         if not on:
             add(menu, "setup")
             add(menu, "join")

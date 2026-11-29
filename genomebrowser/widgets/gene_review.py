@@ -57,7 +57,7 @@ SEVERITY = {"marked": 3.0, "protein": 3.0, "cds": 3.0, "splice": 2.0, "reads": 2
 
 
 def worst_first() -> bool:
-    """Genes › Show ▾ › Worst problems first (kept between sessions)."""
+    """Curation › Show ▾ › Worst problems first (kept between sessions)."""
     from PySide6.QtCore import QSettings
 
     v = QSettings().value(WORST_FIRST_KEY, False)

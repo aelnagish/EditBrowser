@@ -182,6 +182,15 @@ def _quantify(found: list, kept: dict, segs, inside, cov, cov_start: int) -> lis
         x *= aty / np.maximum(ata @ x, 1e-9)
     for f, v in zip(found, x):
         f["reads"] = float(v)
+    # the depth along a gene is seldom even (here 225 reads at the 5' end, 32-76
+    # on the introns near the 3' end: BLGH_02158), and one fit for the whole gene
+    # then gives an isoform 0 reads although 69 reads splice its own junction. An
+    # isoform keeps at least the reads of the junction only it has
+    for f in found:
+        own = [n for jn, n in kept.items() if jn in f["introns"] and
+               not any(jn in g["introns"] for g in found if g is not f)]
+        if own:
+            f["reads"] = max(f["reads"], float(min(own)))
     return found
 
 

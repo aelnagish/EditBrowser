@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gzip
 import html
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -120,6 +121,9 @@ def fasta_record_ids(fasta_path: Path, *, limit: int = 200) -> list[str]:
     return ids
 
 
+_PCT = re.compile(r"%([0-9A-Fa-f]{2})")
+
+
 def _parse_attributes(raw: str) -> dict[str, str]:
     attrs: dict[str, str] = {}
     if not raw or raw == ".":
@@ -130,7 +134,10 @@ def _parse_attributes(raw: str) -> dict[str, str]:
             continue
         if "=" in part:
             key, value = part.split("=", 1)
-            attrs[key.strip()] = value.strip().strip('"')
+            value = value.strip().strip('"')
+            if "%" in value:              # GFF3 escapes: "%2C" is a comma, "%3B" a ";"
+                value = _PCT.sub(lambda m: chr(int(m.group(1), 16)), value)
+            attrs[key.strip()] = value
             continue
         # GTF style: gene_id "foo"
         if '"' in part:

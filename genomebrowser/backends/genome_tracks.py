@@ -2428,12 +2428,19 @@ class _BamRegion:
         T = self.tile
         s0 = t * T
         chunks = self.chunks
+        store = self.__dict__.setdefault("_tile_depths", {})
+        got = store.get(t)
+        # every add or trim of tiles counts up pack_id: until it moves, every tile's
+        # depth stays (long reads reach back over many tiles: listing them took about
+        # 80 us a tile a frame)
+        sig = (self.pack_id, id(chunks), len(chunks), self.max_len)
+        if got is not None and got[3] == sig:
+            return got[1], got[2]
         parts = tuple((t2, chunks[t2]) for t2 in range(max(self.lo, (s0 - self.max_len) // T),
                                                        t + 1) if t2 in chunks)
         key = tuple(id(ix) for _t2, ix in parts)
-        store = self.__dict__.setdefault("_tile_depths", {})
-        got = store.get(t)
         if got is not None and got[0] == key:
+            store[t] = (key, got[1], got[2], sig)
             return got[1], got[2]
         arr = np.zeros(T, dtype=np.float32)
         for t2, _ix in parts:
@@ -2444,7 +2451,7 @@ class _BamRegion:
         if len(store) > 96:
             store.clear()
         top = float(arr.max()) if arr.size else 0.0
-        store[t] = (key, arr, top)
+        store[t] = (key, arr, top, sig)
         return arr, top
 
     def depth(self, start: int, end: int) -> np.ndarray:

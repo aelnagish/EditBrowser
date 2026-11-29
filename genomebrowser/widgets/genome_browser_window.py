@@ -569,22 +569,17 @@ class GenomeBrowserWindow(QMainWindow):
         self.tracks_menu.aboutToShow.connect(
             lambda: self.panel.fill_tracks_menu(self.tracks_menu))
         self.panel.fill_tracks_menu(self.tracks_menu)
-        # Genes: editing the gene models of a curated track
-        self.genes_menu = self.menuBar().addMenu("&Genes")
-        self.genes_menu.aboutToShow.connect(
-            lambda: self.panel.genes.fill_menu(self.genes_menu))
-        self.panel.genes.fill_menu(self.genes_menu)
+        # Curation: the Genes and Curation menus in one (qian 2026-11-29): the gene's
+        # status and stepping, the edits, the checks, saving, then the team
+        self.curation_menu = self.menuBar().addMenu("&Curation")
+        self.curation_menu.aboutToShow.connect(
+            lambda: self.panel.genes.fill_menu(self.curation_menu))
+        self.panel.genes.fill_menu(self.curation_menu)
+        self.genes_menu = self.team_menu = self.curation_menu
         # Bookmarks: add the view, import / export BED, then the bookmarks to go to
         self.bookmarks_menu = self.menuBar().addMenu("&Bookmarks")
         self.bookmarks_menu.aboutToShow.connect(self._fill_bookmarks_menu)
         self._fill_bookmarks_menu()
-        # Curation: every Curate and Team command (qian 2026-11-25; replaces the Team
-        # menu, which macOS hid while it was empty before its first opening)
-        self.curation_menu = self.menuBar().addMenu("&Curation")
-        self.curation_menu.aboutToShow.connect(
-            lambda: self.panel.genes.team.fill_curation(self.curation_menu))
-        self.panel.genes.team.fill_curation(self.curation_menu)
-        self.team_menu = self.curation_menu
         # View: the tabs and the two sides, and freeing the memory of hidden tabs
         self._make_view_actions()
         self.view_menu = self.menuBar().addMenu("&View")
@@ -1521,6 +1516,11 @@ class GenomeBrowserWindow(QMainWindow):
         from genomebrowser.widgets.analysis_tools import add_tool_actions
 
         add_tool_actions(self, menu)                 # dot plot and the other region tools
+        menu.addSeparator()
+        act = menu.addAction("BUSCO genes…", lambda: self.panel.genes.open_busco())
+        act.setToolTip("Check the gene models of the track you edit against a BUSCO "
+                       "lineage (busco_downloads): every BUSCO gene with its call as the "
+                       "models are now, and the missing ones found in the genome")
 
     def _samtools_action(self, op: str) -> None:
         """Run index / sort / convert on a file chosen by the user."""

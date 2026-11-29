@@ -154,3 +154,27 @@ def test_blgh_05063_counts_from_the_real_reads():
                              (), annotated=[annotated])
     assert any((262, 307) in x["introns"] and (69, 114) in x["introns"] for x in found)
     assert abs(sum(x["share"] for x in found) - 1) < 1e-6
+
+
+def test_an_intron_of_its_own_counts_where_the_depth_is_uneven():
+    """BLGH_02158 (qian 2026-11-29): 69 reads splice a 66 bp intron inside the last
+    exon, where the depth is about 200, while the introns far away carry 32-76 reads.
+    One fit over the whole gene gave that isoform 0 reads; it keeps its 69."""
+    full = ([E1, E2, E3, E4], 800)
+    cov, junctions, chains = _simulate([full], seed=2)
+    # most reads at the far end, and 60 of them splice (2600, 2666) there
+    rnd = random.Random(5)
+    for _ in range(700):
+        p = rnd.randrange(2300, 2850)
+        cov[p:p + 150] += 1
+    for _ in range(60):
+        p = rnd.randrange(2500, 2600)
+        cov[p:2600] += 1
+        cov[2666:2666 + 150 - (2600 - p)] += 1
+        js = [(2600, 2666)]
+        junctions[(2600, 2666)] = junctions.get((2600, 2666), 0) + 1
+        chains.append(fl.read_chain(p, 2666 + 150 - (2600 - p), js))
+    annotated = [((500, 700), (1200, 1500), (2000, 2300))]
+    found = fl.flow_isoforms(GENE, junctions, cov, 0, chains, annotated=annotated)
+    new = [x for x in found if (2600, 2666) in x["introns"]]
+    assert new and new[0]["reads"] >= 60

@@ -1,4 +1,4 @@
-"""Editing gene models from the genome browser: the commands (context menu, Genes menu,
+"""Editing gene models from the genome browser: the commands (context menu, Curation menu,
 shortcuts) and the Gene editor section of the side panel.
 
 ``GeneEditor`` belongs to the ``ContigViewPanel``. The edits themselves are in
@@ -951,8 +951,13 @@ class GeneList(QWidget):
         self.key.setStyleSheet(f"color: {muted}; border: 1px solid {muted};"
                                " border-radius: 7px; padding: 0px 4px;")
         self.key.setCursor(Qt.CursorShape.WhatsThisCursor)
-        self.key.hide()           # qian: no "?" here; the key is in the Genes menu
+        self.key.hide()           # qian: no "?" here; the key is in the Curation menu
         box.addLayout(row)
+        from genomebrowser.widgets.busco_run import BuscoLine
+
+        # "BUSCO 97.6%, 17 fragmented, 62 missing ›" (only after a BUSCO run)
+        self.busco = BuscoLine(self.editor, self)
+        box.addWidget(self.busco)
         self.progress = ProgressBar(self)
         box.addWidget(self.progress)
         self.model = GeneListModel(self)
@@ -1657,7 +1662,7 @@ class CurateEmpty(QWidget):
 class GenePanel(QWidget):
     """The Gene editor section, two parts only: the selected gene (what it is, what
     fails, Approve / Later / ›) and under it the list of genes to fix (or another
-    set), as tall as the page allows. Saving, undo, sequences, splice rules and the
+    set), as tall as the page allows. Saving, undo, sequences and the
     colour key are in ⋯; exons and history in the gene's right-click menu."""
 
     def __init__(self, editor: "GeneEditor") -> None:
@@ -1687,19 +1692,7 @@ class GenePanel(QWidget):
         self._saved_timer = QTimer(self)
         self._saved_timer.setSingleShot(True)
         self._saved_timer.timeout.connect(self.unsaved.hide)
-        # splice rules: ticked in the Genes menu > Splice rules
-        s = QSettings()
-        self.accept_gc = QAction("Accept GC–AG", self)
-        self.accept_gc.setCheckable(True)
-        self.accept_gc.setToolTip("U2-type GC–AG (~0.5–0.9% of human sites)")
-        self.accept_at = QAction("Accept AT–AC", self)
-        self.accept_at.setCheckable(True)
-        self.accept_at.setToolTip("U12-type AT–AC (~0.05–0.1% of human sites)")
-        self.accept_gc.setChecked(bool(s.value(_SPLICE_GC_KEY, False, type=bool)))
-        self.accept_at.setChecked(bool(s.value(_SPLICE_AT_KEY, False, type=bool)))
-        self.accept_gc.toggled.connect(lambda _on: self._splice_options_changed())
-        self.accept_at.toggled.connect(lambda _on: self._splice_options_changed())
-        self.legend = QLabel("", self)            # Genes menu > Colour key
+        self.legend = QLabel("", self)            # Curation menu > Colour key
         self.legend.hide()
         self._update_legend()
 
@@ -1904,20 +1897,15 @@ class GenePanel(QWidget):
         self.list.fill(force=False)
         self.editor.update_position()
 
-    # ---- in the Genes menu of the window -----------------------------------------
+    # ---- in the Curation menu of the window -----------------------------------------
 
     def fill_menu_entries(self, menu: QMenu) -> None:
-        """What the panel adds to the Genes menu: exons and history, the splice
-        rules, the colour key, and checking every gene again."""
+        """What the panel adds to the Curation menu: exons and history, the TE share,
+        the colour key and the protein checks."""
         e = self.editor
         t = e.track()
         act = menu.addAction("Exons and history…", self.show_details)
         act.setEnabled(t is not None and (t.primary() is not None or bool(t.genes_sel)))
-        rules = menu.addMenu("Splice rules")
-        head = rules.addAction("GT–AG is always right")
-        head.setEnabled(False)
-        rules.addAction(self.accept_gc)
-        rules.addAction(self.accept_at)
         pct = round(100 * te_overlap_share())
         act = menu.addAction(f"TE overlap: ✕ at {pct}% of CDS…" if pct
                              else "TE overlap: off…", self.ask_te_share)
@@ -1941,8 +1929,6 @@ class GenePanel(QWidget):
         act.setEnabled(t is not None)
         act.setToolTip("Read InterProScan's TSV for those proteins: the domains show "
                        "as a track over the exons, and an edit that loses one gets a ✕")
-        act = menu.addAction("Check every gene again", e.recheck)
-        act.setEnabled(t is not None)
 
     def show_key(self) -> None:
         from genomebrowser.widgets import dialogs
@@ -1998,7 +1984,7 @@ class GenePanel(QWidget):
                 compact=False)
 
     def ask_te_share(self) -> None:
-        """Genes › TE overlap…: the share of the CDS TEs may cover (0 = off)."""
+        """Curation › TE overlap…: the share of the CDS TEs may cover (0 = off)."""
         try:
             now = round(100 * te_overlap_share())
             pct, ok = QInputDialog.getInt(
@@ -2015,13 +2001,6 @@ class GenePanel(QWidget):
             self.editor.refresh()
         except Exception:                 # noqa: BLE001 - a Qt handler must not raise
             pass
-
-    def _splice_options_changed(self) -> None:
-        QSettings().setValue(_SPLICE_GC_KEY, self.accept_gc.isChecked())
-        QSettings().setValue(_SPLICE_AT_KEY, self.accept_at.isChecked())
-        self.editor.apply_canonical_sites()
-        self._update_legend()
-        self.editor.refresh()
 
     def _preview_fix(self, item: QListWidgetItem) -> None:
         """One click on a suggestion from the reads: go there and, for a new isoform,
@@ -2706,8 +2685,6 @@ def _iso_left_out() -> set[str]:
     if isinstance(got, str):
         return {got}
     return {str(x) for x in got}
-_SPLICE_GC_KEY = "gene_editor/accept_gc_ag"
-_SPLICE_AT_KEY = "gene_editor/accept_at_ac"
 
 
 GOOD_COLOR = "#1a7f37"       # every check passes
@@ -2887,7 +2864,7 @@ _LOAD_MODE_KEY = "gene_editor/load_mode"   # "edit" / "view": "Don't ask again" 
 
 def te_overlap_share() -> float:
     """The share of a transcript's CDS that TEs may cover before the ✕ "Overlaps TE"
-    check fires (Genes › TE overlap…; 0 = off)."""
+    check fires (Curation › TE overlap…; 0 = off)."""
     try:
         pct = int(QSettings().value(_TE_SHARE_KEY, round(100 * gm.TE_OVERLAP_SHARE),
                                     type=int))
@@ -2912,7 +2889,7 @@ def canvas_protein_hits(canvas, start: int, end: int, seqid: str | None = None):
 
 
 def canvas_domains(canvas):
-    """Transcript ID -> domain note from the open domain tracks (Genes › Protein
+    """Transcript ID -> domain note from the open domain tracks (Curation › Protein
     domains…), or None when none is open."""
     from genomebrowser.backends import protein_domains
 
@@ -2967,11 +2944,10 @@ def canvas_te_hits(canvas, start: int, end: int, seqid: str | None = None):
 
 
 def allowed_canonical_sites() -> frozenset:
-    """GT–AG plus any optional pairs ticked in the Gene editor."""
-    s = QSettings()
-    return gm.resolve_canonical_sites(
-        accept_gc_ag=bool(s.value(_SPLICE_GC_KEY, False, type=bool)),
-        accept_at_ac=bool(s.value(_SPLICE_AT_KEY, False, type=bool)))
+    """GT–AG. The minor GC–AG and AT–AC always show with their own mark (□, a violet
+    tick) as an alternative splice site, a warning, not an error (qian 2026-11-29:
+    no Splice rules menu)."""
+    return gm.resolve_canonical_sites()
 
 
 class IsoformDialog(QDialog):
@@ -3507,7 +3483,7 @@ class GeneEditor(QObject):
 
     def ask_mode(self, path: Path) -> bool:
         """View only, or view and edit? Not asked again once "Don't ask again" was
-        ticked (qian 2026-11-25): the button pressed then is used. Genes menu >
+        ticked (qian 2026-11-25): the button pressed then is used. Curation menu >
         Ask again before opening annotations brings the question back."""
         kept = str(QSettings().value(_LOAD_MODE_KEY, "") or "")
         if kept in ("edit", "view"):
@@ -4767,52 +4743,6 @@ class GeneEditor(QObject):
             except OSError as exc:
                 QMessageBox.warning(self.owner, "Gene editor", str(exc))
 
-    def split_for_team(self) -> None:
-        """Parts with about as many genes, for several people to curate."""
-        t = self.track()
-        if t is None:
-            return
-        self.save_track(t)
-        n, ok = QInputDialog.getInt(self.owner, "Split for a team", "Number of parts:", 4, 2,
-                                    max(2, min(500, len(t.doc.genes))))
-        if not ok:
-            return
-        try:
-            plan = gm.split_annotation(t.path, n)
-        except (OSError, gt.TrackError) as exc:
-            QMessageBox.warning(self.owner, "Gene editor", str(exc))
-            return
-        QMessageBox.information(self.owner, "Split for a team",
-                                f"Saved {n} parts beside {t.path.name}.\n\nThe plan, "
-                                f"{plan.name}, is saved with them. Merge team parts "
-                                "uses it to join the parts again.")
-
-    def merge_team_parts(self) -> None:
-        plan, _f = QFileDialog.getOpenFileName(self.owner, "The split plan", "",
-                                               f"Split plan (*{gm.SPLIT_SUFFIX})")
-        if not plan:
-            return
-        files, _f = QFileDialog.getOpenFileNames(self.owner, "The curated parts",
-                                                 str(Path(plan).parent),
-                                                 "GFF3 / GTF (*.gff3 *.gff *.gtf)")
-        if not files:
-            return
-        stem = Path(plan).name.removesuffix(gm.SPLIT_SUFFIX)
-        target, _f = QFileDialog.getSaveFileName(
-            self.owner, "Merged annotation", str(Path(plan).with_name(f"{stem}.merged.gff3")),
-            "GFF3 (*.gff3)")
-        if not target:
-            return
-        try:
-            out, clashes = gm.merge_annotations(Path(plan), [Path(f) for f in files],
-                                                Path(target))
-        except (OSError, ValueError, KeyError, gt.TrackError) as exc:
-            QMessageBox.warning(self.owner, "Gene editor", str(exc))
-            return
-        more = (f"\n\n{clashes} place(s) were changed in two parts: see {out.name}.conflict."
-                if clashes else "")
-        QMessageBox.information(self.owner, "Merge team parts", f"Wrote {out.name}.{more}")
-
     def add_evidence(self, item, as_isoform: bool) -> None:
         """A read or feature of another track as a transcript of the curated track."""
         t, m = self.track(), self.canvas.model
@@ -4836,7 +4766,7 @@ class GeneEditor(QObject):
     # menus --------------------------------------------------------------------
 
     def export_proteins(self, path=None) -> Path | None:
-        """Genes › Proteins › Export proteins…: the edit track's proteins as FASTA."""
+        """Curation › Proteins › Export proteins…: the edit track's proteins as FASTA."""
         from genomebrowser.backends import protein_domains
 
         t = self.track()
@@ -4849,7 +4779,9 @@ class GeneEditor(QObject):
             if not name:
                 return None
             path = Path(name)
-        text, n = protein_domains.proteins_fasta(t.doc, self._fetch())
+        from genomebrowser.widgets.busco_run import fetch_of  # every sequence
+
+        text, n = protein_domains.proteins_fasta(t.doc, self._fetch(), fetch_of(self, t))
         try:
             Path(path).write_text(text)
         except OSError as exc:
@@ -4861,11 +4793,23 @@ class GeneEditor(QObject):
                 f"{n:,} proteins written to {Path(path).name}.\n\nRun InterProScan on "
                 "it (for example interproscan.sh -i proteins.fa -f tsv -appl Pfam,Phobius), "
                 "then "
-                "Genes › Proteins › Show domains from InterProScan….")
+                "Curation › Proteins › Show domains from InterProScan….")
         return Path(path)
 
+    def check_busco(self, path=None, wait: bool = False):
+        """Run BUSCO on the editing track (widgets/busco_run.py)."""
+        from genomebrowser.widgets import busco_run
+
+        return busco_run.check_busco(self, path, wait=wait)
+
+    def open_busco(self):
+        """Tools › BUSCO genes…: the BUSCO window."""
+        from genomebrowser.widgets import busco_run
+
+        return busco_run.open_window(self)
+
     def load_domains(self, path=None) -> Path | None:
-        """Genes › Proteins › Show domains from InterProScan…: match the TSV with
+        """Curation › Proteins › Show domains from InterProScan…: match the TSV with
         the edit track's transcripts and open the domains as a track."""
         from genomebrowser.backends import protein_domains
 
@@ -4882,7 +4826,9 @@ class GeneEditor(QObject):
         path = Path(path)
         try:
             table = protein_domains.read_interproscan(path)
-            got = protein_domains.load(t.doc, table, self._fetch())
+            from genomebrowser.widgets.busco_run import fetch_of  # every sequence
+
+            got = protein_domains.load(t.doc, table, self._fetch(), fetch_of(self, t))
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self.owner, "Protein domains", f"Could not read it.\n\n{exc}")
             return None
@@ -4891,7 +4837,7 @@ class GeneEditor(QObject):
                 self.owner, "Protein domains",
                 "No protein in the file matches a transcript here (by ID and sequence)."
                 f"\n\n{got.missing:,} IDs not found; {got.changed:,} changed since. Export "
-                "the proteins with Genes › Proteins › Export proteins… and run "
+                "the proteins with Curation › Proteins › Export proteins… and run "
                 "InterProScan on that file.")
             return None
         name = path.name
@@ -4970,8 +4916,6 @@ class GeneEditor(QObject):
         act("cds_clear", "Remove CDS", self.clear_cds)
         act("paste", "Paste GFF3 / GTF…", self.paste_annotation)
         act("export", "Export this region…", self.export_region)
-        act("split", "Split for a team…", self.split_for_team)
-        act("merge", "Merge team parts…", self.merge_team_parts)
         self._update_actions()
 
     def _update_actions(self) -> None:
@@ -4991,7 +4935,7 @@ class GeneEditor(QObject):
         a["redo"].setEnabled(bool(redo))
         a["save"].setEnabled(bool(doc and doc.unsaved))
         for key in ("save_as", "next", "prev", "new_gene",
-                    "paste", "export", "split"):
+                    "paste", "export"):
             a[key].setEnabled(doc is not None)
         for key in ("edge_next", "edge_prev", "approve", "weak"):
             a[key].setEnabled(picked)
@@ -5026,7 +4970,7 @@ class GeneEditor(QObject):
     _proxy = False      # True while a right-click menu is filled
 
     def _add(self, menu: QMenu, *keys: str) -> None:
-        """The commands into a menu. The window's Genes menu gets the actions themselves
+        """The commands into a menu. The window's Curation menu gets the actions themselves
         (their shortcuts work there); a right-click menu gets plain copies that run them,
         so its submenus hold actions of their own (on macOS an action that is also in
         the native menu bar may not show in a pop-up submenu)."""
@@ -5051,7 +4995,9 @@ class GeneEditor(QObject):
             b.triggered.connect(lambda _on=False, a=a: a.trigger())
 
     def _fill_commands(self, menu: QMenu) -> None:
-        self._add(menu, "attrs", "copy", "dup_gene")
+        """The edits (Duplicate transcript / gene, the status and Next / Previous gene
+        are once each in the Curation menu: qian 2026-11-29)."""
+        self._add(menu, "attrs")
         exon = menu.addMenu("Exon")
         self._add(exon, "add_exon", "del_exon", "split_e", "merge_e", "improve_i")
         cds = menu.addMenu("CDS")
@@ -5062,14 +5008,12 @@ class GeneEditor(QObject):
         gene = menu.addMenu("Gene")
         self._add(gene, "new_gene", "assemble", "dup_gene", "rename_gene", "merge_g", "", "delete_gene")
         self._types_menu(gene)
-        self._status_entries(menu.addMenu("Status"))
         copy = menu.addMenu("Copy sequence")
         for label, kind in (("Genomic", "genomic"), ("cDNA (spliced)", "exon"),
                             ("CDS", "cds"), ("Protein", "protein")):
             copy.addAction(label, lambda k=kind: self.copy_sequence(k))
         go = menu.addMenu("Go to")
-        self._add(go, "edge_prev", "edge_next", "", "tx_prev", "tx_next", "", "prev", "next")
-        menu.addSeparator()
+        self._add(go, "edge_prev", "edge_next", "", "tx_prev", "tx_next")
         self._add(menu, "paste")
 
     def _types_menu(self, menu: QMenu) -> None:
@@ -5144,16 +5088,35 @@ class GeneEditor(QObject):
         QGuiApplication.clipboard().setText(f">{g.id}\n{seq}\n")
 
     def fill_menu(self, menu: QMenu) -> None:
-        """The Genes menu of the window."""
+        """The Curation menu of the window (Genes and Curation merged, qian
+        2026-11-29): undo; the gene's status, comment, history and Next / Previous;
+        the edits; the checks; saving; then the team."""
         self.canvas.track_menu_bp = None
         self._update_actions()
         menu.clear()
         self._add(menu, "undo", "redo", "")
+        team = getattr(self, "team", None)
+        if team is not None:
+            team.fill_curation(menu, part="gene")
+        else:
+            self._status_entries(menu)
+            self._add(menu, "", "next", "prev")
+        menu.addSeparator()
         self._fill_commands(menu)
-        # Next / Previous gene moved to Curation (qian 2026-11-25)
-        self._add(menu, "", "save", "save_as", "export", "")
+        menu.addSeparator()
         self.panel.fill_menu_entries(menu)
-        self._add(menu, "", "split", "merge")
+        menu.addSeparator()
+        in_team = False
+        if team is not None:
+            try:
+                in_team = team.state()["repo"] is not None
+            except Exception:  # noqa: BLE001 - only the export entry depends on it
+                in_team = False
+        # in a team, the team's Export GFF3… (below) is the one export of the whole
+        self._add(menu, "save", *(() if in_team else ("save_as",)), "export")
+        if team is not None:
+            menu.addSeparator()
+            team.fill_curation(menu, part="team")
 
     def fill_track_entries(self, menu: QMenu, i: int) -> None:
         """The entries of a track's own menu."""

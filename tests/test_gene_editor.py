@@ -391,22 +391,30 @@ def test_shortcut_keys_are_set(browser):
     assert a["delete"].shortcut().toString() == "Del"
 
 
-def test_window_has_a_genes_menu(qapp, browser, tmp_path):
+def test_window_has_one_curation_menu(qapp, browser, tmp_path):
     from genomebrowser.widgets.genome_browser_window import GenomeBrowserWindow
 
     win = GenomeBrowserWindow(tmp_path / "g.fa_browser.rvgb", tmp_path / "g.fa")
-    win.panel.genes.fill_menu(win.genes_menu)
-    titles = [a.text() for a in win.genes_menu.actions()]
-    assert "Exon" in titles and "Next gene" not in titles      # in Curation now
-    # Curation, right after Bookmarks (qian 2026-11-25): every Curate and Team command
+    # Genes and Curation in one menu (qian 2026-11-29), where Genes was
     bar = [a.text() for a in win.menuBar().actions()]
-    assert bar.index("&Curation") == bar.index("&Bookmarks") + 1 and "T&eam" not in bar
-    win.panel.genes.team.fill_curation(win.curation_menu)
+    assert "&Genes" not in bar and "T&eam" not in bar
+    assert bar.index("&Curation") == bar.index("&Tracks") + 1
+    win.panel.genes.fill_menu(win.curation_menu)
     titles = [a.text() for a in win.curation_menu.actions()]
     for want in ("Approve", "Problem…", "Confirm", "Return to the curator…",
-                 "Next gene", "Previous gene", "Join a team…"):
+                 "Next gene", "Previous gene", "Exon", "CDS", "Proteins",
+                 "Colour key…", "Join a team…"):
         assert want in titles, (want, titles)
+    # one entry per command
+    named = [x for x in titles if x]
+    assert len(named) == len(set(named)), named
+    assert "Status" not in titles and "Duplicate transcript" not in titles
     assert "Next gene to look at" not in titles        # removed (qian 2026-11-25)
+    # BUSCO is under Tools (qian 2026-11-29)
+    tools = [a.text() for a in win.tools_menu.actions()]
+    assert "BUSCO genes…" in tools
+    prot = next(a.menu() for a in win.curation_menu.actions() if a.text() == "Proteins")
+    assert "BUSCO genes…" not in [a.text() for a in prot.actions()]
     win.close()
 
 
@@ -451,13 +459,6 @@ def test_paste_and_export(qapp, browser, tmp_path, monkeypatch):
     browser.genes.export_region()
     text = target.read_text()
     assert "ID=g1.2" in text and "ID=g2" not in text
-
-
-def test_split_from_the_menu(browser, monkeypatch, tmp_path):
-    monkeypatch.setattr(gene_editor.QInputDialog, "getInt", lambda *a, **k: (2, True))
-    monkeypatch.setattr(gene_editor.QMessageBox, "information", lambda *a: None)
-    browser.genes.split_for_team()
-    assert (tmp_path / "ann.split.json").exists() and (tmp_path / "ann.part2.gff3").exists()
 
 
 def test_information_editor(browser, monkeypatch):
@@ -1666,33 +1667,18 @@ def test_without_reads_a_canonical_splice_site_is_a_right_edge(qapp, browser, tm
         c.tracks.insert(0, src)
 
 
-def test_gene_editor_can_accept_gc_ag_and_at_ac(qapp, browser, tmp_path):
-    from PySide6.QtCore import QSettings
-
-    from genomebrowser.widgets import gene_editor as ge
-
+def test_gc_ag_and_at_ac_are_marked_as_alternative_sites(qapp, browser, tmp_path):
     c = browser.canvas
     t = _track(browser)
-    # rewrite the intron as GC…AG
+    # rewrite the intron as GC…AG: marked as an alternative site
     ref = list(c.model.reference)
     ref[1200:1202] = list("GC")
     c.model.reference = "".join(ref)
     c.show_range(1000, 1700)
     t.select("t1")
-    QSettings().remove(ge._SPLICE_GC_KEY)
-    QSettings().remove(ge._SPLICE_AT_KEY)
-    browser.genes.panel.accept_gc.setChecked(False)
-    browser.genes.panel.accept_at.setChecked(False)
     browser.genes.apply_canonical_sites()
+    assert set(c.canonical_sites) == {("GT", "AG")}
     assert c.edge_verdicts(*c.visible_span())[1200] is False
-    browser.genes.panel.accept_gc.setChecked(True)
-    assert ("GC", "AG") in c.canonical_sites
-    assert c.edge_verdicts(*c.visible_span())[1200] is True
-    browser.genes.panel.accept_gc.setChecked(False)
-    browser.genes.panel.accept_at.setChecked(False)
-    QSettings().remove(ge._SPLICE_GC_KEY)
-    QSettings().remove(ge._SPLICE_AT_KEY)
-    browser.genes.apply_canonical_sites()
 
 
 def test_delete_removes_every_selected_transcript_in_one_undo(browser):

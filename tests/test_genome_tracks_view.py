@@ -1879,7 +1879,9 @@ def test_mapping_track_has_a_fixed_height_and_marks_hidden_rows(
     assert marks == [rows - 2]
     # the mark's strip is never shifted sideways with the reads
     top, h = c._extra_spans[i]
-    assert c._blit_rects == [(top, h - gtv.TRACK_GAP - gtv.GenomeTracksMixin.MORE_H)]
+    # the mark and the row above it (its top edge reaches into that row) stay out
+    # of the sideways pixel shift: shifted, that edge was left as a grey line
+    assert c._blit_rects == [(top, h - gtv.TRACK_GAP - gtv.GenomeTracksMixin.MORE_H - 2)]
 
 def test_rail_sessions_under_gene_editor(qapp, genome, tmp_path, monkeypatch):
     """Sessions on the Browse page: Save / Load / recent list."""

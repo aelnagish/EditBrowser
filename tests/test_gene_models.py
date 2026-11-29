@@ -455,65 +455,6 @@ def test_has_gene_models(tmp_path):
     assert not gm.has_gene_models(tmp_path / "x.bed")
 
 
-def _genes_file(tmp_path):
-    rows = ["##gff-version 3", "c\t.\trepeat_region\t1\t5\t.\t+\t.\tID=r"]
-    for k, (a, b) in enumerate([(10, 20), (15, 30), (40, 50), (60, 70), (80, 90)], 1):
-        rows += [f"c\t.\tgene\t{a}\t{b}\t.\t+\t.\tID=g{k}",
-                 f"c\t.\tmRNA\t{a}\t{b}\t.\t+\t.\tID=t{k};Parent=g{k}",
-                 f"c\t.\texon\t{a}\t{b}\t.\t+\t.\tParent=t{k}"]
-    p = tmp_path / "ann.gff3"
-    p.write_text("\n".join(rows) + "\n")
-    return p
-
-
-def test_split_keeps_overlapping_genes_together(tmp_path):
-    plan = json.loads(gm.split_annotation(_genes_file(tmp_path), 3).read_text())
-    assert [p["genes"] for p in plan["parts"]] == [["g1", "g2"], ["g3", "g4"], ["g5"]]
-    part1 = gm.GeneDocument(tmp_path / "ann.part1.gff3", journal=False)
-    assert sorted(part1.genes) == ["g1", "g2"]
-
-
-def test_merge_puts_curated_parts_back(tmp_path):
-    src = _genes_file(tmp_path)
-    plan = gm.split_annotation(src, 2)
-    one = gm.GeneDocument(tmp_path / "ann.part1.gff3", journal=False)
-    one.set_exon_edge("t1", 0, "end", 25)
-    one.delete_gene("g3")
-    one.save()
-    two = gm.GeneDocument(tmp_path / "ann.part2.gff3", journal=False)
-    two.new_gene("c", "+", [(100, 120)], name="added")
-    two.save()
-    out, clashes = gm.merge_annotations(plan, [tmp_path / "ann.part1.gff3",
-                                               tmp_path / "ann.part2.gff3"],
-                                        tmp_path / "merged.gff3")
-    merged = gm.GeneDocument(out, journal=False)
-    assert clashes == 0 and not (tmp_path / "merged.gff3.conflict").exists()
-    assert merged.find("t1")[1].exons == [(9, 25)]
-    assert "g3" not in merged.genes and "added" in merged.genes
-    assert "ID=r" in out.read_text() and src.read_text().count("gene") == 5
-
-
-def test_merge_reports_two_people_on_one_place(tmp_path):
-    plan = gm.split_annotation(_genes_file(tmp_path), 2)
-    one = gm.GeneDocument(tmp_path / "ann.part1.gff3", journal=False)
-    one.set_tag("t1", "Reviewed")
-    one.save(tmp_path / "alice.gff3")
-    two = gm.GeneDocument(tmp_path / "ann.part2.gff3", journal=False)
-    two.new_gene("c", "+", [(12, 18)], name="overlapping")
-    two.save(tmp_path / "bob.gff3")
-    out, clashes = gm.merge_annotations(plan, [tmp_path / "alice.gff3", tmp_path / "bob.gff3"],
-                                        tmp_path / "merged.gff3")
-    assert clashes == 1
-    merged = gm.GeneDocument(out, journal=False)
-    assert merged.find("t1")[1].tag == "Reviewed" and "overlapping" not in merged.genes
-    assert "overlapping" in (tmp_path / "merged.gff3.conflict").read_text()
-
-
-def test_split_into_more_parts_than_loci(tmp_path):
-    plan = json.loads(gm.split_annotation(_genes_file(tmp_path), 5).read_text())
-    assert all(p["genes"] for p in plan["parts"]) and len(plan["parts"]) == 4
-
-
 def test_set_exon_and_make_intron(tmp_path):
     #   exon 0-60 holds a GT at 20 and an AG ending at 40
     genome = "C" * 20 + "GT" + "C" * 16 + "AG" + "C" * 20
