@@ -932,8 +932,9 @@ def test_comment_windows_look_like_the_help_windows(qapp):
 
 
 def test_the_sync_preview_shows_confirms_and_comments(qapp, tmp_path, monkeypatch):
-    """qian 2026-11-24: a Sync with only a confirm or a comment still shows the
-    preview, with what goes out."""
+    """qian 2026-11-24: a Sync with only a confirm still shows the preview, with what
+    goes out. Comments reach the team at once and only show on the gene's card
+    (qian 2026-11-24 later), so they are not in the preview."""
     from genomebrowser.widgets import team_safety as ts
 
     bob, alice, said, shared = _two(qapp, tmp_path, monkeypatch)
@@ -944,13 +945,13 @@ def test_the_sync_preview_shows_confirms_and_comments(qapp, tmp_path, monkeypatc
     assert b.team.sync(quiet=True)
     repo = b.team.repo()
     info = b.team.sync_preview(repo)
-    assert not any(info["out"]) and not info["words"] and not info["comments"]
+    assert not any(info["out"]) and not info["words_out"]
     assert not b.team._preview_wanted(info)
     assert b.team.review_genes(["g2"], "confirmed")
     b.team.comment_on("gene", "g2", "c:1,000", to="Alice", text="Looks good")
     info = b.team.sync_preview(repo)
-    assert info["words"] == [("g2", "confirmed")], info["words"]
-    assert [u for u, _t in info["comments"]] == ["g2"]
+    assert info["words_out"] == [("g2", "confirmed")], info["words_out"]
     assert b.team._preview_wanted(info)
     d = ts.SyncPreviewDialog(None, info, lambda u: u)
-    assert ("g2", "confirmed", "you") in d.rows and ("g2", "comment", "you") in d.rows
+    assert ("g2", "confirmed", "you") in d.rows
+    assert not any(w == "comment" for _u, w, _who in d.rows)

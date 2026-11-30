@@ -1517,7 +1517,7 @@ class GenomeBrowserWindow(QMainWindow):
 
         add_tool_actions(self, menu)                 # dot plot and the other region tools
         menu.addSeparator()
-        act = menu.addAction("BUSCO genes…", lambda: self.panel.genes.open_busco())
+        act = menu.addAction("BUSCO…", lambda: self.panel.genes.open_busco())
         act.setToolTip("Check the gene models of the track you edit against a BUSCO "
                        "lineage (busco_downloads): every BUSCO gene with its call as the "
                        "models are now, and the missing ones found in the genome")

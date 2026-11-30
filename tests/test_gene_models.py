@@ -326,14 +326,17 @@ def test_undo_goes_back_past_a_save_and_a_restart(doc):
 
 def test_a_half_written_journal_line_is_ignored(doc):
     doc.delete_exon("t1", 0)
-    with doc.journal.open("a") as fh:
-        fh.write('{"kind": "edit", "lab')
+    import sqlite3
+
+    con = sqlite3.connect(str(doc.journal.path), isolation_level=None)
+    con.execute("INSERT INTO edit_log(entry) VALUES (?)", ('{"kind": "edit", "lab',))
+    con.close()
     assert len(gm.GeneDocument(doc.path).find("t1")[1].exons) == 1
 
 
 def test_journal_is_a_readable_record(doc):
     doc.delete_exon("t1", 0)
-    rows = [json.loads(x) for x in doc.journal.read_text().splitlines()]
+    rows = [json.loads(x) for x in doc.journal.text().splitlines()]
     assert [r["kind"] for r in rows] == ["saved", "edit"]
     assert rows[1]["label"] == "Delete exon" and rows[1]["time"]
     assert rows[1]["after"]["g1"]["transcripts"][0]["exons"] == [[25, 36]]
@@ -858,3 +861,34 @@ def test_te_overlap_names_the_main_te_type(tmp_path):
                 if x.text.startswith("Overlaps TE")]
     nc = gm.Transcript("n", strand="+", kind="ncRNA", exons=[(1100, 1300)])
     assert gm.te_overlap(nc, hits).text == "Overlaps TE: 100% of exons (LTR/Ty3_gypsy)"
+
+
+def test_the_edit_history_is_in_the_gvcs_file(doc):
+    """qian 2026-11-30: one SQLite file for the history, alone or in a team: the
+    edits are rows in <file>.gvcs; an old <file>.journal is read in once."""
+    doc.delete_exon("t1", 0)
+    assert doc.journal.path.name == doc.path.name + ".gvcs" and doc.journal.exists()
+    assert not doc.path.with_name(doc.path.name + ".journal").exists()
+    # an old journal file (as before 2026-11-30) comes in, then is gone
+    text = doc.journal.text()
+    doc.journal.path.unlink()
+    old = doc.path.with_name(doc.path.name + ".journal")
+    old.write_text(text)
+    again = gm.GeneDocument(doc.path)
+    assert not old.exists() and again.journal.exists()
+    assert len(again.find("t1")[1].exons) == 1 and again.can_undo()
+
+
+def test_a_team_repository_and_the_edit_history_share_the_file(doc):
+    """The team's save points (genome_vcs) and the edit rows live side by side; a
+    curator's history file becomes the team's file at Start a team."""
+    from genome_vcs.repository import Repository
+
+    doc.delete_exon("t1", 0)
+    doc.save()
+    repo = Repository.init(doc.path, "Anna")      # adopts the history file
+    assert repo.path == doc.journal.path and repo.log()
+    repo.close()
+    again = gm.GeneDocument(doc.path)
+    assert again.can_undo() and again.undo() == "Delete exon"
+    assert Repository.find(doc.path) is not None

@@ -157,7 +157,8 @@ def test_tools_menu_exports_the_edited_repeats_as_plain_features(qapp, tmp_path,
     m = WindowManager()
     assert m.open_reference(fa)
     win = m.windows[0]
-    assert "Export curated features…" in [a.text() for a in win.tools_menu.actions()]
+    # in Curation › Export, not Tools (qian 2026-11-30)
+    assert "Export curated features…" not in [a.text() for a in win.tools_menu.actions()]
     at.export_plain_features(win)                       # nothing open for editing yet
     assert "No repeat or feature annotation" in said[-1]
     win.panel._load_tracks([src])
@@ -177,7 +178,10 @@ def test_tools_menu_exports_the_edited_repeats_as_plain_features(qapp, tmp_path,
     out = tmp_path / "plain.gff3"
     monkeypatch.setattr(QFileDialog, "getSaveFileName",
                         staticmethod(lambda *a, **k: (str(out), "")))
-    at.export_plain_features(win)
+    win.panel.genes.fill_menu(win.curation_menu)
+    exp = next(a.menu() for a in win.curation_menu.actions() if a.text() == "Export")
+    act = next(a for a in exp.actions() if a.text() == "Export repeats as plain features…")
+    act.trigger()
     assert "3 features written" in said[-1]
     rows = [ln.split("\t") for ln in out.read_text().splitlines() if not ln.startswith("#")]
     assert rows[0][3:5] == ["101", "950"] and len(rows) == 3

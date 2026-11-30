@@ -5,9 +5,11 @@ The file being curated is a working copy (``<name>.curated.gff3``); the annotati
 came from is never touched. A gene nobody edited is written back line for line, and
 everything that is not a gene model (repeats, regions, comments) stays where it was.
 
-Every edit is also added to ``<working copy>.journal``, one JSON line each, with the
-genes before and after it. That file is the record of what was changed; when the app
-stops before a save, the edits in it are put back on the next open.
+Every edit is also added to the edit history, a table in ``<working copy>.gvcs``
+(SQLite: the same file a team uses for its save points; qian 2026-11-30), one JSON
+row each, with the genes before and after it. That is the record of what was changed
+(Undo, History of this gene); when the app stops before a save, the edits in it are
+put back on the next open. An old ``<working copy>.journal`` is read into it once.
 
 Coordinates are 0-based, end exclusive, as in ``TrackItem``. Nothing here uses Qt.
 """
@@ -21,6 +23,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import tempfile
 import time
 from bisect import bisect_right
@@ -61,7 +64,8 @@ ANNOTATION_TYPES = (
 MIN_INTRON = 10            # Make intron: the shortest intron it makes
 CURATED_SUFFIX = ".curated.gff3"
 TRACK_SUFFIX = "(editing)"
-JOURNAL_SUFFIX = ".journal"
+JOURNAL_SUFFIX = ".gvcs"             # the edit history lives here (SQLite)
+OLD_JOURNAL_SUFFIX = ".journal"      # one JSON line per edit, before 2026-11-30
 GENE_TYPES = {"gene", "pseudogene", "ncrna_gene", "transposable_element_gene"}
 TRANSCRIPT_TYPES = {"mrna", "transcript", "ncrna", "lnc_rna", "lncrna", "mirna", "snrna",
                     "snorna", "trna", "rrna", "primary_transcript", "pseudogenic_transcript"}
@@ -643,7 +647,7 @@ class GeneDocument:
         self.after_edit = None
         self.on_seq: dict[str, dict[str, None]] = {}       # sequence -> its genes
         self._new_serial = 0
-        self.journal = self.path.with_name(self.path.name + JOURNAL_SUFFIX) if journal else None
+        self.journal = EditLog(self.path) if journal else None
         say = progress or (lambda status, frac: None)
         say("Reading…", 0.0)
         data = self._read_bytes()
@@ -1588,37 +1592,32 @@ class GeneDocument:
     def _log(self, entry: dict) -> None:
         if self.journal is None:
             return
-        fresh = not self.journal.exists()
         try:
-            with self.journal.open("a", encoding="utf-8") as fh:
-                if fresh:
-                    fh.write(json.dumps({"kind": "saved", "sha1": self.digest,
-                                         "time": _now()}) + "\n")
-                fh.write(json.dumps(entry) + "\n")
-                fh.flush()
-                os.fsync(fh.fileno())
-        except OSError as exc:
+            first = [] if self.journal.exists() else \
+                [{"kind": "saved", "sha1": self.digest, "time": _now()}]
+            self.journal.append(first + [entry])
+        except (OSError, sqlite3.Error) as exc:
             self.warnings.append(f"Could not write {self.journal.name}: {exc}")
 
     def _restore(self) -> None:
         """Back to where the journal stops: the undo history, and edits never saved."""
-        if not self.journal.is_file():
-            return
-        entries: list[dict] = []
         try:
-            for ln in self.journal.read_text(encoding="utf-8").splitlines():
-                try:
-                    entries.append(json.loads(ln))
-                except ValueError:
-                    pass                   # the last line of a run that stopped mid-write
-        except OSError:
+            self.journal.take_old_journal()
+            if not self.journal.exists():
+                return
+            entries = self.journal.entries()
+        except (OSError, sqlite3.Error):
+            return
+        if not entries:
             return
         marks = [i for i, e in enumerate(entries) if e.get("kind") == "saved"]
         if not marks or entries[marks[-1]].get("sha1") != self.digest:
-            aside = self.journal.with_name(self.journal.name + ".old")
-            os.replace(self.journal, aside)
+            try:
+                self.journal.set_aside()
+            except (OSError, sqlite3.Error):
+                return
             self.warnings.append(f"{self.path.name} was changed outside GenomeBrowser, so its "
-                                 f"edit history was set aside as {aside.name}.")
+                                 f"edit history was set aside (kept in {self.journal.name}).")
             return
         last = marks[-1]
         for i, e in enumerate(entries):
@@ -1653,6 +1652,104 @@ class GeneDocument:
 
 def _now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%S")
+
+
+class EditLog:
+    """The edit history of a working copy: rows of table ``edit_log`` in
+    ``<working copy>.gvcs`` (SQLite; qian 2026-11-30: the same file the team's
+    save points use, so a curator alone and a team keep one history). The file is
+    made at the first edit. An old ``<working copy>.journal`` is read in once."""
+
+    TABLE = "edit_log"
+    ASIDE = "edit_log_aside"
+
+    def __init__(self, working: Path) -> None:
+        self.working = Path(working)
+        self.path = self.working.with_name(self.working.name + JOURNAL_SUFFIX)
+        self.old = self.working.with_name(self.working.name + OLD_JOURNAL_SUFFIX)
+        self.name = self.path.name
+
+    def _db(self):
+        con = sqlite3.connect(str(self.path), timeout=30, isolation_level=None)
+        con.execute("PRAGMA journal_mode=DELETE")     # as genome_vcs (network drives)
+        con.execute(f"CREATE TABLE IF NOT EXISTS {self.TABLE}("
+                    "seq INTEGER PRIMARY KEY AUTOINCREMENT, entry TEXT NOT NULL)")
+        con.execute(f"CREATE TABLE IF NOT EXISTS {self.ASIDE}("
+                    "seq INTEGER PRIMARY KEY AUTOINCREMENT, aside TEXT NOT NULL, "
+                    "entry TEXT NOT NULL)")
+        return con
+
+    def exists(self) -> bool:
+        """Any edit recorded."""
+        if not self.path.is_file():
+            return False
+        con = sqlite3.connect(str(self.path), timeout=30)
+        try:
+            got = con.execute("SELECT name FROM sqlite_master WHERE type='table' AND "
+                              "name=?", (self.TABLE,)).fetchone()
+            return bool(got) and bool(con.execute(
+                f"SELECT 1 FROM {self.TABLE} LIMIT 1").fetchone())
+        finally:
+            con.close()
+
+    def append(self, entries: list[dict]) -> None:
+        con = self._db()
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            con.executemany(f"INSERT INTO {self.TABLE}(entry) VALUES (?)",
+                            [(json.dumps(e),) for e in entries])
+            con.execute("COMMIT")
+        finally:
+            con.close()
+
+    def entries(self) -> list[dict]:
+        con = self._db()
+        try:
+            rows = con.execute(f"SELECT entry FROM {self.TABLE} ORDER BY seq").fetchall()
+        finally:
+            con.close()
+        out = []
+        for (text,) in rows:
+            try:
+                out.append(json.loads(text))
+            except ValueError:
+                pass
+        return out
+
+    def set_aside(self) -> None:
+        """The file was changed elsewhere: the history no longer fits it; kept in the
+        aside table, the history starts again."""
+        con = self._db()
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            con.execute(f"INSERT INTO {self.ASIDE}(aside, entry) SELECT ?, entry FROM "
+                        f"{self.TABLE} ORDER BY seq", (_now(),))
+            con.execute(f"DELETE FROM {self.TABLE}")
+            con.execute("COMMIT")
+        finally:
+            con.close()
+
+    def take_old_journal(self) -> bool:
+        """An old <file>.journal (one JSON line per edit) read in, then removed."""
+        if not self.old.is_file() or self.exists():
+            return False
+        rows = []
+        for ln in self.old.read_text(encoding="utf-8").splitlines():
+            try:
+                rows.append(json.loads(ln))
+            except ValueError:
+                pass                   # the last line of a run that stopped mid-write
+        if rows:
+            self.append(rows)
+        try:
+            self.old.unlink()
+        except OSError:
+            pass
+        return True
+
+    def text(self) -> str:
+        """The history as JSON lines (to read or send)."""
+        return "".join(json.dumps(e) + "\n" for e in self.entries())
 
 
 def clean_id(text: str) -> str:

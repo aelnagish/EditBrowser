@@ -201,7 +201,7 @@ def open_region_stats(window) -> None:
 
 
 def export_plain_features(window) -> None:
-    """Tools > Export curated features…: the edited repeat / satellite / TE track as
+    """Curation › Export › Export repeats as plain features…: the edited repeat / satellite / TE track as
     a file of plain features again (one line each), as it is on disk now."""
     from pathlib import Path
 
@@ -214,9 +214,9 @@ def export_plain_features(window) -> None:
               if getattr(t, "editable", False) and fc.is_wrapped(t.path)] if panel else []
     if not tracks:
         QMessageBox.information(
-            window, "Export curated features",
+            window, "Export repeats as plain features",
             "No repeat or feature annotation is open for editing.\n\nOpen one with "
-            "Curate > Edit, then export it from here. Gene models are saved as they "
+            "Curate > Edit, then export it from Curation › Export. Gene models are saved as they "
             "are and need no export.")
         return
     t = tracks[0]
@@ -225,17 +225,17 @@ def export_plain_features(window) -> None:
         doc.save()                                  # what is exported is what is shown
     start = str(Path(t.path).with_name(
         Path(t.path).name.replace(".curated.gff3", ".curated.plain.gff3")))
-    path, _ = QFileDialog.getSaveFileName(window, "Export curated features", start,
+    path, _ = QFileDialog.getSaveFileName(window, "Export repeats as plain features", start,
                                           "GFF3 (*.gff3 *.gff);;All files (*)")
     if not path:
         return
     try:
         n = fc.unwrap_features(t.path, Path(path))
     except OSError as exc:
-        QMessageBox.warning(window, "Export curated features",
+        QMessageBox.warning(window, "Export repeats as plain features",
                             f"Could not write {path}:\n{exc}")
         return
-    QMessageBox.information(window, "Export curated features",
+    QMessageBox.information(window, "Export repeats as plain features",
                             f"{n:,} features written to {Path(path).name}.")
 
 
@@ -375,7 +375,3 @@ def add_tool_actions(window, menu) -> None:
                          lambda: export_region_figures(window))
     act.setToolTip("Draw the view for every region of a BED file and save each as "
                    "PNG, PDF or SVG")
-    menu.addSeparator()
-    act = menu.addAction("Export curated features…", lambda: export_plain_features(window))
-    act.setToolTip("Save an edited repeat, satellite or TE annotation as plain "
-                   "features, one line each")

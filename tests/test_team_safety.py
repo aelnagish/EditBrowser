@@ -550,6 +550,12 @@ def test_join_window_shows_both_places_and_checks_them(qapp, tmp_path, monkeypat
     d.rows["folder"][0].setText(os.path.dirname(shared))        # the shared folder
     assert not d.ok.isEnabled() and "shared folder" in d.rows["folder"][1].text()
     d.rows["folder"][0].setText(str(tmp_path / "alice" / "copy"))  # her copy is there
+    # her own copy of this team: opened again, not refused (qian 2026-11-29)
+    assert d.ok.isEnabled() and "already here" in d.rows["folder"][1].text()
+    assert d.ok.text() == "Open my copy" and d.existing[1] == "Alice"
+    (tmp_path / "other").mkdir()
+    (tmp_path / "other" / "notes.txt").write_text("x")
+    d.rows["folder"][0].setText(str(tmp_path / "other"))          # someone's files
     assert not d.ok.isEnabled() and "not empty" in d.rows["folder"][1].text()
     d.rows["folder"][0].setText(str(tmp_path / "carol"))      # missing: create it first
     assert not d.ok.isEnabled() and "does not exist" in d.rows["folder"][1].text()

@@ -395,6 +395,28 @@ class TeamMore(TeamSafety):
             tabs.updateGeometry()
             tabs.update()
 
+    def badge_follows_track(self) -> None:
+        """No number on the Team tab unless the edited track is in a team (qian
+        2026-11-30: "Team (2)" stayed after switching to a copy with no team). Cheap:
+        called on every refresh of the editor; the count itself is _update_badge."""
+        try:
+            t = self.editor.track()
+            repo = self.repo(t) if t is not None else None
+            if repo is not None and repo.remote:
+                return
+            rail = getattr(self.owner, "_rail", None)
+            tabs = getattr(rail, "side_tabs", None)
+            if tabs is None:
+                return
+            i = rail.page_keys().index("team")
+            if tabs.names[i] != "Team":
+                tabs.names[i] = "Team"
+                tabs.updateGeometry()
+                tabs.update()
+        except (VCSError, OSError, sqlite3.Error, ValueError, AttributeError,
+                RuntimeError):
+            pass
+
     def _news_seen_key(self, repo) -> str:
         return f"team/news_seen/{repo.path}"
 
@@ -1722,6 +1744,63 @@ class TeamMore(TeamSafety):
         canvas = self.editor.canvas
         canvas.remove_tracks([i for i, x in enumerate(canvas.tracks) if x in tracks])
         return True
+
+    def edit_copy(self, source, target):
+        """The file "View and edit" opens for ``source``. The working copy that is
+        there is used again, but one that belongs to a team is never opened without
+        asking (qian 2026-11-30: an old team copy in the folder put the window into
+        that team). The question offers a new copy of your own; None: cancelled."""
+        source, target = Path(source), Path(target)
+        team = self._team_copy(target)
+        if team is None:
+            return target
+        solo = self._solo_copy(source, target)
+        user, remote = team
+        box = QMessageBox(self.owner)
+        box.setWindowTitle("Load annotation")
+        box.setText(f"{target.name} belongs to a team")
+        box.setInformativeText(
+            f"This folder already holds a working copy from team work (member "
+            f"{user or '?'}, shared file {Path(remote).name}). Opening it continues "
+            "in that team.\n\n"
+            f"To edit on your own, use a new copy, {solo.name}. The team copy is "
+            "not changed.")
+        own = box.addButton("Edit a new copy", QMessageBox.ButtonRole.AcceptRole)
+        old = box.addButton("Open the team copy", QMessageBox.ButtonRole.ActionRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.exec()
+        got = box.clickedButton()
+        if got is own:
+            return solo
+        if got is old:
+            return target
+        return None
+
+    @staticmethod
+    def _team_copy(target: Path):
+        """(member, shared file) when ``target`` is a local copy of a team."""
+        from genomebrowser.widgets.team_ui import TeamMenu
+
+        try:
+            if not Path(target).exists():
+                return None
+            for path, user, remote in TeamMenu._copies_in(Path(target).parent):
+                if path == Path(target) and remote:
+                    return user, remote
+        except (OSError, VCSError, sqlite3.Error):
+            pass
+        return None
+
+    def _solo_copy(self, source: Path, target: Path) -> Path:
+        """A working copy name beside ``target`` that is not a team's:
+        ann.curated.gff3 gives ann.solo.curated.gff3 (then solo2, solo3)."""
+        name = target.name
+        cut = name.index(".curated.") if ".curated." in name else len(Path(name).stem)
+        for n in range(1, 100):
+            p = target.with_name(f"{name[:cut]}.solo{'' if n == 1 else n}{name[cut:]}")
+            if self._team_copy(p) is None:
+                return p
+        return p
 
     def fill_copy_entries(self, menu, t, item) -> None:
         """Right-click on a gene of another GFF track: Copy to edit track (as a new

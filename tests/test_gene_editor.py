@@ -402,9 +402,25 @@ def test_window_has_one_curation_menu(qapp, browser, tmp_path):
     win.panel.genes.fill_menu(win.curation_menu)
     titles = [a.text() for a in win.curation_menu.actions()]
     for want in ("Approve", "Problem…", "Confirm", "Return to the curator…",
-                 "Next gene", "Previous gene", "Exon", "CDS", "Proteins",
-                 "Colour key…", "Join a team…"):
+                 "Next gene", "Previous gene", "Go to", "Exon", "CDS", "Transcript",
+                 "Gene", "Copy sequence", "Show domains from InterProScan…",
+                 "Export", "Join a team…"):
         assert want in titles, (want, titles)
+    # in groups (qian 2026-11-29): short enough not to scroll
+    assert len([x for x in titles if x]) <= 24, titles
+    assert "Edit" not in titles          # its entries are in the menu (qian 2026-11-30)
+    sub = {a.text(): [x.text() for x in a.menu().actions()]
+           for a in win.curation_menu.actions() if a.menu() is not None}
+    # no Checks submenu, Colour key or TE overlap entry (qian 2026-11-30); the
+    # proteins are exported from Export
+    assert "Checks" not in titles and "Colour key…" not in titles
+    assert not any(x.startswith("TE overlap") for x in titles)
+    assert "Export proteins…" in sub["Export"]
+    # no This gene submenu: History of this gene in the menu, Exons and history
+    # only on the right-click (qian 2026-11-30)
+    assert "This gene" not in titles and "Exons and history…" not in titles
+    assert "History of this gene…" in titles
+    assert "Show history models" in titles              # qian 2026-11-30
     # one entry per command
     named = [x for x in titles if x]
     assert len(named) == len(set(named)), named
@@ -412,9 +428,8 @@ def test_window_has_one_curation_menu(qapp, browser, tmp_path):
     assert "Next gene to look at" not in titles        # removed (qian 2026-11-25)
     # BUSCO is under Tools (qian 2026-11-29)
     tools = [a.text() for a in win.tools_menu.actions()]
-    assert "BUSCO genes…" in tools
-    prot = next(a.menu() for a in win.curation_menu.actions() if a.text() == "Proteins")
-    assert "BUSCO genes…" not in [a.text() for a in prot.actions()]
+    assert "BUSCO…" in tools                            # renamed (qian 2026-11-30)
+    assert "BUSCO…" not in titles
     win.close()
 
 
@@ -2421,3 +2436,33 @@ def test_curate_page_says_how_to_start_without_an_editing_track(qapp, tmp_path):
         assert g.empty.isHidden() and not g.panel.isHidden()
     finally:
         panel.close()
+
+
+def test_history_of_this_gene_lists_each_change_in_detail(qapp, browser):
+    """qian 2026-11-30: History of this gene shows what each change did (not only who
+    and when), read only: no Restore, Export or Report."""
+    from PySide6.QtWidgets import QPushButton
+
+    from genomebrowser.widgets import gene_history as gh
+
+    e = browser.genes
+    t = e.track()
+    e.go_to_transcript("t1")
+    tr = t.doc.genes["g1"].transcripts[0]
+    a, b = tr.parts()[0][0], tr.parts()[-1][1]
+    e.run(lambda: t.doc.set_cds("t1", a + 99, b - 98), t)
+    assert e.team.state()["enabled"]["gene"]         # outside a team too
+    e.team.gene_history()
+    d = e.__dict__["_gene_history_dlg"]
+    try:
+        assert d.windowTitle() == "History of GeneA"
+        assert d.steps and d.steps[0].kind == "edit"
+        assert any("CDS" in x for x in d.steps[0].changes), d.steps[0].changes
+        text = d.view.toPlainText()
+        assert "CDS" in text
+        buttons = [x.text() for x in d.findChildren(QPushButton)]
+        assert buttons == ["Close"], buttons
+    finally:
+        d.close()
+    steps = gh.steps_for(e, t, "g2")                # never edited
+    assert steps == [] and "No change recorded" in gh.steps_html(steps, "#888")

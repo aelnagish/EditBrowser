@@ -136,6 +136,8 @@ def test_team_questions_answer_the_two_asked_and_use_no_dot_separator():
     assert any("same gene at the same time" in q for q in questions)
     assert any("deleted many genes" in q for q in questions)
     assert any("lines in History" in q for q in questions)      # the tree (qian)
+    # solo curation first, a team later (qian 2026-11-30)
+    assert any("curated some genes alone" in q for q in questions)
     assert any("splits" in q for q in questions) and any("join" in q for q in questions)
     assert all(q.endswith("?") and a for q, a in qa)
     assert not any("·" in q + a for q, a in qa)

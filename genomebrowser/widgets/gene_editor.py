@@ -1386,7 +1386,6 @@ class GeneList(QWidget):
         e.go_to_transcript(tid)
         e._update_actions()
         menu = QMenu(self.view)
-        menu.addAction("Exons and history…", self.panel.show_details)
         e._status_menu(menu)
         copy = menu.addMenu("Copy sequence")
         for label, kind in (("Genomic", "genomic"), ("cDNA (spliced)", "exon"),
@@ -1899,19 +1898,24 @@ class GenePanel(QWidget):
 
     # ---- in the Curation menu of the window -----------------------------------------
 
-    def fill_menu_entries(self, menu: QMenu) -> None:
-        """What the panel adds to the Curation menu: exons and history, the TE share,
-        the colour key and the protein checks."""
-        e = self.editor
-        t = e.track()
+    def fill_gene_entries(self, menu: QMenu) -> None:
+        """Curation › This gene: its exons and the history of its edits (in a team
+        also its team history, from the window's Team history button)."""
+        t = self.editor.track()
         act = menu.addAction("Exons and history…", self.show_details)
         act.setEnabled(t is not None and (t.primary() is not None or bool(t.genes_sel)))
-        pct = round(100 * te_overlap_share())
-        act = menu.addAction(f"TE overlap: ✕ at {pct}% of CDS…" if pct
-                             else "TE overlap: off…", self.ask_te_share)
-        act.setToolTip("With a RepeatMasker .out track loaded, a transcript whose CDS "
-                       "(exons when it has none) TEs cover this much gets a ✕")
-        menu.addAction("Colour key…", self.show_key)
+
+    def fill_menu_entries(self, menu: QMenu) -> None:
+        """What the panel adds to the Curation menu itself (qian 2026-11-30: no Checks
+        submenu, no Colour key (Help has it) and no TE overlap entry; Export proteins…
+        is in Export, see fill_export_entries): the InterProScan domains."""
+        e = self.editor
+        t = e.track()
+        act = menu.addAction("Show domains from InterProScan…", e.load_domains)
+        act.setEnabled(t is not None)
+        act.setToolTip("Read InterProScan's TSV for the exported proteins: the domains "
+                       "show as a track over the exons, and an edit that loses one gets "
+                       "a ✕")
         kept = str(QSettings().value(_LOAD_MODE_KEY, "") or "")
         if kept in ("edit", "view"):
             # "Don't ask again" was ticked when an annotation was opened
@@ -1920,15 +1924,27 @@ class GenePanel(QWidget):
             act.setToolTip("Annotations now open "
                            + ("for viewing and editing" if kept == "edit" else "for viewing only")
                            + " without asking")
-        prot = menu.addMenu("Proteins")
-        act = prot.addAction("Export proteins…", e.export_proteins)
+
+    def fill_export_entries(self, menu: QMenu) -> None:
+        """Curation › Export: the proteins (for InterProScan or BUSCO)."""
+        t = self.editor.track()
+        act = menu.addAction("Export proteins…", self.editor.export_proteins)
         act.setEnabled(t is not None)
         act.setToolTip("Every transcript with a CDS as a protein FASTA, named by "
-                       "transcript ID: the input for InterProScan")
-        act = prot.addAction("Show domains from InterProScan…", e.load_domains)
-        act.setEnabled(t is not None)
-        act.setToolTip("Read InterProScan's TSV for those proteins: the domains show "
-                       "as a track over the exons, and an edit that loses one gets a ✕")
+                       "transcript ID: the input for InterProScan or BUSCO")
+        # an edited repeat / satellite / TE annotation as plain features (was Tools ›
+        # Export curated features…, qian 2026-11-30); only when one is open
+        from genomebrowser.backends import feature_curation as fc
+
+        if any(getattr(x, "editable", False) and fc.is_wrapped(x.path)
+               for x in getattr(self.editor.canvas, "tracks", [])):
+            from genomebrowser.widgets import analysis_tools as at
+
+            win = self.editor.owner.window()
+            act = menu.addAction("Export repeats as plain features…",
+                                 lambda: at.export_plain_features(win))
+            act.setToolTip("Save the edited repeat, satellite or TE annotation as "
+                           "plain features, one line each")
 
     def show_key(self) -> None:
         from genomebrowser.widgets import dialogs
@@ -1952,8 +1968,8 @@ class GenePanel(QWidget):
         self.legend.setText(
             "The state is the shape; the colour only adds the verdict."
             f"<br><span style='color:{green}'>○</span> approved"
-            f"; <span style='color:{red}'>✕</span> no read support or a splice site"
-            " not canonical" f"; <span style='color:{minor}'>□</span> alternative splice"
+            f"; <span style='color:{red}'>✕</span> no read support, a splice site"
+            " not canonical, a CDS problem or too much TE in the CDS" f"; <span style='color:{minor}'>□</span> alternative splice"
             " site (GC-AG / AT-AC) or UTR not right"
             f"; <span style='color:{red}'>⊗</span> approved although a check fails"
             "; △ the gene has other isoforms; grey dot: the rest"
@@ -1984,7 +2000,7 @@ class GenePanel(QWidget):
                 compact=False)
 
     def ask_te_share(self) -> None:
-        """Curation › TE overlap…: the share of the CDS TEs may cover (0 = off)."""
+        """The TE overlap setting: the share of the CDS TEs may cover (0 = off)."""
         try:
             now = round(100 * te_overlap_share())
             pct, ok = QInputDialog.getInt(
@@ -2864,7 +2880,7 @@ _LOAD_MODE_KEY = "gene_editor/load_mode"   # "edit" / "view": "Don't ask again" 
 
 def te_overlap_share() -> float:
     """The share of a transcript's CDS that TEs may cover before the ✕ "Overlaps TE"
-    check fires (Curation › TE overlap…; 0 = off)."""
+    check fires (QSettings, default 30%; 0 = off)."""
     try:
         pct = int(QSettings().value(_TE_SHARE_KEY, round(100 * gm.TE_OVERLAP_SHARE),
                                     type=int))
@@ -3379,6 +3395,7 @@ class GeneEditor(QObject):
             team_section.holder.setVisible(True)
             if team_section.body.isVisible():
                 self.team_panel.refresh()
+        self.team.badge_follows_track()     # no "Team (N)" outside a team
         if track is not None:
             # the blocks band shows from the start, not only once Team was opened
             self.team.ensure_blocks(track)
@@ -3506,6 +3523,10 @@ class GeneEditor(QObject):
     def _working_copy(self, source: Path) -> Path | None:
         target = gm.curated_path(source)
         if any(t.path == target for t in self.tracks()):
+            return None
+        # a copy left by team work is not opened without asking (qian 2026-11-30)
+        target = self.team.edit_copy(source, target)
+        if target is None or any(t.path == target for t in self.tracks()):
             return None
         try:
             try:
@@ -4766,7 +4787,7 @@ class GeneEditor(QObject):
     # menus --------------------------------------------------------------------
 
     def export_proteins(self, path=None) -> Path | None:
-        """Curation › Proteins › Export proteins…: the edit track's proteins as FASTA."""
+        """Curation › Export › Export proteins…: the edit track's proteins as FASTA."""
         from genomebrowser.backends import protein_domains
 
         t = self.track()
@@ -4793,7 +4814,7 @@ class GeneEditor(QObject):
                 f"{n:,} proteins written to {Path(path).name}.\n\nRun InterProScan on "
                 "it (for example interproscan.sh -i proteins.fa -f tsv -appl Pfam,Phobius), "
                 "then "
-                "Curation › Proteins › Show domains from InterProScan….")
+                "Curation › Show domains from InterProScan….")
         return Path(path)
 
     def check_busco(self, path=None, wait: bool = False):
@@ -4803,13 +4824,13 @@ class GeneEditor(QObject):
         return busco_run.check_busco(self, path, wait=wait)
 
     def open_busco(self):
-        """Tools › BUSCO genes…: the BUSCO window."""
+        """Tools › BUSCO…: the BUSCO window."""
         from genomebrowser.widgets import busco_run
 
         return busco_run.open_window(self)
 
     def load_domains(self, path=None) -> Path | None:
-        """Curation › Proteins › Show domains from InterProScan…: match the TSV with
+        """Curation › Show domains from InterProScan…: match the TSV with
         the edit track's transcripts and open the domains as a track."""
         from genomebrowser.backends import protein_domains
 
@@ -4837,7 +4858,7 @@ class GeneEditor(QObject):
                 self.owner, "Protein domains",
                 "No protein in the file matches a transcript here (by ID and sequence)."
                 f"\n\n{got.missing:,} IDs not found; {got.changed:,} changed since. Export "
-                "the proteins with Curation › Proteins › Export proteins… and run "
+                "the proteins with Curation › Export › Export proteins… and run "
                 "InterProScan on that file.")
             return None
         name = path.name
@@ -5012,9 +5033,7 @@ class GeneEditor(QObject):
         for label, kind in (("Genomic", "genomic"), ("cDNA (spliced)", "exon"),
                             ("CDS", "cds"), ("Protein", "protein")):
             copy.addAction(label, lambda k=kind: self.copy_sequence(k))
-        go = menu.addMenu("Go to")
-        self._add(go, "edge_prev", "edge_next", "", "tx_prev", "tx_next")
-        self._add(menu, "paste")
+        self._add(menu, "", "paste")
 
     def _types_menu(self, menu: QMenu) -> None:
         """Change annotation type: the gene's type and its transcripts', ticked as now."""
@@ -5088,35 +5107,68 @@ class GeneEditor(QObject):
         QGuiApplication.clipboard().setText(f">{g.id}\n{seq}\n")
 
     def fill_menu(self, menu: QMenu) -> None:
-        """The Curation menu of the window (Genes and Curation merged, qian
-        2026-11-29): undo; the gene's status, comment, history and Next / Previous;
-        the edits; the checks; saving; then the team."""
+        """The Curation menu of the window (Genes and Curation merged, then put in
+        groups, qian 2026-11-29): what is used most at the top (undo, the gene's
+        status, Next / Previous), the edits (Exon, CDS, Transcript, Gene, Copy
+        sequence; never hidden in an Edit submenu, qian 2026-11-30), then This gene,
+        Checks, Save, Export and Team. The actions keep their shortcuts in a submenu too."""
         self.canvas.track_menu_bp = None
         self._update_actions()
         menu.clear()
-        self._add(menu, "undo", "redo", "")
         team = getattr(self, "team", None)
-        if team is not None:
-            team.fill_curation(menu, part="gene")
-        else:
-            self._status_entries(menu)
-            self._add(menu, "", "next", "prev")
-        menu.addSeparator()
-        self._fill_commands(menu)
-        menu.addSeparator()
-        self.panel.fill_menu_entries(menu)
-        menu.addSeparator()
         in_team = False
         if team is not None:
             try:
                 in_team = team.state()["repo"] is not None
-            except Exception:  # noqa: BLE001 - only the export entry depends on it
+            except Exception:  # noqa: BLE001 - only the export entries depend on it
                 in_team = False
-        # in a team, the team's Export GFF3… (below) is the one export of the whole
-        self._add(menu, "save", *(() if in_team else ("save_as",)), "export")
+        self._add(menu, "undo", "redo", "")
+        if team is not None:
+            team.fill_curation(menu, part="status")
+        else:
+            self._status_entries(menu)
+        self._add(menu, "", "next", "prev")
+        go = menu.addMenu("Go to")
+        self._add(go, "edge_prev", "edge_next", "", "tx_prev", "tx_next")
+        menu.addSeparator()
+        self._fill_commands(menu)       # in the menu itself, not under Edit (qian 11-30)
+        menu.addSeparator()
+        # the gene's comment and history in the menu itself (qian 2026-11-30: no
+        # This gene submenu, no Exons and history)
+        if team is not None:
+            team.fill_curation(menu, part="notes")
+            self._history_models_entry(menu, team)
+        self.panel.fill_menu_entries(menu)
+        menu.addSeparator()
+        self._add(menu, "save")
+        out = menu.addMenu("Export")
+        if in_team:
+            team.fill_curation(out, part="export")    # the one export of the whole
+        else:
+            self._add(out, "save_as")
+        self._add(out, "export")
+        out.addSeparator()
+        self.panel.fill_export_entries(out)
         if team is not None:
             menu.addSeparator()
-            team.fill_curation(menu, part="team")
+            if in_team:
+                team.fill_curation(menu.addMenu("Team"), part="team")
+            else:
+                team.fill_curation(menu, part="team")   # Start / Join / Make a team
+
+    def _history_models_entry(self, menu: QMenu, team) -> None:
+        """Show / Hide history models of the selected gene (qian 2026-11-30: in the
+        Curation menu too, not only on the right-click); in a team."""
+        t = self.track()
+        got = t.primary() if t is not None else None
+        gid = (t.genes_sel[0] if t.genes_sel else got[0].id if got else None) \
+            if t is not None else None
+        showing = bool(gid) and gid in t.__dict__.get("history_models", {})
+        act = menu.addAction("Hide history models" if showing else "Show history models",
+                             lambda: team.toggle_history_models(t, gid) if gid else None)
+        act.setToolTip("The gene's earlier versions drawn under it in grey, each named "
+                       "by its date and curator")
+        act.setEnabled(bool(gid) and team.repo(t) is not None)
 
     def fill_track_entries(self, menu: QMenu, i: int) -> None:
         """The entries of a track's own menu."""
@@ -5169,7 +5221,6 @@ class GeneEditor(QObject):
             self._update_actions()
             if it is not None:
                 menu.addAction("Details…", lambda: self._details(i, it))
-                menu.addAction("Exons and history…", self.panel.show_details)
                 gid = it.info["_gid"] if on_gene else it.info.get("Parent")
                 act = menu.addAction("Restore to original",
                                      lambda g=gid: self.restore_original(g))

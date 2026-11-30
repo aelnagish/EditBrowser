@@ -56,6 +56,29 @@ class Lineage:
     def describe(self, bid: str) -> str:
         return self.desc.get(bid) or bid
 
+    def expected(self, bid: str) -> int:
+        """The usual protein length: lengths_cutoff's mean, else the HMM's length
+        (LENG; a lineage without usable lengths showed "of 0", qian 2026-11-30)."""
+        mean = self.length.get(bid, (0.0, 1.0))[0]
+        if mean:
+            return int(mean)
+        got = _LENG.get((str(self.path), bid))
+        if got is None:
+            got = 0
+            try:
+                with open(self.hmm_path(bid), errors="replace") as fh:
+                    for _i, ln in zip(range(40), fh):
+                        if ln.startswith("LENG"):
+                            got = int(ln.split()[1])
+                            break
+            except (OSError, ValueError, IndexError):
+                got = 0
+            _LENG[(str(self.path), bid)] = got
+        return got
+
+
+_LENG: dict[tuple[str, str], int] = {}
+
 
 def is_lineage(path) -> bool:
     p = Path(path)
@@ -92,12 +115,18 @@ def read_lineage(path) -> Lineage:
     if lc.is_file():
         for ln in lc.read_text(errors="replace").splitlines():
             f = ln.split()
-            if len(f) >= 4:
-                try:
-                    sigma = float(f[2]) or 1.0
-                    length[f[0]] = (float(f[3]), sigma)
-                except ValueError:
-                    pass
+            # "id 0 sigma mean" (odb10); fewer columns: the last is the mean
+            try:
+                if len(f) >= 4:
+                    mean, sigma = float(f[3]), float(f[2]) or 1.0
+                elif len(f) == 3:
+                    mean, sigma = float(f[2]), float(f[1]) or 1.0
+                else:
+                    continue
+            except ValueError:
+                continue
+            if mean > 0:
+                length[f[0]] = (mean, sigma)
     desc: dict[str, str] = {}
     for name in ("links_to_ODB10.txt", "links_to_ODB12.txt"):
         lk = p / name
@@ -135,6 +164,13 @@ def load_hmm(lin: Lineage, bid: str):
 
         with HMMFile(str(lin.hmm_path(bid))) as fh:
             h = fh.read()
+        # odb12 files say NAME 100051 for 100051at4751.hmm (qian 2026-11-30: every
+        # BUSCO gene Missing): the hits must carry the lineage's ID
+        if _name(h.name) != bid:
+            try:
+                h.name = bid.encode()
+            except TypeError:
+                h.name = bid
         with _lock:
             _HMMS[key] = h
     return h
@@ -208,7 +244,12 @@ def search(lin: Lineage, proteins: dict[str, str], cpus: int = 0, progress=None,
                 continue
             tid = _name(hit.name)
             parts = [(d.env_from, d.env_to) for d in hit.domains]
-            m = Match(bid, float(hit.score), _union(parts), parts, plen.get(tid, 0))
+            if lin.length.get(bid):
+                n = _union(parts)
+            else:                    # odb12: BUSCO 6 counts the HMM positions covered
+                n = _union([(d.alignment.hmm_from, d.alignment.hmm_to)
+                            for d in hit.domains])
+            m = Match(bid, float(hit.score), n, parts, plen.get(tid, 0))
             old = best.get(tid)
             if old is None or m.score > old.score:      # one BUSCO per protein
                 best[tid] = m
@@ -239,9 +280,18 @@ def raw_score(lin: Lineage, bid: str, protein: str) -> float:
     return best
 
 
+HMM_COVER = 0.8      # odb12: complete when the match covers 80% of the HMM (BUSCO 6)
+DUP_SHARE = 0.85     # a copy scoring below 85% of the best one is not a duplicate
+
+
 def is_fragment(lin: Lineage, bid: str, length: int) -> bool:
+    """Too short: lengths_cutoff's mean and sigma (odb10), else, as BUSCO 6 does for
+    odb12, less than 80% of the HMM covered (``length`` is then that coverage)."""
     mean, sigma = lin.length.get(bid, (0.0, 1.0))
-    return bool(mean) and (length - mean) / sigma < -FRAGMENT_SIGMA
+    if mean:
+        return (length - mean) / sigma < -FRAGMENT_SIGMA
+    full = lin.expected(bid)
+    return bool(full) and length < HMM_COVER * full
 
 
 def is_too_long(lin: Lineage, bid: str, protein_len: int) -> bool:
@@ -288,6 +338,12 @@ def classify(lin: Lineage, matches: dict[str, Match], gene_of: dict[str, str]) -
         old = best.get(gid)
         if old is None or (m.score, m.length) > (old[1].score, old[1].length):
             best[gid] = (tid, m)
+    # as BUSCO: a gene scoring below 85% of the best one for its BUSCO is no copy
+    top: dict[str, float] = {}
+    for _tid, m in best.values():
+        top[m.busco] = max(top.get(m.busco, 0.0), m.score)
+    best = {gid: v for gid, v in best.items()
+            if v[1].score >= DUP_SHARE * top[v[1].busco]}
     complete: dict[str, list[tuple[float, str]]] = {}
     frags: dict[str, list[tuple[float, str]]] = {}
     for gid, (_tid, m) in best.items():
@@ -416,6 +472,15 @@ def state(t, fetch, k: Noted, lin):
     return st, got.length, len(protein)
 
 
+def partner_label(name_of: dict, gid: str, own: str) -> str:
+    """How a gene that holds the same BUSCO is named in a note: its name, or its
+    ID when the name is the same as this gene's (qian 2026-11-30: two copies on
+    scaffold_8 and scaffold_44 both named bgh00853 read as "also in" itself). One
+    word: the notes keep partners without spaces."""
+    name = name_of.get(gid, gid)
+    return gid if name == name_of.get(own, own) else name
+
+
 def check(t, fetch, table) -> list:
     """✕ for a BUSCO protein the transcript has: a fragment, much too long, also in
     another gene, or (after an edit) no longer found. An edited protein is searched
@@ -443,7 +508,7 @@ def check(t, fetch, table) -> list:
             out.append(Issue(f"{what} matches the genome here, but not this protein "
                              "(wrong exons or frame?)", None))
             continue
-        mean = int(lin.length.get(k.busco, (0, 1))[0]) if lin is not None else 0
+        mean = lin.expected(k.busco) if lin is not None else 0
         if status == "F":
             about = f" of about {mean}" if mean else ""
             out.append(Issue(f"{what} fragmented: the protein matches {length}{about} aa",
@@ -515,7 +580,8 @@ def results(doc, fetch, res: Result, prots: dict[str, str]) -> Done:
         if gid not in res.best or res.best[gid][1].busco != m.busco:
             continue            # the gene counts for another BUSCO (as BUSCO calls it)
         st = gene_status.get(gid) or ("F" if is_fragment(lin, m.busco, m.length) else "S")
-        partners = [name_of.get(x, x) for x in res.genes.get(m.busco, []) if x != gid] \
+        partners = [partner_label(name_of, x, gid)
+                    for x in res.genes.get(m.busco, []) if x != gid] \
             if st == "D" else []
         notes[tid] = encode_entry(m.busco, st, m.length, prots[tid], lin.describe(m.busco),
                                   partners, cds_key(t))
@@ -527,7 +593,7 @@ def results(doc, fetch, res: Result, prots: dict[str, str]) -> Done:
         attrs = (f"ID={ident};Name={escape(desc)};busco={escape(m.busco)};"
                  f"status={STATUS_NAMES.get(st, st)};protein={escape(tid)};"
                  f"score={m.score:.1f};matched={m.length}")
-        mean = lin.length.get(m.busco, (0, 1))[0]
+        mean = lin.expected(m.busco)
         if mean:
             attrs += f";expected={int(mean)}"
         parts = []
@@ -601,10 +667,34 @@ class Saved:
     genes: dict[str, list[str]]
     notes: dict[str, str]
     summary: str = ""
+    source: str = ""             # "genome mode, full_table.tsv" for a BUSCO run's output
+    ran_here: bool = False       # that run was started from GenomeBrowser
+
+    @property
+    def genome(self) -> bool:
+        """A check of the genome sequence (BUSCO genome mode), not of the models."""
+        return self.source.startswith("genome mode")
+
+    def label(self) -> str:
+        """What was checked and how, in words (qian 2026-11-30: always say whether a
+        result comes from the genome or from the gene models)."""
+        lin = f", {self.lineage.name}" if self.lineage is not None else ""
+        if self.genome:
+            how = ("BUSCO genome mode on the genome FASTA, run from GenomeBrowser"
+                   if self.ran_here else "imported BUSCO run, genome mode")
+            return f"Genome check{lin} ({how})"
+        if self.source.startswith("transcriptome"):
+            return f"Gene model check{lin} (imported BUSCO run, transcriptome mode)"
+        if self.source:
+            how = ("BUSCO protein mode, run from GenomeBrowser" if self.ran_here
+                   else "imported BUSCO run, protein mode")
+            return f"Gene model check{lin} ({how})"
+        return f"Gene model check{lin} (this track's proteins, searched in GenomeBrowser)"
 
 
 def read_saved(path) -> Saved:
-    lin_path, status, genes, notes, summary = None, {}, {}, {}, ""
+    lin_path, status, genes, notes, summary, source = None, {}, {}, {}, "", ""
+    here = False
     with open(path, errors="replace") as fh:
         for ln in fh:
             if not ln.startswith("#"):
@@ -619,8 +709,21 @@ def read_saved(path) -> Saved:
                 notes[f[1]] = f[2]
             elif ln.startswith("# BUSCO "):
                 summary = ln[2:].strip()
+            elif ln.startswith("# from a BUSCO run ("):
+                source = ln.strip()[len("# from a BUSCO run ("):].rstrip(")")
+            elif ln.startswith(RAN_HERE):
+                here = True
     return Saved(Path(path), lineage(lin_path) if lin_path else None, status, genes,
-                 notes, summary)
+                 notes, summary, source, here)
+
+
+RAN_HERE = "# run from GenomeBrowser"
+
+
+def result_name(lin_name: str, genome: bool) -> str:
+    """The lineage part of a results file name: a genome check is kept apart from a
+    check of the gene models (<annotation>.<lineage>[.genome].busco.gff3)."""
+    return f"{lin_name}.genome" if genome else lin_name
 
 
 @dataclass
@@ -754,7 +857,7 @@ class Live:
             else:
                 st, n, plen, gids = "M", 0, 0, []
             rows.append(Row(bid, lin.describe(bid), st, gids, n, plen,
-                            int(lin.length.get(bid, (0, 1))[0]),
+                            lin.expected(bid),
                             self.saved.status.get(bid, "")))
         self.rows = rows
         return rows
@@ -1005,3 +1108,316 @@ def read_candidates(path) -> dict[str, tuple[str, int, int, float, str]]:
     except OSError:
         return {}
     return out
+
+
+# ---------------------------------------------------------------- a BUSCO run's output
+
+FULL_STATUS = {"complete": "S", "duplicated": "D", "fragmented": "F", "missing": "M"}
+
+
+@dataclass
+class TableRow:
+    """One line of a BUSCO run's full_table.tsv."""
+    busco: str
+    status: str                   # S D F M
+    seq: str = ""                 # genome mode: the sequence; protein mode: protein ID
+    start: int = 0                # genome mode, 0-based
+    end: int = 0
+    strand: str = ""
+    score: float = 0.0
+    length: int = 0               # aa
+    desc: str = ""
+
+
+@dataclass
+class Table:
+    rows: list[TableRow]
+    lineage: str = ""             # leotiomycetes_odb10
+    genome_mode: bool = False
+    path: Path | None = None
+
+
+def find_full_table(path) -> Path | None:
+    """full_table.tsv in a BUSCO run folder (or the file itself)."""
+    p = Path(path)
+    if p.is_file():
+        return p
+    if p.is_dir():
+        got = sorted(p.glob("**/full_table*.tsv"), key=lambda x: len(x.parts))
+        return got[0] if got else None
+    return None
+
+
+def read_full_table(path) -> Table:
+    """A BUSCO run's full_table.tsv, genome mode (sequence, start, end, strand) or
+    protein mode (the protein's ID): BUSCO 5 writes either."""
+    import re
+
+    rows: list[TableRow] = []
+    lineage_name, cols = "", []
+    p = Path(path)
+    with open(p, errors="replace") as fh:
+        for ln in fh:
+            ln = ln.rstrip("\n")
+            if ln.startswith("#"):
+                m = re.search(r"lineage dataset is:\s*(\S+)", ln)
+                if m:
+                    lineage_name = m.group(1)
+                elif ln.lower().startswith("# busco id"):
+                    cols = [c.strip().lower() for c in ln[1:].split("\t")]
+                continue
+            f = ln.split("\t")
+            if len(f) < 2 or not f[0]:
+                continue
+            st = FULL_STATUS.get(f[1].strip().lower())
+            if st is None:
+                continue
+            at = {c: (f[i] if i < len(f) else "") for i, c in enumerate(cols)} if cols \
+                else {}
+            if not cols:                 # no header: guess from the number of columns
+                names = (["busco id", "status", "sequence", "gene start", "gene end",
+                          "strand", "score", "length", "orthodb url", "description"]
+                         if len(f) >= 8 and f[3].strip().isdigit() else
+                         ["busco id", "status", "sequence", "score", "length",
+                          "orthodb url", "description"])
+                at = {c: (f[i] if i < len(f) else "") for i, c in enumerate(names)}
+            seq = at.get("sequence", "").strip()
+            start = end = 0
+            try:
+                start = int(at.get("gene start", "") or 0)
+                end = int(at.get("gene end", "") or 0)
+            except ValueError:
+                start = end = 0
+            m = re.match(r"^(.*):(\d+)-(\d+)$", seq)
+            if m and start == 0:          # older genome mode: scaffold_1:1234-5678
+                seq, start, end = m.group(1), int(m.group(2)), int(m.group(3))
+            elif m:
+                seq = m.group(1)
+            if start > end:
+                start, end = end, start
+
+            def num(key, kind):
+                try:
+                    return kind(float(at.get(key, "") or 0))
+                except ValueError:
+                    return kind(0)
+
+            rows.append(TableRow(f[0].strip(), st, seq, max(0, start - 1), end,
+                                 at.get("strand", "").strip(), num("score", float),
+                                 num("length", int),
+                                 at.get("description", "").strip()))
+    genome = any(r.end > 0 for r in rows)
+    return Table(rows, lineage_name, genome, p)
+
+
+def _run_exons(table: Table, row: TableRow) -> list[tuple[int, int]]:
+    """The exons BUSCO (MetaEuk / miniprot) predicted for a row, from the run's
+    busco_sequences/*/<id>.gff, when there."""
+    if table.path is None:
+        return []
+    run = table.path.parent
+    out = []
+    for gff in run.glob(f"busco_sequences/*/{row.busco}.gff"):
+        try:
+            for ln in gff.read_text(errors="replace").splitlines():
+                f = ln.split("\t")
+                if len(f) < 9 or f[2] not in ("CDS", "exon") or \
+                        f[0].split(":")[0] != row.seq:
+                    continue
+                s, e = int(f[3]) - 1, int(f[4])
+                if s < row.end and row.start < e:
+                    out.append((s, e))
+        except (OSError, ValueError):
+            continue
+    return sorted(set(out))
+
+
+def _model_at(doc, seqid: str, start: int, end: int, strand: str):
+    """The transcript with a CDS that overlaps [start, end) most on that strand."""
+    best, most = None, 0
+    for gid in doc.on_seq.get(seqid, ()):
+        g = doc.genes.get(gid)
+        if g is None or g.end <= start or g.start >= end:
+            continue
+        for t in g.transcripts:
+            if not t.cds or (strand in "+-" and t.strand in "+-" and t.strand != strand):
+                continue
+            n = sum(max(0, min(b, end) - max(a, start)) for a, b in t.cds)
+            if n > most:
+                best, most = (g, t), n
+    return best
+
+
+def run_mode(table: Table, doc) -> str:
+    """"genome", "protein" or "transcriptome": how the BUSCO run was made. A
+    transcriptome run has places too, but on transcripts, not on the genome
+    (qian 2026-11-30): its sequences are transcript IDs. BUSCO's short summary says
+    the mode; else the sequence names tell."""
+    if not table.genome_mode:
+        return "protein"
+    if table.path is not None:
+        for f in list(table.path.parent.glob("short_summary*.txt")) + \
+                list(table.path.parent.parent.glob("short_summary*.txt")):
+            try:
+                text = f.read_text(errors="replace")[:4000].lower()
+            except OSError:
+                continue
+            if "mode: tran" in text or "mode is: tran" in text or "euk_tran" in text:
+                return "transcriptome"
+            if "mode: genome" in text or "mode is: genome" in text or "euk_genome" in text:
+                return "genome"
+    seqs = {r.seq for r in table.rows if r.status != "M" and r.seq}
+    known = set(doc.on_seq) | {s.split()[0] for s in doc.on_seq}
+    if seqs and not seqs & known:
+        return "transcriptome"
+    return "genome"
+
+
+def _model_named(doc, name: str):
+    """Protein mode: the transcript (or gene) a protein ID names."""
+    gid = doc.tx_gene.get(name)
+    if gid is not None:
+        return doc.find(name)
+    g = doc.genes.get(name)
+    if g is not None:
+        ts = [t for t in g.transcripts if t.cds]
+        if ts:
+            return g, max(ts, key=lambda t: sum(b - a for a, b in t.cds))
+    for cut in (".p1", "-P1", ".1", "-RA"):       # a common suffix the FASTA added
+        if name.endswith(cut) and name[: -len(cut)] in doc.tx_gene:
+            return doc.find(name[: -len(cut)])
+    return None
+
+
+def import_table(doc, table: Table, lin: Lineage) -> tuple[list[str], list[str], dict]:
+    """A BUSCO run's calls as our results file (notes on the models it found, its
+    calls per BUSCO) and, in genome mode, the BUSCO genes no model holds as the
+    "missing" track (a gene to add). Returns (results lines, missing lines, counts)."""
+    from genomebrowser.backends.gene_models import escape
+
+    seq_of = {}
+    for sid in doc.on_seq:
+        seq_of[sid] = sid
+    name_of = {gid: (getattr(g, "name", None) or gid) for gid, g in doc.genes.items()
+               if g is not None}
+    found: dict[str, list[tuple]] = {}         # busco -> [(gene, tx, row)]
+    no_model: list[TableRow] = []
+    unmatched = 0
+    mode = run_mode(table, doc)
+    by_place = mode == "genome"
+    for r in table.rows:
+        if r.status == "M":
+            continue
+        got = None
+        if by_place and r.end > 0:
+            sid = r.seq if r.seq in doc.on_seq else next(
+                (s for s in doc.on_seq if s.split()[0] == r.seq), r.seq)
+            got = _model_at(doc, sid, r.start, r.end, r.strand)
+            if got is None:
+                no_model.append(r)
+                continue
+        else:
+            got = _model_named(doc, r.seq)
+            if got is None:
+                unmatched += 1
+                continue
+        found.setdefault(r.busco, []).append((got[0], got[1], r))
+    status: dict[str, str] = {}
+    genes: dict[str, list[str]] = {}
+    notes: dict[str, str] = {}
+    body: list[str] = []
+    k = 0
+    for bid in lin.ids():
+        hits = found.get(bid, [])
+        by_gene: dict[str, tuple] = {}
+        for g, t, r in hits:                    # isoforms of one gene count once
+            old = by_gene.get(g.id)
+            if old is None or (r.status != "F", r.score) > (old[2].status != "F",
+                                                            old[2].score):
+                by_gene[g.id] = (g, t, r)
+        done = [v for v in by_gene.values() if v[2].status != "F"]
+        if done:
+            st = "D" if len(done) > 1 else "S"
+            use = sorted(done, key=lambda v: -v[2].score)
+        elif by_gene:
+            st, use = "F", sorted(by_gene.values(), key=lambda v: -v[2].score)
+        else:
+            status[bid], genes[bid] = "M", []
+            continue
+        status[bid] = st
+        genes[bid] = [v[0].id for v in use]
+        for g, t, r in use:
+            partners = [partner_label(name_of, v[0].id, g.id) for v in use
+                        if v[0] is not g] \
+                if st == "D" else []
+            gst = "F" if r.status == "F" else st
+            desc = r.desc or lin.describe(bid)
+            e = encode_entry(bid, gst, r.length or _protein_len(t), "", desc, partners,
+                             cds_key(t))
+            notes[t.id] = notes[t.id] + "|" + e if t.id in notes else e
+            k += 1
+            ident = f"busco{k}"
+            parts = _run_exons(table, r) if by_place else []
+            if not parts:
+                parts = sorted(t.cds) or sorted(t.exons)
+            attrs = (f"ID={ident};Name={escape(desc)};busco={escape(bid)};"
+                     f"status={STATUS_NAMES.get(gst, gst)};protein={escape(t.id)};"
+                     f"score={r.score:.1f};matched={r.length};source=BUSCO run")
+            body.append("\t".join([g.seqid, "BUSCO", "BUSCO_" + STATUS_NAMES.get(gst, gst),
+                                   str(parts[0][0] + 1), str(max(e for _s, e in parts)),
+                                   ".", t.strand, ".", attrs]))
+            for s, e in parts:
+                body.append("\t".join([g.seqid, "BUSCO", "exon", str(s + 1), str(e), ".",
+                                       t.strand, ".", f"Parent={ident}"]))
+    n = max(1, len(status))
+    c = {x: sum(1 for v in status.values() if v == x) for x in "SDFM"}
+    pc = lambda x: f"{100.0 * x / n:.1f}%"      # noqa: E731
+    summary = (f"C:{pc(c['S'] + c['D'])}[S:{pc(c['S'])},D:{pc(c['D'])}],F:{pc(c['F'])},"
+               f"M:{pc(c['M'])},n:{len(status)}")
+    src = table.path.name if table.path is not None else "full_table.tsv"
+    head = ["##gff-version 3", f"# BUSCO {lin.name}: {summary}",
+            f"# from a BUSCO run ({mode} mode, "
+            f"{src})"]
+    head += [f"##domains\t{tid}\t{v}" for tid, v in notes.items()]
+    head.append(f"{LINEAGE_KEY}\t{lin.path}")
+    head += [f"{STATUS_KEY}\t{bid}\t{st}\t{','.join(genes.get(bid) or []) or '-'}"
+             for bid, st in status.items()]
+    # BUSCO genes the run found in the genome where no model is: genes to add
+    miss = ["##gff-version 3", f"# BUSCO {lin.name}: found by the BUSCO run where "
+            "no gene model is"]
+    seen = set()
+    for j, r in enumerate(sorted(no_model, key=lambda r: -r.score), 1):
+        if r.busco in seen or status.get(r.busco) != "M":
+            continue
+        seen.add(r.busco)
+        cut = lin.cutoff.get(r.busco, 0.0)
+        ident = f"cand{j}"
+        desc = r.desc or lin.describe(r.busco)
+        miss.append("\t".join([r.seq, "BUSCO", "BUSCO_candidate", str(r.start + 1),
+                               str(r.end), f"{r.score:.1f}", r.strand or ".", ".",
+                               f"ID={ident};Name={escape(desc)};busco={r.busco};"
+                               f"score={r.score:.1f};cutoff={cut:.1f};source=BUSCO run"]))
+        for s, e in _run_exons(table, r) or [(r.start, r.end)]:
+            miss.append("\t".join([r.seq, "BUSCO", "exon", str(s + 1), str(e), ".",
+                                   r.strand or ".", ".", f"Parent={ident}"]))
+    counts = {"mode": mode,
+              "matched": sum(len(v) for v in found.values()), "no_model": len(seen),
+              "unmatched": unmatched, **c}
+    return head + body, miss, counts
+
+
+def lineage_for_table(table: Table, hints=()) -> Path | None:
+    """The lineage folder a run used: beside the run (busco_downloads) or in the
+    places given."""
+    name = table.lineage
+    if not name:
+        return None
+    places = [Path(h) for h in hints if h]
+    if table.path is not None:
+        places += list(table.path.parents)[:5]
+    for base in places:
+        for cand in (base, base / name, base / "lineages" / name,
+                     base / "busco_downloads" / "lineages" / name):
+            if cand.name == name and is_lineage(cand):
+                return cand
+    return None

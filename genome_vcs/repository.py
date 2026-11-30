@@ -217,6 +217,29 @@ def clean_name(name: str) -> str:
     return keep.strip("._") or "curator"
 
 
+def _history_only(path: Path) -> bool:
+    """A curator's edit history file (``<annotation>.gvcs`` with only the edit rows
+    of gene_models.EditLog; qian 2026-11-30): it becomes the repository, the edit
+    history kept in it."""
+    try:
+        con = sqlite3.connect(str(path), timeout=30)
+        try:
+            names = {r[0] for r in con.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+            if "meta" in names and con.execute(
+                    "SELECT value FROM meta WHERE key='format'").fetchone():
+                return False
+            return bool(names) and names <= {"edit_log", "edit_log_aside",
+                                             "sqlite_sequence", "meta", "config",
+                                             "blobs", "commits", "changes", "snapshots",
+                                             "refs", "merge_state", "conflicts",
+                                             "team_files"}
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return False
+
+
 class Repository:
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
@@ -236,7 +259,7 @@ class Repository:
     @classmethod
     def create(cls, path: Path, name: str = "") -> "Repository":
         path = Path(path)
-        if path.exists():
+        if path.exists() and not _history_only(path):
             raise VCSError(f"{path} exists already.")
         path.parent.mkdir(parents=True, exist_ok=True)
         repo = cls(path)

@@ -4974,3 +4974,44 @@ def test_a_clicked_bookmark_keeps_the_curate_list_selected_background(qapp):
     qapp.processEvents()
     rows = [r.bm_box.itemAt(k).widget() for k in range(3)]
     assert [bool(w.property("current")) for w in rows] == [False, False, True]
+
+
+def test_removed_tracks_come_back_with_undo_and_remove_all_asks_first(
+        qapp, genome, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    session = gt.session_path_for(genome)
+    gt.write_session(session, genome, [{"path": str(genome.parent / "a.gff3")},
+                                       {"path": str(genome.parent / "r.paf")}])
+    panel = cv.ContigViewPanel(session)
+    panel.resize(1000, 600)
+    panel.show()
+    _wait_tracks(qapp, panel, 2)
+    names = [t.name for t in panel.canvas.tracks]
+    # one track (Delete key / track menu): the notice offers Undo, it goes back in place
+    panel.canvas.tracksRemoveRequested.emit([0])
+    assert [t.name for t in panel.canvas.tracks] == names[1:]
+    assert panel._undo_bar.isVisible() and "a.gff3" in panel._undo_bar._label.text()
+    assert panel._track_undo_text() == "Undo remove track"
+    panel._undo_bar._btn.click()
+    assert [t.name for t in panel.canvas.tracks] == names
+    assert not panel._undo_bar.isVisible()
+    saved = gt.read_session(session)
+    assert [x["name"] for x in saved["tracks"]] == names
+    # Remove all asks first: Cancel keeps every track
+    answer = {"text": "Cancel"}
+
+    def press(box):
+        next(b for b in box.buttons() if b.text() == answer["text"]).click()
+        return 0
+
+    monkeypatch.setattr(QMessageBox, "exec", press)
+    panel._remove_all_tracks()
+    assert [t.name for t in panel.canvas.tracks] == names
+    answer["text"] = "Remove all"
+    panel._remove_all_tracks()
+    assert panel.canvas.tracks == []
+    assert panel._track_undo_text() == f"Undo remove {len(names)} tracks"
+    panel._undo_track_removal()
+    assert [t.name for t in panel.canvas.tracks] == names
+    assert panel._track_undo_text() == ""

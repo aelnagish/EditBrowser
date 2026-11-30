@@ -4232,7 +4232,7 @@ class ContigViewPanel(QWidget):
         self.setAcceptDrops(True)          # track files dropped from the file panel
         self.canvas.trackContextMenu.connect(self._track_menu)
         self.canvas.tracksReordered.connect(self._remember_tracks)
-        self.canvas.tracksRemoveRequested.connect(self._remove_tracks)
+        self.canvas.tracksRemoveRequested.connect(self._remove_tracks_undoable)
         self.canvas.trackItemClicked.connect(self._show_track_item)
         self.canvas.viewChanged.connect(self._sync_track_inspector)
         self.canvas.viewChanged.connect(self._sync_locus)
@@ -5941,6 +5941,9 @@ class ContigViewPanel(QWidget):
         menu.clear()
         self.canvas.track_menu_bp = None          # sorts from here use the view middle
         menu.addAction("Add track…", self._add_track_dialog)
+        undo = self._track_undo_text()
+        if undo:
+            menu.addAction(undo, self._undo_track_removal)
         if self.canvas.tracks:
             menu.addSeparator()
             for i, t in enumerate(self.canvas.tracks):
@@ -6123,9 +6126,9 @@ class ContigViewPanel(QWidget):
         selected = self._menu_targets(i)
         if len(selected) > 1:
             menu.addAction(f"Remove {len(selected)} tracks",
-                           lambda: self._remove_tracks(selected))
+                           lambda: self._remove_tracks_undoable(selected))
         else:
-            menu.addAction("Remove track", lambda: self._remove_track(i))
+            menu.addAction("Remove track", lambda: self._remove_tracks_undoable([i]))
         for w in t.warnings:
             if w.startswith("Nothing on "):
                 continue          # the track itself says so; a long line widened the menu
@@ -6780,7 +6783,7 @@ class ContigViewPanel(QWidget):
                     self._insert_coverage_track(t)
                 custom = t.kind in (gt.KIND_SIGNAL, gt.KIND_VARIANT, gt.KIND_JUNCTION,
                                     gt.KIND_COVERAGE)
-                if self.canvas.model is not None and (
+                if self.canvas.model is not None and t.chrom_names() and (
                         t.resolve(self.canvas.model.ref_id) is None if custom
                         else not t.count(self.canvas.model.ref_id)):
                     t.warnings.append(f"Nothing on {self.canvas.model.ref_id} (the file names: "
@@ -7096,11 +7099,134 @@ class ContigViewPanel(QWidget):
         self.genes.refresh()
 
     def _remove_all_tracks(self) -> None:
+        """Tracks › Remove all tracks: asked first, and undone with Undo (the notice
+        under the tracks, or the Tracks menu) (qian 2026-11-30)."""
+        from PySide6.QtWidgets import QMessageBox
+
+        n = len(self.canvas.tracks)
+        if not n:
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle("Remove all tracks")
+        box.setText(f"Remove all {n} tracks from this view?" if n > 1
+                    else "Remove the track from this view?")
+        box.setInformativeText("The files are not changed. You can bring the tracks "
+                               "back with Undo right after.")
+        yes = box.addButton("Remove all", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() is not yes:
+            return
+        before = self._track_undo_state()
         self.genes.save_all()
         self.canvas.set_tracks([])
         self.canvas.selected_tracks = []
         self._remember_tracks()
         self.genes.refresh()
+        self._offer_track_undo(before)
+
+    # Undo a removal: the removed tracks (the same open objects) go back where they
+    # were, with the settings a removal changed (coverage off). Kept until the next
+    # removal or another genome.
+
+    def _remove_tracks_undoable(self, indices) -> None:
+        """A removal the user asked for (Delete, the track menu): it can be undone."""
+        before = self._track_undo_state()
+        self._remove_tracks(indices)
+        self._offer_track_undo(before)
+
+    def _track_undo_state(self):
+        m = self.canvas.model
+        return (list(self.canvas.tracks), {id(t): dict(t.settings) for t in self.canvas.tracks},
+                m.ref_id if m is not None else None, self._path)
+
+    def _offer_track_undo(self, before) -> None:
+        tracks, settings, _ref, path = before
+        now = {id(t) for t in self.canvas.tracks}
+        gone = [(i, t) for i, t in enumerate(tracks) if id(t) not in now]
+        if not gone:
+            return
+        self._track_undo = (gone, settings, path)
+        n = len(gone)
+        what = f'"{gone[0][1].name}"' if n == 1 else f"{n} tracks"
+        self._show_undo_notice(f"Removed {what}")
+
+    def _track_undo_text(self) -> str:
+        got = getattr(self, "_track_undo", None)
+        if not got or got[2] != self._path:
+            return ""
+        n = len(got[0])
+        return "Undo remove track" if n == 1 else f"Undo remove {n} tracks"
+
+    def _undo_track_removal(self) -> None:
+        got = getattr(self, "_track_undo", None)
+        self._track_undo = None
+        self._hide_undo_notice()
+        if not got or got[2] != self._path:
+            return
+        gone, settings, _path = got
+        tracks = list(self.canvas.tracks)
+        have = {id(t) for t in tracks}
+        for i, t in gone:                         # in order: each goes back to its place
+            if id(t) in have:
+                continue
+            t.settings.clear()
+            t.settings.update(settings.get(id(t), {}))
+            tracks.insert(min(i, len(tracks)), t)
+        for t in tracks:                          # the coverage a removal turned off
+            old = settings.get(id(t))
+            if old is not None and "show_coverage" in old:
+                t.settings["show_coverage"] = old["show_coverage"]
+        self.canvas.set_tracks(tracks)
+        self.canvas.selected_tracks = []
+        self._remember_tracks()
+        self.genes.refresh()
+
+    def _show_undo_notice(self, text: str) -> None:
+        """A short notice at the bottom of the tracks with an Undo button; it goes
+        after 12 seconds (Undo stays in the Tracks menu)."""
+        from PySide6.QtCore import QTimer
+        from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton
+
+        from genomebrowser.widgets.genome_navigator import rail_button_qss
+
+        bar = getattr(self, "_undo_bar", None)
+        if bar is None:
+            bar = self._undo_bar = QFrame(self.canvas)
+            bar.setObjectName("trackUndoBar")
+            lay = QHBoxLayout(bar)
+            lay.setContentsMargins(12, 6, 8, 6)
+            lay.setSpacing(10)
+            bar._label = QLabel(bar)
+            lay.addWidget(bar._label)
+            btn = QPushButton("Undo", bar)
+            btn.setObjectName("trackUndoBtn")
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(self._undo_track_removal)
+            lay.addWidget(btn)
+            bar._btn = btn
+            bar._timer = QTimer(bar)
+            bar._timer.setSingleShot(True)
+            bar._timer.timeout.connect(self._hide_undo_notice)
+        pal = self.palette()
+        edge = pal.color(pal.ColorRole.Mid).name()
+        bar.setStyleSheet(
+            f"QFrame#trackUndoBar {{ background: palette(window); border: 1px solid {edge};"
+            " border-radius: 8px; }" + rail_button_qss("trackUndoBtn", "QPushButton"))
+        bar._label.setText(text)
+        bar.adjustSize()
+        vp = self.canvas.viewport().geometry()
+        bar.move(vp.x() + (vp.width() - bar.width()) // 2,
+                 vp.y() + vp.height() - bar.height() - 16)
+        bar.show()
+        bar.raise_()
+        bar._timer.start(12_000)
+
+    def _hide_undo_notice(self) -> None:
+        bar = getattr(self, "_undo_bar", None)
+        if bar is not None:
+            bar._timer.stop()
+            bar.hide()
 
     def _coverage_progress_dialog(self) -> QDialog:
         return self._status_progress_dialog(

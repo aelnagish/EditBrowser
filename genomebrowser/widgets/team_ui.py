@@ -331,6 +331,23 @@ def _folder_empty(p: Path) -> bool:
         return False
 
 
+def _existing_copy(folder, shared) -> tuple[Path, str] | None:
+    """Your own copy of the team ``shared`` already in ``folder``: (its annotation,
+    the member it works as), or None. Join a team opens it again (qian 2026-11-29:
+    the annotation track was removed by accident, and joining refused the folder)."""
+    try:
+        folder = Path(str(folder)).expanduser()
+        if not str(shared) or not folder.is_dir():
+            return None
+        name = Path(str(shared)).name
+        for path, user, remote in TeamMenu._copies_in(folder):
+            if remote and Path(remote).name == name and path.is_file():
+                return path, user
+    except (OSError, VCSError, sqlite3.Error):
+        pass
+    return None
+
+
 def _new_folder_state(text: str, *, avoid: dict | None = None) -> tuple[bool, str]:
     """A folder for a new local copy: it must be empty, or not exist yet (qian
     2026-11-24). ``avoid``: {folder: why} refused as they are."""
@@ -735,6 +752,83 @@ _JOIN_KEY = "team/join_folder"
 _SHARED_KEY = "team/shared_parent"      # the folder the last shared file was made in
 
 
+def _join_store(shared) -> tuple[str, dict]:
+    """(settings key, {member: folder}) of the local folders used for the team
+    ``shared`` on this computer: the store Switch member keeps too (member_dirs)."""
+    import json
+
+    key = f"team/member_dirs/{Path(str(shared)).expanduser().resolve()}"
+    try:
+        got = json.loads(str(QSettings().value(key, "") or "{}"))
+    except ValueError:
+        got = {}
+    return key, ({str(k): str(v) for k, v in got.items()} if isinstance(got, dict) else {})
+
+
+def _remember_folder(shared, name: str, folder) -> None:
+    """``name`` keeps their copy of the team ``shared`` in ``folder`` on this computer;
+    Join a team offers that folder next time (qian 2026-11-30)."""
+    import json
+
+    if not str(shared) or not name or not str(folder):
+        return
+    try:
+        key, dirs = _join_store(shared)
+        dirs[name] = str(Path(str(folder)).expanduser())
+        QSettings().setValue(key, json.dumps(dirs))
+        QSettings().setValue(key.replace("member_dirs", "join_last", 1), name)
+    except OSError:
+        pass
+
+
+def _remembered_folder(shared) -> tuple[str, str]:
+    """(folder, member) to offer in Join a team for the team ``shared``: the folder of
+    the member who joined it last on this computer, else of the name used last, else
+    the only one known; only a folder that is still there. ("", "") when none."""
+    try:
+        key, dirs = _join_store(shared)
+        dirs = {n: d for n, d in dirs.items() if d and Path(d).expanduser().is_dir()}
+        for name in (str(QSettings().value(key.replace("member_dirs", "join_last", 1), "")
+                         or ""), str(QSettings().value(_NAME_KEY, "") or "")):
+            if name in dirs:
+                return dirs[name], name
+        if len(dirs) == 1:
+            name = next(iter(dirs))
+            return dirs[name], name
+    except OSError:
+        pass
+    return _find_copy_near_last(shared)
+
+
+def _find_copy_near_last(shared) -> tuple[str, str]:
+    """A team joined before folders were remembered: your copy of shared in the
+    folder used for the last join, or in a folder beside it (members' folders are
+    usually kept side by side). The copy of the name used last comes first."""
+    try:
+        last = str(QSettings().value(_JOIN_KEY, "") or "")
+        if not last:
+            return "", ""
+        here = Path(last).expanduser()
+        places = [here] if here.is_dir() else []
+        if here.parent.is_dir():
+            places += sorted(x for x in here.parent.iterdir()
+                             if x.is_dir() and x != here and not x.name.startswith("."))[:60]
+        found = []
+        for place in places:
+            got = _existing_copy(place, shared)
+            if got is not None:
+                found.append((str(place), got[1]))
+        me = clean_name(str(QSettings().value(_NAME_KEY, "") or "")).lower()
+        for folder, name in found:
+            if me and clean_name(name).lower() == me:
+                return folder, name
+        if found:
+            return found[0]
+    except OSError:
+        pass
+    return "", ""
+
+
 def _default_join_folder(shared: str = "") -> str:
     """Your own copy's folder: the last one used, else Documents/GenomeBrowser teams/<team>."""
     last = str(QSettings().value(_JOIN_KEY, "") or "")
@@ -788,7 +882,8 @@ class JoinDialog(QDialog):
             ("folder", "Your own copy",
              "Your personal copy of the annotation and its database will be created in "
              "this folder. The folder must already exist and be empty, and it cannot be "
-             "the shared folder. Your changes are stored here until you Sync."))
+             "the shared folder. Your changes are stored here until you Sync. A folder "
+             "that already holds your copy of this team is opened again."))
         for key, head, why in texts:
             if key == "folder":
                 body.addSpacing(10)
@@ -820,6 +915,9 @@ class JoinDialog(QDialog):
             field.textChanged.connect(self._check)
             self.rows[key] = (field, state)
         self.rows["folder"][0].textEdited.connect(self._touched)
+        # the folder this team was joined from before on this computer (qian 2026-11-30)
+        self.rows["shared"][0].textChanged.connect(self._offer_folder)
+        self._offer_folder()
         foot.addStretch(1)
         cancel = tl._help_button("Cancel", self, c)
         cancel.clicked.connect(self.reject)
@@ -834,6 +932,18 @@ class JoinDialog(QDialog):
     def _touched(self, _t: str = "") -> None:
         self._folder_touched = True
 
+    def _offer_folder(self, _t: str = "") -> None:
+        """The shared file is chosen: your folder for this team on this computer, as
+        remembered from the last join, unless you typed or chose one yourself."""
+        if self._folder_touched:
+            return
+        shared = self.rows["shared"][0].text().strip()
+        if not shared or not Path(shared).is_file():
+            return
+        folder, _name = _remembered_folder(shared)
+        if folder and "folder" in self.rows:
+            self.rows["folder"][0].setText(folder)
+
     def _browse(self, key: str) -> None:
         field = self.rows[key][0]
         start = field.text().strip()
@@ -843,7 +953,7 @@ class JoinDialog(QDialog):
                 "Team projects (*.gvcs)")
             if path:
                 field.setText(path)
-                if not self._folder_touched:
+                if not self._folder_touched and not self.rows["folder"][0].text().strip():
                     self.rows["folder"][0].setText(_default_join_folder(path))
         else:
             parent = start
@@ -870,6 +980,7 @@ class JoinDialog(QDialog):
         folder = self.rows["folder"][0].text().strip()
         good_shared = good_folder = False
         file_name = ""
+        self.existing = None             # (annotation, member) of a copy already there
         if not shared:
             self._say("shared", "", False)
         elif not Path(shared).is_file():
@@ -900,12 +1011,22 @@ class JoinDialog(QDialog):
             self._say("folder", "Folder does not exist. Create it first, then choose it.",
                       False)
         elif not _folder_empty(Path(folder).expanduser()):
-            self._say("folder", "Folder is not empty. Choose an empty folder.", False)
+            # your copy of this team is here already: it is opened again
+            got = _existing_copy(folder, shared) if good_shared else None
+            if got is not None:
+                self.existing = got
+                self._say("folder", f"\u2713 Your copy of this team is already here "
+                          f"({got[0].name}" + (f", member {got[1]}" if got[1] else "")
+                          + "). It will be opened again; nothing is copied.", True)
+                good_folder = True
+            else:
+                self._say("folder", "Folder is not empty. Choose an empty folder.", False)
         else:
             self._say("folder", "\u2713 Your copy goes in " + folder, True)
             good_folder = True
         ok = good_shared and good_folder
         self.ok.setEnabled(ok)
+        self.ok.setText("Open my copy" if ok and self.existing is not None else "Continue")
         return ok
 
     def _done(self) -> None:
@@ -3296,7 +3417,8 @@ class TeamMenu(TeamMore):
             enabled[key] = has_blocks
         two = self.two_versions(repo) if on else []
         enabled["resolve"] = bool(n) or bool(two)
-        enabled["gene"] = on and bool(t.genes_sel or t.selected)
+        # History of this gene: also outside a team (the edits since opening)
+        enabled["gene"] = t is not None and bool(t.genes_sel or t.selected)
         return {"label": label, "enabled": enabled, "conflicts": n,
                 "two": two, "two_mine": [x for x in two if self.two_is_mine(repo, x)],
                 "repo": repo if on else None}
@@ -4364,6 +4486,10 @@ class TeamMenu(TeamMore):
 
                 Path(own).mkdir(parents=True, exist_ok=True)
                 shutil.copy2(str(t.path), str(work_path))
+                # your edit history so far comes along (qian 2026-11-30)
+                hist = Repository.path_for(Path(t.path))
+                if hist.is_file() and not Repository.path_for(work_path).exists():
+                    shutil.copy2(str(hist), str(Repository.path_for(work_path)))
             repo = Repository.init(work_path, name, file_name=base)
             self._my_branch(repo)
             return repo
@@ -4733,6 +4859,19 @@ class TeamMenu(TeamMore):
         shared, folder = ask_join_paths(self.owner)
         if not shared or not folder:
             return
+        got = _existing_copy(folder, shared)
+        if got is not None:
+            # your copy of this team is in the folder already (the track was removed,
+            # or the app was started again): open it; nothing is copied or renamed
+            path, name = got
+            _remember_folder(shared, name, Path(path).parent)
+            genome = self.check_genome(path)
+            self.owner._load_tracks([path], [{"editable": True}])
+            return self._say(
+                "Your own copy of this team is open again"
+                + (f", as {name}" if name else "") + ".\n\nNothing was copied: your "
+                "edits and save points are as you left them."
+                + (f"\n\n{genome}" if genome else ""), bool(genome))
         if Path(folder).resolve() == Path(shared).resolve().parent:
             return self._say("Keep your own copy outside the shared folder: the shared "
                              "folder should only hold the team's .team.gvcs file. Your "
@@ -4757,6 +4896,7 @@ class TeamMenu(TeamMore):
         if err:
             return self._say(err, True)
         path = repo.working
+        _remember_folder(shared, name, folder)
         genome = self.check_genome(path)
         self._seen(repo)
         QSettings().setValue(f"team/known_computers/{repo.path}", ",".join(
@@ -5082,14 +5222,14 @@ class TeamMenu(TeamMore):
         return bool(head) and self.restore(head, [c.unit])
 
     def gene_history(self) -> None:
-        t, repo = self._ready()
-        if repo is None:
-            return
-        got = t.primary()
-        gene = (t.genes_sel[0] if t.genes_sel else got[0].id if got else None)
-        if not gene:
-            return self._say("Select a gene first.")
-        self._history_loop(lambda: HistoryDialog(self, repo, gene))
+        """History of this gene: every change in detail, read only (qian 2026-11-30:
+        no Restore, Export or Report; widgets/gene_history.py)."""
+        from genomebrowser.widgets import gene_history as gh
+
+        t = self.editor.track()
+        if t is not None and self.repo(t) is not None:
+            self.editor.save_track(t)
+        gh.open_for(self.editor)
 
     def curation_report(self, gene: str | None = None) -> None:
         """The curation report (widgets/curation_report.py): every recorded change by
@@ -5516,6 +5656,24 @@ class TeamMenu(TeamMore):
                 label = f"Resolve conflicts ({state['conflicts']})…"
             m.addAction(text or label, getattr(self, slot)).setEnabled(en[key])
 
+        # parts for the window's Curation menu (qian 2026-11-29, in groups): "status"
+        # the gene's status; "notes" its comment and history; "team" the Team
+        # submenu (its export is in Export); "export" the team's Export GFF3…
+        if part == "status":
+            e._add(menu, "approve", "weak", "confirm", "return")
+            menu.addAction("Clear status", lambda: e.set_tag(""))
+            return
+        if part == "notes":
+            # in the Curation menu itself (qian 2026-11-30: no This gene submenu;
+            # History of this gene, not Exons and history)
+            if on:
+                add(menu, "comment", "Comment on this gene…")
+            add(menu, "gene")
+            return
+        if part == "export":
+            if on:
+                add(menu, "export")
+            return
         # the selected gene ("gene": its status, comment, history and stepping, first
         # in the window's Curation menu; "team": the rest, last)
         if part in ("all", "gene"):
@@ -5533,7 +5691,6 @@ class TeamMenu(TeamMore):
         if not on:
             add(menu, "setup")
             add(menu, "join")
-            add(menu, "make_team")
             return
         # the team (qian 2026-11-25: Sync and the version commands live in the Team
         # panel; the menu keeps only History here)
@@ -5550,7 +5707,8 @@ class TeamMenu(TeamMore):
         # no More menu: only these three, in the menu itself (qian 2026-11-25);
         # Blocks and Members live in Team settings
         add(menu, "member")
-        add(menu, "export")
+        if part != "team":
+            add(menu, "export")
         add(menu, "join")
         menu.addSeparator()
         add(menu, "settings")

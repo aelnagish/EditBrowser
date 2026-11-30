@@ -984,9 +984,11 @@ class ColourSchemeWindow(HelpWindow):
         marks = [   # qian 2026-11-20: every mark turns into the green ○ once approved
             ("isoform", "Has isoforms",
              "The gene has other transcripts. Becomes a green ○ when approved."),
-            ("problem", "No read support or splice site not right",
+            ("problem", "No read support, splice site not right or too much TE",
              "An intron no read spans, a splice site that is neither GT-AG nor GC-AG / "
-             "AT-AC, or a CDS / start / stop problem. Becomes a green ○ when approved."),
+             "AT-AC, a CDS / start / stop problem, RepeatMasker TEs covering 30% or "
+             "more of the CDS, or another check that fails (a BUSCO gene, a lost "
+             "protein domain). Becomes a green ○ when approved."),
             ("star", "Alternative splice site or UTR not right",
              "A GC-AG or AT-AC splice site, or the UTR not right. Becomes a green ○ "
              "when approved."),
@@ -1190,8 +1192,7 @@ class GeneChecksWindow(HelpWindow):
             ("problem", "Overlaps TE: 45% of CDS (LTR/Ty3_gypsy)",
              "RepeatMasker TEs cover at least 30% of the CDS (of the exons when there "
              "is no CDS): the model may be a transposon gene. Named after the TE type "
-             "covering most of it. Simple repeats and low complexity do not count. "
-             "Change the % or turn it off in Curation › TE overlap…"),
+             "covering most of it. Simple repeats and low complexity do not count."),
         ]
         for kind, title, what in checks:
             ColourSchemeWindow._row(self, sec, Swatch("mark", [], mark=kind, scheme=name),
@@ -1216,7 +1217,7 @@ class GeneChecksWindow(HelpWindow):
              "Two different proteins each cover a separate part of the CDS: the model "
              "may be two genes joined."),
             ("problem", "Protein domain Protein kinase (PF00069) lost or changed",
-             "With domains shown from InterProScan (Curation › Proteins): the protein "
+             "With domains shown from InterProScan (Curation menu): the protein "
              "had this domain when InterProScan read it, and after the edits it is no "
              "longer in the protein, at any place."),
             ("problem", "Signal peptide lost: no longer at the start of the protein",
@@ -1226,7 +1227,7 @@ class GeneChecksWindow(HelpWindow):
              "its signal."),
             ("problem", "BUSCO Ornithine aminotransferase (10024at147548) fragmented: "
              "the protein matches 210 of about 450 aa",
-             "After a BUSCO run (Tools › BUSCO genes…): this conserved "
+             "After a BUSCO run (Tools › BUSCO…): this conserved "
              "single-copy "
              "gene's protein is much shorter than in related species (BUSCO's own "
              "rule, shorter than the mean less 2 standard deviations). A start, an end "
@@ -1315,7 +1316,7 @@ MANUAL = [
          "Hover a △ row: the isoform shows on the track under the gene. A double "
          "click adds it to the gene as a new transcript."),
         ("4. Or open the window",
-         "Curation › Predict isoform from reads… (⌥⇧I), or right-click the transcript. "
+         "Curation › Gene › Predict isoform from reads… (⌥⇧I), or right-click the transcript. "
          "Tick the BAMs to read under Reads from; the list is worked out again."),
         ("5. Read the table",
          "Change says how each isoform differs from the closest transcript (Help › "
@@ -1380,22 +1381,32 @@ MANUAL = [
          "the gene as a new isoform (exons = its CDS parts), to compare with yours. "
          "Undo takes either back."),
         ("6. Protein domains",
-         "Curation › Proteins › Export proteins… writes every transcript's protein. Run "
+         "Curation › Export › Export proteins… writes every transcript's protein. Run "
          "InterProScan on it (interproscan.sh -i proteins.fa -f tsv -appl "
          "Pfam,Phobius; Phobius or SignalP adds signal peptides), then "
-         "Curation › Proteins › Show domains from InterProScan…: the domains show as a "
+         "Curation › Show domains from InterProScan…: the domains show as a "
          "track over the exons, and while it is open an edit that loses a domain "
          "gets a ✕ \"Protein domain … lost or changed\"."),
-        ("7. BUSCO genes",
-         "Tools › BUSCO genes…, then Run BUSCO… and choose a lineage (the "
-         "lineage folder, or the busco_downloads folder BUSCO made; get one with "
-         "busco --download fungi_odb10). Every protein is searched with the "
-         "lineage's HMMs, as BUSCO's protein mode does (pyhmmer; it offers to "
-         "install it). The window lists every BUSCO gene as the models are now: "
-         "fix a fragment, delete a duplicate or add a missing gene and its call "
-         "changes at once, as does the BUSCO line on the Curate page. Click a row "
-         "to go to the gene. Fragments, duplicates and proteins much too long get "
-         "a ✕ on the gene."),
+        ("7. BUSCO",
+         "Tools › BUSCO… offers two ways, and every result says which it is "
+         "(genome check or gene model check, the lineage, and how it ran). Open a "
+         "BUSCO run: the full_table.tsv of a BUSCO run you made yourself, in genome "
+         "or protein mode (step 9; how to run BUSCO: busco.ezlab.org). Run protein "
+         "mode: each transcript's CDS parts are cut from the genome FASTA, joined "
+         "(reverse complemented on the minus strand) and translated with the "
+         "standard code, and these proteins are searched here with the lineage's "
+         "HMMs, as BUSCO's protein mode does (no BUSCO install; pyhmmer, "
+         "which it offers to install). Both ask which gene track it is for, every "
+         "time; the Result list names each result's track. Only the track being "
+         "edited gets ✕ marks and a BUSCO track. The lineage window lists the "
+         "lineages on this computer (busco_downloads and folders you added), "
+         "downloads one from BUSCO's list (Download a lineage…) and remembers the last "
+         "one. With several results, the Result list at the top switches between "
+         "them. The list shows every BUSCO gene as the models are now: fix a "
+         "fragment, delete a duplicate or add a missing gene and its call changes at "
+         "once. Click a row to go to the gene (a duplicated one: click again for the "
+         "next copy). Fragments, duplicates and proteins much too long get a ✕ on "
+         "the gene."),
         ("8. Missing BUSCO genes",
          "In the BUSCO window, Find missing genes searches the whole genome (all six "
          "frames) with the missing BUSCO genes. Each Missing row then says where: "
@@ -1408,6 +1419,17 @@ MANUAL = [
          "'Not found in the genome' means it is truly absent or too broken to see. "
          "Click a row to go there. Right-click a row to save the missing proteins "
          "for miniprot."),
+        ("9. A BUSCO run of your own",
+         "Run BUSCO yourself (see busco.ezlab.org), on the genome FASTA (genome "
+         "mode) or on the proteins (protein mode). In the BUSCO window, Open a BUSCO "
+         "run… and choose its full_table.tsv (in run_<lineage>/). Genome mode: each "
+         "BUSCO gene is put on "
+         "the gene model at its place, and one the run found where no model is shows "
+         "as 'No gene here yet', to add. Protein or transcriptome mode (no genome "
+         "positions): you choose the annotation the IDs belong to (a GFF, GTF or BED "
+         "track), each listed with how many match; each BUSCO gene goes on the transcript or gene with that ID "
+         "(run BUSCO on Curation › Export › Export proteins…). The window, the ✕ checks and the track then follow BUSCO's own "
+         "calls, and an edited gene is searched again with the lineage."),
     ]),
     ("Q&A: team gene curation", "Questions curators and managers ask", [
         ("Two members change the same gene at the same time. What happens?",
@@ -1435,8 +1457,9 @@ MANUAL = [
          "be deleted by a manager. If it was synced anyway: the member can use "
          "Curation › Undo last Sync right after it, before editing again. Later, a "
          "manager opens History, picks the save point before that Sync and "
-         "restores the whole team to it. A single gene can be brought back from "
-         "History of this gene."),
+         "restores the whole team to it. A single gene can be brought back with "
+         "Curation › Show history models: right-click an earlier version, Restore "
+         "this version."),
         ("Are my edits shared before I approve them?",
          "Yes. Sync shares every change, approved or not, with its status. Nothing "
          "moves between Syncs: genes and numbers only travel when someone presses "
@@ -1454,8 +1477,8 @@ MANUAL = [
          "warning once per block; your name stays on the change. In a block nobody "
          "has, you are asked whether to take it."),
         ("How do I see who changed a gene?",
-         "Hover the gene for its curator and approval; History of this gene lists "
-         "each change in plain words; the Curation report shows every change with "
+         "Hover the gene for its curator and approval; Curation › History of this "
+         "gene lists each change in detail (exons, CDS, status), who and when; the Curation report shows every change with "
          "pictures before and after."),
         ("How do I read the lines in History?",
          "Newest at the top, so read from the bottom up. Each dot is a save point; "
@@ -1506,9 +1529,21 @@ MANUAL = [
         ("The shared file was moved or deleted?",
          "Sync says Shared file not found. Find it… points to its new place; Make a "
          "new one from my copy… rebuilds it from your copy, as of your last Sync."),
+        ("I already curated some genes alone, then start a team. What happens?",
+         "Nothing is lost. Start a team project saves your edits and copies the "
+         "annotation as it is now into your own folder; that copy, with every edit "
+         "and status you made alone, is the team's starting version, and the shared "
+         "file is made from it. You become the manager. If you had approved genes, "
+         "you are asked once whether they count as confirmed (✓✓); if not, they stay "
+         "approved by you. Blocks that hold your earlier work become yours, and a "
+         "block whose genes are all approved is marked finished. Members who join "
+         "get this starting version, so they see your edits and statuses from the "
+         "first moment. History begins at the start of the team: the edits you made "
+         "alone are part of the first save point and are not listed one by one. The "
+         "file you edited alone stays where it was, unchanged from then on."),
         ("Two people on one computer?",
          "Each member needs their own local folder, even on the same computer. Use "
-         "Curation › Switch member…: it asks twice and logs the switch, and it "
+         "Curation › Team › Switch member…: it asks twice and logs the switch, and it "
          "asks for that member's own folder the first time (an empty folder that "
          "already exists)."),
     ]),

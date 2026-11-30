@@ -785,6 +785,11 @@ class AnnotationTrack(Track):
                 raise
         _check()
         if not feats:
+            if _notes_only(p):
+                # results that hold only notes (a BUSCO run where nothing matched
+                # a model, domains with no hit): an empty track whose notes the
+                # checks read, never an error each time the session opens
+                return {}
             raise TrackError(f"No features found in {p.name}.")
         if progress is not None:
             progress("Building gene models…", 0.86)
@@ -809,6 +814,20 @@ class AnnotationTrack(Track):
             return pack_gene_model_rows(ix.items, self._gene_rows, self._gene_base,
                                         gap=self.GENE_GAP)
         return super()._rows_of(ix, ref_id)
+
+
+def _notes_only(path: Path) -> bool:
+    """A GFF3 the app wrote that may have no features: BUSCO results (and the
+    BUSCO genes found in the genome) or notes on proteins (##domains lines)."""
+    name = path.name.lower()
+    if name.endswith((".busco.gff3", ".busco_missing.gff3")):
+        return True
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(1 << 16)
+    except OSError:
+        return False
+    return b"\n##domains" in b"\n" + head
 
 
 def _parse_gz_annotation(path: Path, progress=None, cancel=None):

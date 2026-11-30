@@ -519,7 +519,8 @@ def test_switch_member(qapp, tmp_path, monkeypatch):
     picked[:] = [str(bob_path.parent)]
     assert b.team.switch_member() is False and "belongs to Bob" in states[-1]
     picked[:] = [str(alice.genes.track().path.parent)]
-    assert b.team.switch_member() is False and "not empty" in states[-1]
+    # her folder is known from her join on this computer (qian 2026-11-30)
+    assert b.team.switch_member() is False and "belongs to Alice" in states[-1]
     other = tmp_path / "full"
     other.mkdir()
     (other / "notes.txt").write_text("x")
@@ -1316,3 +1317,147 @@ def test_show_blocks_is_once_in_the_track_right_click_menu(qapp, tmp_path, monke
     alone = QMenu()
     b.team.fill_track_entries(alone, t)
     assert texts(alone) == ["Show blocks"]
+
+
+def test_join_a_team_opens_your_existing_copy_again(qapp, tmp_path, monkeypatch):
+    """qian 2026-11-29: after the annotation track was removed by accident, Join a
+    team with your own folder opens the copy that is there (edits and save points
+    kept) instead of refusing the folder as not empty."""
+    from genomebrowser.widgets import team_ui
+    from tests import test_team as tt
+
+    bob, alice, said, shared = _two(qapp, tmp_path, monkeypatch)
+    a = alice.genes
+    a.go_to_transcript("t1")
+    a.toggle_approve()
+    a.save_track(a.track())
+    copy = tmp_path / "alice" / "copy"
+    path = a.track().path
+    assert team_ui._existing_copy(copy, shared) == (path, "Alice")
+    assert team_ui._existing_copy(tmp_path / "bob", shared)[1] == "Bob"   # his copy
+    (tmp_path / "other").mkdir()
+    (tmp_path / "other" / "notes.txt").write_text("x")
+    assert team_ui._existing_copy(tmp_path / "other", shared) is None     # not a copy
+    assert team_ui._existing_copy(tmp_path / "nowhere", shared) is None
+    # a new window (the track is gone): Join with the same folder
+    again = tt._panel(qapp, tmp_path / "alice2", "")
+    tt._wait(qapp, again, 0)
+    monkeypatch.setattr(team_ui.QFileDialog, "getOpenFileName",
+                        lambda *a_, **k: (str(shared), ""))
+    monkeypatch.setattr(team_ui.QFileDialog, "getExistingDirectory",
+                        lambda *a_, **k: str(copy))
+    asked = []
+    monkeypatch.setattr(team_ui.TeamMenu, "_pick_name",
+                        lambda self, folder: asked.append(1) or "")
+    said.clear()
+    again.genes.team.join()
+    tt._wait(qapp, again, 1)
+    t = again.genes.track()
+    assert t is not None and t.path == path and asked == []
+    repo = again.genes.team.repo(t)
+    assert repo.user == "Alice" and str(repo.remote) == str(shared)
+    assert t.doc.find("t1")[1].tag == "Approved"             # her work is still there
+    assert any("open again, as Alice" in x for x in said), said
+
+
+def test_join_a_team_remembers_each_members_folder(qapp, tmp_path, monkeypatch):
+    """qian 2026-11-30: the local folder a member joined a team from is remembered on
+    this computer (per team and member) and offered again in Join a team."""
+    from PySide6.QtCore import QSettings
+
+    from genomebrowser.widgets import team_ui
+
+    bob, alice, said, shared = _two(qapp, tmp_path, monkeypatch)
+    copy = tmp_path / "alice" / "copy"
+    # her join was recorded, in the store Switch member reads too
+    assert team_ui._remembered_folder(shared) == (str(copy), "Alice")
+    assert alice.genes.team.member_dirs(alice.genes.team.repo())["Alice"] == str(copy)
+    # Join a team: choosing the shared file fills in her folder, which is her copy
+    d = team_ui.JoinDialog(None)
+    assert d.rows["folder"][0].text() == ""
+    d.rows["shared"][0].setText(str(shared))
+    assert d.rows["folder"][0].text() == str(copy)
+    assert d.ok.isEnabled() and d.ok.text() == "Open my copy" and d.existing[1] == "Alice"
+    # a folder she chose herself is not replaced
+    d2 = team_ui.JoinDialog(None)
+    d2.rows["folder"][0].setText(str(tmp_path / "elsewhere"))
+    d2._touched()
+    d2.rows["shared"][0].setText(str(shared))
+    assert d2.rows["folder"][0].text() == str(tmp_path / "elsewhere")
+    # another member on this computer: their own folder, and the last to join is offered
+    (tmp_path / "carol").mkdir()
+    team_ui._remember_folder(shared, "Carol", tmp_path / "carol")
+    assert team_ui._remembered_folder(shared) == (str(tmp_path / "carol"), "Carol")
+    team_ui._remember_folder(shared, "Alice", copy)
+    assert team_ui._remembered_folder(shared) == (str(copy), "Alice")
+    key, dirs = team_ui._join_store(shared)
+    assert dirs == {"Alice": str(copy), "Carol": str(tmp_path / "carol")}
+    # joined before folders were remembered: found beside the folder of the last join
+    QSettings().remove(key)
+    QSettings().setValue(team_ui._JOIN_KEY, str(tmp_path / "alice" / "old"))
+    QSettings().setValue(team_ui._NAME_KEY, "Alice")
+    assert team_ui._remembered_folder(shared) == (str(copy), "Alice")
+    d3 = team_ui.JoinDialog(None)
+    d3.rows["shared"][0].setText(str(shared))
+    assert d3.rows["folder"][0].text() == str(copy) and d3.ok.text() == "Open my copy"
+    QSettings().remove(team_ui._JOIN_KEY)
+    assert team_ui._remembered_folder(shared) == ("", "")
+    # another team, or a folder that is gone: nothing is offered
+    assert team_ui._remembered_folder(tmp_path / "other.team.gvcs") == ("", "")
+    team_ui._remember_folder(tmp_path / "other.team.gvcs", "Dan", tmp_path / "gone")
+    assert team_ui._remembered_folder(tmp_path / "other.team.gvcs") == ("", "")
+
+
+def test_view_and_edit_asks_before_opening_a_team_copy(qapp, tmp_path, monkeypatch):
+    """qian 2026-11-30: "View and edit" on an annotation whose working copy in the
+    folder was left by team work must not put the window into that team unasked: it
+    asks, and offers a new copy of your own."""
+    from genomebrowser.backends import gene_models as gm
+    from genomebrowser.widgets import team_more
+
+    bob, alice, said, shared = _two(qapp, tmp_path, monkeypatch)
+    team = alice.genes.team
+    mine = Path(alice.genes.track().path)               # Alice's copy of the team
+    assert team._team_copy(mine) == ("Alice", str(shared))
+    plain = tmp_path / "plain" / "ann.curated.gff3"
+    plain.parent.mkdir()
+    plain.write_text(mine.read_text())
+    assert team._team_copy(plain) is None
+    asked = []
+    monkeypatch.setattr(team_more.QMessageBox, "exec", lambda box: asked.append(box) or 0)
+    # no team behind the copy: used again, nothing asked
+    assert team.edit_copy(plain.with_name("ann.gff3"), plain) == plain and not asked
+    # a team copy: asked; closing the question opens nothing
+    assert team.edit_copy(mine, mine) is None and len(asked) == 1
+    box = asked[0]
+    assert "belongs to a team" in box.text() and "Alice" in box.informativeText()
+    texts = [b.text() for b in box.buttons()]
+    assert "Edit a new copy" in texts and "Open the team copy" in texts
+    solo = team._solo_copy(mine, mine)
+    assert solo.parent == mine.parent and ".solo." in solo.name and not solo.exists()
+    assert gm.curated_path(solo) == solo                # still a working copy name
+    for want, out in (("Edit a new copy", solo), ("Open the team copy", mine)):
+        monkeypatch.setattr(team_more.QMessageBox, "clickedButton", lambda b, w=want: next(
+            x for x in b.buttons() if x.text() == w))
+        assert team.edit_copy(mine, mine) == out
+
+
+def test_the_team_tab_has_no_number_outside_a_team(qapp, tmp_path, monkeypatch):
+    """qian 2026-11-30: "Team (2)" stayed on the tab after the team's track was
+    replaced by a copy with no team. The number goes when the edited track is not
+    in a team."""
+    bob, alice, said, shared = _two(qapp, tmp_path, monkeypatch)
+    b, a = bob.genes, alice.genes
+    tabs = bob._rail.side_tabs
+    i = bob._rail.page_keys().index("team")
+    a.go_to_transcript("t1")
+    a.toggle_approve()
+    assert a.team.sync()
+    b.team._arrived_now([str(shared)])
+    assert tabs.names[i] == "Team (1)"
+    b.refresh()
+    assert tabs.names[i] == "Team (1)"           # still in the team: the number stays
+    canvas = b.canvas
+    canvas.remove_tracks([k for k, x in enumerate(canvas.tracks) if x in b.tracks()])
+    b.refresh()
+    assert b.track() is None and tabs.names[i] == "Team"
