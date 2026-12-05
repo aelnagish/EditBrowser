@@ -5992,6 +5992,34 @@ class ContigViewPanel(QWidget):
             act = menu.addAction(label, lambda v=value: self._set_track_mode(i, v))
             act.setCheckable(True)
             act.setChecked(mode == value)
+        from genomebrowser.backends import te_classes
+
+        if te_classes.can_mark_te(t):
+            # any GFF / BED of repeats counts as TEs, as a RepeatMasker .out does
+            act = menu.addAction("Denote as TEs")
+            act.setCheckable(True)
+            act.setChecked(te_classes.is_te_track(t))
+            act.setToolTip("Treat this track as transposable elements\n"
+                           "Features coloured by TE class, with the TE colour key\n"
+                           "Genes covered by these TEs are flagged (Overlaps TE)\n"
+                           "Remembered for this file")
+            act.toggled.connect(lambda on: self._set_te_track(i, bool(on)))
+            menu.setToolTipsVisible(True)
+        from genomebrowser.backends import other_models
+
+        if other_models.can_compare(t) and any(
+                getattr(x, "doc", None) is not None for x in self.canvas.tracks):
+            # its gene models weighed against the editing track's (qian 2026-12-05:
+            # the user picks which GFF tracks are compared)
+            act = menu.addAction("Compare with editing track")
+            act.setCheckable(True)
+            act.setChecked(other_models.is_compared(t))
+            act.setToolTip("Weigh this track's gene models against the editing track's\n"
+                           "A better supported model shows on the Curate card and in\n"
+                           "the problem list (Better model in another track)\n"
+                           "Remembered for this file")
+            act.toggled.connect(lambda on: self._set_compare_track(i, bool(on)))
+            menu.setToolTipsVisible(True)
         height = menu.addMenu("Track height")
         cur = t.settings.get("height")
         show_all = bool(t.settings.get("show_all"))
@@ -6356,6 +6384,36 @@ class ContigViewPanel(QWidget):
                 self.canvas.tracks[j].settings[key] = value
         self.canvas._tracks_changed()
         self._remember_tracks()
+
+    def _set_te_track(self, i: int, on: bool) -> None:
+        """Track right-click › Transposable elements, on this track (or the selected
+        ones): colours, colour key and the TE overlap check follow."""
+        from genomebrowser.backends import te_classes
+
+        for j in self._menu_targets(i) or [i]:
+            if 0 <= j < len(self.canvas.tracks) and \
+                    te_classes.can_mark_te(self.canvas.tracks[j]):
+                te_classes.set_te_track(self.canvas.tracks[j], on)
+        self.canvas._tracks_changed()
+        self._remember_tracks()
+
+    def _set_compare_track(self, i: int, on: bool) -> None:
+        """Track right-click › Compare with editing track, on this track (or the
+        selected ones): the Curate card and the problem list follow."""
+        from genomebrowser.backends import other_models
+
+        for j in self._menu_targets(i) or [i]:
+            if 0 <= j < len(self.canvas.tracks) and \
+                    other_models.can_compare(self.canvas.tracks[j]):
+                other_models.set_compared(self.canvas.tracks[j], on)
+        self._remember_tracks()
+        genes = getattr(self, "genes", None)
+        if genes is not None:
+            try:
+                genes.recheck()
+                genes.refresh()
+            except Exception:             # noqa: BLE001 - a Qt handler must not raise
+                pass
 
     def _sync_track_inspector(self) -> None:
         insp = getattr(self, "_track_inspector", None)

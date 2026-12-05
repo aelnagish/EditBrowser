@@ -39,7 +39,7 @@ from PySide6.QtWidgets import (
 
 from genome_vcs import VCSError
 from genome_vcs import team_files as tf
-from genome_vcs.repository import SHARED, clean_name
+from genome_vcs.repository import SHARED, SUFFIX as HISTORY_SUFFIX, clean_name
 from genomebrowser.widgets import rail_style as rs
 from genomebrowser.widgets import team_live as tl
 
@@ -647,7 +647,7 @@ class TeamSettingsDialog(QDialog):
             ("Your local\nannotation", here.name if here else "",
              short_path(str(here.parent)) if here else "", "Change…", "change_local",
              repo is not None),
-            ("Your local\ndatabase", (here.name + ".gvcs") if here else "",
+            ("Your local\ndatabase", (here.name + HISTORY_SUFFIX) if here else "",
              "Always kept next to your local annotation; it moves with it", "",
              "local_db", repo is not None),
             ("Members", (f"{_n(len(members), 'member')}, "
@@ -2221,7 +2221,7 @@ class TeamPanel(QWidget):
         # your own files on this computer, the same look (qian 2026-11-24)
         self.local_boxes: dict[str, tuple] = {}
         # no card for the local database: it is always the annotation's file name plus
-        # ".gvcs" in the same folder (qian 2026-11-27); the annotation's hover says so
+        # "_history_db.sqlite" in the same folder (qian 2026-11-27, 2026-12-05); the annotation's hover says so
         for key, head in (("gff", "Your local annotation"),):
             got = self._file_box(head)
             bb.addWidget(got[0])

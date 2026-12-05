@@ -102,7 +102,7 @@ def _row_y(panel, t, tid="t1"):
 
 def test_edit_gene_models_opens_a_curated_copy(browser, tmp_path):
     t = _track(browser)
-    assert t.path == tmp_path / "ann.curated.gff3"
+    assert t.path == tmp_path / "ann.gb_curated.gff3"
     assert len(browser.canvas.tracks) == 2
     assert not browser.genes.section.holder.isHidden()
     assert browser.canvas.tracks[0].path.name == "ann.gff3"   # the original stays
@@ -452,6 +452,29 @@ def test_adding_an_annotation_offers_editing(qapp, browser, tmp_path, monkeypatc
     assert "other.gff3" in names and "other (editing)" in names and "plain.bed" in names
     assert [t.name for t in browser.genes.tracks()] == ["other (editing)"]
     assert not set(before) & set(names)
+
+
+def test_opening_an_edit_copy_edits_it_without_asking(qapp, browser, tmp_path,
+                                                      monkeypatch):
+    """qian 2026-12-05: a GFF made for editing (ann.gb_curated.gff3, or any GFF with
+    its history database beside it) opens for editing at once; no View and edit
+    question, no second copy."""
+    t = _track(browser)
+    t.doc.delete_exon("t1", 0)
+    browser.genes.save_track(t)
+    path = t.path
+    assert path.with_name(path.name + "_history_db.sqlite").is_file()
+    browser._remove_tracks([browser.canvas.tracks.index(t)])
+    _wait(qapp, browser, 1)
+    asked = []
+    monkeypatch.setattr(browser.genes, "ask_mode", lambda p: asked.append(p.name) or True)
+    browser.genes.add_files([path])
+    _wait(qapp, browser, 2)
+    assert asked == []
+    names = [x.path.name for x in browser.canvas.tracks]
+    assert names.count("ann.gb_curated.gff3") == 1
+    assert [x.path for x in browser.genes.tracks()] == [path]
+    assert browser.genes.track().doc.can_undo()
 
 
 def test_paste_and_export(qapp, browser, tmp_path, monkeypatch):
@@ -2466,3 +2489,111 @@ def test_history_of_this_gene_lists_each_change_in_detail(qapp, browser):
         d.close()
     steps = gh.steps_for(e, t, "g2")                # never edited
     assert steps == [] and "No change recorded" in gh.steps_html(steps, "#888")
+
+
+def test_a_bam_without_a_junction_file_does_not_hold_back_intron_colour(
+        qapp, browser, tmp_path, monkeypatch):
+    """One BAM with a junction file, one without whose reads are still loading
+    (deep data): the intron is green from the junction file at once. It used to
+    stay uncoloured until the other BAM's reads were all in, which in very deep
+    places never happened (qian 2026-12-04)."""
+    pysam = pytest.importorskip("pysam")
+    from PySide6.QtCore import Qt as _Qt
+
+    c = browser.canvas
+    t = _track(browser)
+    head = ["@SQ\tSN:chr1\tLN:6000"]
+    spliced = [f"r{k}\t0\tchr1\t1151\t60\t50M200N50M\t*\t0\t0\t{'A' * 100}\t*"
+               for k in range(4)]
+    bams = []
+    for name in ("cached", "live"):
+        sam = tmp_path / f"{name}.sam"
+        sam.write_text("\n".join(head + spliced) + "\n")
+        bam = tmp_path / f"{name}.bam"
+        pysam.sort("-o", str(bam), str(sam))
+        pysam.index(str(bam))
+        bams.append(bam)
+    gt.build_bam_coverage(bams[0], bin_size=10)
+    cached = _add_reads(qapp, c, bams[0])
+    live = _add_reads(qapp, c, bams[1])
+    assert cached.has_spliced_reads() and not live.has_junction_cache()
+    # the BAM without a junction file never finishes loading here
+    monkeypatch.setattr(live, "tile_complete", lambda *_a: False)
+    c.show_range(1000, 1700)
+    qapp.processEvents()
+    got = c.read_introns(*c.visible_span(), strand="+")
+    assert got is not None and got.get((1200, 1400)) == 4    # the file's reads only
+    lines = _spy_lines(c, monkeypatch)
+    intron = [(col, st) for x0, x1, y0, y1, col, st in lines
+              if y0 == y1 and x0 == round(c.x_of(1200)) and x1 == round(c.x_of(1400))]
+    assert ("#00a6a6", _Qt.PenStyle.SolidLine) in intron
+
+
+def test_isoform_warning_counts_its_new_intron_not_the_whole_isoform(qapp):
+    """qian 2026-12-05: "new intron in exon 5 (319 reads, 46%)" read as the new
+    intron's support, which had 2 reads (18%). The row gives the new intron's own
+    reads and share (reads / reads + reads running through it), as the junction
+    track does; the hover keeps the whole isoform's count."""
+    import numpy as np
+
+    from genomebrowser.widgets import gene_editor as ge
+
+    tr = gm.Transcript("t", "+", exons=[(0, 100), (200, 600)])
+    g = gm.Gene("g", "c", transcripts=[tr])
+    cov = np.full(600, 9.0)
+    cov[100:200] = 0
+    junctions = {(100, 200): 300, (350, 420): 2}       # a new intron in exon 2
+    exons = [(0, 100), (200, 350), (420, 600)]
+    introns = ((100, 200), (350, 420))
+    n, share, line = ge.own_support(g, exons, introns, junctions, cov, 0)
+    assert n == 2 and round(share * 100) == 18
+    assert "2 reads splice it" in line and "18%" in line
+    # a kept intron with no new one: the reads running through it
+    cov[100:200] = 6.0
+    n, share, line = ge.own_support(g, [(0, 600)], (), junctions, cov, 0)
+    assert n == 6 and round(share * 100) == 2 and "run through it" in line
+    # only the ends differ: no count of its own
+    assert ge.own_support(g, [(20, 100), (200, 500)], ((100, 200),), junctions,
+                          cov, 0) is None
+
+    cand = gm.IsoformCandidate("read-based", "read-based: new intron in exon 2",
+                               exons, 319, "t", "+", None, share=0.46)
+    cand.source = "assembled"
+    cand.own = (2, 2 / 11, "Its new intron (351–420): 2 reads splice it, 18% of "
+                "the reads there")
+    item = ge.GenePanel._iso_item(None, 0, cand)
+    assert item.text() == "Isoform 1: new intron in exon 2 (2 reads, 18%)"
+    assert "319 reads" in item.toolTip() and "2 reads splice it" in item.toolTip()
+
+
+def test_card_isoforms_catch_up_when_more_reads_arrive(qapp, browser, tmp_path):
+    """qian 2026-12-05: the card was worked out once, at the click, from the reads
+    loaded then; the window, opened later, had more and listed other isoforms. Once
+    new reads stop arriving the card is worked out again (only redrawn on a change)."""
+    c = browser.canvas
+    t = _track(browser)
+    sam = tmp_path / "r.sam"
+    rows = ["@SQ\tSN:chr1\tLN:6000"]
+    for k in range(4):        # reads splice 1450-1550 inside the second exon
+        rows.append(f"r{k}\t0\tchr1\t1401\t60\t50M100N50M\t*\t0\t0\t{'A' * 100}\t*")
+    sam.write_text("\n".join(rows) + "\n")
+    _add_reads(qapp, c, sam)
+    c.show_range(1000, 1700)
+    t.select("t1")
+    ed = browser.genes
+    ed.refresh()
+    p = ed.panel
+    want = [gm.merge_intervals(x.exons) for x in p._card_isos]
+    assert want
+    p._card_isos = []                        # as if built before the reads came
+    calls = []
+    real = ed.refresh
+    ed.refresh = lambda: (calls.append(1), real())
+    c._reads_epoch = getattr(c, "_reads_epoch", 0) + 1
+    p.isVisible = lambda: True               # the Curate page in front
+    ed._card_isoforms_catch_up()             # reads still arriving: waits
+    assert not calls
+    ed._card_isoforms_catch_up()             # settled: worked out again, redrawn
+    assert calls and [gm.merge_intervals(x.exons) for x in p._card_isos] == want
+    ed._card_isoforms_catch_up()             # nothing new: no redraw
+    assert len(calls) == 1

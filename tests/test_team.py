@@ -79,7 +79,7 @@ def test_two_curators_in_genomebrowser(qapp, tmp_path, monkeypatch):
     g.team.setup()
     repo = g.team.repo(t)
     assert repo.head == "curator/Bob" and t.doc.curator == "Bob", said
-    shared = next(shared_dir.glob("*.gvcs"))
+    shared = next(shared_dir.glob("*_team_history_db.sqlite"))
     assert shared.name in said[-1] and "branch" not in said[-1]
 
     # alice: joins in her own GenomeBrowser, with no annotation open
@@ -198,7 +198,7 @@ def test_sync_with_team_and_the_panel(qapp, tmp_path, monkeypatch):
     texts += ["Bob"]
     folders += [str(shared_dir)]
     g.team.setup()
-    shared = next(shared_dir.glob("*.gvcs"))
+    shared = next(shared_dir.glob("*_team_history_db.sqlite"))
 
     alice = _panel(qapp, tmp_path / "alice", "")
     _wait(qapp, alice, 0)
@@ -334,7 +334,7 @@ def test_join_refuses_a_copy_inside_the_shared_folder(qapp, tmp_path, monkeypatc
     shared_dir.mkdir()
     (tmp_path / "ann.gff3").write_text(GFF)
     repo = Repository.init(tmp_path / "ann.gff3", "Bob")
-    shared = repo.make_shared(shared_dir / "ann.team.gvcs")
+    shared = repo.make_shared(shared_dir / "ann_team_history_db.sqlite")
     repo.close()
     p = _panel(qapp, tmp_path / "alice", "")
     monkeypatch.setattr(team_ui.QFileDialog, "getOpenFileName",
@@ -343,7 +343,7 @@ def test_join_refuses_a_copy_inside_the_shared_folder(qapp, tmp_path, monkeypatc
                         lambda *a, **k: str(shared_dir))
     p.genes.team.join()
     assert said and "outside the shared folder" in said[0]
-    assert sorted(x.name for x in shared_dir.iterdir()) == ["ann.team.gvcs"]
+    assert sorted(x.name for x in shared_dir.iterdir()) == ["ann_team_history_db.sqlite"]
     p.close()
 
 
@@ -357,7 +357,7 @@ def test_a_lost_shared_copy_is_made_again_with_everyones_work(tmp_path):
     bob = Repository.init(tmp_path / "bob" / "ann.gff3", "Bob")
     bob.create_branch("curator/Bob")
     bob.switch("curator/Bob")
-    shared = bob.make_shared(tmp_path / "s1" / "ann.team.gvcs")
+    shared = bob.make_shared(tmp_path / "s1" / "ann_team_history_db.sqlite")
     alice = Repository.clone(shared, tmp_path / "alice", "Alice")
     alice.create_branch("curator/Alice")
     alice.switch("curator/Alice")
@@ -367,7 +367,7 @@ def test_a_lost_shared_copy_is_made_again_with_everyones_work(tmp_path):
     alice.push()
     bob.fetch()                                  # Bob has seen Alice's work
     shared.unlink()                              # the shared copy is lost
-    new = bob.make_shared(tmp_path / "s2" / "ann.team.gvcs")
+    new = bob.make_shared(tmp_path / "s2" / "ann_team_history_db.sqlite")
     other = Repository.open(new)
     assert other.ref("curator/Alice") == a_cid and other.ref("curator/Bob") == bob.ref("curator/Bob")
     other.close()
@@ -387,7 +387,7 @@ def test_a_name_already_in_the_team_is_refused(qapp, tmp_path, monkeypatch):
     (tmp_path / "ann.gff3").write_text(GFF)
     repo = Repository.init(tmp_path / "ann.gff3", "Bob")
     repo.create_branch("curator/Bob")
-    shared = repo.make_shared(tmp_path / "shared" / "ann.team.gvcs")
+    shared = repo.make_shared(tmp_path / "shared" / "ann_team_history_db.sqlite")
     repo.close()
     p = _panel(qapp, tmp_path / "alice", "")
     monkeypatch.setattr(team_ui.QFileDialog, "getOpenFileName",
@@ -418,7 +418,7 @@ def test_the_same_curator_on_a_second_computer(qapp, tmp_path, monkeypatch):
     pc1 = Repository.init(tmp_path / "pc1" / "ann.gff3", "Bob")
     pc1.create_branch("curator/Bob")
     pc1.switch("curator/Bob")
-    shared = pc1.make_shared(tmp_path / "shared" / "ann.team.gvcs")
+    shared = pc1.make_shared(tmp_path / "shared" / "ann_team_history_db.sqlite")
     text = (tmp_path / "pc1" / "ann.gff3").read_text().replace("\t1400\t", "\t1450\t")
     (tmp_path / "pc1" / "ann.gff3").write_text(text)
     pc1.commit("on the first computer")
@@ -447,7 +447,7 @@ def test_editing_on_a_teammates_branch(tmp_path):
     (tmp_path / "bob").mkdir()
     (tmp_path / "bob" / "ann.gff3").write_text(GFF)
     bob = Repository.init(tmp_path / "bob" / "ann.gff3", "Bob")
-    shared = bob.make_shared(tmp_path / "s" / "ann.team.gvcs")
+    shared = bob.make_shared(tmp_path / "s" / "ann_team_history_db.sqlite")
     alice = Repository.clone(shared, tmp_path / "alice", "Alice")
     alice.create_branch("curator/Alice")
     alice.switch("curator/Alice")
@@ -501,11 +501,11 @@ def test_contributions_count_who_did_what(tmp_path):
 
 
 def test_the_team_folder_keeps_names_roles_and_computers(tmp_path):
-    team = team_files.TeamFolder(tmp_path / "ann.team.gvcs")
+    team = team_files.TeamFolder(tmp_path / "ann_team_history_db.sqlite")
     assert not team.exists() and team.is_manager("Anyone")    # no list yet: all may
     team.add_member("Bob", team_files.MANAGER)
     team.add_member("Alice", by="Bob")
-    assert team.exists() and not (tmp_path / "ann.team.gvcs.team").exists()
+    assert team.exists() and not (tmp_path / "ann_team_history_db.sqlite.team").exists()
     assert team.managers() == ["Bob"] and team.role("Alice") == "curator"
     assert team.is_manager("Bob") and not team.is_manager("Alice")
     try:
@@ -556,7 +556,7 @@ def test_names_roles_and_the_hover_line(qapp, tmp_path, monkeypatch):
     folders += [str(tmp_path / "shared")]
     g.team.setup()
     repo = g.team.repo(t)
-    shared = next((tmp_path / "shared").glob("*.gvcs"))
+    shared = next((tmp_path / "shared").glob("*_team_history_db.sqlite"))
     team = team_files.TeamFolder(shared)
     assert g.team.is_manager(repo)
 
@@ -636,7 +636,7 @@ def test_blocks_who_works_where(qapp, tmp_path, monkeypatch):
     folders += [str(tmp_path / "shared")]
     g.team.setup()                                   # asks the block size: 1 gene
     repo = g.team.repo(t)
-    shared = next((tmp_path / "shared").glob("*.gvcs"))
+    shared = next((tmp_path / "shared").glob("*_team_history_db.sqlite"))
     team = team_files.TeamFolder(shared)
     assert team.block_size() == 1
     blocks = g.team.blocks(repo)
@@ -762,7 +762,7 @@ def test_a_manager_confirms_and_returns(qapp, tmp_path, monkeypatch):
     folders += [str(tmp_path / "shared")]
     g.team.setup()
     repo = g.team.repo(t)
-    shared = next((tmp_path / "shared").glob("*.gvcs"))
+    shared = next((tmp_path / "shared").glob("*_team_history_db.sqlite"))
     team_files.TeamFolder(shared).add_member("Alice", by="Bob")
     alice = _panel(qapp, tmp_path / "alice", "")
     _wait(qapp, alice, 0)

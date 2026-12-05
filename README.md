@@ -209,7 +209,7 @@ side needs a newer version. More in [rust/README.md](rust/README.md).
 ## Edit gene models
 
 Adding a GFF3 or GTF asks whether to also open it for editing (or right-click the track:
-**Edit gene models**). A working copy (`<name>.curated.gff3`) opens as a new track under
+**Edit gene models**). A working copy (`<name>.gb_curated.gff3`; older copies `<name>.curated.gff3`) opens as a new track under
 the original, which stays as it is to compare with: forward genes are amber, reverse genes
 blue. The **Gene editor** in the Curate rail shows the selected transcript, its checks,
 evidence, exons and history, and a list of every transcript with its status.
@@ -251,7 +251,7 @@ Undo goes back step by step; the gene's **History** reverts it to any earlier ve
 
 The curated file is saved when the window closes or the track is removed. Genes you did
 not touch are written back line for line. Every edit is also added to
-`<name>.curated.gff3.journal`, so unsaved edits come back after a crash and undo reaches
+a table in `<name>.gb_curated.gff3_history_db.sqlite`, so unsaved edits come back after a crash and undo reaches
 past a save or a restart. Features GenomeBrowser writes carry `GenomeBrowser` in the GFF3 source
 column (files written by GenomeFlow say `GenomeFlow`; both read the same).
 
@@ -259,7 +259,7 @@ column (files written by GenomeFlow say `GenomeFlow`; both read the same).
 
 GenomeBrowser keeps every version of a curated annotation with **genome_vcs**, a version
 control engine made for gene models (no git, no server, no account; see
-`genome_vcs/SPEC.md`). Its history lives in `<file>.gvcs` beside the annotation, and the
+`genome_vcs/SPEC.md`). Its history lives in `<file>_history_db.sqlite` (formerly `<file>.gvcs`, renamed when opened) beside the annotation, and the
 team shares one more copy in a folder everyone reaches (a network drive, Dropbox, even a
 USB stick).
 
@@ -284,8 +284,8 @@ All beside the data, never inside the GenomeBrowser folder:
 | `<name>.sorted.bam`, `.bai` | converting a SAM or CRAM (asked first) |
 | `<bam stem>_rv.bw` | Show coverage on a BAM |
 | `<bam stem>_rv.junctions.bed` | Show coverage on an RNA-seq BAM |
-| `<name>.curated.gff3`, `.journal` | Edit gene models |
-| `<file>.gvcs`, `<shared>.team/` | version history and team curation |
+| `<name>.gb_curated.gff3` (old: `.curated.gff3`) | Edit gene models |
+| `<file>_history_db.sqlite`, `<team>_team_history_db.sqlite` (old: `.gvcs`, `.team.gvcs`) | version history and team curation |
 | `<bam stem>_<chrom>_<start>-<end>_insertions.fa` | Extract insertion sequences |
 
 Parsed annotation caches go to the user cache folder (`~/Library/Caches/GenomeBrowser` on
@@ -314,7 +314,7 @@ converted:
 - **Settings**: the first time GenomeBrowser starts, it copies your GenomeFlow settings (recent
   sessions, open tabs, Display choices, team name) into its own. GenomeFlow's settings
   are left in place.
-- **Sessions** (`.rvgb`), curated GFF3 files, journals, `.gvcs` histories, team folders,
+- **Sessions** (`.rvgb`), curated GFF3 files, journals, `_history_db.sqlite` histories, team folders,
   coverage bigWigs and junction BED files all open as before.
 - **Environment variables**: `GENOMEFLOW_…` names are still read when the `GENOMEBROWSER_…` one
   is not set.

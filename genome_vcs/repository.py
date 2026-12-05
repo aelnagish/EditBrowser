@@ -28,7 +28,13 @@ from genome_vcs import serialization as ser
 from genome_vcs import team_files as tf
 
 FORMAT = "1"
-SUFFIX = ".gvcs"
+# the history database beside an annotation (qian 2026-12-05: was <file>.gvcs, and the
+# team's shared file <stem>.team.gvcs); old names are renamed the first time they are met
+SUFFIX = "_history_db.sqlite"
+SHARED_SUFFIX = "_team_history_db.sqlite"
+OLD_SUFFIX = ".gvcs"
+OLD_SHARED_SUFFIX = ".team.gvcs"
+_SIDES = ("", "-journal", "-wal", "-shm")      # SQLite's own files beside a database
 SHARED = "shared/"               # branches as last seen in the shared copy
 SNAPSHOT_EVERY = 100             # a full list of units every so many commits, for speed
 
@@ -217,6 +223,73 @@ def clean_name(name: str) -> str:
     return keep.strip("._") or "curator"
 
 
+def new_name(path: str | Path) -> Path:
+    """The name a history database has now: ``x.gvcs`` → ``x_history_db.sqlite``,
+    ``t.team.gvcs`` → ``t_team_history_db.sqlite``; other names stay as they are."""
+    path = Path(path)
+    n = path.name
+    if n.endswith(OLD_SHARED_SUFFIX):
+        return path.with_name(n[: -len(OLD_SHARED_SUFFIX)] + SHARED_SUFFIX)
+    if n.endswith(OLD_SUFFIX):
+        return path.with_name(n[: -len(OLD_SUFFIX)] + SUFFIX)
+    return path
+
+
+def is_history_name(name: str | Path) -> bool:
+    n = Path(name).name
+    return n.endswith((SUFFIX, OLD_SUFFIX))
+
+
+def is_shared_name(name: str | Path) -> bool:
+    n = Path(name).name
+    return n.endswith((SHARED_SUFFIX, OLD_SHARED_SUFFIX))
+
+
+def strip_history_suffix(name: str) -> str:
+    """The annotation's (or team's) name in a history database's file name."""
+    for end in (SHARED_SUFFIX, OLD_SHARED_SUFFIX, SUFFIX, OLD_SUFFIX):
+        if name.endswith(end):
+            return name[: -len(end)]
+    return name
+
+
+def move_to_new_name(old: str | Path) -> Path:
+    """Rename an old-named history database (and SQLite's side files) to its new
+    name, once. Never overwrites: when the new name is taken the old file is left
+    alone. Not while a Sync holds the old file's lock. The path to use."""
+    old = Path(old)
+    new = new_name(old)
+    if new == old or not old.is_file():
+        return new if new.is_file() else old
+    if new.exists() or old.with_name(old.name + ".lock").exists():
+        return new if new.is_file() else old
+    try:
+        os.replace(old, new)
+    except OSError:
+        return old
+    for side in _SIDES[1:]:
+        a = old.with_name(old.name + side)
+        b = new.with_name(new.name + side)
+        if a.exists() and not b.exists():
+            try:
+                os.replace(a, b)
+            except OSError:
+                pass
+    return new
+
+
+def history_path(working: str | Path) -> Path:
+    """``<working>_history_db.sqlite``; an old ``<working>.gvcs`` there is renamed to
+    it first (qian 2026-12-05)."""
+    working = Path(working)
+    new = working.with_name(working.name + SUFFIX)
+    if not new.exists():
+        old = working.with_name(working.name + OLD_SUFFIX)
+        if old.is_file():
+            move_to_new_name(old)
+    return new
+
+
 def _history_only(path: Path) -> bool:
     """A curator's edit history file (``<annotation>.gvcs`` with only the edit rows
     of gene_models.EditLog; qian 2026-11-30): it becomes the repository, the edit
@@ -253,8 +326,7 @@ class Repository:
 
     @staticmethod
     def path_for(working: Path) -> Path:
-        working = Path(working)
-        return working.with_name(working.name + SUFFIX)
+        return history_path(working)
 
     @classmethod
     def create(cls, path: Path, name: str = "") -> "Repository":
@@ -290,7 +362,7 @@ class Repository:
              message: str = "Start curation", file_name: str = "") -> "Repository":
         """A repository for the annotation ``working``, next to it, with a first commit
         of the file as it is. ``file_name``: the team's name of the annotation when the
-        local file carries the member's name (bgh.Anna.curated.gff3)."""
+        local file carries the member's name (bgh.Anna.gb_curated.gff3)."""
         working = Path(working)
         repo = cls.create(cls.path_for(working), name=file_name or working.name)
         repo._set("meta", "file_name", file_name or working.name)
@@ -329,7 +401,30 @@ class Repository:
 
     @property
     def remote(self) -> str:
-        return self._get("config", "remote")
+        r = self._get("config", "remote")
+        if r and r.endswith(OLD_SUFFIX) and not Path(r).exists():
+            moved = new_name(r)              # a teammate renamed the old shared file
+            if moved.is_file():
+                self._set("config", "remote", str(moved))
+                return str(moved)
+        return r
+
+    def move_shared_to_new_name(self) -> str:
+        """The shared file still has its old name (<stem>.team.gvcs): rename it in
+        the shared folder and use the new name (qian 2026-12-05)."""
+        r = self.remote
+        if r and r.endswith(OLD_SUFFIX) and Path(r).is_file():
+            moved = move_to_new_name(r)
+            if moved != Path(r):
+                old_dir = tf.legacy_folder(r)
+                self._set("config", "remote", str(moved))
+                if old_dir.is_dir() and not tf.legacy_folder(moved).exists():
+                    try:
+                        os.replace(old_dir, tf.legacy_folder(moved))
+                    except OSError:
+                        pass
+                return str(moved)
+        return r
 
     @remote.setter
     def remote(self, path: str) -> None:
@@ -1110,6 +1205,8 @@ class Repository:
 
     def fetch(self, remote: str | Path | None = None) -> list[str]:
         """Bring every branch of the shared copy here (as ``shared/<name>``)."""
+        if remote is None:
+            self.move_shared_to_new_name()
         remote = Path(remote or self.remote or "")
         if not str(remote) or str(remote) == ".":
             raise VCSError("There is no shared copy yet.")

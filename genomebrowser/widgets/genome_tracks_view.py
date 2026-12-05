@@ -627,6 +627,33 @@ def _edge_color(fill: QColor) -> QColor:
 
 NAME_MAX_LINES = 3      # a track name wraps over at most this many lines
 NAME_LINE_H = 14        # from one line of a wrapped name to the next
+# the track being edited: a warm edge and a light tint on its name cell, a pencil
+# before its bold name (shape and weight too, so it never rests on colour alone)
+EDIT_ACCENT = "#d9932b"
+EDIT_TINT_ALPHA = 30
+EDIT_PENCIL_W = 15      # room the pencil takes before the name
+
+
+def _paint_pencil(p: QPainter, x: float, y: float, color: QColor) -> None:
+    """A small pencil, 11 px across, pointing down-left, its box at (x, y)."""
+    p.save()
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.translate(x + 5.5, y + 5.5)
+    p.rotate(-45)
+    body = QPainterPath()
+    body.addRect(QRectF(-2.5, -1.9, 7.0, 3.8))     # the shaft
+    tip = QPainterPath(QPointF(-2.5, -1.9))
+    tip.lineTo(QPointF(-6.0, 0.0))
+    tip.lineTo(QPointF(-2.5, 1.9))
+    tip.closeSubpath()
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(color)
+    p.drawPath(body)
+    p.drawRect(QRectF(5.3, -1.9, 1.4, 3.8))        # the eraser end
+    p.setPen(QPen(color, 0.9))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawPath(tip)
+    p.restore()
 
 
 def wrap_track_name(fm: QFontMetrics, name: str, width: int, max_lines: int) -> list[str]:
@@ -2898,9 +2925,16 @@ class GenomeTracksMixin:
         # bumped reads_epoch and rebuilt the whole editing track (felt "stuck").
         edit_key = None
         if t.kind == gt.KIND_ANNOTATION and _is_gene_edit(t):
-            rna = self._rna_support_ready()
-            edit_key = (getattr(t, "revision", 0),
-                        getattr(self, "_reads_epoch", 0) if rna else "loading")
+            cached = self._cached_junction_tracks()
+            if cached:
+                # whole-genome junction files: the colour does not change as reads
+                # arrive, so arriving BAM tiles do not rebuild the editing track
+                edit_key = (getattr(t, "revision", 0), "cache",
+                            tuple(id(x) for x in cached))
+            else:
+                rna = self._rna_support_ready()
+                edit_key = (getattr(t, "revision", 0),
+                            getattr(self, "_reads_epoch", 0) if rna else "loading")
         tile_h = self._content_tile_h(t, height)
         epoch = getattr(self, "_tiles_epoch", 0)
         peak = getattr(self, "_tile_peak", 1.0)
@@ -4000,6 +4034,10 @@ class GenomeTracksMixin:
         max_rows = self._shown_rows(t)
         squished = self._mode(t) == MODE_SQUISHED
         colors = getattr(self, "type_colors", {}) or {}
+        # a GFF marked as transposable elements: coloured by TE class, not by strand
+        from genomebrowser.backends import te_classes as _te
+
+        te_mode = not editable and _te.is_te_track(t) and _te.can_mark_te(t)
         st = self.ann_style()
         font = QFont(p.font())
         font.setPointSize(int(st["label_pt"]))
@@ -4050,16 +4088,17 @@ class GenomeTracksMixin:
                 continue
             y = top + row * rh
             x0, x1 = x_of(it.start), x_of(it.end)
-            color = kind_color.get(it.kind)
+            ck = _te.te_kind_of(it) if te_mode else it.kind
+            color = kind_color.get(ck)
             if color is None:
-                color = kind_color[it.kind] = _type_color(it.kind, colors)
+                color = kind_color[ck] = _type_color(ck, colors)
             if it.kind == "peak":
                 color = _sx.shaded(color, it, base)     # weak peaks lighter
             # Same strand colours as the editing track for gene / transcript models
             # (plain GFF used to keep type greens for mRNA / exon leftovers).
             geneish = (editable or _is_gene_model(it)
                        or "_gid" in it.info or "Parent" in it.info)
-            if geneish and it.strand in ("+", "-"):
+            if geneish and it.strand in ("+", "-") and not te_mode:
                 color = rev if it.strand == "-" else fwd
                 if "_gid" in it.info or it.kind.lower() in _GENE_KINDS:
                     color = _shade(color, "d", 135)
@@ -4230,7 +4269,9 @@ class GenomeTracksMixin:
         cache = t.__dict__.setdefault("_flag_cache", {})
         want = self._canonical_sites()
         # RepeatMasker tracks and the TE share (Genes › TE overlap…) count too
-        rm = tuple(id(x) for x in self.tracks if getattr(x, "format", "") == "repeatmasker")
+        from genomebrowser.backends.te_classes import is_te_track   # + GFFs marked TE
+
+        rm = tuple(id(x) for x in self.tracks if is_te_track(x))
         from genomebrowser.backends import protein_evidence as pe
 
         from genomebrowser.backends import protein_domains as pd
@@ -4295,10 +4336,23 @@ class GenomeTracksMixin:
             return bool(getattr(x, "has_spliced_reads", lambda: False)())
         return bool(x.reads_visible(a, b))
 
+    def _cached_junction_tracks(self) -> list:
+        """Alignment tracks with a junction file that holds splices (RNA). When any
+        is open, intron support comes from these alone: a BAM without one (no
+        coverage built) used to hold the colour back for every gene until its own
+        reads were all loaded, which in deep places could be never (qian
+        2026-12-04: green introns on some genes, nothing on others)."""
+        return [x for x in self.tracks
+                if x.kind == gt.KIND_ALIGNMENT
+                and getattr(x, "has_junction_cache", lambda: False)()
+                and getattr(x, "has_spliced_reads", lambda: False)()]
+
     def _rna_support_ready(self) -> bool:
         """True when RNA junction evidence is available: a spliced ``.rvcov.npz``
         cache, or every in-view alignment track that still needs tiles has them."""
         m = self.model
+        if m is not None and self._cached_junction_tracks():
+            return True
         span = self.visible_span()
         if m is None or span is None:
             return False
@@ -4341,6 +4395,12 @@ class GenomeTracksMixin:
                 tracks.append(x)
         if not tracks:
             return None
+        if only is None:
+            # junction files when there are any (complete at once); live reads of
+            # other BAMs would only add a part of what they hold, late
+            cached = [x for x in tracks if x in self._cached_junction_tracks()]
+            if cached:
+                tracks = cached
         # while BAM tiles are still arriving, skip junction scans — the editing
         # track was rebuilding on every tile and freezing navigation
         if only is None and not self._rna_support_ready():
@@ -4750,7 +4810,7 @@ class GenomeTracksMixin:
         if flagged and not kinds:
             kinds = {"splice"}
         kind = palette.mark_kind(tag, bool(kinds - {"minor"}), isoforms=isoforms,
-                                 star="minor" in kinds)
+                                 star="minor" in kinds, marked="marked" in kinds)
         if kind == "none":
             return
         size = max(6.0, min(10.0, rect.height() - 3))
@@ -5130,7 +5190,9 @@ class GenomeTracksMixin:
             cx1 = float(cx1)
         ppb = float(self.ppb)
         rows_arr = self._ann_row_array(t, ix)
-        color_ids = self._ann_color_ids(ix)
+        from genomebrowser.backends import te_classes as _te
+
+        color_ids = self._ann_color_ids(ix, te=_te.is_te_track(t) and _te.can_mark_te(t))
         lo, hi = ix.query_range(int(bp0), int(bp1) + 1)
         if hi <= lo:
             return True
@@ -5202,20 +5264,26 @@ class GenomeTracksMixin:
             ix._ann_row_src = rows
         return ix._ann_row_arr
 
-    def _ann_color_ids(self, ix):
-        """0–3 strand/gene colours; higher ids are feature types (built once)."""
+    def _ann_color_ids(self, ix, te: bool = False):
+        """0–3 strand/gene colours; higher ids are feature types (built once). In a
+        track marked as transposable elements every feature is coloured by TE class."""
         got = getattr(ix, "_ann_color_ids", None)
-        if got is not None and len(got) == len(ix.items):
+        if (got is not None and len(got) == len(ix.items)
+                and getattr(ix, "_ann_color_te", False) == te):
             return got
         out = np.empty(len(ix.items), np.int16)
         kind_id: dict[str, int] = {}
         names: dict[int, str] = {}
         nxt = 4
+        if te:
+            from genomebrowser.backends.te_classes import te_kinds
+
+            te_of = te_kinds(ix)
         for i, it in enumerate(ix.items):
-            kind = it.kind or "feature"
+            kind = (te_of[i] if te else it.kind) or "feature"
             low = kind.lower()
-            geneish = (low in _GENE_KINDS or low in _TRANSCRIPT_KINDS
-                       or bool(it.blocks and it.thick))
+            geneish = not te and (low in _GENE_KINDS or low in _TRANSCRIPT_KINDS
+                                  or bool(it.blocks and it.thick))
             if geneish and it.strand in "+-":
                 gene = "_gid" in it.info or low in _GENE_KINDS
                 if it.strand == "-":
@@ -5231,6 +5299,7 @@ class GenomeTracksMixin:
                     names[cid] = kind
                 out[i] = cid
         ix._ann_color_ids = out
+        ix._ann_color_te = te
         ix._ann_kind_names = names
         return out
 
@@ -6121,9 +6190,9 @@ class GenomeTracksMixin:
         row per TE category in the file (retrotransposons, then DNA transposons, then
         the rest), with the repeat types drawn in it ("LTR · Ty3_gypsy, Ty1_copia");
         types of no known category share one grey "Other" row at the end."""
-        from genomebrowser.backends.te_classes import te_category, te_rank
+        from genomebrowser.backends.te_classes import te_category, te_kind_counts, te_rank
 
-        counts = getattr(t, "kind_counts", None) or {}
+        counts = te_kind_counts(t)          # a GFF marked as TEs: by its TE classes
         custom = getattr(self, "type_colors", {}) or {}
         groups: dict[tuple, list] = {}
         for kind, n in sorted(counts.items(), key=lambda kv: -kv[1]):
@@ -6293,14 +6362,22 @@ class GenomeTracksMixin:
     def _label_spec(self, t, h: int, fm, fm_small, rule_below: bool) -> tuple:
         """What a track's block of the name column shows (all of it, so that the same
         spec always draws the same picture)."""
-        name = f"Pinned: {t.name}" if t.settings.get("frozen") else t.name
+        name = t.name
+        if _is_gene_edit(t):
+            from genomebrowser.backends.gene_models import TRACK_SUFFIX
+
+            name = name.removesuffix(" " + TRACK_SUFFIX)
+        name = f"Pinned: {name}" if t.settings.get("frozen") else name
         samples = tuple(self._sample_label_rows(t, 0, h, fm_small))
         note = self._label_note(t)
         legend: tuple = ()
         if t.kind != gt.KIND_ANNOTATION and not _is_custom(t):
             legend = tuple(self._color_legend_rows(t, h))
-        elif getattr(t, "format", "") == "repeatmasker":
-            legend = tuple(self._repeat_legend(t))
+        else:
+            from genomebrowser.backends.te_classes import is_te_track
+
+            if is_te_track(t):          # RepeatMasker, or a GFF marked as TEs
+                legend = tuple(self._repeat_legend(t))
         return (name, samples, note, legend, rule_below)
 
     def _label_note(self, t) -> str:
@@ -6341,12 +6418,30 @@ class GenomeTracksMixin:
         elif self.model is not None:
             n = t.count(self.model.ref_id)
             note = f"{n:,} features" if n else "none on this sequence"
+            if _is_gene_edit(t):
+                note = f"Editing, {note}"
         return note
 
     def _paint_label_block(self, p: QPainter, t, top: float, h: int, spec, font, small, *,
                            fm, fm_small, fg: QColor, mid: QColor, rule: QColor) -> None:
         """One track's name, note, colour key and the line under it, in the name column."""
         name, samples, note, legend, rule_below = spec
+        editing = _is_gene_edit(t)
+        indent = 0
+        if editing:
+            # a light warm tint over the cell, a solid edge on its left, the pencil,
+            # and the name in bold
+            accent = QColor(EDIT_ACCENT)
+            tint = QColor(accent)
+            tint.setAlpha(EDIT_TINT_ALPHA)
+            cell_h = max(0.0, h - 2.0)
+            p.fillRect(QRectF(0, top, self.label_w - 1, cell_h), tint)
+            p.fillRect(QRectF(0, top, 3, cell_h), accent)
+            _paint_pencil(p, 6, top + 2.5, QColor(fg))
+            indent = EDIT_PENCIL_W
+            font = QFont(font)
+            font.setBold(True)
+            fm = QFontMetrics(font)
         p.setFont(font)
         p.setPen(fg)
         # a tall track shows a long name on up to NAME_MAX_LINES lines
@@ -6360,7 +6455,7 @@ class GenomeTracksMixin:
             taken = [w_ for ya, yb, _s, w_ in samples if ya < y1 and yb > y0]
             return self.label_w - 10 - (max(taken) + 8 if taken else 0)
 
-        name_w = self.label_w - 12
+        name_w = self.label_w - 12 - indent
         if samples:
             name_w = min(name_w, int(room(top + NAME_LINE_H, top + 3 * NAME_LINE_H)))
         name_lines = wrap_track_name(fm, name, name_w, min(NAME_MAX_LINES, fit))
@@ -6368,8 +6463,8 @@ class GenomeTracksMixin:
         for j, line in enumerate(name_lines):
             y_ = top + j * NAME_LINE_H
             line = fm.elidedText(line, Qt.TextElideMode.ElideRight,
-                                 int(min(self.label_w - 10, room(y_ + 2, y_ + 14))))
-            p.drawText(QRectF(6, y_, self.label_w - 10, 16),
+                                 int(min(self.label_w - 10, room(y_ + 2, y_ + 14)) - indent))
+            p.drawText(QRectF(6 + indent, y_, self.label_w - 10 - indent, 16),
                        Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, line)
         below = (len(name_lines) - 1) * NAME_LINE_H     # the note and legend move down
         noted = bool(note) and h > 28 + below

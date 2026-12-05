@@ -139,6 +139,9 @@ SHORTCUTS: list[tuple[str, str, list[tuple[str, tuple[str, ...]]]]] = [
         ("Predict isoform from reads…", ("Alt+Shift+I",)),
         ("Move an exon edge", ("Alt+Drag", "Ctrl+Drag")),
         ("Move an edge freely (no snapping)", ("Alt+Shift+Drag",)),
+        ("Other track's model on the card: put it in place of the transcript",
+         ("Double-click",)),
+        ("Other track's model on the card: add it as an isoform", ("Alt+Double-click",)),
     ]),
     ("Lists and pop-ups", "Side panel lists and cards", [
         ("Tick a run of rows the same way", ("Shift+Click",)),
@@ -982,6 +985,10 @@ class ColourSchemeWindow(HelpWindow):
         # curation symbols ------------------------------------------------------
         sec = self.add_section("Curation symbols", "Curate list and gene names")
         marks = [   # qian 2026-11-20: every mark turns into the green ○ once approved
+            ("marked", "Marked as a problem before",
+             "A curator marked this transcript a problem by hand (✕ Problem), for "
+             "example in an earlier round. Kept in the GFF3, so it shows again when "
+             "the file is opened. Click ✕ Problem to clear it."),
             ("isoform", "Has isoforms",
              "The gene has other transcripts. Becomes a green ○ when approved."),
             ("problem", "No read support, splice site not right or too much TE",
@@ -1187,10 +1194,11 @@ class GeneChecksWindow(HelpWindow):
         for kind, title, what in checks:
             ColourSchemeWindow._row(self, sec, Swatch("mark", [], mark=kind, scheme=name),
                                         title, what, None)
-        sec = self.add_section("TE checks", "Need a RepeatMasker .out track")
+        sec = self.add_section("TE checks", "Need a RepeatMasker .out track, or a track "
+                               "set to Denote as TEs (right-click its name)")
         checks = [
             ("problem", "Overlaps TE: 45% of CDS (LTR/Ty3_gypsy)",
-             "RepeatMasker TEs cover at least 30% of the CDS (of the exons when there "
+             "TEs cover at least 30% of the CDS (of the exons when there "
              "is no CDS): the model may be a transposon gene. Named after the TE type "
              "covering most of it. Simple repeats and low complexity do not count."),
         ]
@@ -1252,7 +1260,7 @@ class GeneChecksWindow(HelpWindow):
         for kind, title, what in checks:
             ColourSchemeWindow._row(self, sec, Swatch("mark", [], mark=kind, scheme=name),
                                         title, what, None)
-        sec = self.add_section("Predicted isoforms", "Isoform N: what differs (reads, share)")
+        sec = self.add_section("Predicted isoforms", "Isoform N: what differs (reads of what is new, share)")
         rows = [
             ("isoform", "skips exon 3",
              "Exon 3 is spliced out: the reads join exon 2 to exon 4."),
@@ -1311,7 +1319,11 @@ MANUAL = [
         ("2. Select a transcript",
          "Click a transcript of the gene on the editing track (Curate). Its card "
          "lists the isoforms the reads carry, as △ rows: \"Isoform 1: new intron in "
-         "exon 2 (14 reads, 40%)\"."),
+         "exon 2 (14 reads, 40%)\". The numbers are for what is new in it, as the "
+         "junction track shows them: the reads that splice its new intron (its "
+         "weakest, if it has several) and their share of the reads there (spliced "
+         "plus running through); for a kept intron, the reads running through it. "
+         "The whole isoform's reads are on its row under the gene and in the hover."),
         ("3. Look at one",
          "Hover a △ row: the isoform shows on the track under the gene. A double "
          "click adds it to the gene as a new transcript."),
@@ -1320,7 +1332,8 @@ MANUAL = [
          "Tick the BAMs to read under Reads from; the list is worked out again."),
         ("5. Read the table",
          "Change says how each isoform differs from the closest transcript (Help › "
-         "Gene checks lists the kinds); Reads and Share say how many reads carry it; "
+         "Gene checks lists the kinds); Reads and Share are the whole isoform's (so "
+         "more than the △ row's when it shares introns with the gene); "
          "Checks shows its splice-site and CDS warnings."),
         ("6. Add",
          "Hover a row to see it on the track. Double-click a row, or tick rows and "
@@ -1430,6 +1443,24 @@ MANUAL = [
          "track), each listed with how many match; each BUSCO gene goes on the transcript or gene with that ID "
          "(run BUSCO on Curation › Export › Export proteins…). The window, the ✕ checks and the track then follow BUSCO's own "
          "calls, and an edited gene is searched again with the lineage."),
+    ]),
+    ("Files the gene editor makes", "Beside the annotation you edit", [
+        ("The edit copy",
+         "View and edit never changes the annotation you opened. Edits go to a copy "
+         "beside it, <name>.gb_curated.gff3 (copies made before December 2026 are "
+         "called <name>.curated.gff3 and keep working). Opening that copy, or any GFF "
+         "with a history database beside it, opens it for editing straight away."),
+        ("The history database",
+         "<file>_history_db.sqlite, beside the edit copy, keeps every edit (Undo, "
+         "History of a gene, edits not yet saved after a crash) and, in a team, the "
+         "save points and team records. Older copies called it <file>.gvcs; it is "
+         "renamed the first time the file is opened. Keep it next to the edit copy "
+         "and move both together."),
+        ("The team's shared file",
+         "<team>_team_history_db.sqlite, in the shared folder (Dropbox or a network "
+         "drive). A shared file still called <team>.team.gvcs is renamed the first "
+         "time a member opens the team or Syncs with this version; members using an "
+         "older version must update, or they will not find it."),
     ]),
     ("Q&A: team gene curation", "Questions curators and managers ask", [
         ("Two members change the same gene at the same time. What happens?",

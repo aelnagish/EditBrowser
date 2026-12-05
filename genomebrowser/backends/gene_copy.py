@@ -65,6 +65,8 @@ def _tag(tr: gm.Transcript, where: str) -> gm.Transcript:
 
 def warning(doc: gm.GeneDocument, gene: gm.Gene, tr, mode: str, other: str = "") -> str:
     """What to say before copying ("" when nothing)."""
+    if mode == "replace_tx":
+        return ""                 # one transcript swapped for a model on its own strand
     parts = [tr] if tr is not None else gene.transcripts
     same = []
     for g in doc.genes_on(gene.seqid):
@@ -86,6 +88,8 @@ def copy_into(doc: gm.GeneDocument, gene: gm.Gene, tr, mode: str, other: str,
     "isoform" (of ``other``) or "replace" (``other``)."""
     parts = [tr] if tr is not None else list(gene.transcripts)
     where = f"{source_name}:{tr.id if tr is not None else gene.id}"
+    if mode == "replace_tx":
+        return [replace_transcript(doc, other, tr, source_name, where)]
     seqid = seqid or gene.seqid
     if mode == "isoform":
         g0 = doc.genes[other]
@@ -145,3 +149,27 @@ def copy_into(doc: gm.GeneDocument, gene: gm.Gene, tr, mode: str, other: str,
 
     doc._edit(f"Copy gene from {source_name}", [], add)
     return [x.id for x in new]
+
+
+def replace_transcript(doc: gm.GeneDocument, tid: str, tr: gm.Transcript,
+                       source_name: str, where: str = "") -> str:
+    """Transcript ``tid`` takes the exons and CDS of ``tr`` (another track's model);
+    it keeps its ID, name and notes, loses its status (not reviewed again) and says
+    where the model came from. Returns ``tid``."""
+    g0, old = doc.find(tid)
+    if tr.strand != old.strand:
+        raise gm.EditError("That model is on the other strand.")
+    new = copy.deepcopy(old)
+    new.exons = gm.merge_intervals(list(tr.exons))
+    new.cds = sorted(tr.cds)
+    new.cds_phase = getattr(tr, "cds_phase", 0)
+    for k in (gm.TAG_KEY, "approved_by", "approved_at", "approved_with", gm.EDITED_BY):
+        new.attrs.pop(k, None)
+    new.attrs[COPIED_FROM] = gm.escape(where or f"{source_name}:{tr.id}")
+
+    def change(work) -> None:
+        g = work[g0.id]
+        g.transcripts = [new if x.id == tid else x for x in g.transcripts]
+
+    doc._edit(f"Replace with {source_name} model", [g0.id], change)
+    return tid

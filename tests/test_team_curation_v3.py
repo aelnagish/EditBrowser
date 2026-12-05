@@ -15,7 +15,7 @@ from tests.test_genome_vcs import GFF, edit
 
 @pytest.fixture
 def ann(tmp_path):
-    p = tmp_path / "a" / "genes.curated.gff3"
+    p = tmp_path / "a" / "genes.gb_curated.gff3"
     p.parent.mkdir()
     p.write_text(GFF)
     return p
@@ -74,7 +74,7 @@ def test_an_intron_or_cds_change_is_still_two_versions():
 
 def test_repository_merge_takes_the_tolerance(tmp_path, ann):
     bob = Repository.init(ann, "Bob", branch="curator/Bob")
-    shared = bob.make_shared(tmp_path / "s" / "ann.team.gvcs")
+    shared = bob.make_shared(tmp_path / "s" / "ann_team_history_db.sqlite")
     alice = Repository.clone(shared, tmp_path / "alice", "Alice")
     alice.create_branch("curator/Alice")
     alice.switch("curator/Alice")
@@ -96,7 +96,7 @@ def test_repository_merge_takes_the_tolerance(tmp_path, ann):
 
 
 def test_roles_removed_names_numbers_activity_and_comments(tmp_path):
-    team = tf.TeamFolder(tmp_path / "s" / "ann.team.gvcs")
+    team = tf.TeamFolder(tmp_path / "s" / "ann_team_history_db.sqlite")
     team.add_member("Anna", tf.MANAGER)
     team.add_member("Ben", by="Anna")
     with pytest.raises(ValueError):
@@ -164,7 +164,7 @@ def test_the_folder_watcher_sees_a_teammates_file(qapp, tmp_path):
 
     from genomebrowser.widgets import team_live as tl
 
-    team = tf.TeamFolder(tmp_path / "s" / "ann.team.gvcs")
+    team = tf.TeamFolder(tmp_path / "s" / "ann_team_history_db.sqlite")
     team.add_member("Anna", tf.MANAGER)
     w = tl.FolderWatcher(team)
     got = []
@@ -178,7 +178,7 @@ def test_the_folder_watcher_sees_a_teammates_file(qapp, tmp_path):
         qapp.processEvents()
         time.sleep(0.05)
     assert got == [[str(team.shared)]]
-    assert [p.name for p in team.shared.parent.iterdir()] == ["ann.team.gvcs"]
+    assert [p.name for p in team.shared.parent.iterdir()] == ["ann_team_history_db.sqlite"]
 
 
 # ---------------------------------------------------------------- in the browser
@@ -212,7 +212,7 @@ def _two(qapp, tmp_path, monkeypatch, block=1):
     texts += ["Bob"]
     folders += [str(shared_dir)]
     bob.genes.team.setup()
-    shared = next(shared_dir.glob("*.gvcs"))
+    shared = next(shared_dir.glob("*_team_history_db.sqlite"))
     tf.TeamFolder(shared).add_member("Alice", by="Bob")
     alice = tt._panel(qapp, tmp_path / "alice", "")
     tt._wait(qapp, alice, 0)
@@ -585,7 +585,7 @@ def test_blocks_cover_the_genome_and_a_manager_gives_them(tmp_path):
     spans = block_spans(blocks, {"c": 4000, "d": 500})
     assert spans[1] == [("c", 1, 700)] and spans[2] == [("c", 701, 1700)]
     assert spans[3] == [("c", 1701, 4000)] and spans[4] == [("d", 1, 500)]
-    shared = tmp_path / "s.team.gvcs"
+    shared = tmp_path / "s_team_history_db.sqlite"
     f = tf.TeamFolder(shared)
     f.add_member("Boss", tf.MANAGER, by="Boss")
     f.add_member("Ann", by="Boss")

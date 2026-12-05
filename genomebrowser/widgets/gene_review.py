@@ -24,7 +24,8 @@ from genomebrowser.backends import genome_tracks as gt
 SLICE_MS = 12          # work per timer tick, so the window stays responsive
 KINDS = (("All problems", ""), ("Splice sites", "splice"), ("Read support", "reads"),
          ("CDS, start, stop", "cds"),
-         ("TE overlap", "te"), ("Protein match", "protein"))
+         ("TE overlap", "te"), ("Protein match", "protein"),
+         ("Better model in another track", "other"))
 
 
 def issue_kind(text: str) -> str:
@@ -34,6 +35,8 @@ def issue_kind(text: str) -> str:
 
     if text.startswith(gm.MARKED_PROBLEM):
         return "marked"
+    if text.startswith(BETTER_PREFIX):  # another track's model has more evidence
+        return "other"
     if "read support" in text:
         return "reads"
     if text.startswith(gm.TE_OVERLAP_PREFIX):
@@ -53,7 +56,8 @@ WORST_FIRST_KEY = "gene_editor/worst_first"
 # protein (CDS, protein match, lost domain) or a marked problem most, a splice site,
 # missing read support or TEs next, an alternative splice site least
 SEVERITY = {"marked": 3.0, "protein": 3.0, "cds": 3.0, "splice": 2.0, "reads": 2.0,
-            "te": 2.0, "minor": 0.5}
+            "te": 2.0, "other": 2.0, "minor": 0.5}
+BETTER_PREFIX = "Better model in "
 
 
 def worst_first() -> bool:
@@ -168,14 +172,19 @@ class GeneReview(QObject):
 
         support = self._support_tracks()
         # a RepeatMasker track loaded / closed, or the TE share changed: check again
+        from genomebrowser.backends.te_classes import is_te_track   # + GFFs marked TE
+
         rm = tuple(id(x) for x in getattr(self.editor.canvas, "tracks", ())
-                   if getattr(x, "format", "") == "repeatmasker")
+                   if is_te_track(x))
         from genomebrowser.backends import protein_evidence as pe   # miniprot GFF too
         rm += tuple(id(x) for x in pe.protein_tracks(getattr(self.editor.canvas,
                                                              "tracks", ())))
         from genomebrowser.backends import protein_domains as pd   # InterProScan
         rm += tuple(id(x) for x in getattr(self.editor.canvas, "tracks", ())
                     if pd.is_domain_track(x))
+        from genomebrowser.backends import other_models as om   # Helixer, AUGUSTUS, …
+        rm += tuple(id(x) for x in om.model_tracks(getattr(self.editor.canvas,
+                                                           "tracks", ())))
         key = (id(t), id(t.doc), frozenset(allowed_canonical_sites()),
                tuple(id(x) for x in support), str(self.editor.owner._reference_fasta()),
                rm, te_overlap_share())
@@ -260,8 +269,9 @@ class GeneReview(QObject):
 
         fetch = self._fetch_for(t, g)
         out = []
-        rm = any(getattr(x, "format", "") == "repeatmasker"
-                 for x in getattr(self.editor.canvas, "tracks", ()))
+        from genomebrowser.backends.te_classes import is_te_track
+
+        rm = any(is_te_track(x) for x in getattr(self.editor.canvas, "tracks", ()))
         share = te_overlap_share()
         doms = canvas_domains(self.editor.canvas)
         for tr in g.transcripts:
@@ -272,14 +282,37 @@ class GeneReview(QObject):
                 if rm else None
             prot = canvas_protein_hits(self.editor.canvas, tr.start, tr.end, g.seqid) \
                 if tr.cds else None
-            found = gm.with_curator_flag(tr, gm.check_transcript(
-                tr, fetch, sup, allowed=want, te=te, te_share=share, prot=prot,
-                domains=doms))
+            raw = gm.check_transcript(tr, fetch, sup, allowed=want, te=te,
+                                      te_share=share, prot=prot, domains=doms)
+            better = self.better_model(g, tr, sup, fetch)
+            found = gm.with_curator_flag(tr, raw + ([better] if better else []))
             if found:
                 name = g.name if len(g.transcripts) == 1 else f"{g.name} ({tr.name})"
                 out.append(Flag(g, tr.id, name, g.seqid, tr.start, tr.end, found,
                                 frozenset(issue_kind(i.text) for i in found)))
         return out
+
+    def better_model(self, g, tr, sup, fetch):
+        """An issue when another track's model at this transcript is clearly better
+        supported (other_models.rank), else None."""
+        try:
+            from genomebrowser.backends import other_models as om
+            from genomebrowser.widgets.gene_editor import canvas_protein_hits
+
+            tracks = getattr(self.editor.canvas, "tracks", ())
+            if not om.model_tracks(tracks):
+                return None
+            found = om.find(tracks, g.seqid, g, tr, sup)
+            if not found:
+                return None
+            om.rank(found, tr, sup, canvas_protein_hits(
+                self.editor.canvas, g.start, g.end, g.seqid), fetch)
+            best = next((x for x in found if x.better), None)
+        except Exception:           # noqa: BLE001 - a broken track only loses this check
+            return None
+        if best is None:
+            return None
+        return gm.Issue(f"{BETTER_PREFIX}{best.source} ({best.tid}): {best.better}")
 
     def _tick(self, budget: float | None = SLICE_MS / 1000) -> None:
         t = self.editor.track()
