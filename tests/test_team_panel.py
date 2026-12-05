@@ -136,7 +136,7 @@ def test_team_settings_window_and_menu(qapp, tmp_path, monkeypatch):
     assert list(d.buttons) == ["relink", "change_local", "curator_names",
                                "set_block_size", "switch_member", "history"]
     assert d.values["change_local"].startswith(b.track().path.name)
-    assert d.values["local_db"].startswith(b.track().path.name + ".gvcs")
+    assert d.values["local_db"].startswith(b.track().path.name + "_history_db.sqlite")
     assert d.values["switch_member"] == "Bob, Manager\nBranch curator/Bob"
     assert d.buttons["switch_member"].text() == "Switch…"
     assert all(x.objectName() == "helpButton" for x in d.buttons.values())
@@ -366,7 +366,7 @@ def test_history_window_in_the_comment_style(qapp, tmp_path, monkeypatch):
 def test_a_new_block_size_keeps_the_taken_blocks(tmp_path):
     """qian 2026-11-23: the size can change with blocks taken; those keep their genes
     and number, the free genes between them are cut again and get new numbers."""
-    folder = tf.TeamFolder(tmp_path / "ann.team.gvcs")
+    folder = tf.TeamFolder(tmp_path / "ann_team_history_db.sqlite")
     folder.add_member("Bob", tf.MANAGER, by="Bob")
     folder.add_member("Alice", tf.CURATOR, by="Bob")
     places = {f"g{i:03d}": ("c", 100 * i, 100 * i + 50, "+") for i in range(1, 101)}
@@ -588,16 +588,16 @@ def test_the_local_copy_moves_or_another_copy_is_used(qapp, tmp_path, monkeypatc
     full.mkdir()
     (full / old.name).write_text("x")
     assert not b.team.move_local(full) and "already holds" in said[-1]
-    assert old.is_file() and Path(str(old) + ".gvcs").is_file()
+    assert old.is_file() and Path(str(old) + "_history_db.sqlite").is_file()
     new_dir = tmp_path / "moved"
     new_dir.mkdir()
     assert b.team.move_local(new_dir)
     tt._wait(qapp, bob, 2)
     t2 = b.track()
     assert t2.path == new_dir / old.name and not old.exists()
-    assert not Path(str(old) + ".gvcs").exists()
+    assert not Path(str(old) + "_history_db.sqlite").exists()
     repo = b.team.repo(t2)
-    assert repo.path == new_dir / (old.name + ".gvcs") and repo.user == "Bob"
+    assert repo.path == new_dir / (old.name + "_history_db.sqlite") and repo.user == "Bob"
     assert repo.remote and t2.doc.find("t2")[1].tag == "Approved"     # nothing lost
     # another copy (qian 2026-11-24): only one in your own name; Alice's copy and a
     # lone GFF are refused, and nothing is made for them
@@ -609,12 +609,12 @@ def test_the_local_copy_moves_or_another_copy_is_used(qapp, tmp_path, monkeypatc
     lone.parent.mkdir()
     lone.write_text(tt.GFF)
     assert not b.team.use_local(lone) and "no team database" in said[-1]
-    assert not Path(str(lone) + ".gvcs").exists()
+    assert not Path(str(lone) + "_history_db.sqlite").exists()
     t2 = b.track()
     mine = tmp_path / "bob2"
     mine.mkdir()
     shutil.copy(t2.path, mine / t2.path.name)
-    shutil.copy(str(t2.path) + ".gvcs", str(mine / t2.path.name) + ".gvcs")
+    shutil.copy(str(t2.path) + "_history_db.sqlite", str(mine / t2.path.name) + "_history_db.sqlite")
     assert b.team.use_local(mine / t2.path.name)
     tt._wait(qapp, bob, 2)
     assert b.track().path == mine / t2.path.name
@@ -687,9 +687,9 @@ def test_start_a_team_in_your_own_empty_folder(qapp, tmp_path, monkeypatch):
     p.genes.team.setup()
     tt._wait(qapp, p, 2)
     t2 = p.genes.track()
-    assert t2.path == own / "ann.Bob.curated.gff3"           # the member's name in it
-    assert Path(str(t2.path) + ".gvcs").is_file()
-    assert first.read_text() == before and not Path(str(first) + ".gvcs").exists()
+    assert t2.path == own / "ann.Bob.gb_curated.gff3"           # the member's name in it
+    assert Path(str(t2.path) + "_history_db.sqlite").is_file()
+    assert first.read_text() == before and not Path(str(first) + "_history_db.sqlite").exists()
     repo = Repository.find(t2.path)
     assert repo is not None and repo.user == "Bob" and repo.remote
     repo.close()
@@ -699,8 +699,8 @@ def test_start_a_team_in_your_own_empty_folder(qapp, tmp_path, monkeypatch):
 def test_member_file_names():
     from genomebrowser.widgets.team_ui import member_file_name
 
-    assert member_file_name("bgh_dh14_v4.curated.gff3", "Jiangzhao") == \
-        "bgh_dh14_v4.Jiangzhao.curated.gff3"
+    assert member_file_name("bgh_dh14_v4.gb_curated.gff3", "Jiangzhao") == \
+        "bgh_dh14_v4.Jiangzhao.gb_curated.gff3"
     assert member_file_name("ann.gff3", "Anna") == "ann.Anna.gff3"
     assert member_file_name("ann.Anna.gff3", "Anna") == "ann.Anna.gff3"
 
@@ -756,7 +756,7 @@ def test_another_persons_change_takes_the_approval_away(qapp, tmp_path, monkeypa
 def test_works_from_names_the_computer_account_and_folder(tmp_path):
     from genomebrowser.widgets import team_ui
 
-    team = tf.TeamFolder(tmp_path / "ann.team.gvcs")
+    team = tf.TeamFolder(tmp_path / "ann_team_history_db.sqlite")
     team.add_member("Anna")
     team.seen("Anna", "pc1", "Qian's MacBook Pro", login="qian",
               local=str(tmp_path / "Anna_work"))
@@ -774,9 +774,9 @@ def test_the_new_shared_file_window_says_what_it_is_made_from(qapp):
     from genomebrowser.widgets import team_ui
 
     d = team_ui.NameDialog(None, "New shared file", "", ask_name=False,
-                           shared_stem="bgh", made_from="bgh.Kallex.curated.gff3.gvcs")
+                           shared_stem="bgh", made_from="bgh.Kallex.gb_curated.gff3.gvcs")
     text = " ".join(x.text() for x in d.findChildren(QLabel))
-    assert "made from your local database (bgh.Kallex.curated.gff3.gvcs)" in text
+    assert "made from your local database (bgh.Kallex.gb_curated.gff3.gvcs)" in text
     assert "members, roles, blocks, approvals" in text
     d2 = team_ui.NameDialog(None, "Make it a team", "", ask_name=False, shared_stem="bgh")
     assert "local database" not in " ".join(x.text() for x in d2.findChildren(QLabel))
@@ -1284,7 +1284,7 @@ def test_no_local_database_card_on_the_team_page(qapp, tmp_path, monkeypatch):
     p = b.team_panel
     b.refresh()
     repo = b.team.repo()
-    assert repo.path == Repository.path_for(b.track().path)      # same folder, + ".gvcs"
+    assert repo.path == Repository.path_for(b.track().path)      # same folder, + "_history_db.sqlite"
     assert list(p.local_boxes) == ["gff"]
     box, name, _dir = p.local_boxes["gff"]
     assert not box.isHidden() and name.text() == b.track().path.name
@@ -1403,9 +1403,9 @@ def test_join_a_team_remembers_each_members_folder(qapp, tmp_path, monkeypatch):
     QSettings().remove(team_ui._JOIN_KEY)
     assert team_ui._remembered_folder(shared) == ("", "")
     # another team, or a folder that is gone: nothing is offered
-    assert team_ui._remembered_folder(tmp_path / "other.team.gvcs") == ("", "")
-    team_ui._remember_folder(tmp_path / "other.team.gvcs", "Dan", tmp_path / "gone")
-    assert team_ui._remembered_folder(tmp_path / "other.team.gvcs") == ("", "")
+    assert team_ui._remembered_folder(tmp_path / "other_team_history_db.sqlite") == ("", "")
+    team_ui._remember_folder(tmp_path / "other_team_history_db.sqlite", "Dan", tmp_path / "gone")
+    assert team_ui._remembered_folder(tmp_path / "other_team_history_db.sqlite") == ("", "")
 
 
 def test_view_and_edit_asks_before_opening_a_team_copy(qapp, tmp_path, monkeypatch):
@@ -1419,7 +1419,7 @@ def test_view_and_edit_asks_before_opening_a_team_copy(qapp, tmp_path, monkeypat
     team = alice.genes.team
     mine = Path(alice.genes.track().path)               # Alice's copy of the team
     assert team._team_copy(mine) == ("Alice", str(shared))
-    plain = tmp_path / "plain" / "ann.curated.gff3"
+    plain = tmp_path / "plain" / "ann.gb_curated.gff3"
     plain.parent.mkdir()
     plain.write_text(mine.read_text())
     assert team._team_copy(plain) is None

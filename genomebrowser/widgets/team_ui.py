@@ -1,9 +1,9 @@
 """The Team menu: curating gene models as a team with genome_vcs.
 
 genome_vcs (a package of its own, beside genomebrowser) keeps every version of the curated
-annotation in ``<file>.gvcs`` next to it: commits, one branch per curator, and a merge
+annotation in ``<file>_history_db.sqlite`` next to it: commits, one branch per curator, and a merge
 that works gene by gene, then transcript by transcript. A *shared copy* is one more
-``.gvcs`` file in a folder everyone reaches (Dropbox or a network drive):
+``_team_history_db.sqlite`` file in a folder everyone reaches (Dropbox or a network drive):
 Share sends your branch there, Get others' work brings theirs back and merges it. No git,
 no server, no account."""
 
@@ -45,6 +45,7 @@ from PySide6.QtWidgets import (
 )
 
 from genome_vcs import Repository, VCSError
+from genome_vcs import repository as vrepo
 from genome_vcs import diff as vdiff
 from genome_vcs import serialization as vser
 from genome_vcs import team_files as tf
@@ -311,13 +312,16 @@ def _fit_height(dlg: QDialog, width: int) -> None:
 
 def member_file_name(file_name: str, user: str) -> str:
     """A member's own local file name (qian 2026-11-24): the name goes in before
-    ".curated", else before the extension: bgh_dh14_v4.curated.gff3 →
-    bgh_dh14_v4.Jiangzhao.curated.gff3; ann.gff3 → ann.Jiangzhao.gff3."""
+    ".gb_curated" (or the old ".curated"), else before the extension:
+    bgh_dh14_v4.gb_curated.gff3 → bgh_dh14_v4.Jiangzhao.gb_curated.gff3; ann.gff3 →
+    ann.Jiangzhao.gff3."""
     who = clean_name(user or "")
     if not who or f".{who}." in file_name:
         return file_name
-    if ".curated." in file_name:
-        i = file_name.index(".curated.")
+    from genomebrowser.backends.gene_models import curated_mark
+
+    i = curated_mark(file_name)
+    if i >= 0:
         return file_name[:i] + "." + who + file_name[i:]
     p = Path(file_name)
     return (p.stem + "." + who + p.suffix) if p.suffix else f"{file_name}.{who}"
@@ -599,7 +603,8 @@ class NameDialog(QDialog):
             self.where_state = QLabel("", self)
             self.where_state.setWordWrap(True)
             body.addWidget(self.where_state)
-            expl = QLabel(f"The team's shared file ({shared_stem}.team.gvcs) will be created "
+            expl = QLabel(f"The team's shared file ({shared_stem}{vrepo.SHARED_SUFFIX}) will be "
+                          "created "
                           "in this folder. The folder must already exist, be empty, and be "
                           "accessible to all members (for example Dropbox or a network "
                           "drive). The file can also be created in a private folder and "
@@ -671,7 +676,7 @@ class NameDialog(QDialog):
         folder = self.where.text().strip() if self.where is not None else ""
         if not folder:
             return None
-        return Path(folder).expanduser() / (self.shared_stem + ".team.gvcs")
+        return Path(folder).expanduser() / (self.shared_stem + vrepo.SHARED_SUFFIX)
 
     def _shared_ok(self) -> bool:
         """The shared folder row: what the file will be, or why not (amber)."""
@@ -752,12 +757,30 @@ _JOIN_KEY = "team/join_folder"
 _SHARED_KEY = "team/shared_parent"      # the folder the last shared file was made in
 
 
+def _dirs_store_key(shared) -> str:
+    """The settings key of the team ``shared``'s member folders, by the shared file's
+    new name; what was kept under its old name (<stem>.team.gvcs) is carried over."""
+    path = vrepo.new_name(Path(str(shared)).expanduser().resolve())
+    key = f"team/member_dirs/{path}"
+    s = QSettings()
+    if not s.contains(key) and path.name.endswith(vrepo.SHARED_SUFFIX):
+        old = path.with_name(path.name[: -len(vrepo.SHARED_SUFFIX)]
+                             + vrepo.OLD_SHARED_SUFFIX)
+        old_key = f"team/member_dirs/{old}"
+        if s.contains(old_key):
+            s.setValue(key, s.value(old_key))
+            last = old_key.replace("member_dirs", "join_last", 1)
+            if s.contains(last):
+                s.setValue(key.replace("member_dirs", "join_last", 1), s.value(last))
+    return key
+
+
 def _join_store(shared) -> tuple[str, dict]:
     """(settings key, {member: folder}) of the local folders used for the team
     ``shared`` on this computer: the store Switch member keeps too (member_dirs)."""
     import json
 
-    key = f"team/member_dirs/{Path(str(shared)).expanduser().resolve()}"
+    key = _dirs_store_key(shared)
     try:
         got = json.loads(str(QSettings().value(key, "") or "{}"))
     except ValueError:
@@ -834,11 +857,7 @@ def _default_join_folder(shared: str = "") -> str:
     last = str(QSettings().value(_JOIN_KEY, "") or "")
     base = Path(last).parent if last else Path.home() / "Documents" / "GenomeBrowser teams"
     if shared:
-        stem = Path(shared).name
-        for end in (".team.gvcs", ".gvcs"):
-            if stem.endswith(end):
-                stem = stem[: -len(end)]
-                break
+        stem = vrepo.strip_history_suffix(Path(shared).name)
         return str(base / stem)
     return last or str(base)
 
@@ -877,7 +896,7 @@ class JoinDialog(QDialog):
         self.rows = {}
         texts = (
             ("shared", "Shared team file",
-             "The team's .team.gvcs file, in the folder everyone shares (Dropbox, a "
+             "The team's shared file (ending in _team_history_db.sqlite), in the folder everyone shares (Dropbox, a "
              "network drive). Your manager tells you where it is."),
             ("folder", "Your own copy",
              "Your personal copy of the annotation and its database will be created in "
@@ -896,7 +915,7 @@ class JoinDialog(QDialog):
             row.setSpacing(6)
             field = QLineEdit(shared if key == "shared" else folder, self)
             field.setFixedHeight(RAIL_FIELD_H + 8)
-            field.setPlaceholderText("Choose the team's .team.gvcs file" if key == "shared"
+            field.setPlaceholderText("Choose the team's shared file" if key == "shared"
                                      else "Choose a folder on this computer")
             browse = tl._help_button("Browse…", self, c)
             browse.setFixedHeight(RAIL_FIELD_H + 8)
@@ -950,7 +969,7 @@ class JoinDialog(QDialog):
         if key == "shared":
             path, _f = QFileDialog.getOpenFileName(
                 self, "The team's shared file", str(Path(start).parent) if start else "",
-                "Team projects (*.gvcs)")
+                f"Team projects (*{vrepo.SHARED_SUFFIX} *.gvcs)")
             if path:
                 field.setText(path)
                 if not self._folder_touched and not self.rows["folder"][0].text().strip():
@@ -985,8 +1004,9 @@ class JoinDialog(QDialog):
             self._say("shared", "", False)
         elif not Path(shared).is_file():
             self._say("shared", "No such file (is the shared drive connected?)", False)
-        elif not shared.endswith(".gvcs"):
-            self._say("shared", "This is not a team file (it ends in .team.gvcs).", False)
+        elif not vrepo.is_history_name(shared):
+            self._say("shared", "This is not a team file (it ends in "
+                      f"{vrepo.SHARED_SUFFIX}).", False)
         else:
             try:
                 file_name = _shared_file_name(shared)       # read only
@@ -4595,7 +4615,7 @@ class TeamMenu(TeamMore):
                 start = up if up != start else ""
             path, _f = QFileDialog.getOpenFileName(
                 self.owner, "The team's shared file", start,
-                "Team projects (*.team.gvcs *.gvcs)")
+                f"Team projects (*{vrepo.SHARED_SUFFIX} *.gvcs)")
             if not path:
                 return False
         try:
@@ -4630,9 +4650,10 @@ class TeamMenu(TeamMore):
         return True
 
     # your local annotation and database (qian 2026-11-24): they always sit side by
-    # side (<annotation> and <annotation>.gvcs), so they move together
+    # side (<annotation> and <annotation>_history_db.sqlite), so they move together
 
-    LOCAL_SIDES = ("", ".gvcs", ".journal", ".gvcs-wal", ".gvcs-shm")
+    LOCAL_SIDES = ("", vrepo.SUFFIX, vrepo.SUFFIX + "-wal", vrepo.SUFFIX + "-shm",
+                   ".gvcs", ".journal", ".gvcs-wal", ".gvcs-shm")
 
     def change_local(self) -> None:
         """Team settings > Your local annotation / database > Change…: move your copy
@@ -4697,7 +4718,7 @@ class TeamMenu(TeamMore):
             return False                        # already there
         if repo.remote and folder.resolve() == Path(repo.remote).resolve().parent:
             self._say("Keep your local copy outside the shared folder: the shared folder "
-                      "should only hold the team's .team.gvcs file.", True)
+                      "should only hold the team's shared file.", True)
             return False
         if not folder.is_dir():
             self._say(f"The folder {folder} does not exist.", True)
@@ -4745,8 +4766,8 @@ class TeamMenu(TeamMore):
         if repo is None:
             return False
         path = Path(path).expanduser()
-        if path.suffix == ".gvcs":
-            path = path.with_name(path.name[:-len(".gvcs")])
+        if vrepo.is_history_name(path):
+            path = path.with_name(vrepo.strip_history_suffix(path.name))
         if path.resolve() == Path(t.path).resolve():
             return False
         if not path.is_file():
@@ -4757,7 +4778,7 @@ class TeamMenu(TeamMore):
         except VCSError:
             other = None
         if other is None:
-            self._say(f"{path.name} has no team database next to it ({path.name}.gvcs), "
+            self._say(f"{path.name} has no team database next to it ({path.name}{vrepo.SUFFIX}), "
                       "so it cannot be your copy. Nothing was changed.", True)
             return False
         try:
@@ -4833,7 +4854,7 @@ class TeamMenu(TeamMore):
                 return ""
             if size is not None:
                 self._setup_block = size
-        target = Path(folder) / (stem + ".team.gvcs")
+        target = Path(folder) / (stem + vrepo.SHARED_SUFFIX)
         got, err = self._busy(lambda: repo.make_shared(target))
         if err:
             self._say(err, True)
@@ -4874,8 +4895,8 @@ class TeamMenu(TeamMore):
                 + (f"\n\n{genome}" if genome else ""), bool(genome))
         if Path(folder).resolve() == Path(shared).resolve().parent:
             return self._say("Keep your own copy outside the shared folder: the shared "
-                             "folder should only hold the team's .team.gvcs file. Your "
-                             "annotation, its .gvcs history and the edit journal are yours "
+                             "folder should only hold the team's shared file. Your "
+                             "annotation, its history database and the edit journal are yours "
                              "alone; Sync is what moves work through the shared file.",
                              True)
         folder_ = tf.TeamFolder(shared)
@@ -5454,7 +5475,7 @@ class TeamMenu(TeamMore):
 
     @staticmethod
     def _dirs_key(repo) -> str:
-        return f"team/member_dirs/{Path(str(repo.remote)).resolve()}"
+        return _dirs_store_key(repo.remote)
 
     def member_dirs(self, repo) -> dict[str, str]:
         """Member → their local folder on this computer (for this shared file)."""
@@ -5476,18 +5497,21 @@ class TeamMenu(TeamMore):
         """(annotation, its user, its shared file) of every local copy in ``folder``."""
         out = []
         try:
-            files = sorted(Path(folder).glob("*.gvcs"))
+            files = sorted({*Path(folder).glob("*" + vrepo.SUFFIX),
+                            *Path(folder).glob("*.gvcs")})
         except OSError:
             return out
         for db in files:
-            if db.name.endswith(".team.gvcs"):
+            if vrepo.is_shared_name(db) or (db.name.endswith(".gvcs")
+                                            and vrepo.new_name(db).is_file()):
                 continue
             try:
                 r = Repository.open(db)
             except (VCSError, sqlite3.Error):
                 continue
             try:
-                out.append((db.with_name(db.name[:-len(".gvcs")]), r.user or "",
+                out.append((db.with_name(vrepo.strip_history_suffix(db.name)),
+                            r.user or "",
                             str(r.remote or "")))
             finally:
                 r.close()
@@ -5533,7 +5557,7 @@ class TeamMenu(TeamMore):
                 return None
         if repo.remote and where.resolve() == Path(repo.remote).resolve().parent:
             self._say("Keep local copies outside the shared folder: the shared folder "
-                      "should only hold the team's .team.gvcs file.", True)
+                      "should only hold the team's shared file.", True)
             return None
         found = self._member_copy(where, name, repo)
         if found is not None:

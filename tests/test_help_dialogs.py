@@ -112,6 +112,7 @@ def test_help_menu_after_view(qapp, tmp_path):
         assert [s.title for s in mw.sections] == ["Predict isoforms from reads",
                                                   "How isoforms are predicted",
                                                   "Check genes against proteins",
+                                                  "Files the gene editor makes",
                                                   "Q&A: team gene curation",
                                                   "Compare two genomes (synteny)"]
         mw.search.setText("pre-mRNA")
@@ -121,6 +122,9 @@ def test_help_menu_after_view(qapp, tmp_path):
         mw.search.setText("deleted many genes")
         assert [s.title for s in mw.sections if not s.isHidden()] == [
             "Q&A: team gene curation"]
+        mw.search.setText("_history_db.sqlite")         # qian 2026-12-05
+        assert [s.title for s in mw.sections if not s.isHidden()] == [
+            "Files the gene editor makes"]
         mw.close()
     finally:
         win.close()

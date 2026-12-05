@@ -221,6 +221,8 @@ def _shift_text(s0: int, e0: int, s1: int, e1: int) -> str:
 def _issue_mark(kind: str) -> str:
     """A row's mark for a failing check: □ for an alternative (GC-AG / AT-AC) splice
     site, a red ✕ for the rest (qian 2026-11-20; genomebrowser.ui.palette.MARKS)."""
+    if kind == "marked":                # ⚠ marked a problem by hand (qian 2026-12-04)
+        return "mark:marked"
     return "mark:star" if kind == "minor" else "mark:problem"
 
 
@@ -346,6 +348,8 @@ _ISO_ROW = Qt.ItemDataRole.UserRole + 7     # the card's "Isoforms in the reads"
 _ISO_IDX = Qt.ItemDataRole.UserRole + 8     # an isoform row on the card: its index
 _TAIL = Qt.ItemDataRole.UserRole + 9        # (mark, colour) drawn right of the text
 _ADD = Qt.ItemDataRole.UserRole + 10        # the row has an "Add" link at its end
+_OTHER_IDX = Qt.ItemDataRole.UserRole + 11  # another track's model on the card: its index
+_OTHER_DOT = "#8a8f98"                      # its grey dot
 CARD_ISO_MAX = 8                            # isoform rows on the card; then "N more"
 
 
@@ -772,6 +776,28 @@ class _LeaveWatch(QObject):
         return False
 
 
+class _WidthWatch(QObject):
+    """Calls ``on_width`` (once, after the event) when a watched widget's width
+    changes: wrapped rows need another height then (qian 2026-12-05: a wider side
+    panel left a gap under the card's warnings)."""
+
+    def __init__(self, on_width, parent=None) -> None:
+        super().__init__(parent)
+        self._on_width = on_width
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        if event.type() == QEvent.Type.Resize and \
+                event.size().width() != event.oldSize().width():
+            QTimer.singleShot(0, self._fire)
+        return False
+
+    def _fire(self) -> None:
+        try:
+            self._on_width()
+        except Exception:                 # noqa: BLE001 - a Qt handler must not raise
+            pass
+
+
 class _OrfWatch(QObject):
     """Mouse presses on the track while ORFs are shown: a click elsewhere hides
     them, a double click on one makes it the CDS (``GeneEditor._orf_mouse``)."""
@@ -1112,7 +1138,8 @@ class GeneList(QWidget):
                 # the problems are in the tooltip and the selected gene's panel
                 bad, star = _flag_marks(f)
                 mk = palette.mark_kind(tr.tag, bad,
-                                       isoforms=len(g.transcripts) > 1, star=star)
+                                       isoforms=len(g.transcripts) > 1, star=star,
+                                       marked=is_weak(tr))
                 # the transcript's name, as in All genes (qian: the transcript is
                 # enough; the filter still matches gene names and IDs)
                 name = tr.name if tr.name != tr.id or tr.name != g.id else g.name
@@ -1142,7 +1169,8 @@ class GeneList(QWidget):
                 # the mark says it all; the second line is the status (qian 2026-11-20)
                 bad, star = _flag_marks(flag)
                 mk = palette.mark_kind(tr.tag, bad,
-                                       isoforms=len(g.transcripts) > 1, star=star)
+                                       isoforms=len(g.transcripts) > 1, star=star,
+                                       marked=is_weak(tr))
                 dot = "mark:" + mk if mk != "none" else muted
                 tag = shown_tag(tr.tag)
                 note = tag or "Not reviewed"
@@ -1241,7 +1269,8 @@ class GeneList(QWidget):
         flag = next((f for f in self.editor.review.flags.get(g.id, ()) if f.tid == tid),
                     None)
         bad, star = _flag_marks(flag)
-        mk = palette.mark_kind(tr.tag, bad, isoforms=len(g.transcripts) > 1, star=star)
+        mk = palette.mark_kind(tr.tag, bad, isoforms=len(g.transcripts) > 1, star=star,
+                               marked=is_weak(tr))
         name = tr.name if tr.name != tr.id or tr.name != g.id else g.name
         where = f"{g.seqid}:{tr.start + 1:,}"
         tag = shown_tag(tr.tag)
@@ -1801,6 +1830,17 @@ class GenePanel(QWidget):
         self._fix_leave = _LeaveWatch(self._hover_left, self)
         self.fixes.viewport().installEventFilter(self._fix_leave)
         self._fix_preview = None          # (track, transcript id) of a grey preview
+        # the warnings' rows wrap: their lists fit again when the panel gets wider
+        # or narrower (else a gap, or a scroll bar, is left under them)
+        self._width_watch = _WidthWatch(self._fit_warnings, self)
+        self.issues.installEventFilter(self._width_watch)
+        self.fixes.installEventFilter(self._width_watch)
+        # other tracks' models at this gene (Helixer, AUGUSTUS, …): hover shows one,
+        # double-click puts it in place of the transcript, Alt+double-click adds it
+        # as an isoform, right-click has every way (qian 2026-12-04)
+        self._card_others = []
+        self.fixes.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.fixes.customContextMenuRequested.connect(self._fixes_menu)
         warn.addWidget(self.fixes)
         box.addSpacing(3)
         decide = QHBoxLayout()
@@ -2005,7 +2045,8 @@ class GenePanel(QWidget):
             now = round(100 * te_overlap_share())
             pct, ok = QInputDialog.getInt(
                 self, "TE overlap",
-                "✕ a transcript when RepeatMasker TEs cover at least this % of its CDS\n"
+                "✕ a transcript when TEs (RepeatMasker, or tracks set to\n"
+                "Denote as TEs) cover at least this % of its CDS\n"
                 "(its exons when it has no CDS). 0 turns the check off.\n"
                 "Simple repeats and low complexity are not counted.",
                 now, 0, 100, 5)
@@ -2024,6 +2065,9 @@ class GenePanel(QWidget):
         if item.data(_ISO_ROW):                  # the window with all of them
             self._clear_fix_preview()
             self.editor.assemble_isoforms()
+            return
+        if item.data(_OTHER_IDX) is not None:     # another track's model: show it
+            self._show_other(item.data(_OTHER_IDX))
             return
         if self._iso_clicked(item):
             return
@@ -2056,8 +2100,13 @@ class GenePanel(QWidget):
         double click adds it; its checks are in the hover card)."""
         detail = cand.text.split(": ", 1)[1] if ": " in cand.text else cand.text
         # "(12 reads, 12%)" like the warnings, no "·" (qian 2026-11-24)
+        # the count of what is new in it (qian 2026-12-05: "new intron in exon 5
+        # (319 reads, 46%)" read as the intron's support; it had 2 reads, 18%), as
+        # the junction track shows it; the whole isoform's count stays on its track row
+        own = getattr(cand, "own", None)
+        n, pct = (own[0], own[1]) if own else (cand.reads, cand.share)
         item = QListWidgetItem(_dot_icon(rs.ACCENT), f"Isoform {k + 1}: {detail} "
-                               f"({cand.reads:,} reads, {cand.share * 100:.0f}%)")
+                               f"({n:,} reads, {pct * 100:.0f}%)")
         item.setData(_DOT, "mark:isoform")
         item.setData(_ISO_IDX, k)
         cell = IsoformDialog._checks_item(cand)
@@ -2069,6 +2118,8 @@ class GenePanel(QWidget):
         lines = [f"{k + 1}. {cand.text}", how.get(src, src),
                  f"{len(gm.merge_intervals(cand.exons))} exons; {cand.reads:,} reads "
                  f"assigned to it; {cand.share * 100:.0f}% of the gene's reads"]
+        if own:
+            lines.insert(2, own[2])
         lines += getattr(cand, "known", [])
         if cell.toolTip():
             lines.append(cell.toolTip())
@@ -2123,12 +2174,16 @@ class GenePanel(QWidget):
         """The mouse on a row: an isoform row shows its isoform; another row hides
         an isoform shown by hovering."""
         try:
+            o = item.data(_OTHER_IDX) if item is not None else None
+            if o is not None:
+                self._show_other(o)
+                return
             k = item.data(_ISO_IDX) if item is not None else None
             if k is not None:
                 self._show_iso(k)
             elif self._fix_preview is not None and \
                     isinstance(self._fix_preview[2], tuple) and \
-                    self._fix_preview[2][:1] == ("iso",):
+                    self._fix_preview[2][:1] in (("iso",), ("other",)):
                 self._clear_fix_preview()
         except Exception:                 # noqa: BLE001 - Qt handlers must not raise
             pass
@@ -2138,7 +2193,7 @@ class GenePanel(QWidget):
         try:
             if self._fix_preview is not None and \
                     isinstance(self._fix_preview[2], tuple) and \
-                    self._fix_preview[2][:1] == ("iso",):
+                    self._fix_preview[2][:1] in (("iso",), ("other",)):
                 self._clear_fix_preview()
         except Exception:                 # noqa: BLE001
             pass
@@ -2150,6 +2205,139 @@ class GenePanel(QWidget):
             return
         self._clear_fix_preview()
         self.editor.add_isoforms(track, got[0], [self._card_isos[k]])
+
+    def _other_rows(self, g, t, support, fetch) -> None:
+        """Rows for the other tracks' models at this gene that score better than the
+        transcript (other_models.rank): "Better model in AUGUSTUS: skips exon 3". Models
+        that are the same, worse or a close call are not listed (qian 2026-12-05: many
+        tracks made the card crowded)."""
+        import sys
+
+        self._card_others = []
+        try:
+            from genomebrowser.backends import other_models as om
+
+            c = self.editor.canvas
+            m = c.model
+            found = om.find(c.tracks, m.ref_id, g, t, support) if m is not None else []
+            mine = om.rank(found, t, support,
+                           canvas_protein_hits(c, g.start, g.end), fetch) if found else None
+        except Exception:                 # noqa: BLE001 - never break the card
+            return
+        differ = [x for x in found if x.better]
+        self._card_others = differ[:om.MAX_ROWS]
+        alt_key = "Option" if sys.platform == "darwin" else "Alt"
+        for k, x in enumerate(self._card_others):
+            ev = x.score.words() if x.score is not None else ""
+            if x.better:
+                text = f"Better model in {x.source}: {x.diff}"
+                dot = rs.ACCENT
+            else:
+                text = f"{x.source}: {x.diff}" + (f" ({ev})" if ev else "")
+                dot = _OTHER_DOT
+            item = QListWidgetItem(_dot_icon(dot), text)
+            item.setData(_DOT, dot)
+            item.setData(_OTHER_IDX, k)
+            cds = sum(e - s for s, e in x.cds)
+            size = f"{len(x.exons)} exon{'' if len(x.exons) == 1 else 's'}; " + (
+                f"CDS {cds:,} bp; {max(0, cds // 3 - 1):,} aa" if x.cds else "no CDS")
+            lines = [f"{x.tid} in {x.source}", size, f"Differs from {t.name}: {x.diff}"]
+            if x.better:
+                lines.append(f"Better: {x.better}")
+            elif ev:
+                lines.append(f"Evidence: {ev}")
+                if mine is not None and mine.words():
+                    lines.append(f"This transcript: {mine.words()}")
+            lines += ["Hover to see it on the track",
+                      f"Double-click: put it in place of {t.name}",
+                      f"{alt_key}+double-click: add it as an isoform of {g.name}",
+                      "Right-click: more ways to copy it"]
+            item.setToolTip("\n".join(lines))
+            self.fixes.addItem(item)
+        more = len(differ) - len(self._card_others)
+        if more > 0:
+            item = QListWidgetItem(_dot_icon(_OTHER_DOT),
+                                   f"{more} more model{'s' if more > 1 else ''} in other "
+                                   "tracks")
+            item.setData(_DOT, _OTHER_DOT)
+            item.setToolTip("Right-click a model on its track to copy it")
+            self.fixes.addItem(item)
+
+    def _show_other(self, k: int) -> None:
+        """Another track's model ``k`` drawn under the gene on the edit track."""
+        track = self.editor.track()
+        got = track.primary() if track is not None else None
+        if got is None or not 0 <= k < len(self._card_others):
+            return
+        g, t = got
+        key = (track, t.id, ("other", k))
+        if self._fix_preview == key:            # already shown
+            return
+        x = self._card_others[k]
+        cand = gm.IsoformCandidate("other model", x.diff, list(x.exons), 0, t.id,
+                                   x.strand, cds=list(x.cds))
+        cand.title = f"{x.source} {x.tid}"
+        c = self.editor.canvas
+        c.set_isoform_preview(track, g.id, [cand])
+        c.set_isoform_ticked(track, {0})        # in colour, with its CDS
+        self._fix_preview = key
+        self._mark_shown_fix()
+
+    def _apply_other(self, k: int, mode: str) -> None:
+        """Copy another track's model ``k`` into the edit track: "replace_tx" (in
+        place of the selected transcript), "isoform" (of its gene), "replace" (the
+        whole gene by the model's gene) or "new" (its gene as a new gene)."""
+        track = self.editor.track()
+        got = track.primary() if track is not None else None
+        if got is None or not 0 <= k < len(self._card_others):
+            return
+        from genomebrowser.backends import other_models as om
+
+        g, t = got
+        x = self._card_others[k]
+        self._clear_fix_preview()
+        whole = om.gene_of(x)
+        team = self.editor.team
+        if mode == "replace_tx":
+            team.copy_gene(x.track, whole, om.transcript_of(x), "replace_tx", t.id)
+        elif mode == "isoform":
+            team.copy_gene(x.track, whole, om.transcript_of(x), "isoform", g.id)
+        elif mode == "replace":
+            team.copy_gene(x.track, whole, None, "replace", g.id)
+        else:
+            team.copy_gene(x.track, whole, None, "new")
+
+    def _fixes_menu(self, pos) -> None:
+        """Right-click on another track's model on the card: every way to copy it."""
+        try:
+            item = self.fixes.itemAt(pos)
+            k = item.data(_OTHER_IDX) if item is not None else None
+            track = self.editor.track()
+            got = track.primary() if track is not None else None
+            if k is None or got is None or not 0 <= k < len(self._card_others):
+                return
+            from genomebrowser.backends import other_models as om
+
+            g, t = got
+            x = self._card_others[k]
+            self._show_other(k)
+            whole = om.gene_of(x)
+            n = len(whole.transcripts)
+            menu = QMenu(self)
+            menu.addAction(f"Put in place of {t.name}",
+                           lambda: self._apply_other(k, "replace_tx"))
+            menu.addAction(f"Add as an isoform of {g.name}",
+                           lambda: self._apply_other(k, "isoform"))
+            menu.addSeparator()
+            whole_text = f"{x.source} gene {whole.id}" + (
+                f" ({n} transcripts)" if n > 1 else "")
+            menu.addAction(f"Replace gene {g.name} with {whole_text}",
+                           lambda: self._apply_other(k, "replace"))
+            menu.addAction(f"Copy {whole_text} as a new gene",
+                           lambda: self._apply_other(k, "new"))
+            menu.exec(self.fixes.viewport().mapToGlobal(pos))
+        except Exception:                 # noqa: BLE001 - a Qt handler must not raise
+            pass
 
     def _clear_fix_preview(self) -> None:
         if self._fix_preview is not None:
@@ -2166,9 +2354,18 @@ class GenePanel(QWidget):
             k = it.data(_ISO_IDX)
             it.setData(_SHOWN, bool(span and (
                 (k is not None and span == ("iso", k))
+                or (it.data(_OTHER_IDX) is not None
+                    and span == ("other", it.data(_OTHER_IDX)))
                 or (fix is not None and (fix.start, fix.end) == span))))
 
     def _apply_fix(self, item: QListWidgetItem) -> None:
+        if item.data(_OTHER_IDX) is not None:
+            # another track's model: in place of the transcript; with Alt, an isoform
+            from PySide6.QtWidgets import QApplication as _QA
+
+            alt = bool(_QA.keyboardModifiers() & Qt.KeyboardModifier.AltModifier)
+            self._apply_other(item.data(_OTHER_IDX), "isoform" if alt else "replace_tx")
+            return
         if item.data(_ISO_IDX) is not None:     # an isoform row: add it
             self._add_iso(item.data(_ISO_IDX))
             return
@@ -2356,6 +2553,7 @@ class GenePanel(QWidget):
             item.setData(_ISO_ROW, True)
             item.setToolTip("Open them all in a window, with the reads to use")
             self.fixes.addItem(item)
+        self._other_rows(g, t, support, fetch)   # other tracks' models here
         want = allowed_canonical_sites()
         prot = canvas_protein_hits(self.editor.canvas, t.start, t.end)
         raw = gm.check_transcript(t, fetch, support, allowed=want,
@@ -2449,9 +2647,10 @@ class GenePanel(QWidget):
                 "approved_problem": f"<span style='color:{palette.get('problem')}'>⊗</span> ",
                 "problem": f"<span style='color:{palette.get('problem')}'>✕</span> ",
                 "star": f"<span style='color:{palette.get('minor')}'>□</span> ",
+                "marked": f"<span style='color:{palette.WARN_FILL}'>⚠\ufe0e</span> ",
                 "isoform": "△ "}.get(palette.mark_kind(
                     t.tag, any(issue_kind(i.text) != "minor" for i in found),
-                    isoforms=len(g.transcripts) > 1,
+                    isoforms=len(g.transcripts) > 1, marked=is_weak(t),
                     star=any(issue_kind(i.text) == "minor" for i in found)), "")
         # approved / confirmed: green whatever the checks say; only an alternative
         # splice site: violet like its □; any other failing check: red (qian 2026-11-24)
@@ -2826,6 +3025,49 @@ def _guided(exons, guide) -> list:
     return [tuple(e) for e in ex]
 
 
+def _through(cov, cov_start: int, s: int, e: int) -> int:
+    """Reads that run through [s, e) unspliced: the median depth of its middle (a
+    tenth trimmed off each end), as the junction track counts them."""
+    import numpy as np
+
+    pad = max(1, (e - s) // 10)
+    a, b = (s + pad, e - pad) if e - pad > s + pad else (s, e)
+    seg = np.asarray(cov, dtype=float)[max(0, a - cov_start):max(0, b - cov_start)]
+    return max(0, int(round(float(np.median(seg))))) if len(seg) else 0
+
+
+def own_support(g, exons, introns, junctions: dict, cov, cov_start: int):
+    """The reads behind what an isoform adds, as the junction track counts them:
+    ``(reads, share, line)`` for its weakest new junction (reads splicing it; share =
+    reads / (reads + reads running through it)), or, when it has no new junction but
+    keeps an intron, for the reads running through that intron. None otherwise
+    (only its ends differ: its whole count says it)."""
+    junctions = junctions or {}
+    known = {i for t in g.transcripts for i in t.introns()}
+    new = [k for k in introns if k not in known]
+    if new:
+        k = min(new, key=lambda x: junctions.get(x, 0))
+        n = int(junctions.get(k, 0))
+        u = _through(cov, cov_start, *k)
+        share = n / (n + u) if n + u else 0.0
+        word = "Its new intron" if len(new) == 1 else "Its weakest new intron"
+        return n, share, (f"{word} ({k[0] + 1:,}–{k[1]:,}): {n:,} reads splice it, "
+                          f"{share * 100:.0f}% of the reads there")
+    kept = [(s, e) for t in g.transcripts for s, e in t.introns()
+            if any(a <= s and e <= b for a, b in exons)]
+    if kept:
+        best = None
+        for s, e in sorted(set(kept)):
+            u = _through(cov, cov_start, s, e)
+            n = int(junctions.get((s, e), 0))
+            share = u / (u + n) if u + n else 0.0
+            if best is None or u < best[0]:
+                best = (u, share, f"Intron {s + 1:,}–{e:,} kept: {u:,} reads run "
+                                  f"through it, {share * 100:.0f}% of the reads there")
+        return best
+    return None
+
+
 def flow_candidates(g, junctions: dict, cov, cov_start: int, chains=(),
                     base=None) -> list:
     """The isoforms the reads carry (``isoform_flow``: StringTie's logic), as
@@ -2870,6 +3112,7 @@ def flow_candidates(g, junctions: dict, cov, cov_start: int, chains=(),
         cand.source = "assembled"
         cand.label = f"{reads:,} reads, {x['share'] * 100:.0f}%"
         cand.known = known
+        cand.own = own_support(g, exons, introns, junctions, cov, cov_start)
         out.append(cand)
     return out[:fl.MAX_ISOFORMS]
 
@@ -3281,6 +3524,40 @@ class GeneEditor(QObject):
 
         self.team = TeamMenu(self)
         self.canvas.geneEdgeMoved.connect(self._edge_moved)
+        # the card's isoforms follow the reads as they load (qian 2026-12-05: the card
+        # was worked out once, at the click, often from reads still loading, so it
+        # differed from the window opened later)
+        self._iso_epochs = None
+        self._iso_watch = QTimer(self.canvas)
+        self._iso_watch.setInterval(1200)
+        self._iso_watch.timeout.connect(self._card_isoforms_catch_up)
+        self._iso_watch.start()
+
+    def _card_isoforms_catch_up(self) -> None:
+        """Once new reads have stopped arriving, work the card's isoforms out again;
+        the card is redrawn only when they changed (never while a preview shows)."""
+        try:
+            c = self.canvas
+            now = (getattr(c, "_tiles_epoch", 0), getattr(c, "_reads_epoch", 0))
+            last, self._iso_epochs = self._iso_epochs, now
+            if now != last or getattr(self, "_card_iso_epochs", None) == now:
+                return                          # still loading, or nothing new
+            p = self.panel
+            track = self.track()
+            got = track.primary() if track is not None else None
+            if got is None or not p.isVisible() or p._fix_preview is not None:
+                return
+            g, t = got
+            self._card_iso_epochs = now
+            isos = self.card_isoforms(track, g, t)
+            if isos is None:
+                return
+            shape = [tuple(gm.merge_intervals(x.exons)) for x in isos]
+            if shape != [tuple(gm.merge_intervals(x.exons))
+                         for x in getattr(p, "_card_isos", [])]:
+                self.refresh()
+        except Exception:                 # noqa: BLE001 - a Qt handler must never raise
+            pass
 
     def attach_team(self, section) -> None:
         """The Team buttons in their own rail section, shown with an editing track."""
@@ -3489,6 +3766,13 @@ class GeneEditor(QObject):
         settings: list[dict] = []
         out: list[Path] = []
         for p in fresh:
+            if gm.can_edit(p) and gm.is_working_copy(p):
+                # a copy made for editing (its name says so, or its history database
+                # is beside it) opens for editing at once (qian 2026-12-05)
+                for path, how in self._open_working_copy(p):
+                    out.append(path)
+                    settings.append(how)
+                continue
             out.append(p)
             settings.append({})
             if gm.has_gene_models(p) and self.ask_mode(p) and self.team.one_edit_track(p):
@@ -3497,6 +3781,27 @@ class GeneEditor(QObject):
                     out.append(target)
                     settings.append({"editable": True})
         self.owner._load_tracks(out, settings)
+
+    def _open_working_copy(self, path: Path) -> list[tuple[Path, dict]]:
+        """(file, track settings) to load for a working copy the user opened: itself,
+        for editing. Only one track is edited at a time (else it opens to view), and a
+        team's copy is never opened unasked (team.edit_copy: Edit a new copy opens
+        the file to view and a new copy of it to edit; Cancel: view only)."""
+        path = Path(path)
+        if any(t.path == path for t in self.tracks()) or \
+                not self.team.one_edit_track(path):
+            return [(path, {})]
+        target = self.team.edit_copy(path, path)
+        if target is None:
+            return [(path, {})]
+        if Path(target) == path:
+            return [(path, {"editable": True})]
+        try:
+            gm.start_curation(path, Path(target))
+        except (gt.TrackError, OSError) as exc:
+            QMessageBox.warning(self.owner, "Gene editor", str(exc))
+            return [(path, {})]
+        return [(path, {}), (Path(target), {"editable": True})]
 
     def ask_mode(self, path: Path) -> bool:
         """View only, or view and edit? Not asked again once "Don't ask again" was

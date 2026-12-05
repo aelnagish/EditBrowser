@@ -223,8 +223,12 @@ def export_plain_features(window) -> None:
     doc = getattr(t, "doc", None)
     if doc is not None and getattr(doc, "unsaved", 0):
         doc.save()                                  # what is exported is what is shown
-    start = str(Path(t.path).with_name(
-        Path(t.path).name.replace(".curated.gff3", ".curated.plain.gff3")))
+    name = Path(t.path).name
+    for end in (".gb_curated.gff3", ".curated.gff3"):
+        if name.endswith(end):
+            name = name[: -len(".gff3")] + ".plain.gff3"
+            break
+    start = str(Path(t.path).with_name(name))
     path, _ = QFileDialog.getSaveFileName(window, "Export repeats as plain features", start,
                                           "GFF3 (*.gff3 *.gff);;All files (*)")
     if not path:

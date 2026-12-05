@@ -1,12 +1,14 @@
 """Gene models that can be edited: read a GFF3 / GTF, change exons, CDS and transcripts,
 undo, and write a GFF3 again.
 
-The file being curated is a working copy (``<name>.curated.gff3``); the annotation it
+The file being curated is a working copy (``<name>.gb_curated.gff3``; older copies
+are ``<name>.curated.gff3``); the annotation it
 came from is never touched. A gene nobody edited is written back line for line, and
 everything that is not a gene model (repeats, regions, comments) stays where it was.
 
-Every edit is also added to the edit history, a table in ``<working copy>.gvcs``
-(SQLite: the same file a team uses for its save points; qian 2026-11-30), one JSON
+Every edit is also added to the edit history, a table in
+``<working copy>_history_db.sqlite`` (SQLite, called ``<working copy>.gvcs`` before
+2026-12-05 and renamed when met: the same file a team uses for its save points; qian 2026-11-30), one JSON
 row each, with the genes before and after it. That is the record of what was changed
 (Undo, History of this gene); when the app stops before a save, the edits in it are
 put back on the next open. An old ``<working copy>.journal`` is read into it once.
@@ -62,9 +64,12 @@ ANNOTATION_TYPES = (
     ("Transposable element gene", "transposable_element_gene", "mRNA", True),
 )
 MIN_INTRON = 10            # Make intron: the shortest intron it makes
-CURATED_SUFFIX = ".curated.gff3"
+CURATED_SUFFIX = ".gb_curated.gff3"  # the working copy (qian 2026-12-05)
+OLD_CURATED_SUFFIXES = (".curated.gff3",)      # working copies made before 2026-12-05
+CURATED_MARKS = (".gb_curated.", ".curated.")  # where a member's name goes (team)
 TRACK_SUFFIX = "(editing)"
-JOURNAL_SUFFIX = ".gvcs"             # the edit history lives here (SQLite)
+JOURNAL_SUFFIX = "_history_db.sqlite"  # the edit history lives here (SQLite)
+OLD_GVCS_SUFFIX = ".gvcs"            # its name before 2026-12-05 (renamed when met)
 OLD_JOURNAL_SUFFIX = ".journal"      # one JSON line per edit, before 2026-11-30
 GENE_TYPES = {"gene", "pseudogene", "ncrna_gene", "transposable_element_gene"}
 TRANSCRIPT_TYPES = {"mrna", "transcript", "ncrna", "lnc_rna", "lncrna", "mirna", "snrna",
@@ -1665,7 +1670,9 @@ class EditLog:
 
     def __init__(self, working: Path) -> None:
         self.working = Path(working)
-        self.path = self.working.with_name(self.working.name + JOURNAL_SUFFIX)
+        from genome_vcs.repository import history_path
+
+        self.path = history_path(self.working)     # an old <working>.gvcs is renamed
         self.old = self.working.with_name(self.working.name + OLD_JOURNAL_SUFFIX)
         self.name = self.path.name
 
@@ -2086,11 +2093,12 @@ def _is_te(family: str) -> bool:
 def te_hits(tracks, seqid: str | None, start: int, end: int) -> list[tuple]:
     """TE hits ``(start, end, class/family)`` over [start, end) on ``seqid`` in the
     loaded RepeatMasker tracks (indexed when the track loads, so this is a window
-    query). Simple repeats, low complexity and non-TE repeats are left out. Returns
-    None when no RepeatMasker track is loaded (the check is off then)."""
-    from genomebrowser.backends.te_classes import te_category
+    query). Simple repeats, low complexity and non-TE repeats are left out. Feature
+    tracks marked as transposable elements count too (their class from the GFF).
+    Returns None when no TE track is loaded (the check is off then)."""
+    from genomebrowser.backends.te_classes import is_te_track, te_kinds
 
-    rm = [x for x in (tracks or ()) if getattr(x, "format", "") == "repeatmasker"]
+    rm = [x for x in (tracks or ()) if is_te_track(x)]
     if not rm or seqid is None:
         return None
     out = []
@@ -2104,11 +2112,13 @@ def te_hits(tracks, seqid: str | None, start: int, end: int) -> list[tuple]:
             idx = chroms.get(names[seqid]) if names[seqid] else None
         if idx is None:
             continue
+        kinds = te_kinds(idx) if getattr(x, "format", "") != "repeatmasker" else None
         for i in idx.query(start, end):
             it = idx.items[i]
-            if not _is_te(it.kind):
+            kind = it.kind if kinds is None else kinds[i]
+            if not _is_te(kind):
                 continue
-            out.append((it.start, it.end, it.kind))
+            out.append((it.start, it.end, kind))
     return out
 
 
@@ -2710,14 +2720,55 @@ def blocks_of(item, min_intron: int = gt.MIN_INTRON) -> list[tuple[int, int]]:
 # --------------------------------------------------------------------------
 
 
+def is_curated_name(path) -> bool:
+    """A working copy's file name (new <name>.gb_curated.gff3 or old .curated.gff3)."""
+    return Path(path).name.endswith((CURATED_SUFFIX, *OLD_CURATED_SUFFIXES))
+
+
+def curated_stem(name: str) -> str:
+    """``ann`` for ann.gb_curated.gff3 or ann.curated.gff3; the name itself otherwise."""
+    for end in (CURATED_SUFFIX, *OLD_CURATED_SUFFIXES):
+        if name.endswith(end):
+            return name[: -len(end)]
+    return name
+
+
+def curated_mark(name: str) -> int:
+    """Where ".gb_curated." (or the old ".curated.") starts in ``name``; -1: none."""
+    for mark in CURATED_MARKS:
+        if mark in name:
+            return name.index(mark)
+    return -1
+
+
+def has_history(path) -> bool:
+    """A history database sits beside ``path`` (new name or the old .gvcs)."""
+    path = Path(path)
+    return any(path.with_name(path.name + end).is_file()
+               for end in (JOURNAL_SUFFIX, OLD_GVCS_SUFFIX))
+
+
+def is_working_copy(path) -> bool:
+    """``path`` is a copy made for editing: its name says so, or its history
+    database is beside it (qian 2026-12-05: such a file opens for editing at once)."""
+    return is_curated_name(path) or has_history(path)
+
+
 def curated_path(source: Path) -> Path:
     source = Path(source)
-    if source.name.endswith(CURATED_SUFFIX):
+    if is_curated_name(source):
         return source
     name = source.name
     if name.lower().endswith(".gz"):
         name = name[:-3]
-    return source.with_name(Path(name).stem + CURATED_SUFFIX)
+    stem = Path(name).stem
+    new = source.with_name(stem + CURATED_SUFFIX)
+    if not new.exists():
+        for end in OLD_CURATED_SUFFIXES:      # keep working in a copy made before
+            old = source.with_name(stem + end)
+            if old.is_file():
+                return old
+    return new
 
 
 def can_edit(path: Path) -> bool:
@@ -2793,7 +2844,7 @@ class GeneEditTrack(gt.Track):
                  progress=None, cancel=None) -> None:
         """``progress(status, frac)`` reports 0..1; ``cancel()`` returning True stops
         with ``TrackError("Cancelled.")``."""
-        stem = Path(path).name.removesuffix(CURATED_SUFFIX)
+        stem = curated_stem(Path(path).name)
         super().__init__(path, name or f"{stem} {TRACK_SUFFIX}")
 
         def say(status: str, frac: float) -> None:

@@ -640,6 +640,8 @@ def _tooltip_text_at(obj, event) -> str | None:
     widget, which draws its own hover, e.g. the track view)."""
     from PySide6.QtWidgets import QAbstractItemView, QAbstractScrollArea, QMenu, QTabBar
 
+    if isinstance(obj, QMenu):
+        return _menu_tip(obj, event.pos())
     if not isinstance(obj, QWidget) or isinstance(obj.window(), QMenu):
         return None
     pos = event.pos()
@@ -663,11 +665,30 @@ def _tooltip_text_at(obj, event) -> str | None:
     return None
 
 
+def _menu_tip(menu, pos) -> str:
+    """A menu item's own tooltip (not the copy of its text Qt gives by default), when
+    the menu shows tooltips; "" otherwise."""
+    if not menu.toolTipsVisible():
+        return ""
+    act = menu.actionAt(pos)
+    if act is None or act.isSeparator():
+        return ""
+    tip = (act.toolTip() or "").strip()
+    plain = act.text().replace("&&", "\0").replace("&", "").replace("\0", "&")
+    plain = plain.split("\t")[0].strip()
+    if not tip or tip in (plain, plain.rstrip(".…").strip()):
+        return ""
+    return tip
+
+
 def _tip_area(obj, pos):
     """The part of ``obj`` a tooltip belongs to: the row of a list or tree, the tab
     of a tab bar, else the whole widget (the card goes once the mouse leaves it)."""
-    from PySide6.QtWidgets import QAbstractItemView, QTabBar
+    from PySide6.QtWidgets import QAbstractItemView, QMenu, QTabBar
 
+    if isinstance(obj, QMenu):
+        act = obj.actionAt(pos)
+        return obj.actionGeometry(act) if act is not None else obj.rect()
     if isinstance(obj, QTabBar):
         i = obj.tabAt(pos)
         return obj.tabRect(i) if i >= 0 else obj.rect()
@@ -719,6 +740,25 @@ class ToolTipCards(QObject):
         if self._tip is not None and self._for is widget and self._tip.lines == lines:
             return
         self.hide()
+        from PySide6.QtWidgets import QMenu
+
+        if isinstance(widget, QMenu):
+            # a menu item: the card beside the menu, as its own window (no room for
+            # it inside the menu; the system box looked out of place: qian)
+            tip = HoverCard(lines=lines, parent=widget, compact=False)
+            tip.setWindowFlags(
+                Qt.WindowType.ToolTip | Qt.WindowType.FramelessWindowHint
+                | Qt.WindowType.WindowDoesNotAcceptFocus
+                | Qt.WindowType.WindowTransparentForInput)
+            tip.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+            tip.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+            self._tip, self._for = tip, widget
+            local = widget.mapFromGlobal(global_pos)
+            act = widget.actionAt(local)
+            row = widget.actionGeometry(act) if act is not None else None
+            top = row.top() if row is not None else local.y()
+            tip.show_at(widget.mapToGlobal(QPoint(widget.width() - 8, top - 12)))
+            return
         tip = HoverCard(lines=lines, parent=widget.window(), compact=False)
         self._tip, self._for = tip, widget
         tip.show_at(global_pos)

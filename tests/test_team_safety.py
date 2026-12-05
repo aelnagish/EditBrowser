@@ -21,7 +21,7 @@ from tests.test_team import GFF, _panel, _wait
 
 
 def _folder(tmp_path):
-    shared = tmp_path / "ann.team.gvcs"
+    shared = tmp_path / "ann_team_history_db.sqlite"
     folder = team_files.TeamFolder(shared)
     folder.add_member("Bob", team_files.MANAGER, by="Bob")
     folder.add_member("Alice", by="Bob")
@@ -51,7 +51,7 @@ def test_team_records_live_in_the_databases_and_rebuild_a_lost_shared_copy(tmp_p
     the shared database; your own copy has them, so a new shared copy gets them back."""
     (tmp_path / "ann.gff3").write_text(GFF)
     repo = Repository.init(tmp_path / "ann.gff3", "Bob", branch="curator/Bob")
-    shared = repo.make_shared(tmp_path / "shared" / "ann.team.gvcs")
+    shared = repo.make_shared(tmp_path / "shared" / "ann_team_history_db.sqlite")
     mine = team_files.TeamFolder(shared, local=repo.path)
     mine.add_member("Bob", team_files.MANAGER, by="Bob")
     mine.add_member("Alice", by="Bob")              # a manager's word: shared at once
@@ -64,10 +64,10 @@ def test_team_records_live_in_the_databases_and_rebuild_a_lost_shared_copy(tmp_p
     team_files.TeamFolder(shared).add_comment("Alice", "look at g2", about={"gene": "g2"})
     assert any("look at g2" in str(th) for th in mine.threads())
     repo.fetch()
-    assert {p.name for p in shared.parent.iterdir()} == {"ann.team.gvcs"}
+    assert {p.name for p in shared.parent.iterdir()} == {"ann_team_history_db.sqlite"}
     # the shared copy is gone: a new one made from Bob's copy has everything
     shared.unlink()
-    new = repo.make_shared(tmp_path / "new" / "ann.team.gvcs")
+    new = repo.make_shared(tmp_path / "new" / "ann_team_history_db.sqlite")
     view = team_files.TeamFolder(new)
     assert view.members().keys() == {"Bob", "Alice"} and view.managers() == ["Bob"]
     assert any("look at g2" in str(th) for th in view.threads())
@@ -78,7 +78,7 @@ def test_an_old_team_folder_moves_into_the_database(tmp_path):
 
     (tmp_path / "ann.gff3").write_text(GFF)
     repo = Repository.init(tmp_path / "ann.gff3", "Bob", branch="curator/Bob")
-    shared = repo.make_shared(tmp_path / "shared" / "ann.team.gvcs")
+    shared = repo.make_shared(tmp_path / "shared" / "ann_team_history_db.sqlite")
     old = shared.with_name(shared.name + ".team")
     (old / "people").mkdir(parents=True)
     (old / "team.json").write_text(_json.dumps(
@@ -124,7 +124,7 @@ def test_restore_points_keep_the_team_files(tmp_path):
 def test_health_check_and_the_whole_file_write(tmp_path):
     (tmp_path / "ann.gff3").write_text(GFF)
     repo = Repository.init(tmp_path / "ann.gff3", "Bob", branch="curator/Bob")
-    shared = repo.make_shared(tmp_path / "shared" / "ann.team.gvcs")
+    shared = repo.make_shared(tmp_path / "shared" / "ann_team_history_db.sqlite")
     assert check_file(shared) == ""
     text = (tmp_path / "ann.gff3").read_text().replace("2600", "2650")
     (tmp_path / "ann.gff3").write_text(text)
@@ -181,7 +181,7 @@ def _team(qapp, tmp_path, monkeypatch):
     texts += ["Bob"]
     folders += [str(shared_dir)]
     g.team.setup()
-    shared = next(shared_dir.glob("*.gvcs"))
+    shared = next(shared_dir.glob("*_team_history_db.sqlite"))
     team_files.TeamFolder(shared).add_member("Alice", by="Bob")
     alice = _panel(qapp, tmp_path / "alice", "")
     _wait(qapp, alice, 0)
@@ -513,9 +513,10 @@ def test_a_lock_left_by_a_crash_here_is_free_and_conflicted_copies_are_found(tmp
         {"name": "Alice", "token": "t", "pid": proc.pid, "machine": socket.gethostname()}))
     assert folder.lock_holder() is None and folder.try_lock("Bob")
     shared = folder.shared
-    odd = [shared.with_name("ann.team (Alice's conflicted copy 2026-11-24).gvcs"),
-           shared.with_name("ann.team (Konflikt Bob).gvcs")]
-    for p in odd + [shared.with_name("ann.team.backup.gvcs")]:
+    odd = [shared.with_name("ann_team_history_db (Alice's conflicted copy "
+                            "2026-11-24).sqlite"),
+           shared.with_name("ann_team_history_db (Konflikt Bob).sqlite")]
+    for p in odd + [shared.with_name("ann_team_history_db.backup.sqlite")]:
         p.write_text("")
     assert team_files.conflicted_copies(shared) == sorted(odd)
 
@@ -543,7 +544,7 @@ def test_join_window_shows_both_places_and_checks_them(qapp, tmp_path, monkeypat
     before = os.path.getmtime(shared)
     d = team_ui.JoinDialog(None)
     assert not d.ok.isEnabled()                          # nothing chosen yet
-    d.rows["shared"][0].setText(str(tmp_path / "nothing.team.gvcs"))
+    d.rows["shared"][0].setText(str(tmp_path / "nothing_team_history_db.sqlite"))
     assert not d.ok.isEnabled() and "No such file" in d.rows["shared"][1].text()
     d.rows["shared"][0].setText(shared)
     assert "2 members" in d.rows["shared"][1].text()
@@ -566,7 +567,7 @@ def test_join_window_shows_both_places_and_checks_them(qapp, tmp_path, monkeypat
     d._done()
     assert d.shared == shared and d.folder == str(tmp_path / "carol")
     assert os.path.getmtime(shared) == before            # never written by the check
-    assert team_ui._default_join_folder("/x/ann.team.gvcs").endswith("ann")
+    assert team_ui._default_join_folder("/x/ann_team_history_db.sqlite").endswith("ann")
     d.deleteLater()
 
 
@@ -607,13 +608,13 @@ def test_start_window_asks_where_the_shared_file_goes(qapp, tmp_path, monkeypatc
     assert not d.ok.isEnabled() and "own folder" in d.where_state.text()
     box = tmp_path / "Dropbox" / "team"
     box.mkdir(parents=True)
-    (box / "ann.team.gvcs").write_text("x")
+    (box / "ann_team_history_db.sqlite").write_text("x")
     d.where.setText(str(box))
     assert not d.ok.isEnabled() and "there already" in d.where_state.text()
-    (box / "ann.team.gvcs").unlink()
+    (box / "ann_team_history_db.sqlite").unlink()
     d.where.setText("")
     d.where.setText(str(box))
-    assert d.ok.isEnabled() and str(box / "ann.team.gvcs") in d.where_state.text()
+    assert d.ok.isEnabled() and str(box / "ann_team_history_db.sqlite") in d.where_state.text()
     d.field.setText("")
     assert not d.ok.isEnabled()                                    # a name is needed too
     d.field.setText("Qian")
@@ -655,7 +656,7 @@ def test_the_shared_file_can_be_moved_later(qapp, tmp_path, monkeypatch):
     assert a.team.sync(), said
     assert Path(arepo.remote) == new.resolve()
     # another annotation's team file is refused
-    other = tmp_path / "other.team.gvcs"
+    other = tmp_path / "other_team_history_db.sqlite"
     from genome_vcs.repository import Repository
 
     r = Repository.create(other)

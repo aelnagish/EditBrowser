@@ -34,7 +34,7 @@ def edit(path: Path, old: str, new: str) -> None:
 
 @pytest.fixture
 def ann(tmp_path):
-    p = tmp_path / "a" / "genes.curated.gff3"
+    p = tmp_path / "a" / "genes.gb_curated.gff3"
     p.parent.mkdir()
     p.write_text(GFF)
     return p
@@ -221,7 +221,7 @@ def test_sync_never_stops_two_versions_are_kept_and_settled(tmp_path, ann):
     from genome_vcs.merge import default_prefer
 
     bob = Repository.init(ann, "Bob", branch="curator/Bob")
-    shared = bob.make_shared(tmp_path / "s" / "ann.team.gvcs")
+    shared = bob.make_shared(tmp_path / "s" / "ann_team_history_db.sqlite")
     alice = Repository.clone(shared, tmp_path / "alice", "Alice")
     alice.create_branch("curator/Alice")
     alice.switch("curator/Alice")
@@ -271,7 +271,7 @@ def test_a_manager_confirms_or_returns_genes(tmp_path, ann):
     from genome_vcs.merge import default_prefer
 
     bob = Repository.init(ann, "Bob", branch="curator/Bob")
-    shared = bob.make_shared(tmp_path / "s" / "ann.team.gvcs")
+    shared = bob.make_shared(tmp_path / "s" / "ann_team_history_db.sqlite")
     alice = Repository.clone(shared, tmp_path / "alice", "Alice")
     alice.create_branch("curator/Alice")
     alice.switch("curator/Alice")
@@ -316,7 +316,7 @@ def test_a_sync_conflict_shows_both_versions_as_transcripts(tmp_path, ann):
     from genome_vcs.merge import default_prefer
 
     bob = Repository.init(ann, "Bob", branch="curator/Bob")
-    shared = bob.make_shared(tmp_path / "s" / "ann.team.gvcs")
+    shared = bob.make_shared(tmp_path / "s" / "ann_team_history_db.sqlite")
     alice = Repository.clone(shared, tmp_path / "alice", "Alice")
     alice.create_branch("curator/Alice")
     alice.switch("curator/Alice")
@@ -357,7 +357,7 @@ def test_older_sync_conflicts_are_drawn_as_two_transcripts(tmp_path, ann):
     from genome_vcs.merge import default_prefer
 
     bob = Repository.init(ann, "Bob", branch="curator/Bob")
-    shared = bob.make_shared(tmp_path / "s" / "ann.team.gvcs")
+    shared = bob.make_shared(tmp_path / "s" / "ann_team_history_db.sqlite")
     alice = Repository.clone(shared, tmp_path / "alice", "Alice")
     alice.create_branch("curator/Alice")
     alice.switch("curator/Alice")
@@ -383,3 +383,33 @@ def test_older_sync_conflicts_are_drawn_as_two_transcripts(tmp_path, ann):
     [two] = alice.two_versions()
     assert two.both and mg.conflict_names(two.shown) == {"Alice", "Bob"}
     assert alice.show_old_twos("Alice") == []
+
+
+def test_an_old_team_gvcs_shared_file_is_renamed(tmp_path):
+    """qian 2026-12-05: the shared file <team>.team.gvcs becomes
+    <team>_team_history_db.sqlite at the next fetch; a teammate whose copy still
+    names the old file finds the new one."""
+    import shutil
+
+    from genome_vcs.repository import Repository
+
+    (tmp_path / "a").mkdir()
+    work = tmp_path / "a" / "ann.gff3"
+    work.write_text(GFF)
+    qian = Repository.init(work, "qian")
+    old = qian.make_shared(tmp_path / "shared" / "ann.team.gvcs")
+    (tmp_path / "b").mkdir()
+    anna = Repository.clone(old, tmp_path / "b", "anna")
+    new = tmp_path / "shared" / "ann_team_history_db.sqlite"
+    assert Path(anna.remote) == new and new.is_file() and not old.exists()
+    assert qian.remote == str(new)            # the old name is gone: the new is used
+    assert qian.fetch() is not None
+    # never while a Sync holds the old file's lock
+    new.rename(old)
+    old.with_name(old.name + ".lock").write_text("x")
+    qian.remote = str(old)
+    assert qian.move_shared_to_new_name() == str(old) and old.exists()
+    old.with_name(old.name + ".lock").unlink()
+    # never over a file of the new name: that one is used, the old one left alone
+    shutil.copy(old, new)
+    assert qian.move_shared_to_new_name() == str(new) and old.exists()

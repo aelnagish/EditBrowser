@@ -167,8 +167,13 @@ MARKS = {
     "minor": "s",                    # □ an alternative (GC-AG / AT-AC) splice site
     "isoform": "t",                  # △ the gene has other isoforms (transcripts)
     "star": "s",                     # □ violet: an alternative splice site or UTR (qian)
+    "marked": "w",                   # ⚠ amber: marked a problem by hand, kept in the
+                                     #   GFF3 from an earlier round (qian 2026-12-04)
     "none": ".",                     # not reviewed: a small grey dot
 }
+
+
+WARN_FILL, WARN_INK = "#f5b400", "#26292e"     # ⚠, the same in both schemes
 
 
 def mark_color(shape: str, kind: str, ink: QColor | None = None) -> QColor:
@@ -179,6 +184,8 @@ def mark_color(shape: str, kind: str, ink: QColor | None = None) -> QColor:
         return QColor(pal["problem"])
     if shape == ".":
         return QColor("#9aa3ad")
+    if shape == "w":
+        return QColor(WARN_FILL)
     if shape == "*":
         return QColor(pal["minor"])      # violet, as the alternative-site tick (qian)
     if kind == "isoform":
@@ -235,6 +242,18 @@ def _shape(p: QPainter, s: str, cx: float, cy: float, r: float, color: QColor,
         p.setPen(pen)
         p.drawLine(QPointF(cx - d, cy - d), QPointF(cx + d, cy + d))
         p.drawLine(QPointF(cx + d, cy - d), QPointF(cx - d, cy + d))
+    elif s == "w":                      # ⚠ a filled amber triangle with a dark "!"
+        top, base = cy - k * 1.02, cy + k * 0.88
+        p.setBrush(color)
+        p.drawPolygon([QPointF(cx, top), QPointF(cx + k * 1.05, base),
+                       QPointF(cx - k * 1.05, base)])
+        ink = QPen(QColor(WARN_INK), max(1.0, lw * 0.95))
+        ink.setCapStyle(Qt.PenCapStyle.RoundCap)
+        p.setPen(ink)
+        p.drawLine(QPointF(cx, top + k * 0.62), QPointF(cx, base - k * 0.62))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(WARN_INK))
+        p.drawEllipse(QPointF(cx, base - k * 0.3), lw * 0.55, lw * 0.55)
     elif s == "s":
         d = k * 0.82
         p.drawRect(QRectF(cx - d, cy - d, 2 * d, 2 * d))
@@ -257,11 +276,14 @@ def _shape(p: QPainter, s: str, cx: float, cy: float, r: float, color: QColor,
 
 
 def mark_kind(tag: str, problem: bool, minor_only: bool = False, *,
-              isoforms: bool = False, star: bool = False) -> str:
+              isoforms: bool = False, star: bool = False, marked: bool = False) -> str:
     """The mark of a transcript (qian 2026-11-20), from its status and its checks:
 
     * approved: green ○, with the red ✕ inside (⊗) while an automatic check still
       fails, also when an edit after the approval made it fail;
+    * amber ⚠ (``marked``): marked a problem by hand (the ✕ Problem button), saved in
+      the GFF3, so it shows again when the file is opened after a round (qian
+      2026-12-04); it wins over ✕;
     * red ✕ (``problem``): no read support, a splice site that is neither GT-AG nor
       GC-AG / AT-AC, or a CDS / start / stop problem;
     * violet □ (``star``): only an alternative splice site (GC-AG / AT-AC) or the UTR not
@@ -271,7 +293,9 @@ def mark_kind(tag: str, problem: bool, minor_only: bool = False, *,
     ``minor_only`` is kept for old callers and changes nothing."""
     done = tag in ("Approved", "Finished")
     if done:
-        return "approved_problem" if problem else "approved"
+        return "approved_problem" if problem or marked else "approved"
+    if marked:
+        return "marked"
     if problem:
         return "problem"
     if star:

@@ -60,10 +60,14 @@ def test_mark_kind_follows_the_sketch():
     assert palette.mark_kind("Approved", False, isoforms=True, star=True) == "approved"
     assert palette.mark_kind("Approved", True, star=True) == "approved_problem"
     assert palette.mark_kind("Approved", False, star=True) == "approved"
+    # ⚠ marked a problem by hand, from an earlier round (qian 2026-12-04)
+    assert palette.mark_kind("", True, marked=True) == "marked"
+    assert palette.mark_kind("", False, isoforms=True, star=True, marked=True) == "marked"
+    assert palette.mark_kind("Approved", False, marked=True) == "approved_problem"
 
 
 @pytest.mark.parametrize("kind", ["approved", "problem", "approved_problem", "review",
-                                  "isoform", "minor", "star"])
+                                  "isoform", "minor", "star", "marked"])
 def test_every_mark_draws_in_its_colour(qapp, kind):
     img = QImage(40, 20, QImage.Format.Format_ARGB32)
     img.fill(QColor("white"))
@@ -77,6 +81,9 @@ def test_every_mark_draws_in_its_colour(qapp, kind):
         assert any(QColor(c).green() > QColor(c).red() + 40 for c in seen)
     if kind in ("problem", "approved_problem"):
         assert any(QColor(c).red() > QColor(c).green() + 60 for c in seen)
+    if kind == "marked":                # amber fill and the dark "!"
+        assert any(QColor(c).red() > 200 and QColor(c).blue() < 80 for c in seen)
+        assert any(QColor(c).lightness() < 80 for c in seen)
 
 
 def test_display_colours_switch_every_view_and_are_saved(qapp, tmp_path):

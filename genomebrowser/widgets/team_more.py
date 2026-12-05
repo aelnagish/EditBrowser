@@ -160,6 +160,11 @@ class TeamMore(TeamSafety):
     def live_start(self, repo=None) -> None:
         """Watch the team folder of this copy (again when the shared copy changed)."""
         repo = repo or self.repo()
+        if repo is not None:
+            try:
+                repo.move_shared_to_new_name()     # <stem>.team.gvcs: renamed once
+            except (OSError, sqlite3.Error, VCSError):
+                pass
         folder = self.folder(repo)
         key = (str(repo.path), str(repo.remote)) if folder is not None else None
         if self._live is not None and self._live[0] == key:
@@ -1793,9 +1798,12 @@ class TeamMore(TeamSafety):
 
     def _solo_copy(self, source: Path, target: Path) -> Path:
         """A working copy name beside ``target`` that is not a team's:
-        ann.curated.gff3 gives ann.solo.curated.gff3 (then solo2, solo3)."""
+        ann.gb_curated.gff3 gives ann.solo.gb_curated.gff3 (then solo2, solo3)."""
+        from genomebrowser.backends.gene_models import curated_mark
+
         name = target.name
-        cut = name.index(".curated.") if ".curated." in name else len(Path(name).stem)
+        cut = curated_mark(name)
+        cut = cut if cut >= 0 else len(Path(name).stem)
         for n in range(1, 100):
             p = target.with_name(f"{name[:cut]}.solo{'' if n == 1 else n}{name[cut:]}")
             if self._team_copy(p) is None:
@@ -1833,6 +1841,11 @@ class TeamMore(TeamSafety):
         over = gene_copy.overlapping(target.doc, target.seqid_for(gene.seqid)
                                      if hasattr(target, "seqid_for") else gene.seqid,
                                      gene)
+        sel = target.primary()
+        if tr is not None and sel is not None and sel[1].strand == tr.strand and \
+                any(og.id == sel[0].id for og in over):
+            sub.addAction(f"In place of {sel[1].name}",
+                          lambda tid=sel[1].id: self.copy_gene(t, gene, tr, "replace_tx", tid))
         for og in over[:3]:
             label = og.name or og.id
             sub.addAction(f"As an isoform of {label}",

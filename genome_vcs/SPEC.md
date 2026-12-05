@@ -9,13 +9,13 @@ can use it.
 
 | git | genome_vcs |
 |---|---|
-| repository | one SQLite file, `<annotation>.gff3.gvcs`, next to the annotation |
+| repository | one SQLite file, `<annotation>.gff3_history_db.sqlite` (before 2026-12-05 `<annotation>.gff3.gvcs`, renamed when met), next to the annotation |
 | blob | one **unit**: a top-level feature (gene, TE, repeat) with every feature below it, as GFF3 lines |
 | tree | the state of a commit: `{unit key → blob hash}` |
 | commit | immutable, named by SHA-1: parents, author, time, message, units changed |
 | branch | a name pointing at a commit (`main`, `curator/<name>`) |
 | working tree | the GFF3 file the curator edits in GenomeBrowser |
-| remote | a **shared copy**: one more `.gvcs` file in a folder everyone reaches |
+| remote | a **shared copy**: one more SQLite file, `<team>_team_history_db.sqlite` (old: `<team>.team.gvcs`), in a folder everyone reaches |
 
 Unit keys are the top feature's `ID` (or `seqid:type:start-end:strand` when it has none).
 A feature belongs to its first `Parent`'s unit. `#header` holds the directives before
@@ -75,7 +75,7 @@ A commit's state is rebuilt from the nearest snapshot (or the root) by applying
 * **restore**: brings back a commit's version of everything, or of chosen genes, as a
   new commit.
 * **history / log**: the commits of a branch, or the commits that touched one gene.
-* **push / fetch / clone / make_shared**: a shared copy is a `.gvcs` file. Objects are
+* **push / fetch / clone / make_shared**: a shared copy is such a SQLite file. Objects are
   copied with SQLite `ATTACH`, and only missing commits and blobs are copied.
   * **push** refuses to overwrite newer work on the same branch: merge it first.
   * **fetch** records each shared branch as `shared/<name>`.
