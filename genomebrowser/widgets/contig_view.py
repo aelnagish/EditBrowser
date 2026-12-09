@@ -6175,6 +6175,14 @@ class ContigViewPanel(QWidget):
         menu.addAction(reveal, lambda p=Path(t.path): reveal_in_file_manager(p))
         menu.addAction("Copy file path",
                        lambda p=str(t.path): QApplication.clipboard().setText(p))
+        from genomebrowser.widgets import web_open as _wo
+
+        _u = _wo.track_url(t)
+        if _u and "api.genome.ucsc.edu/getData/" not in _u:   # a file on the web: keep a copy here
+            act = menu.addAction("Download to this computer…",
+                                 lambda: _wo.download_track(self, i))
+            act.setToolTip("Save the whole file (and its index) to a folder; the track "
+                           "then reads that copy")
         selected = self._menu_targets(i)
         if len(selected) > 1:
             menu.addAction(f"Remove {len(selected)} tracks",
@@ -6738,7 +6746,7 @@ class ContigViewPanel(QWidget):
                         out.append(st.ensure_indexed_bam(src, progress=on_prog,
                                                          reference_fasta=reference))
                         self_inner.tick.emit(name, "Done", base + span)
-                    except (gt.TrackError, OSError, ValueError) as exc:
+                    except Exception as exc:  # noqa: BLE001 - run() must not raise (a cancel too)
                         out.append(None)
                         errors.append(f"{name}: {exc}")
                         if self_inner._cancel:
@@ -6831,7 +6839,7 @@ class ContigViewPanel(QWidget):
                         if more is not None and "context" not in (st or {}):
                             ok.extend(more())
                         self_inner.tick.emit(name, "Done", base + span)
-                    except (gt.TrackError, OSError, ValueError) as exc:
+                    except Exception as exc:  # noqa: BLE001 - run() must not raise (a cancel too)
                         if str(exc) == "Cancelled." or self_inner._cancel:
                             errors.append(f"{name}: Cancelled.")
                             break
@@ -7373,7 +7381,7 @@ class ContigViewPanel(QWidget):
                             cancel=lambda: self_inner._cancel,
                             reference_fasta=self_inner.reference)
                         self_inner.done.emit(index, "")
-                    except (gt.TrackError, OSError, ValueError) as exc:
+                    except Exception as exc:  # noqa: BLE001 - run() must not raise (a cancel too)
                         self_inner.done.emit(index, str(exc))
                         if self_inner._cancel or str(exc) == "Cancelled.":
                             return
@@ -8057,6 +8065,9 @@ class ContigViewPanel(QWidget):
         # name + file path for the delayed figure-3 hover card (no "drag" tip text)
         self._rail.set_tracks([(t.name, not t.settings.get("hidden"), str(t.path))
                                for t in self.canvas.tracks])
+        from genomebrowser.widgets import online_tracks
+
+        online_tracks.sync(self)          # the Online tab: only for a web genome
 
     def _show_track(self, i: int, shown: bool) -> None:
         """Tick / untick one track in the side panel."""
@@ -8240,10 +8251,13 @@ class ContigViewPanel(QWidget):
                         last[0] = pct
                         self_inner.tick.emit(pct)
 
-                hits, cut = ss.find_all(seq, query, mismatches=mismatches,
-                                        both_strands=both, limit=FIND_LIMIT,
-                                        progress=on_progress,
-                                        cancel=lambda: self_inner.stop)
+                try:
+                    hits, cut = ss.find_all(seq, query, mismatches=mismatches,
+                                            both_strands=both, limit=FIND_LIMIT,
+                                            progress=on_progress,
+                                            cancel=lambda: self_inner.stop)
+                except Exception:  # noqa: BLE001 - run() must not raise (a stop too)
+                    return
                 if not self_inner.stop:
                     self_inner.found.emit(hits, cut)
 

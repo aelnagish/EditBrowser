@@ -24,6 +24,7 @@ from PySide6.QtCore import QRectF
 from PySide6.QtGui import QColor
 
 from genomebrowser.backends import genome_tracks as gt
+from genomebrowser.widgets.common import menu_name
 
 ALL = "all"
 
@@ -234,7 +235,8 @@ def fill_range_menu(panel, rng, i: int) -> None:
     sub = rng.addMenu("Autoscale together with")
     sub.setEnabled(bool(others))
     for k, x in others:
-        a = sub.addAction(x.name, lambda k=k: join_scale(panel, i, k))
+        a = sub.addAction(menu_name(sub, x.name), lambda k=k: join_scale(panel, i, k))
+        a.setToolTip(x.name)
         a.setCheckable(True)
         a.setChecked(not fixed and bool(group) and x.settings.get("scale_group") == group)
     act = rng.addAction("Set range…", lambda: panel._ask_signal_range(i))
@@ -255,7 +257,8 @@ def fill_overlay_menu(panel, menu, i: int) -> None:
     if others:
         sub.addSeparator()
     for x in others:
-        a = sub.addAction(x.name, lambda x=x: set_overlay(panel, i, str(x.path)))
+        a = sub.addAction(menu_name(sub, x.name), lambda x=x: set_overlay(panel, i, str(x.path)))
+        a.setToolTip(x.name)
         a.setCheckable(True)
         a.setChecked(cur == str(x.path))
 

@@ -83,6 +83,10 @@ def prefetch(url: str, settings: dict | None = None, cancel=None) -> None:
     run side by side. Errors are left for the real open to report."""
     try:
         url = wf.as_url(url)
+        from .ucsc_api_tracks import is_api_url
+
+        if is_api_url(url):
+            return                  # a UCSC table: read one sequence at a time
         kind = web_kind(wf.url_name(url))
         if kind is None:
             wf.open_whole(url, cancel=cancel)
@@ -128,6 +132,11 @@ def open_web_track(path, *, reference_names=(), reference_fasta=None, settings=N
         url = wf.url_of(path)
         if url is None:
             return None
+        from . import ucsc_api_tracks as ua
+
+        if ua.is_api_url(url):
+            return ua.open_api_track(url, reference_names=reference_names,
+                                     settings=settings)
         m = wf.mirror_for(path)
         if m is None and Path(path).is_file():
             # downloaded whole: an ordinary file now
@@ -136,6 +145,10 @@ def open_web_track(path, *, reference_names=(), reference_fasta=None, settings=N
                                cancel=cancel)
     else:
         return None
+    from . import ucsc_api_tracks as ua
+
+    if ua.is_api_url(url):
+        return ua.open_api_track(url, reference_names=reference_names, settings=settings)
     kind = web_kind(wf.url_name(url))
     try:
         if kind is None:

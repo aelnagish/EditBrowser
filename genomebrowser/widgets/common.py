@@ -292,3 +292,16 @@ class _CollapsibleSection(QWidget):
             self.set_expanded(not self._expanded)
         event.accept()
 
+
+
+MENU_TEXT_PX = 340          # a file or track name in a menu is at most this wide
+
+
+def menu_name(menu, text: str, width: int = MENU_TEXT_PX) -> str:
+    """A long file or track name for a menu item, shortened in the middle with "…"
+    so the menu keeps a moderate width (qian); give the item the full name as its
+    tooltip. "&" is doubled so it is not read as a shortcut mark."""
+    from PySide6.QtGui import QFontMetrics
+
+    short = QFontMetrics(menu.font()).elidedText(text, Qt.TextElideMode.ElideMiddle, width)
+    return short.replace("&", "&&")

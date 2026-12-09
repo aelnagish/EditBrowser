@@ -199,6 +199,9 @@ class SessionsPanel(QWidget):
         """Update the current session and the session list."""
         from genomebrowser.widgets import genome_browser_window as gbw
 
+        from genomebrowser.backends import web_sessions as wsx
+
+        wsx.hide_earlier_auto_sessions()       # once: opened-not-saved ones leave the list
         self._current_path = Path(current) if current else None
         cur = self._current_path
         if cur is not None and gbw.is_working_session(cur):

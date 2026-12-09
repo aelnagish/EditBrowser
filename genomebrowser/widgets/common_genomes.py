@@ -125,7 +125,8 @@ COMMON_GENOMES: list[CommonGenome] = [
          "Conservation (phyloP, 100 vertebrates)"),
     ], position="chr17:7,661,779-7,687,538", icon="noto-human"),
     CommonGenome("Mouse", "GRCm39", "mm39", "#b0483a", [
-        (_genes_gtf("mm39", "mm39.knownGene.gtf.gz"), "GENCODE genes"),
+        # UCSC's GENCODE bigBed: gene names (its GTF holds only transcript IDs)
+        (f"{UCSC}/gbdb/mm39/gencode/gencodeVM36.bb", "GENCODE genes"),
         (f"{UCSC}/goldenPath/mm39/phyloP35way/mm39.phyloP35way.bw",
          "Conservation (phyloP, 35 vertebrates)"),
     ], position="chr11:69,470,867-69,482,699", icon="noto-mouse"),
@@ -212,6 +213,12 @@ def default_genomes() -> list[CommonGenome]:
     return [CommonGenome.from_dict(g.to_dict()) for g in COMMON_GENOMES]
 
 
+_OLD_TRACKS = {
+    "https://hgdownload.soe.ucsc.edu/goldenPath/mm39/bigZips/genes/mm39.knownGene.gtf.gz":
+    "https://hgdownload.soe.ucsc.edu/gbdb/mm39/gencode/gencodeVM36.bb",
+}
+
+
 def genome_list() -> list[CommonGenome]:
     """The user's list (Common genomes window), else the original one."""
     try:
@@ -221,6 +228,8 @@ def genome_list() -> list[CommonGenome]:
             for g in got:
                 if g.group == "Animals and yeast":       # renamed (qian, 2026-12-09)
                     g.group = "Animals and fungi"
+                # the mouse GTF had no gene names: UCSC's GENCODE bigBed instead
+                g.tracks = [(_OLD_TRACKS.get(u, u), lab) for u, lab in g.tracks]
             return [g for g in got if g.name]
     except Exception:  # noqa: BLE001 - a broken setting falls back to the original
         pass

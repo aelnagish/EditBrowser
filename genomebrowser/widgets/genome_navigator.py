@@ -1012,7 +1012,10 @@ class _ChevronCombo(QComboBox):
 
 # the rail's pages, picked from the tabs on its right edge (as in RepeatViewer)
 RAIL_PAGES = (("browse", "Browse"), ("bookmarks", "Bookmarks"), ("display", "Display"),
-              ("find", "Find"), ("curate", "Curate"), ("team", "Team"))
+              ("find", "Find"), ("curate", "Curate"), ("team", "Team"),
+              ("online", "Online"))
+# pages whose tab shows only now and then (Online: only for a genome opened from the web)
+RAIL_OPTIONAL_PAGES = ("online",)
 RAIL_PAGE_HINTS = {
     "browse": "Genome, tracks and sessions",
     "bookmarks": "Places you marked (B), with their notes",
@@ -1020,10 +1023,11 @@ RAIL_PAGE_HINTS = {
     "find": "Find a gene, ID or note in an annotation track",
     "curate": "Gene editor: the genes to fix, one by one",
     "team": "Curate with others: share, sync, approve",
+    "online": "Every track UCSC has for this online genome: tick to show",
 }
 # a key per tab, in tab order (⌘1 … ⌘6 on macOS); the key of the tab in front folds
 # the rail to its tabs and back, as a click on that tab does (qian 2026-11-26)
-RAIL_PAGE_KEYS = ("Ctrl+1", "Ctrl+2", "Ctrl+3", "Ctrl+4", "Ctrl+5", "Ctrl+6")
+RAIL_PAGE_KEYS = ("Ctrl+1", "Ctrl+2", "Ctrl+3", "Ctrl+4", "Ctrl+5", "Ctrl+6", "Ctrl+7")
 # the page each section added later goes on
 SECTION_PAGE = {"Display": "display", "Sessions": "browse", "Gene editor": "curate",
                 "Team": "team"}
@@ -1052,6 +1056,7 @@ class _SideTabs(QWidget):
         self.hints: list[str] = [""] * len(self.names)
         self.keys: list[str] = [""] * len(self.names)     # shown after the hint
         self.current = 0
+        self.hidden: set[int] = set()      # tabs not shown now (no room taken)
         self._wheel = 0
         self.setMouseTracking(True)
         self.setFixedWidth(SIDE_COL_W + SIDE_TAB_PAD)
@@ -1068,18 +1073,23 @@ class _SideTabs(QWidget):
     def _rects(self) -> list[QRectF]:
         fm = QFontMetrics(self._tab_font(True, smaller=1.0))
         y, out = 2.0, []                   # close under the line above
-        for name in self.names:
+        for i, name in enumerate(self.names):
+            if i in self.hidden:
+                out.append(QRectF())       # empty: never hit, never drawn
+                continue
             h = fm.horizontalAdvance(name) + 12
             out.append(QRectF(SIDE_TAB_X, y, SIDE_TAB_W, h))
             y += h + 2.5
         return out
 
     def minimumSizeHint(self) -> QSize:  # noqa: N802
-        r = self._rects()
+        r = [x for x in self._rects() if not x.isEmpty()]
         return QSize(SIDE_TAB_W + 6, int(r[-1].bottom()) + 4 if r else 0)
 
     def set_current(self, i: int) -> None:
         i = max(0, min(int(i), len(self.names) - 1))
+        if i in self.hidden:
+            return
         if i != self.current:
             self.current = i
             self.update()
@@ -1094,6 +1104,8 @@ class _SideTabs(QWidget):
     def mousePressEvent(self, event) -> None:  # noqa: N802
         i = self.tab_at(event.position())
         if i >= 0 and event.button() == Qt.MouseButton.LeftButton:
+            if i in self.hidden:
+                return
             if i == self.current:
                 self.currentClicked.emit()
             else:
@@ -1118,7 +1130,10 @@ class _SideTabs(QWidget):
         while abs(self._wheel) >= 120:
             step = -1 if self._wheel > 0 else 1
             self._wheel -= 120 if self._wheel > 0 else -120
-            self.set_current(self.current + step)
+            j = self.current + step
+            while j in self.hidden and 0 <= j + step < len(self.names):
+                j += step               # step over a tab that is not shown
+            self.set_current(j)
         event.accept()
 
     def paintEvent(self, event) -> None:  # noqa: N802
@@ -1137,6 +1152,8 @@ class _SideTabs(QWidget):
         p.setPen(QPen(edge, 0.5))
         p.drawLine(QPointF(0.25, 0), QPointF(0.25, self.height()))
         for i, (name, r) in enumerate(zip(self.names, self._rects())):
+            if r.isEmpty():
+                continue
             on = i == self.current and not getattr(self, "folded", False)
             # rounded tabs close together; the one in front filled blue
             p.setPen(QPen(QColor(SIDE_TAB_ON_EDGE) if on else edge, 1))
@@ -1297,6 +1314,9 @@ class NavigatorRail(QWidget):
         # the tab in front, clicked again, folds the rail to its tabs (and back)
         self.side_tabs.currentClicked.connect(lambda: self.set_folded(not self.folded))
         self.folded = False
+        self._wanted_page = ""
+        for key in RAIL_OPTIONAL_PAGES:          # shown when they have something
+            self.side_tabs.hidden.add(self.page_keys().index(key))
         page = self._pages["browse"]
         body, lay = page["body"], page["lay"]
         self._scroll = page["scroll"]
@@ -1707,6 +1727,32 @@ class NavigatorRail(QWidget):
     def page_keys(self) -> list[str]:
         return [k for k, _t in RAIL_PAGES]
 
+    def page_hidden(self, key: str) -> bool:
+        keys = self.page_keys()
+        return key in keys and keys.index(key) in self.side_tabs.hidden
+
+    def set_page_hidden(self, key: str, hidden: bool) -> None:
+        """Show or hide a page's tab (the Online tab follows the genome). A hidden
+        page in front gives way to Browse."""
+        keys = self.page_keys()
+        if key not in keys or hidden == self.page_hidden(key):
+            return
+        i = keys.index(key)
+        if hidden:
+            self.side_tabs.hidden.add(i)
+            if self.side_tabs.current == i:
+                self.side_tabs.set_current(0)
+        else:
+            self.side_tabs.hidden.discard(i)
+            if self._wanted_page == key:      # it was in front when the app closed
+                self.side_tabs.set_current(i)
+        self.side_tabs.updateGeometry()
+        self.side_tabs.update()
+
+    def page_layout(self, key: str) -> QVBoxLayout:
+        """The layout of a page's body (for a widget that fills the page)."""
+        return self._pages[key]["lay"]
+
     def current_page(self) -> str:
         return self.page_keys()[self.side_tabs.current]
 
@@ -1718,7 +1764,7 @@ class NavigatorRail(QWidget):
     def press_page(self, key: str) -> None:
         """A page's key (⌘1 … ⌘6): that page to the front; the key of the page already
         in front folds the rail to its tabs, or opens it again (as a click does)."""
-        if key not in self._pages:
+        if key not in self._pages or self.page_hidden(key):
             return
         if key == self.current_page():
             self.set_folded(not self.folded)
@@ -1775,7 +1821,10 @@ class NavigatorRail(QWidget):
         from PySide6.QtCore import QSettings
 
         key = str(QSettings().value(RAIL_PAGE_KEY, "browse") or "browse")
-        self.show_page(key if key in self._pages else "browse")
+        # never the Online page at start: its list is read from UCSC only on a click
+        self._wanted_page = "" if key in RAIL_OPTIONAL_PAGES else key
+        self.show_page(key if key in self._pages and not self.page_hidden(key)
+                       else "browse")
         folded = QSettings().value(RAIL_FOLDED_KEY, False)
         self.set_folded(str(folded).lower() in ("1", "true"))
 

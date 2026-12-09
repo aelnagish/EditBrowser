@@ -106,6 +106,8 @@ def bed_row_features(cols: list[str], seen: dict, *, source: str = "bed",
     if name and name != ".":
         attrs.setdefault("Name", name)
     if blocks is None:                 # BED3 to BED9: one interval, as always
+        if not name or name == ".":
+            attrs.setdefault("Name", "")   # unnamed: no "gene" under it (qian 2026-12-09)
         return [GffFeature(chrom, source, "gene", start0 + 1, end0, strand, score, ".",
                            attrs)]
     uid = _unique(name if name and name != "." else f"{chrom}:{start0 + 1}", seen)
