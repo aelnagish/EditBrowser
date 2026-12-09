@@ -21,7 +21,11 @@ from genomebrowser.backends import genome_tracks as gt
 from genomebrowser.ui.theme import application_stylesheet
 from genomebrowser.ui.theme_mode import apply_theme, load_accent_color
 
-_FASTA_FILTER = "FASTA (*.fa *.fasta *.fna *.fas *.fsa);;All files (*)"
+_FASTA_FILTER = ("Genomes (*.fa *.fasta *.fna *.fas *.fsa *.fa.gz *.fasta.gz *.fna.gz "
+                 "*.fa.bgz *.2bit *.gb *.gbk *.gbff *.genbank *.gb.gz *.gbk.gz *.gbff.gz);;"
+                 "FASTA (*.fa *.fasta *.fna *.fas *.fsa);;"
+                 "Compressed FASTA (*.fa.gz *.fasta.gz *.fna.gz *.fa.bgz);;"
+                 "2bit (*.2bit);;GenBank (*.gb *.gbk *.gbff *.genbank *.gz);;All files (*)")
 _FONT_PT = 12
 
 
@@ -251,6 +255,10 @@ def run_app(file: Path | None = None) -> int:
     from genomebrowser.ui.message_boxes import install_message_box_style
 
     install_message_box_style(app)
+    # web addresses: paste or drop links, redraw when web pieces land (web_open.py)
+    from genomebrowser.widgets import web_open
+
+    web_open.install(app)
     manager = WindowManager(app)
     opened = manager.open_path(file) if file is not None else manager.open_last()
     return app.exec() if opened else 0

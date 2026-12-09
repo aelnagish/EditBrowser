@@ -518,3 +518,38 @@ def test_side_panel_tabs_switch_with_ctrl_digit_keys(qapp, manager, genomes):
         t for _k, t in RAIL_PAGES]
     listed = {k for _s, _w, rows in SHORTCUTS for _t, ks in rows for k in ks}
     assert set(RAIL_PAGE_KEYS) <= listed
+
+
+def test_sequence_search_does_not_stop_the_side_panel_getting_narrower(qapp, manager,
+                                                                      genomes):
+    """Find in Sequence (bases) shows Mismatches, Both strands and Save BED in a row;
+    the row wraps instead of setting the panel's minimum width, so the panel can
+    still be dragged narrow in that tab (it could not be before)."""
+    from genomebrowser.widgets.genome_navigator import FIND_SEQUENCE
+
+    a, b, _c = genomes
+    assert manager.open_path(a)
+    win = manager.windows[0]
+    win.resize(1500, 900)
+    win.show()
+    win.genomeRequested.emit(b)
+    assert _wait(qapp, lambda: len(win.genome_tabs()) == 2)
+    assert _wait(qapp, lambda: win._front_rail() is not None)
+    rail = win._front_rail()
+    before = rail.minimumSizeHint().width()
+    win.press_rail_page("find")
+    rail.find_track.setCurrentIndex(rail.find_track.findData(FIND_SEQUENCE))
+    qapp.processEvents()
+    assert rail.find_opts.isVisible()
+    assert rail.minimumSizeHint().width() <= before
+    split = rail.parentWidget()
+    while split is not None and not hasattr(split, "moveSplitter"):
+        split = split.parentWidget()
+    split.moveSplitter(split.width(), 2)            # drag the panel as narrow as it goes
+    qapp.processEvents()
+    assert split.sizes()[2] <= before
+    # the row wrapped onto two lines and nothing overlaps the line under it
+    opts = rail.find_opts
+    assert rail.find_save.geometry().bottom() <= opts.height()
+    assert opts.geometry().bottom() < rail.find_count.geometry().top() or \
+        not rail.find_count.isVisible()

@@ -13,6 +13,7 @@ from pathlib import Path
 from PySide6.QtCore import (
     QAbstractListModel,
     QEvent,
+    QItemSelection,
     QItemSelectionModel,
     QPersistentModelIndex,
     QModelIndex,
@@ -995,7 +996,9 @@ class GeneList(QWidget):
         self.view.setMouseTracking(True)
         self.view.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.view.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        # several genes at once (qian 2026-12-05): Shift-click a range, Cmd/Ctrl-click
+        # one more; the right-click menu then acts on all of them
+        self.view.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.view.setStyleSheet("QListView { background: transparent; border: none;"
                                 " outline: 0; }")
         self.view.viewport().setAutoFillBackground(False)
@@ -1208,7 +1211,8 @@ class GeneList(QWidget):
             rows = [r for r in rows if gene_of.get(r[5]) in where]
         if same and t is not None:
             rows = self._keep_picked(t, rows)
-        self.model.set_rows(rows)
+        chosen = self.selected_tids()            # several selected: kept after the
+        self.model.set_rows(rows)                # rows are rebuilt (an approval)
         if keep is not None:
             self._keep_scroll = keep
         n = len(rows)
@@ -1228,6 +1232,8 @@ class GeneList(QWidget):
         self.empty.setVisible(bool(self.empty.text()))
         self.view.setVisible(n > 0)
         self.select_current()
+        if len(chosen) > 1:
+            self.select_tids(chosen)
         self.fit_height()
 
     def _keep_picked(self, t, rows: list[tuple]) -> list[tuple]:
@@ -1345,10 +1351,64 @@ class GeneList(QWidget):
         elif r.bottom() > bottom:
             bar.setValue(bar.value() + (r.bottom() - bottom) + 1)
 
+    # ---- several genes selected --------------------------------------------------
+
+    _multi_primary = None     # the gene shown when several were selected
+
+    def selected_tids(self) -> list[str]:
+        """The transcripts of the selected rows, in list order."""
+        rows = sorted(i.row() for i in self.view.selectionModel().selectedIndexes())
+        out = []
+        for k in rows:
+            if 0 <= k < len(self.model.rows):
+                out.append(self.model.rows[k][5])
+        return out
+
+    def select_tids(self, tids) -> None:
+        """Select these rows again (those still in the list), the current one kept."""
+        want = set(tids)
+        sel = self.view.selectionModel()
+        cur = self.view.currentIndex()
+        pick = QItemSelection()
+        for k, r in enumerate(self.model.rows):
+            if r[5] in want:
+                idx = self.model.index(k)
+                pick.select(idx, idx)
+        if pick.isEmpty():
+            return
+        sel.select(pick, QItemSelectionModel.SelectionFlag.ClearAndSelect)
+        if cur.isValid():
+            sel.setCurrentIndex(cur, QItemSelectionModel.SelectionFlag.NoUpdate)
+
+    def _several(self) -> bool:
+        """Several rows selected by the user, around the gene shown now: kept as
+        they are when the list is refreshed."""
+        tids = self.selected_tids()
+        if len(tids) < 2:
+            return False
+        t = self.editor.track()
+        got = t.primary() if t is not None else None
+        tid = got[1].id if got is not None else None
+        return tid in tids or (tid is not None and tid == self._multi_primary)
+
+    @staticmethod
+    def _adding_click() -> bool:
+        """Shift or Cmd/Ctrl held: the click adds to the selection, it does not go
+        to the gene."""
+        from PySide6.QtWidgets import QApplication
+
+        mods = QApplication.keyboardModifiers()
+        return bool(mods & (Qt.KeyboardModifier.ShiftModifier
+                            | Qt.KeyboardModifier.ControlModifier
+                            | Qt.KeyboardModifier.MetaModifier))
+
     def select_current(self) -> None:
         """Highlight the selected transcript's row, if it is in the list."""
         t = self.editor.track()
         got = t.primary() if t is not None else None
+        if self._several():
+            return                  # several genes picked by hand: left as they are
+        self._multi_primary = None
         k = self.model.row_of(got[1].id) if got is not None else -1
         sel = self.view.selectionModel()
         if k < 0:
@@ -1412,6 +1472,13 @@ class GeneList(QWidget):
         if not tid:
             return
         e = self.editor
+        many = self.selected_tids()
+        if len(many) > 1 and tid in many:
+            # a right-click on one of several selected rows: for all of them
+            menu = QMenu(self.view)
+            e.fill_many_menu(menu, many)
+            menu.exec(QCursor.pos())
+            return
         e.go_to_transcript(tid)
         e._update_actions()
         menu = QMenu(self.view)
@@ -1432,6 +1499,12 @@ class GeneList(QWidget):
 
     def _picked(self, index) -> None:
         tid = index.data(_TID)
+        if tid and self._adding_click():
+            # Shift / Cmd-click: only the selection grows; the gene shown stays
+            t = self.editor.track()
+            got = t.primary() if t is not None else None
+            self._multi_primary = got[1].id if got is not None else None
+            return
         if tid:
             # the clicked row stays where it is on screen, though the gene part
             # above the list grows or shrinks with the new gene (qian)
@@ -1652,6 +1725,11 @@ class CurateEmpty(QWidget):
         box.addLayout(self.rows)
         box.addStretch(1)
         self._names: tuple = ()
+        # qian 2026-12-09: the buttons drew in the native macOS look; use the side
+        # panel's own button style (grey fill, grey edge), as GenePanel does
+        from genomebrowser.widgets.genome_navigator import rail_button_qss
+
+        self.setStyleSheet(rs.RAIL_QSS + rail_button_qss("railButton", "QPushButton"))
 
     def _edit(self, path) -> None:
         try:
@@ -3059,7 +3137,10 @@ def own_support(g, exons, introns, junctions: dict, cov, cov_start: int):
         best = None
         for s, e in sorted(set(kept)):
             u = _through(cov, cov_start, s, e)
-            n = int(junctions.get((s, e), 0))
+            # every read that splices across it, also where the reads splice a little
+            # elsewhere than the model (qian 2026-12-05: "100%" when the model's
+            # intron was 20 bp off the reads' one)
+            n = sum(int(v) for (a, b), v in junctions.items() if a < e and b > s)
             share = u / (u + n) if u + n else 0.0
             if best is None or u < best[0]:
                 best = (u, share, f"Intron {s + 1:,}–{e:,} kept: {u:,} reads run "
@@ -4336,6 +4417,254 @@ class GeneEditor(QObject):
         t = self.track()
         if t is not None:
             self.run(lambda: t.doc.restore_original(gene_id), t)
+
+    # several transcripts at once (Shift / Cmd-click in the Curate list) -------------
+
+    def fill_many_menu(self, menu: QMenu, tids: list[str]) -> None:
+        """Right-click on several selected rows of the Curate list: their status, then
+        copy, bookmark and export them all (qian 2026-12-05)."""
+        t = self.track()
+        if t is None:
+            return
+        tids = [x for x in tids if x in t.doc.tx_gene]
+        if not tids:
+            return
+        txs = [t.doc.find(x)[1] for x in tids]
+        n = len(tids)
+        head = menu.addAction(f"{n:,} selected")
+        head.setEnabled(False)
+        menu.addSeparator()
+        approved = sum(1 for x in txs if x.tag in self.DONE_TAGS)
+        act = menu.addAction("Approve", lambda: self.tag_many(tids, "Approved"))
+        act.setEnabled(approved < n)
+        act = menu.addAction("Take back approval", lambda: self.tag_many(tids, ""))
+        act.setEnabled(approved > 0)
+        problems = sum(1 for x in txs if is_weak(x))
+        act = menu.addAction("Mark as a problem…", lambda: self.problem_many(tids, True))
+        act.setEnabled(problems < n)
+        menu.addAction("Not a problem", lambda: self.problem_many(tids, False))
+        act = menu.addAction("Clear status", lambda: self.clear_many(tids))
+        act.setEnabled(any(x.tag or gm.FLAG_KEY in x.attrs for x in txs))
+        menu.addSeparator()
+        menu.addAction("Copy IDs", lambda: self.copy_ids_many(tids))
+        copy = menu.addMenu("Copy sequences")
+        for label, kind in (("Genomic", "genomic"), ("cDNA (spliced)", "exon"),
+                            ("CDS", "cds"), ("Protein", "protein")):
+            copy.addAction(label, lambda k=kind: self.copy_sequence_many(tids, k))
+        menu.addAction("Add bookmarks", lambda: self.bookmark_many(tids))
+        menu.addAction("Export as GFF3…", lambda: self.export_many(tids))
+
+    def _edit_many(self, t, label: str, tids: list[str], change) -> None:
+        """One edit (one Undo) that runs ``change(transcript)`` on every transcript."""
+        by_gene: dict[str, set[str]] = {}
+        for tid in tids:
+            gid = t.doc.tx_gene.get(tid)
+            if gid is not None:
+                by_gene.setdefault(gid, set()).add(tid)
+        if not by_gene:
+            return
+
+        def work_on(work) -> None:
+            for gid, ids in by_gene.items():
+                for x in work[gid].transcripts:
+                    if x.id in ids:
+                        change(x)
+        self.run(lambda: t.doc._edit(label, list(by_gene), work_on), t)
+
+    @staticmethod
+    def _plural(n: int, word: str) -> str:
+        return f"{n:,} {word}{'' if n == 1 else 's'}"
+
+    def tag_many(self, tids: list[str], tag: str) -> None:
+        """Approve (``tag`` "Approved") or take back the approval of all of them."""
+        t = self.track()
+        if t is None:
+            return
+        tids = [x for x in tids if x in t.doc.tx_gene and
+                (t.doc.find(x)[1].tag in self.DONE_TAGS) != bool(tag)]
+        if not tids:
+            return
+        change = self.team.tag_change(t, tag)
+        what = self._plural(len(tids), "transcript")
+        self._edit_many(t, f"Approve {what}" if tag else f"Take back approval of {what}",
+                        tids, change)
+        for gid in dict.fromkeys(t.doc.tx_gene.get(x) for x in tids):
+            if gid is not None:
+                self.team.after_approve(t, gid, tag)
+
+    def problem_many(self, tids: list[str], on: bool) -> None:
+        """Mark all of them a problem (one reason for all), or say none is one: their
+        current warnings are taken as fine, as the ✕ Problem button does."""
+        t = self.track()
+        if t is None:
+            return
+        tids = [x for x in tids if x in t.doc.tx_gene]
+        if not tids:
+            return
+        why = ""
+        if on:
+            why, ok = _ask_unsure(self.owner)
+            if not ok:
+                return
+            why = why.strip()
+        flags = {}
+        if not on:
+            for fl in self.review.flags.values():
+                for f in fl:
+                    flags[f.tid] = f.issues
+
+        def change(x) -> None:
+            # warnings taken as fine before stay so (the list's checks leave them out)
+            took = set(gm.unescape(x.attrs.get(gm.FLAG_ACCEPTED, "")).split()) \
+                if gm.curator_flag(x) == "ok" else set()
+            for k in (*_OLD_WEAK, WEAK_WITH, gm.FLAG_KEY, gm.FLAG_REASON,
+                      gm.FLAG_ACCEPTED):
+                x.attrs.pop(k, None)
+            if on:
+                x.attrs[gm.FLAG_KEY] = "problem"
+                if why:
+                    x.attrs[gm.FLAG_REASON] = gm.escape(why)
+                return
+            keys = sorted(took | {gm.issue_key(i) for i in flags.get(x.id, ())
+                                  if not i.text.startswith(gm.MARKED_PROBLEM)})
+            if keys:
+                x.attrs[gm.FLAG_KEY] = "ok"
+                x.attrs[gm.FLAG_ACCEPTED] = gm.escape(" ".join(keys))
+
+        what = self._plural(len(tids), "transcript")
+        self._edit_many(t, f"Mark {what} as a problem" if on else
+                        f"Not a problem: {what}", tids, change)
+
+    def clear_many(self, tids: list[str]) -> None:
+        """Clear status: not approved and no problem mark, for all of them."""
+        t = self.track()
+        if t is None:
+            return
+        tids = [x for x in tids if x in t.doc.tx_gene]
+        if not tids:
+            return
+        untag = self.team.tag_change(t, "")
+
+        def change(x) -> None:
+            untag(x)
+            for k in (*_OLD_WEAK, WEAK_WITH, gm.FLAG_KEY, gm.FLAG_REASON,
+                      gm.FLAG_ACCEPTED):
+                x.attrs.pop(k, None)
+        self._edit_many(t, f"Clear status of {self._plural(len(tids), 'transcript')}",
+                        tids, change)
+        for gid in dict.fromkeys(t.doc.tx_gene.get(x) for x in tids):
+            if gid is not None:
+                self.team.after_approve(t, gid, "")
+
+    def copy_ids_many(self, tids: list[str]) -> None:
+        QGuiApplication.clipboard().setText("\n".join(tids) + "\n")
+
+    def _fetch_for(self, t, seqid: str):
+        """fetch(start, end) on the sequence ``seqid`` of the GFF (any sequence, not
+        only the one shown), or None."""
+        m = self.canvas.model
+        if m is not None and t.seqid_for(m.ref_id) == seqid:
+            return self._fetch()
+        owner = self.owner
+        fai = getattr(owner, "_fai", None) or {}
+        path = owner._reference_fasta() if hasattr(owner, "_reference_fasta") else None
+        if path is None:
+            return None
+        ref = seqid if seqid in fai else next(
+            (r for r in fai if t.seqid_for(r) == seqid), None)
+        entry = fai.get(ref) if ref is not None else None
+        if entry is None:
+            return None
+        return lambda s, e: gt.fetch_sequence(path, entry, max(0, s), max(0, e))
+
+    def copy_sequence_many(self, tids: list[str], kind: str) -> None:
+        """All their sequences as one FASTA on the clipboard."""
+        t = self.track()
+        if t is None:
+            return
+        out, missing = [], 0
+        fetchers: dict = {}
+        for tid in tids:
+            if tid not in t.doc.tx_gene:
+                continue
+            g, tr = t.doc.find(tid)
+            if g.seqid not in fetchers:
+                fetchers[g.seqid] = self._fetch_for(t, g.seqid)
+            fetch = fetchers[g.seqid]
+            if fetch is None:
+                missing += 1
+                continue
+            try:
+                if kind == "genomic":
+                    seq = fetch(tr.start, tr.end)
+                    seq = gm.reverse_complement(seq) if tr.strand == "-" else seq
+                else:
+                    seq = tr.protein(fetch) if kind == "protein" else \
+                        tr.sequence(fetch, kind)
+            except Exception:             # noqa: BLE001 - one bad model, the rest kept
+                missing += 1
+                continue
+            if seq:
+                out.append(f">{tr.id}\n{seq}\n")
+        QGuiApplication.clipboard().setText("".join(out))
+        if missing:
+            QMessageBox.information(
+                self.owner, "Copy sequences",
+                f"Copied {self._plural(len(out), 'sequence')}. "
+                f"{self._plural(missing, 'transcript')} had no sequence to copy.")
+
+    def bookmark_many(self, tids: list[str]) -> None:
+        """A bookmark for each of them, named after the transcript."""
+        from genomebrowser.widgets.genome_navigator import BOOKMARK_COLORS, Bookmark
+
+        t = self.track()
+        owner = self.owner
+        marks = getattr(owner, "_bookmarks", None)
+        if t is None or marks is None:
+            return
+        fai = getattr(owner, "_fai", None) or {}
+        have = {(b.chrom, b.start, b.end) for b in marks}
+        color = BOOKMARK_COLORS[len(marks) % len(BOOKMARK_COLORS)]
+        added = 0
+        for tid in tids:
+            if tid not in t.doc.tx_gene:
+                continue
+            g, tr = t.doc.find(tid)
+            ref = g.seqid if g.seqid in fai or not fai else next(
+                (r for r in fai if t.seqid_for(r) == g.seqid), g.seqid)
+            if (ref, tr.start, tr.end) in have:
+                continue
+            name = tr.name if tr.name != tr.id or tr.name != g.id else g.name
+            marks.append(Bookmark(name=name or tr.id, chrom=ref, start=tr.start,
+                                  end=tr.end, color=color))
+            added += 1
+        if added and hasattr(owner, "_nav_bookmarks_changed"):
+            owner._nav_bookmarks_changed()
+
+    def export_many(self, tids: list[str]) -> None:
+        """Their genes (whole, with all transcripts) as a GFF3 file."""
+        t = self.track()
+        if t is None:
+            return
+        gids = list(dict.fromkeys(t.doc.tx_gene[x] for x in tids if x in t.doc.tx_gene))
+        if not gids:
+            return
+        name, _f = QFileDialog.getSaveFileName(
+            self.owner, "Export selected genes", f"selected_{len(gids)}_genes.gff3",
+            "GFF3 (*.gff3)")
+        if not name:
+            return
+        genes = sorted((t.doc.genes[x] for x in gids if x in t.doc.genes),
+                       key=lambda g: (self._rank.get(g.seqid, 1 << 30)
+                                      if isinstance(getattr(self, "_rank", None), dict)
+                                      else 0, g.seqid, g.start))
+        lines = ["##gff-version 3"]
+        for g in genes:
+            lines += g.raw if g.raw is not None else gm.gene_lines(g)
+        try:
+            Path(name).write_text("\n".join(lines) + "\n", encoding="utf-8")
+        except OSError as exc:
+            QMessageBox.warning(self.owner, "Gene editor", str(exc))
 
     def go_to_transcript(self, tid: str) -> None:
         t = self.track()

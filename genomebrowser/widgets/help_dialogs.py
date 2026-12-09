@@ -65,6 +65,10 @@ MOUSE_WORDS = {
 SHORTCUTS: list[tuple[str, str, list[tuple[str, tuple[str, ...]]]]] = [
     ("Files and window", "Anywhere in the window", [
         ("Open genome…", ("std:Open",)),
+        ("Open genome from the web… (FASTA, 2bit, assembly hub, UCSC link)",
+         ("Ctrl+Shift+O",)),
+        ("Add tracks from the web… (track files, track hubs)", ("Ctrl+Alt+O",)),
+        ("Open web addresses you copied (not in a text box)", ("std:Paste",)),
         ("Save session as…", ("std:SaveAs",)),
         ("Export image…", ("Ctrl+Shift+E",)),
         ("Close tab", ("Ctrl+Shift+W",)),
@@ -750,6 +754,10 @@ class Swatch(QWidget):
             pen.setCapStyle(Qt.PenCapStyle.FlatCap)
             p.setPen(pen)
             p.drawLine(QPointF(8, h / 2), QPointF(w - 8, h / 2))
+        elif k == "double":          # two thin lines (MAF: bases that do not align)
+            p.setPen(QPen(col, 1.0))
+            p.drawLine(QPointF(8, h / 2 - 2), QPointF(w - 8, h / 2 - 2))
+            p.drawLine(QPointF(8, h / 2 + 1), QPointF(w - 8, h / 2 + 1))
         elif k == "intron":          # exon – (coloured intron line) – exon
             grey = QColor("#9aa0a8")
             p.setPen(Qt.PenStyle.NoPen)
@@ -1081,6 +1089,19 @@ class ColourSchemeWindow(HelpWindow):
         add(sec, "arc", j[0], "+ strand junction", "From reads with an XS / ts of +.")
         add(sec, "arc", j[1], "− strand junction", "From reads with an XS / ts of −.")
         add(sec, "arc", j[2], "Strand unknown", "No strand tag on the reads.")
+
+        # genome alignments (MAF) ------------------------------------------------
+        sec = self.add_section("Genome alignments (MAF)", "One row per aligned species")
+        add(sec, "gradient", ["#c3c9d1", "#7c8794", "#2f3b4c"], "Aligned",
+            "Darker for higher identity to the reference: 60 % or less pale, 100 % dark.")
+        add(sec, "line", "#7d8590", "No bases",
+            "The species has no bases here: a gap inside an alignment.", text="1")
+        add(sec, "double", "#7d8590", "Bases that do not align",
+            "The sides align, the bases between them do not.")
+        add(sec, "base", bases["T"], "Different base",
+            "A species base that differs from the reference.", text="T")
+        add(sec, "insertion", ins, "Insertion",
+            "Bases in the species, not in the reference.")
 
         # repeats ---------------------------------------------------------------
         sec = self.add_section("Repeats (TE classes)", "RepeatMasker and TE tracks")
@@ -1602,8 +1623,156 @@ MANUAL = [
         ("6. Remove",
          "View › Remove synteny ribbons, or go back to one side."),
     ]),
+    ("Show a genome alignment (MAF)", "Tracks › Add track…, a .maf file", [
+        ("1. The file",
+         "A multiple or pairwise genome alignment in MAF, from UCSC (Multiz), LAST "
+         "(lastal, then maf-convert if needed) or Cactus (hal2maf). Plain, gzip or "
+         "bgzip. A Mutation Annotation Format file (cancer variants) is not this MAF."),
+        ("2. Open it",
+         "Add it as a track, or drop it on the window. The first time, the file is "
+         "indexed into <file>.mafidx.npz beside it, so every place then loads at "
+         "once. A plain gzip file is first copied as block gzip (<name>.maf.bgz)."),
+        ("3. Reference",
+         "The open genome is the reference: the species whose sequence names match "
+         "the genome's. Names may be species.sequence (bgh.scaffold_6) or the "
+         "sequence alone (scaffold_6, as LAST writes them; each row of a block is "
+         "then its own species). Right-click › Reference species picks another."),
+        ("4. Read the rows",
+         "One row per other species. Zoomed out: a bar where it aligns, darker for "
+         "higher identity; a single line where it has no bases; a double line where "
+         "the bases between do not align; blank where nothing aligns. Wider than "
+         "300 kb, each alignment block is one bar. Zoomed in: bases that differ in "
+         "their colour, then the letters (matching bases grey, or dots: right-click "
+         "› Matching bases as dots), and an orange tick where the species has "
+         "extra bases."),
+        ("5. Hover",
+         "The species' sequence and position, its base and strand, and the block's "
+         "identity and score. On a tick: how many bases are inserted."),
+        ("6. Rows",
+         "Right-click › Show species hides rows. Track height or Show all rows for "
+         "more of them."),
+    ]),
 ]
 
+
+# web addresses (widgets/web_open.py, backends/web_files.py, backends/track_hubs.py)
+MANUAL.append(("Open files from the web", "File › Open genome from the web… (⇧⌘O) and "
+               "Add tracks from the web… (⌥⌘O)", [
+    ("1. Paste the address",
+     "Open genome from the web takes one address: a genome file (FASTA, .fa.gz or "
+     ".2bit), an assembly hub (hub.txt), a GenArk accession such as GCA_009914755.4, "
+     "or a UCSC Genome Browser link (hgTracks?db=hg38). Add tracks from the web "
+     "(also in the Tracks menu) takes track files (BAM, bigWig, VCF, GFF, BED, bigBed "
+     "and the rest) and track hubs, one per line, for the genome in front. You can "
+     "also copy links and press ⌘V over the tracks, or drop links from a web browser "
+     "onto the window. Common genomes at the top of Open genome from the web open "
+     "a model organism (human, mouse, rat, zebrafish, fruit fly, worm, yeast) or a "
+     "crop or model plant (Arabidopsis, rice, maize, wheat, soybean, tomato) from "
+     "UCSC in one click, with its genes (and conservation for human and mouse, "
+     "RepeatMasker for the plants). The list is yours: click Edit list (or right-"
+     "click a card) to add, change, remove or reorder genomes, each with its own "
+     "address, tracks, place it opens at, colour and icon (one of the built-in icons or "
+     "your own SVG or PNG picture); the + card adds a genome, filled in from the "
+     "address you typed. Restore the original list goes back to the list the app "
+     "came with. Under All genomes, search every genome UCSC offers (its own "
+     "browser genomes and about 55,000 GenArk assemblies) by name, species, "
+     "assembly or accession; double-click one (or press Return) to open it and tick "
+     "its tracks. Tracks UCSC keeps only in its database are grey; open those on "
+     "the UCSC site. The list is fetched once and read again weekly. "
+     "Add tracks takes several addresses at once: "
+     "paste many (one per line, or separated by spaces or commas) or select several "
+     "under Recent with Shift or ⌘-click."),
+    ("2. A genome",
+     "A .2bit, or a FASTA with its .fai on the server (a bgzip .fa.gz also with its "
+     ".gzi), opens at once and is read in pieces, as IGV and JBrowse do: only the "
+     "list of sequences is fetched at first, then the bases of each chromosome you "
+     "go to, in the background (the tracks show straight away, the bases a moment "
+     "later). What was fetched is kept for next time. A FASTA without an index, or "
+     "one packed with plain gzip, is downloaded whole once. Work that reads every "
+     "base (such as a BUSCO search of the genome) asks before it fetches the rest. "
+     "It opens as a new tab, with the tracks on the other lines, and from Recent "
+     "genomes later."),
+    ("3. Tracks",
+     "BAM, bigWig and VCF (.vcf.gz with its .tbi or .csi on the server) are read in "
+     "pieces: only the parts you look at are fetched, plus the places on each side, "
+     "and kept, so a place seen once shows at once, even after a restart. A BAM "
+     "needs its .bai or .csi beside it on the server. bigBed and bigGenePred, and "
+     "GFF / GTF / BED packed with bgzip with their .tbi or .csi on the server, are "
+     "read one sequence at a time when you first go there. Other files are "
+     "downloaded whole (up to 4 GB)."),
+    ("4. Track hubs",
+     "The hub's tracks are listed with their names, grouped as in the hub. Tick the "
+     "ones to show (the hub's own default tracks come ticked). Grey tracks cannot be "
+     "shown yet; hover one for why. With an assembly hub, tick Open the hub's genome "
+     "to open its genome too."),
+    ("5. UCSC links",
+     "A link with db= opens that genome (UCSC's .2bit, read in pieces), its hubs (hubUrl=) "
+     "and its place (position=). A shared UCSC session (a /s/ link, or one with "
+     "hgS_otherUserName=) opens here too: its genome, its place, the hub tracks that "
+     "are on, custom tracks that are data files, and UCSC tracks that UCSC also offers "
+     "as files (genes, MANE, conservation). Tracks kept only in UCSC's own database "
+     "are named in a note. If UCSC does not answer the app, use My Data › My Sessions "
+     "› Save settings to a local file in the UCSC browser and paste that file's path "
+     "instead. Links with hgsid= are private to one browser and cannot be opened."),
+    ("6. Coverage of a web BAM",
+     "Show coverage needs the whole BAM, so it is fetched whole first (up to 4 GB). "
+     "For larger ones, add a coverage bigWig, which hubs often have."),
+    ("7. The web cache",
+     "Cache… in either window shows how much is kept, and sets the limit (20 GB "
+     "at first). Past the limit, the pieces used longest ago are removed and "
+     "fetched again when needed. Clear removes them; genomes downloaded whole go only with Clear all. "
+     "Sessions keep the web address of each file, so they open on another computer. "
+     "Files from UCSC's download server (hgdownload) are read from UCSC's copy on "
+     "Amazon S3, which is much faster; a file that copy lacks comes from UCSC. A "
+     "genome's tracks are got ready side by side while the genome opens."),
+    ("8. Online and local sessions",
+     "A session whose genome is a web address is an online session. Online sessions "
+     "are kept in Documents/GenomeBrowser/Online sessions, never in the web cache, so "
+     "clearing the cache does not remove them; if the genome is no longer in the "
+     "cache, it is opened from the web again. A session whose genome is a file on "
+     "this computer is local. The Sessions list shows the two groups, Local and "
+     "Online (marked 🌐)."),
+]))
+
+
+MANUAL.append(
+    ("Genome and annotation files", "File › Open genome…, and Add tracks", [
+        ("Genomes",
+         "A FASTA (.fa, .fasta, .fna; a .fai index is made beside it the first time), "
+         "a bgzip-compressed FASTA (.fa.gz with .fai and .gzi, as samtools faidx makes "
+         "them; made the first time if missing) or a UCSC .2bit. All are read by "
+         "position, so only the part on screen is read."),
+        ("A FASTA compressed with gzip",
+         "Plain gzip cannot be read by position. Opening one asks once to make a "
+         "bgzip copy (<name>.bgzip.fa.gz, about as small, read by samtools too) or an "
+         "uncompressed copy (<name>.fa) beside it, and opens the copy. The original "
+         "is not changed; the copy is used again next time."),
+        ("GenBank files",
+         "A .gb, .gbk or .gbff file opened as a genome gives the genome and its "
+         "annotation: the sequences are written once to <file>.fa beside it and the "
+         "GenBank file is added as a track. Added as a track to a genome that is "
+         "already open, it gives the annotation only. Genes, mRNAs and CDS become "
+         "gene models (a CDS with no mRNA gets one); other features (repeats, mobile "
+         "elements) are shown as they are. Sequence names are the VERSION "
+         "(accession.version), else the LOCUS name."),
+        ("Large indexed annotations",
+         "A GFF3, GTF or BED compressed with bgzip and indexed with tabix "
+         "(genes.gff3.gz with genes.gff3.gz.tbi or .csi) is read one sequence at a "
+         "time, when that sequence is first shown, instead of all at once. To make "
+         "one: sort it, bgzip it, then tabix -p gff genes.gff3.gz (tabix -p bed for "
+         "a BED)."),
+        ("bigBed, bigGenePred and bigNarrowPeak",
+         "Add them as tracks (.bb, .bigBed). A bigBed with exons (BED12) and a "
+         "bigGenePred are drawn as gene models, the transcripts of a bigGenePred "
+         "grouped under their gene; they are read one sequence at a time. A "
+         "bigNarrowPeak is drawn like a narrowPeak file (weak peaks lighter, a mark at "
+         "the summit)."),
+        ("Curating GenBank and bigBed genes",
+         "View and edit works on a GenBank file and on a bigGenePred or BED12 "
+         "bigBed as on a GFF: their gene models are written to a GFF3 edit copy, "
+         "<name>.gb_curated.gff3, and edits go there. A BED file with 12 columns is "
+         "now drawn with its exons and CDS too."),
+    ]))
 
 class ManualWindow(HelpWindow):
     """Help › Manual: how to do things, one topic per entry of ``MANUAL`` (the

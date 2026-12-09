@@ -408,9 +408,10 @@ def test_bam_rows_stay_put_while_panning(tmp_path):
 def test_chrom_index_orders_items_without_a_python_sort():
     items = [_item(30, 40), _item(10, 50), _item(10, 20), _item(5, 9)]
     ix = gt.ChromIndex(items)
-    assert [(it.start, it.end) for it in ix.items] == [(5, 9), (10, 20), (10, 50), (30, 40)]
-    assert ix.starts.tolist() == [5, 10, 10, 30] and ix.ends.tolist() == [9, 20, 50, 40]
-    in_order = [_item(1, 5), _item(2, 3), _item(2, 4)]
+    # by start, the longer first at the same start (long reads on top, as packed)
+    assert [(it.start, it.end) for it in ix.items] == [(5, 9), (10, 50), (10, 20), (30, 40)]
+    assert ix.starts.tolist() == [5, 10, 10, 30] and ix.ends.tolist() == [9, 50, 20, 40]
+    in_order = [_item(1, 5), _item(2, 4), _item(2, 3)]
     same = list(in_order)
     gt.ChromIndex(in_order)
     assert all(a is b for a, b in zip(in_order, same))       # left as it was
@@ -468,7 +469,13 @@ def test_bam_never_blocks_while_drawing_and_says_when_a_tile_is_ready(tmp_path, 
 
 def _draw_frames(t, start, end, frames):
     """``frames`` paints of [start, end): each lays out at most one decoded tile, in
-    the row-layout worker (the window never packs rows itself)."""
+    the row-layout worker (the window never packs rows itself).
+
+    The fixed rows of the whole sequence (worked out in the background) are left
+    out: when they came in they held the rows' lock during a frame, so that frame
+    laid out nothing, and they moved every read, at a time that changed from run
+    to run. These tests are about the tile-by-tile packing."""
+    t._fixed_params = lambda key: None
     r = None
     for _ in range(frames):
         with t.drawing(deadline=0):
@@ -520,9 +527,14 @@ def test_layout_version_stable_while_tiles_still_arrive(tmp_path):
     _draw_frames(t, 10_000, 90_000, 1)
     v1 = t.layout_version("c1", 10_000, 90_000)
     assert v1 != 0
+    base = t.layout_base("c1", 10_000, 90_000)
+    left = t.layout_version("c1", 10_000, 20_000)
     t._cache.put((key, 1), t._decode_tile(t._bam, key, 1))
     _draw_frames(t, 10_000, 90_000, 2)
-    assert t.layout_version("c1", 10_000, 90_000) == v1
+    # the view's rows keep their version (no repack of what is drawn); only the
+    # part the new tile reaches (from 25 kb) is drawn again
+    assert t.layout_base("c1", 10_000, 90_000) == base
+    assert t.layout_version("c1", 10_000, 20_000) == left
 
 
 def test_deep_place_stays_hidden_after_reads_are_dropped(tmp_path):

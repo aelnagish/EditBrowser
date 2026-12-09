@@ -2597,3 +2597,111 @@ def test_card_isoforms_catch_up_when_more_reads_arrive(qapp, browser, tmp_path):
     assert calls and [gm.merge_intervals(x.exons) for x in p._card_isos] == want
     ed._card_isoforms_catch_up()             # nothing new: no redraw
     assert len(calls) == 1
+
+
+def test_kept_intron_share_counts_reads_splicing_a_little_elsewhere():
+    """qian 2026-12-05 (BLGH_02443): the model's intron 4 ended 20 bp off the reads'
+    junction, so no read spliced it exactly and "deletes intron 4" said 100%. The
+    share counts every read splicing across the intron."""
+    import numpy as np
+
+    from genomebrowser.widgets import gene_editor as ge
+
+    tr = gm.Transcript("t", "-", exons=[(0, 100), (244, 600)])
+    g = gm.Gene("g", "c", transcripts=[tr])
+    cov = np.full(600, 60.0)
+    cov[100:264] = 15.0
+    junctions = {(100, 264): 45}                  # the reads' intron, 20 bp longer
+    n, share, line = ge.own_support(g, [(0, 600)], (), junctions, cov, 0)
+    assert n == 15 and round(share * 100) == 25 and "run through it" in line
+
+
+def test_several_genes_selected_in_the_list_and_their_menu(qapp, browser, monkeypatch,
+                                                           tmp_path):
+    """Shift / Cmd-click selects several rows of the Curate list without going to
+    them; the right-click menu then acts on all of them (qian 2026-12-05)."""
+    from PySide6.QtCore import QItemSelectionModel
+    from PySide6.QtWidgets import QApplication, QFileDialog
+
+    g = browser.genes
+    p = g.panel
+    lst = p.list
+    t = _track(browser)
+    p.set_queue("all")
+    lst._picked(lst.model.index(0))
+    assert t.selected == ["t1"]
+    # a Cmd-click adds the second row; the gene shown stays t1
+    monkeypatch.setattr(QApplication, "keyboardModifiers",
+                        staticmethod(lambda: Qt.KeyboardModifier.ControlModifier))
+    lst.view.selectionModel().select(lst.model.index(1),
+                                     QItemSelectionModel.SelectionFlag.Select)
+    lst._picked(lst.model.index(1))
+    assert t.selected == ["t1"] and lst.selected_tids() == ["t1", "t2"]
+    g.refresh()                                   # a refresh keeps both
+    lst.fill()
+    assert lst.selected_tids() == ["t1", "t2"]
+    monkeypatch.setattr(QApplication, "keyboardModifiers",
+                        staticmethod(lambda: Qt.KeyboardModifier.NoModifier))
+    menu = QMenu()
+    g.fill_many_menu(menu, lst.selected_tids())
+    texts = [a.text() for a in menu.actions()]
+    assert texts[0] == "2 selected"
+    for want in ("Approve", "Take back approval", "Mark as a problem…", "Not a problem",
+                 "Clear status", "Copy IDs", "Copy sequences", "Add bookmarks",
+                 "Export as GFF3…"):
+        assert want in texts
+    undo_before = len(t.doc.done)
+    g.tag_many(["t1", "t2"], "Approved")          # one edit, one undo
+    assert t.doc.find("t1")[1].tag == "Approved" == t.doc.find("t2")[1].tag
+    assert len(t.doc.done) == undo_before + 1
+    assert lst.selected_tids() == ["t1", "t2"]    # still both after the edit
+    g.tag_many(["t1", "t2"], "")
+    assert t.doc.find("t1")[1].tag == "" == t.doc.find("t2")[1].tag
+    monkeypatch.setattr(gene_editor, "_ask_unsure", lambda *_a: ("weak RNA", True))
+    g.problem_many(["t1", "t2"], True)
+    assert all(gene_editor.is_weak(t.doc.find(x)[1]) for x in ("t1", "t2"))
+    assert gene_editor.unsure_reason(t.doc.find("t2")[1]) == "weak RNA"
+    g.clear_many(["t1", "t2"])
+    assert not any(gene_editor.is_weak(t.doc.find(x)[1]) for x in ("t1", "t2"))
+    g.copy_ids_many(["t1", "t2"])
+    assert QGuiApplication.clipboard().text() == "t1\nt2\n"
+    g.copy_sequence_many(["t1", "t2"], "genomic")
+    fasta = QGuiApplication.clipboard().text()
+    assert fasta.startswith(">t1\n") and ">t2\n" in fasta
+    n = len(browser._bookmarks)
+    g.bookmark_many(["t1", "t2"])
+    g.bookmark_many(["t1", "t2"])                 # not twice
+    assert len(browser._bookmarks) == n + 2
+    out = tmp_path / "sel.gff3"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName",
+                        staticmethod(lambda *_a, **_k: (str(out), "")))
+    g.export_many(["t1", "t2"])
+    text = out.read_text()
+    assert "ID=g1" in text and "ID=g2" in text
+    # a plain click goes to that gene and leaves one row selected
+    lst.view.selectionModel().select(lst.model.index(1),
+                                     QItemSelectionModel.SelectionFlag.ClearAndSelect)
+    lst._picked(lst.model.index(1))
+    assert t.selected == ["t2"] and lst.selected_tids() == ["t2"]
+
+
+def test_preview_marks_the_intron_an_isoform_keeps(qapp, browser):
+    """qian 2026-12-05: "deletes intron 6" was hard to find on the preview row; the
+    intron the isoform keeps unspliced is marked on it like a new intron."""
+    c = browser.canvas
+    t = _track(browser)
+    t.select("t1")
+    g, tr = t.primary()
+    ex = gm.merge_intervals(tr.exons)
+    kept = (ex[0][1], ex[1][0])
+    exons = [(ex[0][0], ex[1][1])] + ex[2:]
+    cand = gm.IsoformCandidate("read-based", "read-based: deletes intron 1", exons, 9,
+                               tr.id, tr.strand, None, share=0.3)
+    c.set_isoform_preview(t, g.id, [cand])
+    items = [it for it, _r in t.fetch(c.model.ref_id, g.start, g.end)
+             if it.info.get("_preview") is not None]
+    assert items and items[0].info["_kept_introns"] == [kept]
+    assert items[0].info["_new_introns"] == []
+    c.show_range(g.start - 50, g.end + 50)
+    c.grab()                                    # paints without an error
+    c.set_isoform_preview(None)

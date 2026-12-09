@@ -37,8 +37,8 @@ _PALETTES: dict[str, dict] = {
         "bases": {"A": "#00C800", "C": "#7040E8", "G": "#707070", "T": "#F06090",
                   "U": "#F06090", "N": "#F0C000", "X": "#F0C000"},
         "insertion": "#f07800",
-        "clip": "#3a3f47",           # dark end cap, as Colour-blind safe (qian: was too
-                                     # close to the orange insertion)
+        "clip": "#8f949b",           # mid grey end cap (qian 2026-12-08: black too strong;
+                                     # an earlier colour was too close to the orange insertion)
         "junctions": ("#d9a21b", "#3f7fbf", "#8a6aa8"),     # +, −, unknown
         "gene_fwd": "#d9a21b", "gene_rev": "#3f7fbf",
         "selected": "#000000",       # black dashed frame in both schemes (qian)
@@ -62,7 +62,7 @@ _PALETTES: dict[str, dict] = {
         "bases": {"A": "#00A087", "C": "#762A83", "G": "#000000", "T": "#CC3311",
                   "U": "#CC3311", "N": "#B8B8B8", "X": "#B8B8B8"},
         "insertion": "#ff00ff",      # magenta: used for nothing else
-        "clip": "#3a3f47",           # a dark end cap: red stays "problem" / T
+        "clip": "#8f949b",           # a mid grey end cap: red stays "problem" / T
         "junctions": ("#d9a21b", "#3f7fbf", "#999999"),
         "gene_fwd": "#d9a21b", "gene_rev": "#3f7fbf",   # strand colours: as Classic
         "selected": "#000000",       # the dashed frame: black, red means "problem"

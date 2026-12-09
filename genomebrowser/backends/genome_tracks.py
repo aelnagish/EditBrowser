@@ -774,7 +774,16 @@ class AnnotationTrack(Track):
         """Items to show per sequence, read from the file."""
         from genomebrowser.backends.gff_features import parse_annotation
 
-        if p.name.lower().endswith(".gz") and not p.name.lower().endswith(".vcf.gz"):
+        from genomebrowser.backends import genbank
+
+        if genbank.is_genbank(p):
+            try:
+                feats = genbank.parse_genbank(p, progress=on_read, cancel=cancel)
+            except RuntimeError as exc:
+                if str(exc) == "Cancelled.":
+                    raise TrackError("Cancelled.") from exc
+                raise
+        elif p.name.lower().endswith(".gz") and not p.name.lower().endswith(".vcf.gz"):
             feats = _parse_gz_annotation(p, progress=on_read, cancel=cancel)
         else:
             try:
@@ -1002,19 +1011,29 @@ def pack_gene_model_rows(items: list[TrackItem], cache: dict, memory: dict[str, 
             parent = it.info.get("Parent")
             if parent:
                 sizes[parent] = sizes.get(parent, 0) + 1
-    taken: list[list[tuple[int, int]]] = []
+    # per row: its blocks' starts and ends, sorted. Blocks in one row never overlap,
+    # so only the block just before ``b`` can reach ``a`` (a binary search; the
+    # linear scan took ~8 s on hg38 chr17's GENCODE genes)
+    import bisect
+
+    taken: list[tuple[list[int], list[int]]] = []
 
     def free(r: int, h: int, a: int, b: int) -> bool:
-        for k in range(r, r + h):
-            if k < len(taken) and any(s < b and a < e for s, e in taken[k]):
+        for k in range(r, min(r + h, len(taken))):
+            starts, ends = taken[k]
+            i = bisect.bisect_left(starts, b)
+            if i and ends[i - 1] > a:
                 return False
         return True
 
     def put(r: int, h: int, a: int, b: int) -> None:
         while len(taken) < r + h:
-            taken.append([])
+            taken.append(([], []))
         for k in range(r, r + h):
-            taken[k].append((a, b))
+            starts, ends = taken[k]
+            i = bisect.bisect_left(starts, a)
+            starts.insert(i, a)
+            ends.insert(i, b)
 
     base: dict[str, int] = {}
     known = sorted((g for g in genes if g.info["_gid"] in memory),
@@ -1045,7 +1064,7 @@ def pack_gene_model_rows(items: list[TrackItem], cache: dict, memory: dict[str, 
         for i, it in enumerate(other):
             other_rows[id(it)] = shift + int(orows[i])
         while len(taken) < shift + max(orows) + 1:
-            taken.append([])
+            taken.append(([], []))
     order: dict[str, int] = {}
     rows: list[int] = []
     for it in items:
@@ -4410,6 +4429,9 @@ def build_bam_coverage(path: Path, *, bin_size: int = COVERAGE_BIN,
     from concurrent.futures import ProcessPoolExecutor, as_completed
 
     path = Path(path)
+    from .web_files import coverage_needs_all
+
+    coverage_needs_all(path, progress, cancel)     # a web BAM: all of it, first
     profiles: dict[str, np.ndarray] = {}
     junc_store: dict = {}
     if pysam_available():
@@ -5269,10 +5291,21 @@ def track_kind_for(path: Path) -> str | None:
     if name.endswith(me.SNIFF_SUFFIXES) and me.sniff(Path(path)) is not None:
         return "methylation"
 
+    from .maf_align import is_maf_file   # genome alignments (Multiz, LAST, Cactus)
+
+    if is_maf_file(Path(path)):
+        return "maf"
     from .peaks import is_peak_file      # ChIP / ATAC / CUT&RUN peaks (narrowPeak…)
 
     if is_peak_file(Path(path)):
         return "peaks"
+    from .bigbed import BIGBED_SUFFIXES
+    from .genbank import GENBANK_SUFFIXES
+
+    if name.endswith(BIGBED_SUFFIXES):
+        return "bigbed"            # bigBed, bigGenePred, bigNarrowPeak (told apart inside)
+    if name.endswith(GENBANK_SUFFIXES):
+        return "genbank"
     if name.endswith(BIGWIG_SUFFIXES):
         return "bigwig"
     if name.endswith(BEDGRAPH_SUFFIXES):
@@ -5321,6 +5354,14 @@ def open_track(path: Path, *, reference_names: Iterable[str] = (),
     stream with byte progress). ``cancel()`` returning True aborts with
     ``TrackError("Cancelled.")``.
     """
+    # a web address, or a file in the web cache (web_tracks.py)
+    from .web_tracks import open_web_track
+
+    web = open_web_track(path, reference_names=reference_names,
+                         reference_fasta=reference_fasta, settings=settings,
+                         progress=progress, cancel=cancel)
+    if web is not None:
+        return web
     path = Path(path)
     if not path.is_file():
         raise TrackError(f"{path} does not exist.")
@@ -5351,7 +5392,26 @@ def open_track(path: Path, *, reference_names: Iterable[str] = (),
         if progress is not None:
             progress("Done", 1.0)
     elif kind == "annotation":
+        from .tabix_tracks import TabixAnnotationTrack, can_read_by_region
+
+        if can_read_by_region(path):          # bgzip + tabix: one sequence at a time
+            track = TabixAnnotationTrack(path, progress=progress, cancel=cancel)
+        else:
+            track = AnnotationTrack(path, progress=progress, cancel=cancel)
+    elif kind == "genbank":
         track = AnnotationTrack(path, progress=progress, cancel=cancel)
+    elif kind == "bigbed":
+        from .bigbed import BigBedReader, BigBedTrack, BigPeakTrack
+
+        try:
+            reader = BigBedReader(path)
+        except (OSError, ValueError, struct.error) as exc:
+            raise TrackError(f"Cannot read {path.name}: {exc}") from exc
+        if reader.kind in ("narrowpeak", "broadpeak"):
+            track = BigPeakTrack(path, reader=reader)
+            kind = "peaks"
+        else:
+            track = BigBedTrack(path, reader=reader, progress=progress)
     elif kind == "paf":
         track = PafTrack(path)
         if progress is not None:
@@ -5385,6 +5445,13 @@ def open_track(path: Path, *, reference_names: Iterable[str] = (),
                                  cancel=cancel)
         if progress is not None:
             progress("Done", 1.0)
+    elif kind == "maf":
+        from .maf_align import MafTrack
+
+        track = MafTrack(path, reference_names=reference_names, progress=progress,
+                         cancel=cancel)
+        if progress is not None:
+            progress("Done", 1.0)
     elif kind == "repeatmasker":
         track = RepeatMaskerTrack(path)
         if progress is not None:
@@ -5395,7 +5462,8 @@ def open_track(path: Path, *, reference_names: Iterable[str] = (),
         if progress is not None:
             progress("Done", 1.0)
     else:
-        raise TrackError(f"{path.name}: unknown track format. Use GFF/GTF/BED/VCF, PAF, SAM, "
+        raise TrackError(f"{path.name}: unknown track format. Use GFF/GTF/BED/VCF, GenBank, "
+                         "bigBed, PAF, SAM, "
                          "BAM, bigWig, bedGraph, narrowPeak / broadPeak, methylation calls "
                          "(modkit bedMethyl, Bismark), RepeatMasker (.out) or BLAST tabular "
                          "output (-outfmt 6).")
@@ -5430,6 +5498,9 @@ def write_session(path: Path, reference: Path, tracks: list[Track] | list[dict],
             data[key] = extras[key]
         elif isinstance(old, dict) and key in old:
             data[key] = old[key]
+    from .web_files import session_add_urls
+
+    session_add_urls(data)          # files from the web keep their address too
     Path(path).write_text(json.dumps(data, indent=1), encoding="utf-8")
     return Path(path)
 
@@ -5480,6 +5551,9 @@ def read_session(path: Path) -> dict:
     data["reference"] = resolve(data.get("reference", ""))
     for t in data.get("tracks", []):
         t["path"] = resolve(t.get("path", ""))
+    from .web_files import session_use_urls
+
+    session_use_urls(data)          # a web file not in this computer's cache: its address
     return data
 
 
@@ -5528,6 +5602,8 @@ def fai_path(path: Path) -> Path:
 def fai_is_current(path: Path) -> bool:
     """True when ``<fasta>.fai`` exists and is at least as new as the FASTA."""
     path = Path(path)
+    if path.name.lower().endswith(".2bit"):
+        return path.is_file()            # a .2bit holds its own index
     fai = fai_path(path)
     try:
         return fai.is_file() and fai.stat().st_size > 0 and fai.stat().st_mtime >= path.stat().st_mtime
@@ -5535,16 +5611,42 @@ def fai_is_current(path: Path) -> bool:
         return False
 
 
+class PlainGzipFasta(TrackError):
+    """A FASTA compressed with plain gzip: it cannot be read by position (the app
+    offers a bgzip or an uncompressed copy, see seq_files)."""
+
+
 def fasta_index(path: Path, progress=None, cancel=None) -> dict[str, FaiEntry]:
     """Read ``<fasta>.fai`` when current, otherwise build it in one pass (and save it
-    next to the FASTA when the folder is writable). Gzipped FASTA is not indexable.
+    next to the FASTA when the folder is writable).
+
+    Also reads a UCSC .2bit (its own index) and a bgzip-compressed FASTA (``.fai``
+    of the uncompressed text, plus ``.gzi``, the same files ``samtools faidx``
+    writes). A FASTA compressed with plain gzip raises ``PlainGzipFasta``.
 
     ``progress(done_bytes, total_bytes)`` is called while a new index is built.
     ``cancel()`` returning true raises ``IndexCancelled`` and writes nothing.
     Indexing is this one pass over the file; it does not call pysam."""
+    from . import seq_files as sf
+
     path = Path(path)
-    if path.name.lower().endswith(".gz"):
-        raise TrackError("A gzipped reference cannot be browsed; decompress it first.")
+    if sf.is_twobit(path):
+        try:
+            reader = sf.open_twobit(path)
+            return {n: FaiEntry(n, ln, 0, 0, 0) for n, ln in reader.lengths().items()}
+        except (ValueError, struct.error) as exc:
+            raise TrackError(f"Cannot read {path.name}: {exc}") from exc
+    bgzf = False
+    if path.name.lower().endswith((".gz", ".bgz")):
+        kind = sf.gzip_kind(path)
+        if kind == "gzip":
+            raise PlainGzipFasta(
+                f"{path.name} is compressed with gzip, which cannot be read by "
+                "position. Open it again to make a bgzip or an uncompressed copy, or "
+                "compress it with bgzip (bgzip -d then bgzip).")
+        bgzf = kind == "bgzf"
+        if bgzf:
+            sf.ensure_gzi(path, cancel=cancel)
     fai = fai_path(path)
     if fai_is_current(path):
         try:
@@ -5558,9 +5660,14 @@ def fasta_index(path: Path, progress=None, cancel=None) -> dict[str, FaiEntry]:
     cur: FaiEntry | None = None
     step = max(1, total // 200) if total else 1
     next_report = step
-    with path.open("rb") as fh:
+    if bgzf:
+        lines, done = sf.iter_text_lines(path)
+    else:
+        fh = path.open("rb")
+        lines, done = fh, None
+    try:
         pos = 0
-        for raw in fh:
+        for raw in lines:
             n = len(raw)
             if raw.startswith(b">"):
                 words = raw[1:].split()
@@ -5573,12 +5680,20 @@ def fasta_index(path: Path, progress=None, cancel=None) -> dict[str, FaiEntry]:
                     cur.line_bases, cur.line_bytes = bases, n
                 cur.length += bases
             pos += n
-            if pos >= next_report:
+            at = done() if done is not None else pos
+            if at >= next_report:
                 if cancel is not None and cancel():
                     raise IndexCancelled("Indexing cancelled.")
                 if progress is not None:
-                    progress(pos, total)
-                next_report = pos + step
+                    progress(min(at, total), total)
+                next_report = at + step
+    except (OSError, EOFError, zlib.error) as exc:
+        raise TrackError(f"Cannot read {path.name}: {exc}") from exc
+    finally:
+        if done is None:
+            fh.close()
+        else:
+            lines.close()
     if cancel is not None and cancel():
         raise IndexCancelled("Indexing cancelled.")
     if progress is not None:
@@ -5603,14 +5718,29 @@ def _read_fai(fai: Path) -> dict[str, FaiEntry]:
 def fetch_sequence(path: Path, entry: FaiEntry, start: int = 0, end: int | None = None) -> str:
     """Bases [start, end) of one record, read by offset (upper case)."""
     end = entry.length if end is None else min(end, entry.length)
-    if end <= start or entry.line_bases <= 0:
+    if end <= start:
+        return ""
+    if Path(path).name.lower().endswith(".2bit"):
+        from . import seq_files as sf
+
+        return sf.open_twobit(Path(path)).fetch(entry.name, start, end)
+    if entry.line_bases <= 0:
         return ""
     lb, lB = entry.line_bases, entry.line_bytes
     first = entry.offset + (start // lb) * lB + start % lb
     last = entry.offset + ((end - 1) // lb) * lB + (end - 1) % lb
-    with Path(path).open("rb") as fh:
-        fh.seek(first)
-        raw = fh.read(last - first + 1)
+    if Path(path).name.lower().endswith((".gz", ".bgz")):
+        from . import seq_files as sf
+
+        raw = sf.open_bgzf(Path(path)).read(first, last - first + 1)
+    else:
+        from .web_genome import read_bytes
+
+        raw = read_bytes(path, first, last - first + 1)   # a FASTA from the web
+        if raw is None:
+            with Path(path).open("rb") as fh:
+                fh.seek(first)
+                raw = fh.read(last - first + 1)
     # one step at a time, each dropping the copy before it: a whole 669 Mb scaffold
     # peaks at two copies in memory, not four
     raw = raw.translate(None, b"\r\n")

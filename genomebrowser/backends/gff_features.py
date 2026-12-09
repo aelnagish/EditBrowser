@@ -207,6 +207,7 @@ def parse_gff(path: Path, progress=None, cancel=None) -> list[GffFeature]:
 def parse_bed(path: Path, progress=None, cancel=None) -> list[GffFeature]:
     """Parse BED intervals (0-based start, exclusive end) into GffFeature rows."""
     features: list[GffFeature] = []
+    seen: dict = {}
     total = 1
     try:
         total = max(1, path.stat().st_size)
@@ -223,6 +224,14 @@ def parse_bed(path: Path, progress=None, cancel=None) -> list[GffFeature]:
                 cols = line.split("\t")
                 if len(cols) < 3:
                     continue
+                if len(cols) >= 12:
+                    # BED12: a transcript with its exons and CDS (feature_rows)
+                    from genomebrowser.backends.feature_rows import bed_row_features
+
+                    got = bed_row_features(cols, seen)
+                    if got and got[0].feature_type != "gene":
+                        features.extend(got)
+                        continue
                 try:
                     start0 = int(cols[1])
                     end0 = int(cols[2])

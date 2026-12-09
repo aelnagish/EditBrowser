@@ -39,7 +39,7 @@ READ_MARKS_DEFAULT = {"mismatches": True, "window_kb": MISMATCH_KB_DEFAULT,
                       "gaps": True, "gap_over": INDEL_OVER_DEFAULT}
 
 DISPLAY_HELP = (
-    "<b>Colours</b>: Classic, or Colour-blind safe (readable with red-green and "
+    "<b>Scheme</b> (Colours): Classic, or Colour-blind safe (readable with red-green and "
     "blue-yellow colour blindness): base colours and a magenta insertion that never "
     "look alike or like a read colour, softer TE colours; strand and read colours stay "
     "the same (reads have fixed colours in both, as IGV). In both, "

@@ -114,7 +114,10 @@ def test_help_menu_after_view(qapp, tmp_path):
                                                   "Check genes against proteins",
                                                   "Files the gene editor makes",
                                                   "Q&A: team gene curation",
-                                                  "Compare two genomes (synteny)"]
+                                                  "Compare two genomes (synteny)",
+                                                  "Show a genome alignment (MAF)",
+                                                  "Open files from the web",
+                                                  "Genome and annotation files"]
         mw.search.setText("pre-mRNA")
         assert [s.title for s in mw.sections if not s.isHidden()] == [
             "How isoforms are predicted"]

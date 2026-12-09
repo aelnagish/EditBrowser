@@ -1,0 +1,1384 @@
+"""Web files: local mirrors read in pieces, files read whole, hubs, UCSC links,
+sessions keeping addresses. A small HTTP server with Range support stands in for
+the web (no network needed)."""
+
+from __future__ import annotations
+
+import gzip
+import http.server
+import json
+import os
+import re
+import threading
+import time
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from genomebrowser.backends import genome_tracks as gt
+from genomebrowser.backends import track_hubs as th
+from genomebrowser.backends import web_files as wf
+from genomebrowser.backends import web_tracks as wt
+
+
+class _Handler(http.server.SimpleHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    requests: list = []
+    delay = 0.0
+    no_ranges = False
+
+    def log_message(self, *a):  # quiet
+        pass
+
+    def do_GET(self):  # noqa: N802
+        path = Path(self.translate_path(self.path.split("?")[0]))
+        if not path.is_file():
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        data_len = path.stat().st_size
+        rng = self.headers.get("Range")
+        type(self).requests.append((self.path, rng))
+        if self.delay:
+            time.sleep(self.delay)
+        m = re.match(r"bytes=(\d+)-(\d*)", rng or "")
+        with open(path, "rb") as fh:
+            if m and not self.no_ranges:
+                a = int(m.group(1))
+                b = int(m.group(2)) if m.group(2) else data_len - 1
+                b = min(b, data_len - 1)
+                fh.seek(a)
+                body = fh.read(b - a + 1)
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {a}-{b}/{data_len}")
+            else:
+                body = fh.read()
+                self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("ETag", f'"{int(path.stat().st_mtime)}"')
+            self.end_headers()
+            self.wfile.write(body)
+
+
+@pytest.fixture()
+def server(tmp_path):
+    root = tmp_path / "www"
+    root.mkdir()
+    _Handler.requests = []
+    _Handler.delay = 0.0
+    _Handler.no_ranges = False
+
+    def handler(*a, **k):
+        return _Handler(*a, directory=str(root), **k)
+
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    wf.set_cache_root(tmp_path / "cache")
+    os.environ.pop("http_proxy", None)
+    os.environ.pop("HTTP_PROXY", None)
+    wf._proxies_cache = {}
+    yield root, f"http://127.0.0.1:{httpd.server_address[1]}"
+    httpd.shutdown()
+    wf.set_cache_root(None)
+
+
+def _bigwig(path: Path, chroms=(("chr1", 2_000_000), ("chr2", 500_000)),
+            noisy: bool = False) -> None:
+    from genomebrowser.backends.bigwig_io import _write_bigwig_builtin
+
+    profiles = {}
+    rng = np.random.default_rng(0)
+    for name, length in chroms:
+        n = -(-length // 50)
+        profiles[name] = (rng.random(n, dtype=np.float32) * 50 if noisy
+                          else (np.arange(n) % 97).astype(np.float32))
+    _write_bigwig_builtin(path, list(chroms), profiles, 50)
+
+
+def test_addresses():
+    assert wf.is_url("https://a.org/x.bam")
+    assert wf.as_url(str(Path("https://a.org/x.bam"))) == "https://a.org/x.bam"
+    assert wf.url_name("https://a.org/d/x%20y.bw?sig=1") == "x y.bw"
+    assert wf.is_web_path(Path("https://a.org/x.bam"))
+    assert not wf.is_url("/tmp/x.bam")
+
+
+def test_index_ranges_bins():
+    assert wf.reg2bins(0, 1) == [0, 1, 9, 73, 585, 4681]
+    ix = {"refs": [({4681: [(5 << 16, 9 << 16)], 4682: [(20 << 16, 21 << 16)]}, [0])],
+          "min_shift": 14, "depth": 5}
+    got = wf.index_ranges(ix, 0, 0, 100, 10 ** 9)
+    assert got == [(5, 9 + wf.BGZF_MAX)]
+
+
+def test_bigwig_mirror_reads_pieces(server):
+    root, base = server
+    _bigwig(root / "sig.bw")
+    url = f"{base}/sig.bw"
+    t = gt.open_track(Path(url))           # a Path folds the // : still a web address
+    assert isinstance(t, wt.WebBigWigTrack)
+    assert t.path.is_file() and wf.is_web_path(t.path)
+    local = gt.BigWigTrack(root / "sig.bw")
+    for a, b, n in [(0, 2_000_000, 300), (1_000_000, 1_010_000, 200), (0, 500_000, 50)]:
+        assert np.allclose(t.signal("chr1", a, b, n), local.signal("chr1", a, b, n),
+                           equal_nan=True)
+    m = t.web
+    assert 0 < m.fetched_bytes() <= m.size
+    # a second look at the same place: no new requests
+    n0 = len(_Handler.requests)
+    t._bw._memo = None
+    t.signal("chr1", 1_000_000, 1_010_000, 200)
+    assert len(_Handler.requests) == n0
+
+
+def test_bigwig_window_thread_never_waits(server):
+    """On the main thread a missing piece is fetched in the background: the call
+    answers None at once and listeners hear when it lands."""
+    root, base = server
+    _bigwig(root / "sig.bw", chroms=(("chr1", 20_000_000),), noisy=True)
+    t = gt.open_track(f"{base}/sig.bw")
+    assert t.web.size > 3 * wf.HEADER_BYTES
+    t.web.drop_data()
+    t._bw._blocks.clear()
+    t._bw._memo = None
+    landed = threading.Event()
+    wf.add_listener(landed.set)
+    try:
+        _Handler.delay = 0.3
+        t0 = time.monotonic()
+        got = t.signal("chr1", 15_500_000, 15_600_000, 100)
+        assert time.monotonic() - t0 < 0.2       # did not wait for the server
+        assert got is None
+        assert landed.wait(10)
+        _Handler.delay = 0.0
+        # the background job may need a few rounds (index, then data)
+        for _ in range(40):
+            got = t.signal("chr1", 15_500_000, 15_600_000, 100)
+            if got is not None:
+                break
+            landed.clear()
+            landed.wait(2)
+        assert got is not None and np.isfinite(got).any()
+    finally:
+        wf.remove_listener(landed.set)
+
+
+def test_whole_file_track_and_session(server, tmp_path):
+    root, base = server
+    (root / "genes.gff3").write_text(
+        "##gff-version 3\nchr1\tsrc\tgene\t100\t900\t.\t+\t.\tID=g1;Name=G1\n"
+        "chr1\tsrc\tmRNA\t100\t900\t.\t+\t.\tID=t1;Parent=g1\n"
+        "chr1\tsrc\texon\t100\t900\t.\t+\t.\tParent=t1\n", encoding="utf-8")
+    url = f"{base}/genes.gff3"
+    t = gt.open_track(Path(url), settings={"label": "Gene models"})
+    assert t.kind == gt.KIND_ANNOTATION and t.name == "Gene models"
+    assert wf.url_of(t.path) == url
+    # a session keeps the address beside the cached path
+    fa = tmp_path / "g.fa"
+    fa.write_text(">chr1\n" + "A" * 1000 + "\n")
+    sess = tmp_path / "s.rvgb"
+    gt.write_session(sess, fa, [t])
+    data = json.loads(sess.read_text())
+    assert data["tracks"][0]["url"] == url
+    # on another computer (cache gone) the session opens it from the address
+    data["tracks"][0]["path"] = str(tmp_path / "elsewhere" / "genes.gff3")
+    sess.write_text(json.dumps(data))
+    again = gt.read_session(sess)
+    assert again["tracks"][0]["path"] == url
+    # reopening the cached copy needs no network
+    n0 = len(_Handler.requests)
+    t2 = gt.open_track(t.path, settings={"label": "Gene models"})
+    assert t2.name == "Gene models" and len(_Handler.requests) == n0
+
+
+def test_vcf_mirror(server):
+    pysam = pytest.importorskip("pysam")
+    root, base = server
+    vcf = root / "v.vcf"
+    lines = ["##fileformat=VCFv4.2", "##contig=<ID=chr1,length=5000000>",
+             "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO"]
+    for k in range(1, 20000):
+        lines.append(f"chr1\t{k * 200}\tv{k}\tA\tG\t50\tPASS\t.")
+    vcf.write_text("\n".join(lines) + "\n")
+    pysam.tabix_index(str(vcf), preset="vcf", force=True)
+    t = gt.open_track(f"{base}/v.vcf.gz")
+    assert isinstance(t, wt.WebVariantTrack)
+    items, _g = t.variants("chr1", 1_000_000, 1_010_000)
+    assert len(items) == 50
+    assert t.web.fetched_bytes() < t.web.size or t.web.size < wf.FETCH_MIN * 2
+
+
+def test_no_index_on_server(server):
+    root, base = server
+    (root / "r.bam").write_bytes(b"\x1f\x8b" + b"\0" * 5000)
+    with pytest.raises(gt.TrackError, match="No index"):
+        gt.open_track(f"{base}/r.bam")
+
+
+def test_server_without_ranges_reads_whole_kinds(server):
+    root, base = server
+    _bigwig(root / "sig.bw")
+    _Handler.no_ranges = True
+    with pytest.raises(gt.TrackError, match="parts of files"):
+        gt.open_track(f"{base}/sig.bw")
+
+
+def test_bam_mirror_region(server):
+    pysam = pytest.importorskip("pysam")
+    root, base = server
+    bam = root / "r.bam"
+    header = {"HD": {"VN": "1.6", "SO": "coordinate"},
+              "SQ": [{"SN": "chr1", "LN": 3_000_000}]}
+    with pysam.AlignmentFile(str(bam), "wb", header=header) as out:
+        rng = np.random.default_rng(1)
+        for k in range(60_000):
+            a = pysam.AlignedSegment()
+            a.query_name = f"r{k}"
+            a.query_sequence = "".join(rng.choice(list("ACGT"), 100))
+            a.flag = 0
+            a.reference_id = 0
+            a.reference_start = k * 45
+            a.mapping_quality = 60
+            a.cigartuples = [(0, 100)]
+            a.query_qualities = pysam.qualitystring_to_array(
+                "".join(rng.choice(list("#+5?I"), 100)))
+            out.write(a)
+    pysam.index(str(bam))
+    m = wf.open_mirror(f"{base}/r.bam", "bam")
+    assert m._names == ["chr1"]
+    assert m.ensure_region("chr1", 1_000_000, 1_025_000, wait=True, ahead=0)
+    with pysam.AlignmentFile(str(m.path)) as b:
+        got = [a.query_name for a in b.fetch("chr1", 1_000_000, 1_025_000)]
+    with pysam.AlignmentFile(str(bam)) as b:
+        want = [a.query_name for a in b.fetch("chr1", 1_000_000, 1_025_000)]
+    assert got == want and got
+    assert m.fetched_bytes() < m.size
+    assert not wf.mirror_for(m.path).complete
+    # the mirror keeps its own time: index and coverage files stay newer
+    assert m.path.stat().st_mtime <= Path(m.meta["index"]).stat().st_mtime
+
+
+def test_cache_limit_drops_least_used(server):
+    root, base = server
+    for k in range(3):
+        _bigwig(root / f"s{k}.bw", chroms=(("chr1", 30_000_000),))
+    ms = []
+    for k in range(3):
+        m = wf.open_mirror(f"{base}/s{k}.bw", "bigwig")
+        m.ensure_all()
+        ms.append(m)
+    with wf._MIRRORS_LOCK:
+        wf._MIRRORS.clear()                    # none open in this run
+    old = wf.cache_limit()
+    try:
+        wf._limit = ms[0].size + ms[1].size // 2
+        freed = wf.enforce_limit(keep={ms[2].path})
+        assert freed > 0
+    finally:
+        wf._limit = old
+
+
+def test_hub_parsing(server):
+    root, base = server
+    (root / "hub").mkdir()
+    (root / "hub" / "hub.txt").write_text(
+        "hub demo\nshortLabel Demo hub\nlongLabel A demo hub\ngenomesFile genomes.txt\n"
+        "email a@b.c\n")
+    (root / "hub" / "genomes.txt").write_text(
+        "genome hg38\ntrackDb hg38/trackDb.txt\n\n"
+        "genome myAsm\ntrackDb myAsm/trackDb.txt\ntwoBitPath myAsm/myAsm.2bit\n"
+        "defaultPos chr1:1-1000\ndescription My assembly\n")
+    (root / "hub" / "hg38").mkdir()
+    (root / "hub" / "hg38" / "trackDb.txt").write_text(
+        "track sig\ntype bigWig\nbigDataUrl ../sig.bw\nshortLabel Signal\ncolor 200,0,0\n\n"
+        "track comp\ncompositeTrack on\nshortLabel Composite\ntype bigWig\n\n"
+        "    track c1\n    parent comp on\n    type bigWig 0 10\n    bigDataUrl c1.bw\n"
+        "    shortLabel Child 1\n\n"
+        "    track c2\n    parent comp off\n    type bigWig\n    bigDataUrl https://x.org/c2.bw\n"
+        "    shortLabel Child 2\n\n"
+        "track genes\ntype bigGenePred\nbigDataUrl genes.bb\nshortLabel Genes\n\n"
+        "track reads\ntype bam\nbigDataUrl reads.bam\nshortLabel Reads\n\n"
+        "track conts\ntype hic\nbigDataUrl x.hic\nshortLabel Contacts\n\n"
+        "include more.txt\n")
+    (root / "hub" / "hg38" / "more.txt").write_text(
+        "track var\ntype vcfTabix\nbigDataUrl v.vcf.gz\nshortLabel Variants\n")
+    hub = th.read_hub(f"{base}/hub/hub.txt")
+    assert hub.label == "Demo hub" and [g.name for g in hub.genomes] == ["hg38", "myAsm"]
+    g = th.load_tracks(hub.genomes[0])
+    names = {t.name: t for t in g.all_tracks()}
+    assert names["sig"].url == f"{base}/hub/sig.bw" and names["sig"].supported
+    assert names["sig"].color_hex() == "#c80000"
+    assert names["comp"].is_container and [c.name for c in names["comp"].children] == ["c1", "c2"]
+    assert names["c1"].url == f"{base}/hub/hg38/c1.bw" and names["c1"].visible
+    assert not names["c2"].visible
+    assert names["reads"].kind == "bam" and names["reads"].supported
+    assert names["var"].kind == "vcf"
+    assert not names["conts"].supported and "Hi-C" in names["conts"].note
+    assert names["genes"].kind == "bigbed"
+    asm = hub.genomes[1]
+    assert asm.assembly_hub and asm.twobit_url.endswith("/hub/myAsm/myAsm.2bit")
+
+
+def test_one_file_hub(server):
+    root, base = server
+    (root / "one.hub.txt").write_text(
+        "hub one\nshortLabel One\nlongLabel One file\nuseOneFile on\nemail a@b.c\n\n"
+        "genome hg19\n\ntrack t1\ntype bigWig\nbigDataUrl t1.bw\nshortLabel T1\n")
+    hub = th.read_hub(f"{base}/one.hub.txt")
+    assert hub.genomes[0].name == "hg19"
+    assert [t.name for t in hub.genomes[0].tracks] == ["t1"]
+
+
+def test_links():
+    k = th.parse_link("https://genome.ucsc.edu/cgi-bin/hgTracks?db=hg38&position=chr7:"
+                      "155592223-155605565&hubUrl=https://x.org/hub.txt")
+    assert (k.kind, k.db, k.position, k.hubs) == ("ucsc", "hg38", "chr7:155592223-155605565",
+                                                  ["https://x.org/hub.txt"])
+    assert th.parse_link("https://genome.ucsc.edu/s/someone/mySession").kind == "session"
+    assert th.parse_link("https://genome.ucsc.edu/cgi-bin/hgTracks?hgsid=123_abc").kind == "session"
+    assert th.parse_link("https://x.org/a/hub.txt").kind == "hub"
+    assert th.parse_link("https://x.org/a/myHub.txt").kind == "hub"
+    assert th.parse_link("https://x.org/g/genome.fa.gz").kind == "genome"
+    assert th.parse_link("https://x.org/a/reads.bam").kind == "track"
+    k = th.parse_link("GCF_000001405.40")
+    assert k.kind == "hub" and k.url.endswith("/hubs/GCF/000/001/405/GCF_000001405.40/hub.txt")
+    k = th.parse_link("https://genome.ucsc.edu/cgi-bin/hgTracks?genome=GCA_021951015.1")
+    assert k.kind == "ucsc" and k.hubs and k.hubs[0].endswith("GCA_021951015.1/hub.txt")
+
+
+def test_genome_download_unzips(server):
+    root, base = server
+    seq = ">chr1\n" + "ACGT" * 250 + "\n>chr2\n" + "GG" * 100 + "\n"
+    with gzip.open(root / "g.fa.gz", "wt") as fh:
+        fh.write(seq)
+    p = wf.download_genome(f"{base}/g.fa.gz")
+    assert p.name == "g.fa" and p.read_text() == seq
+    ix = gt.fasta_index(p)
+    assert ix["chr1"].length == 1000
+    # second time: from the cache, no request
+    n0 = len(_Handler.requests)
+    assert wf.download_genome(f"{base}/g.fa.gz") == p
+    assert len(_Handler.requests) == n0
+
+
+# --------------------------------------------------------------------------- windows
+
+
+@pytest.fixture()
+def qapp():
+    from PySide6.QtWidgets import QApplication
+
+    return QApplication.instance() or QApplication([])
+
+
+def test_open_dialog_and_hub_picker(server, qapp, tmp_path):
+    from genomebrowser.widgets import web_open as wo
+
+    root, base = server
+    _bigwig(root / "sig.bw")
+    (root / "hub.txt").write_text(
+        "hub h\nshortLabel H\nlongLabel Hub\nuseOneFile on\nemail a@b.c\n\n"
+        "genome asm1\ntwoBitPath asm1.2bit\ndefaultPos chr1:1000-2000\n\n"
+        "track sig\ntype bigWig\nbigDataUrl sig.bw\nshortLabel My signal\ncolor 0,0,255\n\n"
+        "track hic\ntype hic\nbigDataUrl a.hic\nshortLabel Contacts\n\n"
+        "track maf\ntype bigMaf\nbigDataUrl a.maf.bb\nshortLabel Net\n")
+    d = wo.OpenFromWebDialog(None, f"{base}/hub.txt\n\n# note\n{base}/sig.bw\n", wo.TRACKS)
+    assert d.lines() == [f"{base}/hub.txt", f"{base}/sig.bw"]
+    plan = wo.resolve(d.lines(), "asm1", lambda *_: None, lambda: False, wo.TRACKS)
+    assert len(plan.hubs) == 1 and plan.tracks == [(f"{base}/sig.bw", {})]
+    hub, g = plan.hubs[0]
+    h = wo.HubTracksDialog(None, hub, g, genome_open=True, mode=wo.TRACKS)
+    assert not h.open_genome.isChecked()             # Add tracks never opens a genome
+    # Open genome: one address; an assembly hub opens its genome; a track file is
+    # pointed to Add tracks, a genome address in Add tracks to Open genome
+    gd = wo.OpenFromWebDialog(None, f"{base}/hub.txt\n{base}/sig.bw", wo.GENOME)
+    assert gd.lines() == [f"{base}/hub.txt"]
+    gplan = wo.resolve(gd.lines(), "", lambda *_: None, lambda: False, wo.GENOME)
+    gh = wo.HubTracksDialog(None, *gplan.hubs[0], genome_open=False, mode=wo.GENOME)
+    assert gh.open_genome.isChecked() and not gh.open_genome.isVisible()
+    note = wo.resolve([f"{base}/sig.bw"], "", lambda *_: None, lambda: False, wo.GENOME)
+    assert not note.tracks and "Add tracks from the web" in note.notes[0]
+    note = wo.resolve([f"{base}/g.fa.gz"], "x", lambda *_: None, lambda: False, wo.TRACKS)
+    assert not note.genome_url and "Open genome from the web" in note.notes[0]
+    chosen = h.chosen()
+    assert [t.name for t in chosen] == ["sig"]       # Hi-C and bigMaf are grey
+    assert not [t for t in g.all_tracks() if t.name == "maf"][0].supported
+    h._apply_filter("contact")
+    assert h.tree.topLevelItem(0).isHidden() and not h.tree.topLevelItem(1).isHidden()
+    # genome + tracks become a session beside the genome
+    fa = tmp_path / "asm1.fa"
+    fa.write_text(">chr1\n" + "A" * 5000 + "\n")
+    plan.session_name = "H"
+    plan.position = "chr1:1000-2000"
+    plan.tracks = [(f"{base}/sig.bw", {"label": "My signal", "color": "#0000ff"})]
+    wo._open_genome_with_tracks(None, fa, plan)
+    sess = tmp_path / "H.rvgb"
+    data = gt.read_session(sess)
+    assert data["tracks"][0]["path"] == f"{base}/sig.bw" and data["locus"] == "chr1:1000-2000"
+    t = gt.open_track(Path(data["tracks"][0]["path"]), settings=data["tracks"][0]["settings"])
+    assert t.name == "My signal" and t.settings["color"] == "#0000ff"
+
+
+def test_addresses_in_pasted_text():
+    from genomebrowser.widgets import web_open as wo
+
+    text = 'see <https://a.org/x.bam>, and "https://b.org/hub.txt"; GCF_000001405.40 x'
+    assert wo.addresses_in(text) == ["https://a.org/x.bam", "https://b.org/hub.txt",
+                                     "GCF_000001405.40"]
+
+
+def test_cache_dialog(server, qapp):
+    from genomebrowser.widgets import web_open as wo
+
+    d = wo.WebCacheDialog(None)
+    d.limit.setValue(5)
+    d._save()
+    assert wf.cache_limit() == 5 * 1024 ** 3
+
+
+def _make_bam(path: Path, n: int = 60_000) -> None:
+    pysam = pytest.importorskip("pysam")
+    header = {"HD": {"VN": "1.6", "SO": "coordinate"},
+              "SQ": [{"SN": "chr1", "LN": 3_000_000}]}
+    rng = np.random.default_rng(1)
+    with pysam.AlignmentFile(str(path), "wb", header=header) as out:
+        for k in range(n):
+            a = pysam.AlignedSegment()
+            a.query_name = f"r{k}"
+            a.query_sequence = "".join(rng.choice(list("ACGT"), 100))
+            a.flag = 16 if k % 3 else 0
+            a.reference_id = 0
+            a.reference_start = k * 45
+            a.mapping_quality = 60
+            a.cigartuples = [(0, 100)]
+            a.query_qualities = pysam.qualitystring_to_array(
+                "".join(rng.choice(list("#+5?I"), 100)))
+            out.write(a)
+    pysam.index(str(path))
+
+
+def test_web_bam_track_with_the_compiled_reader(server):
+    if not gt.rust_active():
+        pytest.skip("compiled helpers not built")
+    root, base = server
+    _make_bam(root / "r.bam")
+    t = gt.open_track(Path(f"{base}/r.bam"))
+    assert isinstance(t, wt.WebBamTrack) and isinstance(t, gt.IndexedBamTrack)
+    local = gt.IndexedBamTrack(root / "r.bam")
+    for tile in (40, 41, 80):
+        got, _tr = t._tile("chr1", tile)
+        want, _tr2 = local._tile("chr1", tile)
+        assert [it.start for it in got] == [it.start for it in want] and len(got)
+    assert t.web.fetched_bytes() < t.web.size
+    assert t._fixed_params("chr1") is None          # not all here: rows as tiles come
+    assert gt.load_bam_caches(t.path)[0] is None
+
+
+def test_web_bam_drawing_never_waits_on_the_network(server):
+    if not gt.rust_active():
+        pytest.skip("compiled helpers not built")
+    root, base = server
+    _make_bam(root / "r.bam")
+    t = gt.open_track(f"{base}/r.bam")
+    t.web.drop_data()
+    _Handler.delay = 0.5
+    t0 = time.monotonic()
+    got = t._tile("chr1", 90, deadline=time.monotonic() + 0.015)
+    assert got is None and time.monotonic() - t0 < 0.2
+    _Handler.delay = 0.0
+    for _ in range(100):
+        got = t._tile("chr1", 90, deadline=time.monotonic() + 0.05)
+        if got is not None:
+            break
+        time.sleep(0.05)
+    assert got is not None and len(got[0])
+
+
+# --------------------------------------------------------------------------- web genomes
+
+
+def _seq(n: int, seed: int) -> str:
+    rng = np.random.default_rng(seed)
+    return np.frombuffer(b"ACGT", dtype=np.uint8)[rng.integers(0, 4, n)].tobytes().decode()
+
+
+def _write_2bit_fast(path: Path, recs: dict[str, str]) -> None:
+    """A .2bit (N runs recorded, no mask blocks), packed with numpy."""
+    import struct
+
+    names = list(recs)
+    head = 16 + sum(1 + len(n) + 4 for n in names)
+    lut = np.zeros(256, dtype=np.uint8)
+    for ch, v in zip(b"TCAGN", (0, 1, 2, 3, 0), strict=True):
+        lut[ch] = v
+    bodies, offs, pos = [], [], head
+    for n in names:
+        s = recs[n]
+        a = np.frombuffer(s.encode(), dtype=np.uint8)
+        isn = a == ord("N")
+        edges = np.flatnonzero(np.diff(np.concatenate(([0], isn.astype(np.int8), [0]))))
+        starts, ends = edges[0::2], edges[1::2]
+        codes = lut[a]
+        pad = (-len(codes)) % 4
+        codes = np.concatenate([codes, np.zeros(pad, dtype=np.uint8)]).reshape(-1, 4)
+        packed = (codes[:, 0] << 6 | codes[:, 1] << 4 | codes[:, 2] << 2 | codes[:, 3])
+        body = (struct.pack("<II", len(s), len(starts))
+                + starts.astype("<u4").tobytes() + (ends - starts).astype("<u4").tobytes()
+                + struct.pack("<II", 0, 0) + packed.astype(np.uint8).tobytes())
+        offs.append(pos)
+        pos += len(body)
+        bodies.append(body)
+    with open(path, "wb") as fh:
+        fh.write(struct.pack("<IIII", 0x1A412743, 0, len(names), 0))
+        for n, o in zip(names, offs, strict=True):
+            fh.write(bytes([len(n)]) + n.encode() + struct.pack("<I", o))
+        for b in bodies:
+            fh.write(b)
+
+
+def _genome_recs() -> dict[str, str]:
+    c1 = _seq(12_000_000, 1)
+    c1 = c1[:5_000_000] + "N" * 1000 + c1[5_001_000:]
+    return {"chr1": c1, "chr2": _seq(6_000_000, 2), "chrM": _seq(16_569, 3)}
+
+
+def test_web_2bit_opens_without_downloading_it(server):
+    from genomebrowser.backends import web_genome as wg
+
+    root, base = server
+    recs = _genome_recs()
+    _write_2bit_fast(root / "g.2bit", recs)
+    size = (root / "g.2bit").stat().st_size
+    p = wg.open_genome(f"{base}/g.2bit")
+    m = wf.mirror_for(p)
+    assert m is not None and not m.complete
+    ix = gt.fasta_index(p)
+    assert {n: e.length for n, e in ix.items()} == {n: len(s) for n, s in recs.items()}
+    opened = m.fetched_bytes()
+    assert opened < size / 2, (opened, size)      # header + each record's first bytes
+    got = gt.fetch_sequence(p, ix["chr1"], 4_999_990, 5_001_010)
+    assert got == recs["chr1"][4_999_990:5_001_010]
+    assert got[10:1010] == "N" * 1000
+    assert gt.fetch_sequence(p, ix["chr2"], 3_000_000, 3_000_050) == \
+        recs["chr2"][3_000_000:3_000_050]
+    assert m.fetched_bytes() - opened < 3 * 1024 * 1024
+    assert not wg.sequence_is_local(p, ix["chr1"])
+    # opened again: reused, nothing fetched but the size checks
+    n0 = len(_Handler.requests)
+    assert wg.open_genome(f"{base}/g.2bit") == p
+    assert len(_Handler.requests) - n0 <= 2         # size checks only
+
+
+def test_web_2bit_lengths_from_chrom_sizes(server):
+    from genomebrowser.backends import web_genome as wg
+
+    root, base = server
+    recs = _genome_recs()
+    _write_2bit_fast(root / "g.2bit", recs)
+    (root / "g.chrom.sizes").write_text("".join(f"{n}\t{len(s)}\n" for n, s in recs.items()))
+    p = wg.open_genome(f"{base}/g.2bit")
+    assert any(r[0].endswith("g.chrom.sizes") for r in _Handler.requests)
+    m = wf.mirror_for(p)
+    # only the header and the end were fetched: the lengths came from chrom.sizes
+    assert m.fetched_bytes() <= wf.HEADER_BYTES + 2 * wf.BLOCK
+    assert gt.fasta_index(p)["chr2"].length == 6_000_000
+
+
+def test_web_fasta_with_fai_and_bgzip(server):
+    from genomebrowser.backends import seq_files as sf
+    from genomebrowser.backends import web_genome as wg
+
+    root, base = server
+    recs = {"chr1": _seq(3_000_000, 4), "chr2": _seq(2_000_000, 5)}
+    fa = root / "g.fa"
+    with open(fa, "w") as fh:
+        for n, s in recs.items():
+            fh.write(f">{n}\n")
+            for i in range(0, len(s), 60):
+                fh.write(s[i:i + 60] + "\n")
+    gt.fasta_index(fa)                                 # writes g.fa.fai
+    p = wg.open_genome(f"{base}/g.fa")
+    m = wf.mirror_for(p)
+    assert m is not None and not m.complete
+    ix = gt.fasta_index(p)
+    assert ix["chr2"].length == 2_000_000
+    assert gt.fetch_sequence(p, ix["chr2"], 1_500_000, 1_500_200) == \
+        recs["chr2"][1_500_000:1_500_200]
+    assert m.fetched_bytes() < fa.stat().st_size / 2
+    # bgzip + .fai + .gzi
+    bgz = sf.make_bgzip_copy(fa, root / "h.fa.gz")
+    gt.fasta_index(bgz)                                # .fai + .gzi
+    assert (root / "h.fa.gz.gzi").is_file()
+    q = wg.open_genome(f"{base}/h.fa.gz")
+    mq = wf.mirror_for(q)
+    assert mq is not None and not mq.complete
+    ixq = gt.fasta_index(q)
+    assert gt.fetch_sequence(q, ixq["chr1"], 2_000_000, 2_000_300) == \
+        recs["chr1"][2_000_000:2_000_300]
+    assert mq.fetched_bytes() <= wf.HEADER_BYTES + 2 * wf.FETCH_MIN  # header + one piece
+
+
+def test_web_fasta_without_index_is_downloaded_whole(server):
+    from genomebrowser.backends import web_genome as wg
+
+    root, base = server
+    (root / "x.fa").write_text(">a\n" + "ACGT" * 100 + "\n")
+    with gzip.open(root / "y.fa.gz", "wt") as fh:      # plain gzip, not bgzip
+        fh.write(">b\n" + "GGCC" * 100 + "\n")
+    p = wg.open_genome(f"{base}/x.fa")
+    assert wf.mirror_for(p) is None and p == wf.genome_path(f"{base}/x.fa")
+    q = wg.open_genome(f"{base}/y.fa.gz")
+    assert q.name == "y.fa" and gt.fasta_index(q)["b"].length == 400
+
+
+def test_browser_gets_web_bases_in_the_background(server, qapp):
+    from types import SimpleNamespace
+
+    from genomebrowser.backends import web_genome as wg
+    from genomebrowser.widgets import web_open as wo
+
+    root, base = server
+    recs = _genome_recs()
+    _write_2bit_fast(root / "g.2bit", recs)
+    p = wg.open_genome(f"{base}/g.2bit")
+    e = gt.fasta_index(p)["chr2"]
+    model = SimpleNamespace(reference="", ref_id="chr2")
+    drawn = []
+
+    class Canvas:
+        def __init__(self):
+            self.model = model
+
+        def _tracks_changed(self):
+            drawn.append("tiles")
+
+        def viewport(self):
+            return SimpleNamespace(update=lambda: drawn.append("update"))
+
+    class Panel:
+        pass
+
+    panel = Panel()
+    panel._contig_models = {"chr2": model}
+    panel.canvas = Canvas()
+    t0 = time.perf_counter()
+    assert wo.web_sequence_later(panel, p, e) == ""      # at once, no waiting
+    assert time.perf_counter() - t0 < 0.5
+    deadline = time.time() + 30
+    while not model.reference and time.time() < deadline:
+        qapp.processEvents()
+        time.sleep(0.02)
+    assert model.reference == recs["chr2"]
+    assert drawn == ["tiles", "update"]
+    # now in the cache: the browser reads it as usual
+    assert wo.web_sequence_later(panel, p, e) is None
+    # a local genome is left alone
+    assert wo.web_sequence_later(panel, root / "g.2bit", e) is None
+
+
+def test_whole_genome_work_asks_then_downloads(server, qapp, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    from genomebrowser.backends import web_genome as wg
+    from genomebrowser.widgets import web_open as wo
+
+    root, base = server
+    _write_2bit_fast(root / "g.2bit", {"c": _seq(16_000_000, 7)})
+    p = wg.open_genome(f"{base}/g.2bit")
+    asked = []
+    monkeypatch.setattr(QMessageBox, "question",
+                        lambda *a, **k: asked.append(a[2]) or QMessageBox.StandardButton.No)
+    assert wo.whole_genome_ready(None, p) is False
+    assert "not on this computer" in asked[0]
+    monkeypatch.setattr(QMessageBox, "question",
+                        lambda *a, **k: QMessageBox.StandardButton.Yes)
+    assert wo.whole_genome_ready(None, p) is True
+    assert wf.mirror_for(p).complete and wg.missing_bytes(p) == 0
+    assert wo.whole_genome_ready(None, p) is True        # nothing to ask now
+
+
+def test_ensure_waits_for_pieces_another_fetch_started_first(server):
+    """A region whose first blocks a read-ahead was already fetching: ensure must
+    wait for those too (gnomAD VCF read holes before this was fixed)."""
+    root, base = server
+    data = np.random.default_rng(3).integers(0, 255, 6 * 1024 * 1024, dtype=np.uint8)
+    (root / "x.bin").write_bytes(data.tobytes())
+    info = wf.probe(f"{base}/x.bin")
+    path = wf.mirror_path(f"{base}/x.bin")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "wb") as fh:
+        fh.truncate(info["size"])
+    wf._write_meta(path, {"url": f"{base}/x.bin", "size": info["size"], "made": time.time()})
+    m = wf.mirror_for(path)
+    _Handler.delay = 1.0
+    m.prefetch([(1024 * 1024, 2 * 1024 * 1024)])          # the start of the region, slow
+    time.sleep(0.2)
+    _Handler.delay = 0.0
+    assert m.ensure([(1024 * 1024, 4 * 1024 * 1024)], wait=True)
+    assert m.have(1024 * 1024, 4 * 1024 * 1024)
+    with open(path, "rb") as fh:
+        fh.seek(1024 * 1024)
+        assert fh.read(3 * 1024 * 1024) == data[1024 * 1024:4 * 1024 * 1024].tobytes()
+
+
+def test_common_genomes_open_with_one_click(qapp, monkeypatch):
+    from genomebrowser.widgets import common_genomes as cg
+    from genomebrowser.widgets import web_open as wo
+
+    names = [g.name for g in cg.COMMON_GENOMES]
+    assert names == ["Human", "Mouse", "Rat", "Zebrafish", "Fruit fly", "Worm", "Yeast",
+                     "Arabidopsis", "Rice", "Maize", "Wheat", "Soybean", "Tomato"]
+    for g in cg.COMMON_GENOMES:
+        assert g.icon and g.tracks and all(wf.is_url(u) for u, _l in g.tracks)
+        if g.group == cg.PLANTS:
+            assert g.genome_url == (f"{cg.UCSC}/hubs/{g.db[:3]}/{g.db[4:7]}/{g.db[7:10]}/"
+                                    f"{g.db[10:13]}/{g.db}/{g.db}.2bit")
+        else:
+            assert g.genome_url.endswith(f"/{g.db}/bigZips/{g.db}.2bit")
+    rice = next(g for g in cg.COMMON_GENOMES if g.name == "Rice")
+    assert rice.tracks[0][0].endswith(
+        "/hubs/GCF/001/433/935/GCF_001433935.1/bbi/GCF_001433935.1_IRGSP-1.0.ncbiRefSeq.bb")
+    got = []
+    monkeypatch.setattr(wo, "_after_resolve", lambda win, plan, err: got.append(plan))
+    monkeypatch.setattr(wo.OpenFromWebDialog, "exec", lambda self: (
+        self.tiles.tiles[0].click(), self.result())[1])
+    wo.open_from_web(None, "", wo.GENOME)
+    plan = got[0]
+    assert plan.mode == wo.GENOME and plan.genome_url.endswith("hg38.2bit")
+    assert [st["label"] for _u, st in plan.tracks][0] == "GENCODE genes"
+    assert plan.position.startswith("chr17:")
+    d = wo.OpenFromWebDialog(None, "", wo.GENOME)
+    assert d.tiles.width() <= 560
+    d.close()
+
+
+def test_common_genome_icons(qapp):
+    """The built-in cards show colour Noto Emoji pictures (qian liked the emoji look,
+    2026-12-09), bundled so they look the same everywhere; the grid also offers line
+    icons (Lucide / Tabler / own, licences in
+    assets/species/LICENSES.txt), drawn in white."""
+    from genomebrowser.widgets import common_genomes as cg
+
+    assert all(cg.is_colour_icon(g.icon) for g in cg.COMMON_GENOMES)
+    assert "Noto Emoji" in (cg.ICON_DIR / "LICENSES.txt").read_text()
+    names = cg.icon_names()
+    assert names[:3] == ["noto-human", "noto-person", "noto-mouse"] and "human" in names
+    for g in cg.COMMON_GENOMES:
+        img = cg.icon_image(g.icon, 22, "#ffffff", 2.0)
+        assert img is not None and sum(
+            img.pixelColor(x, y).alpha() > 0 for x in range(0, 44, 2)
+            for y in range(0, 44, 2)) > 40, g.icon
+    for n in [n for n in names if not n.startswith("noto-")]:
+        img = cg.icon_image(n, 28, "#ffffff", 2.0)
+        assert img is not None and not img.isNull() and img.width() == 56
+        whites = sum(1 for x in range(0, 56, 2) for y in range(0, 56, 2)
+                     if img.pixelColor(x, y).alpha() > 200
+                     and img.pixelColor(x, y).name() == "#ffffff")
+        assert whites > 10, n
+    assert cg.icon_image("no-such-icon", 28) is None and cg.icon_image("🧑", 28) is None
+
+
+def test_common_genomes_are_the_users_to_change(qapp, tmp_path, monkeypatch):
+    """qian 2026-12-09: people add cards (genome, tracks, own picture), edit,
+    remove and reorder them; Restore goes back to the original list."""
+    from PySide6.QtGui import QColor, QImage
+
+    from genomebrowser.widgets import common_genomes as cg
+    from genomebrowser.widgets import web_open as wo
+
+    assert not cg.is_customised() and len(cg.genome_list()) == len(cg.COMMON_GENOMES)
+    pic = tmp_path / "barley.png"
+    im = QImage(40, 40, QImage.Format.Format_ARGB32)
+    im.fill(QColor("orange"))
+    im.save(str(pic))
+    d = cg.CommonGenomesDialog(None, new=cg.new_genome("https://ex.org/barley.fa.gz"))
+    assert d.name.text() == "barley" and d.genome.text() == "https://ex.org/barley.fa.gz"
+    d.name.setText("Barley")
+    d.name.textEdited.emit("Barley")
+    d.tracks.setPlainText("https://ex.org/genes.bb  Barley genes\nhttps://ex.org/r.bw")
+    d._set_icon(str(pic))
+    d.list.setCurrentRow(0)
+    d._move(1)                                   # Human after Mouse
+    d.list.setCurrentRow([g.name for g in d.genomes].index("Worm"))
+    d._remove()
+    d.accept()
+    got = cg.genome_list()
+    names = [g.name for g in got]
+    assert names[:2] == ["Mouse", "Human"] and "Worm" not in names and names[-1] == "Barley"
+    barley = got[-1]
+    assert barley.tracks == [("https://ex.org/genes.bb", "Barley genes"),
+                             ("https://ex.org/r.bw", "")]
+    assert barley.icon == str(pic) and cg.icon_image(barley.icon, 28) is not None
+    assert not cg.needs_resolve(barley)
+    plan = cg.plan_for(barley)
+    assert plan.genome_url == "https://ex.org/barley.fa.gz" and len(plan.tracks) == 2
+    # the tiles show the user's list, with an Add tile
+    tiles = cg.GenomeTiles(None)
+    assert [t.genome.name for t in tiles.tiles] == names and tiles.add_tile is not None
+    tiles.grab()                                 # paints the picture tile
+    # a GenArk accession is read first, then the user's tracks are added
+    acc = cg.CommonGenome("Barley 2", "", "", "#5d8a3a", [("https://ex.org/g.bb", "G")],
+                          genome="GCF_904849725.1")
+    assert cg.needs_resolve(acc)
+    monkeypatch.setattr(wo, "resolve", lambda lines, cur, p, c, mode: (
+        setattr(pl := wo.Plan(), "genome_url", "https://ex.org/x.2bit"), pl)[1])
+    plan = wo._resolve_common(acc, "", lambda *a: None, lambda: False)
+    assert plan.genome_url.endswith("x.2bit") and plan.tracks[0][0] == "https://ex.org/g.bb"
+    # Restore this genome: one built-in card back as it came, the rest kept
+    d = cg.CommonGenomesDialog(None, select=1)          # Human, now second
+    assert d._current().name == "Human" and not d.reset_btn.isEnabled()
+    d.genome.setText("https://ex.org/my_hg38.fa.gz")
+    d.genome.textEdited.emit("x")
+    d.tracks.setPlainText("")
+    assert d.reset_btn.isEnabled()
+    d._reset_one()
+    assert d._current().genome_url.endswith("hg38.2bit") and len(d._current().tracks) == 3
+    assert not d.reset_btn.isEnabled()
+    d.list.setCurrentRow(len(d.genomes) - 1)            # Barley: the user's own
+    assert d._current().name == "Barley" and not d.reset_btn.isEnabled()
+    d.accept()
+    assert [g.name for g in cg.genome_list()][-1] == "Barley"
+    # Opens at: a note says how wide the place is, and a wrong one is not saved
+    d = cg.CommonGenomesDialog(None, select=1)
+    d.position.setText("chr17:7,661,779-7,687,5385")      # qian's typo: 69 Mb
+    assert "69.2 Mb" in d.position_note.text() and "check" in d.position_note.text()
+    d.position.setText("chr17:7,661,779-7,687,538")
+    assert d.position_note.text() == "Shows 25.8 kb of chr17"
+    d.position.setText("chr17: somewhere")
+    d.position.textEdited.emit("x")
+    assert not d._check_position()
+    d.accept()
+    assert d.result() != d.DialogCode.Accepted and d._current().name == "Human"
+    d.reject()
+    # Restore the original list
+    d = cg.CommonGenomesDialog(None)
+    d._restore()
+    d.accept()
+    assert not cg.is_customised() and [g.name for g in cg.genome_list()][0] == "Human"
+
+
+def test_an_error_while_drawing_never_leaves_the_painter_open(qapp, tmp_path, capsys):
+    """qian 2026-12-08: the app ended after "endPaint() called with active painter"
+    with a big web BAM. A guarded paintEvent logs the error and goes on."""
+    from PySide6.QtGui import QPainter
+    from PySide6.QtWidgets import QWidget
+
+    from genomebrowser.widgets import web_open as wo
+
+    class Boom(BaseException):          # like a Rust panic: not an Exception
+        pass
+
+    class W(QWidget):
+        calls = 0
+
+        def paintEvent(self, event):  # noqa: N802
+            p = QPainter(self)
+            W.calls += 1
+            p.fillRect(self.rect(), "white")
+            if W.calls == 1:
+                raise Boom("broken piece")
+
+    wf.set_cache_root(tmp_path / "cache")
+    try:
+        wo._guard_paint(W, "drawing (test)")
+        w = W()
+        w.resize(50, 50)
+        w.show()
+        w.repaint()                       # raises inside: must not escape
+        qapp.processEvents()
+        time.sleep(0.3)
+        qapp.processEvents()
+        w.repaint()
+        assert W.calls >= 2
+        log = (tmp_path / "cache" / wo.ERROR_LOG).read_text()
+        assert "broken piece" in log and "drawing (test)" in log
+        w.close()
+    finally:
+        wf.set_cache_root(None)
+
+
+def _gp_rows(chrom: str, n: int, tag: str) -> list:
+    out = []
+    rng = np.random.default_rng(len(tag) + ord(tag[0]))
+    for i in range(n):
+        a = 1000 + i * 200
+        junk = rng.integers(97, 123, 40, dtype=np.uint8).tobytes().decode()
+        out.append([chrom, str(a), str(a + 150), f"{tag}{i}_{junk}", "0", "+",
+                    str(a), str(a + 150), "0", "2", "50,50,", "0,100,", f"{tag}{i}",
+                    "cmpl", "cmpl", "0,1,", "coding", f"E{tag}{i}", f"{tag}{i}",
+                    "protein_coding"])
+    return out
+
+
+def test_web_bigbed_reads_one_sequence_in_pieces(server, qapp):
+    from tests.test_file_formats import GENEPRED_AS, write_bigbed
+
+    root, base = server
+    rows = _gp_rows("chr1", 25000, "a") + _gp_rows("chr2", 25000, "b") + \
+        _gp_rows("chr3", 25000, "c")
+    write_bigbed(root / "genes.bb", [("chr1", 6_000_000), ("chr2", 6_000_000),
+                                     ("chr3", 6_000_000)], rows, GENEPRED_AS, 20)
+    size = (root / "genes.bb").stat().st_size
+    assert size > 3 * wf.HEADER_BYTES
+    t = gt.open_track(f"{base}/genes.bb")
+    assert type(t).__name__ == "WebBigBedTrack" and t.bed_kind == "genepred"
+    assert t.web.fetched_bytes() < size / 2          # header and tree only
+    # the window thread: empty at once, read by a worker, then drawn again
+    v0 = t.layout_version("chr2", 0, 10)
+    t0 = time.perf_counter()
+    assert t.fetch("chr2", 0, 6_000_000) == []
+    assert time.perf_counter() - t0 < 0.5
+    assert not t.tile_complete("chr2", 0, 10)
+    for _ in range(200):
+        if t.tile_complete("chr2", 0, 10):
+            break
+        time.sleep(0.02)
+    assert t.layout_version("chr2", 0, 10) != v0
+    names = {it.name for it, _r in t.fetch("chr2", 0, 6_000_000)}
+    assert "b5" in names and "a5" not in names
+    assert t.web.fetched_bytes() < size * 0.8        # chr3 never fetched
+
+
+def test_web_tabix_gff_reads_one_sequence_in_pieces(server):
+    pysam = pytest.importorskip("pysam")
+    root, base = server
+    lines = []
+    rng = np.random.default_rng(5)
+    for c in ("chr1", "chr2", "chr3"):
+        for i in range(22000):
+            a = 1000 + i * 300
+            gid = f"{c}g{i}"
+            note = rng.integers(97, 123, 60, dtype=np.uint8).tobytes().decode()
+            lines.append(f"{c}\tt\tgene\t{a}\t{a + 200}\t.\t+\t.\tID={gid};Name={gid};"
+                         f"note={note}")
+            lines.append(f"{c}\tt\tmRNA\t{a}\t{a + 200}\t.\t+\t.\tID={gid}.t1;Parent={gid}")
+            lines.append(f"{c}\tt\texon\t{a}\t{a + 200}\t.\t+\t.\tParent={gid}.t1")
+    plain = root / "genes.gff3"
+    plain.write_text("##gff-version 3\n" + "\n".join(lines) + "\n")
+    out = Path(pysam.tabix_index(str(plain), preset="gff", force=True))
+    size = out.stat().st_size
+    assert size > 3 * wf.HEADER_BYTES
+    got = []
+
+    def run():
+        t = gt.open_track(f"{base}/{out.name}")
+        got.append(type(t).__name__)
+        got.append(t.web.fetched_bytes())
+        got.append({it.name for it, _r in t.fetch("chr2", 0, 7_000_000)})
+        got.append(t.web.fetched_bytes())
+
+    th = threading.Thread(target=run)
+    th.start()
+    th.join()
+    assert got[0] == "WebTabixTrack"
+    assert got[1] < size / 2
+    assert "chr2g5" in got[2] and "chr1g5" not in got[2]
+    assert got[3] < size * 0.8
+
+
+def test_web_tabix_without_index_is_read_whole(server):
+    root, base = server
+    with gzip.open(root / "x.gff3.gz", "wt") as fh:
+        fh.write("##gff-version 3\nchr1\tt\tgene\t10\t100\t.\t+\t.\tID=g1\n")
+    t = gt.open_track(f"{base}/x.gff3.gz")
+    assert type(t).__name__ != "WebTabixTrack"
+    assert wf.mirror_for(t.path) is None
+
+
+def test_several_links_at_once(qapp):
+    from genomebrowser.widgets import web_open as wo
+
+    a, b, c = ("https://x.org/a.bb", "https://x.org/b.bw",
+               "https://genome.ucsc.edu/cgi-bin/hgTracks?db=hg38&position=chr1:1,000-2,000")
+    assert wo.addresses_in(f"{a},{b} {c}") == [a, b, c]
+    wo.remember_addresses(["https://x.org/r1.bam", "https://x.org/r2.vcf.gz"], wo.TRACKS)
+    d = wo.OpenFromWebDialog(None, f"{a}, {b}\n{c}", wo.TRACKS)
+    d.recent.item(0).setSelected(True)
+    d.recent.item(1).setSelected(True)
+    got = d.lines()
+    assert got[:3] == [a, b, c]
+    assert {"https://x.org/r1.bam", "https://x.org/r2.vcf.gz"} <= set(got)
+    d.close()
+
+
+def test_one_bad_address_does_not_stop_the_others(server, monkeypatch):
+    from genomebrowser.widgets import web_open as wo
+
+    root, base = server
+    monkeypatch.setattr(th, "read_hub", lambda u: (_ for _ in ()).throw(ValueError("bad hub")))
+    plan = wo.resolve([f"{base}/hub.txt", f"{base}/a.bw", f"{base}/b.bb"], "hg38",
+                      lambda *a: None, lambda: False, wo.TRACKS)
+    assert [u for u, _s in plan.tracks] == [f"{base}/a.bw", f"{base}/b.bb"]
+    assert any("bad hub" in n for n in plan.notes)
+
+
+# --------------------------------------------------------------------------- sessions
+
+
+def _cached_web_genome(url: str) -> Path:
+    """A genome 'downloaded' from ``url`` into the web cache (with its .gbweb)."""
+    dest = wf.genome_path(url)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(">chr1\n" + "ACGT" * 1000 + "\n")
+    wf._write_meta(dest, {"url": url, "size": dest.stat().st_size, "genome": True})
+    return dest
+
+
+def test_online_sessions_live_outside_the_cache(server, qapp, tmp_path):
+    """qian 2026-12-09: a session whose genome is a web address is an online session,
+    kept in its own folder (never the web cache); the Sessions list shows Local and
+    Online groups; one whose genome is gone from the cache opens it again."""
+    from genomebrowser.backends import web_sessions as wsx
+    from genomebrowser.widgets import genome_browser_window as gbw
+    from genomebrowser.widgets import web_open as wo
+    from genomebrowser.widgets.sessions_panel import SessionsPanel, session_tip_lines
+
+    root, base = server
+    wsx.set_online_dir(tmp_path / "online")
+    try:
+        _bigwig(root / "sig.bw")
+        url = f"{base}/g/asm1.fa"
+        fa = _cached_web_genome(url)
+        plan = wo.Plan()
+        plan.session_name = "My web genome"
+        plan.tracks = [(f"{base}/sig.bw", {"label": "Signal"})]
+        got = []
+
+        class _Win:
+            class genomeRequested:  # noqa: N801
+                @staticmethod
+                def emit(p):
+                    got.append(p)
+
+        wo._open_genome_with_tracks(_Win, fa, plan)
+        sess = got[0]
+        assert sess == tmp_path / "online" / "My web genome.rvgb"
+        assert wsx.is_online_session(sess) and wsx.genome_url_of(sess) == url
+        assert any(url in line for line in session_tip_lines(sess))
+        # a local session beside a local genome
+        local_fa = tmp_path / "local.fa"
+        local_fa.write_text(">c\nACGT\n")
+        local = tmp_path / "mine.rvgb"
+        gt.write_session(local, local_fa, [{"path": f"{base}/sig.bw"}])
+        assert not wsx.is_online_session(local)
+        # an online session an older version saved in the cache moves out
+        old = fa.with_name("Old one.rvgb")
+        gt.write_session(old, fa, [])
+        for p in (sess, local, old):
+            gbw.remember_session(p)
+        panel = SessionsPanel()
+        panel.refresh(None)
+        moved = tmp_path / "online" / "Old one.rvgb"
+        assert moved in panel._paths and not old.exists()
+        assert moved in gbw.recent_sessions() and old not in gbw.recent_sessions()
+        shown = panel._shown_paths()
+        assert shown[0] == local and set(shown[1:]) == {sess, moved}
+        heads = [w.text() for w in panel.scroll.widget().findChildren(QLabel_)
+                 if w.objectName() == "sessGroup"]
+        assert heads == ["Local, genome on this computer", "Online, genome from the web"]
+        # the cache was cleared: opening the session opens the genome from the web
+        fa.unlink()
+        assert gbw.session_reference(sess) is None
+        calls = []
+        orig = wo.reopen_session_genome
+
+        def reopen(path, parent=None):     # as the real one, without its window
+            calls.append(path)
+            new = _cached_web_genome(wsx.genome_url_of(path))
+            wsx.set_reference(path, new)
+            return new
+
+        wo.reopen_session_genome = reopen
+        try:
+            s2, ref = gbw.session_for(sess, None)
+        finally:
+            wo.reopen_session_genome = orig
+        assert calls == [sess] and s2 == sess and ref == wf.genome_path(url)
+    finally:
+        wsx.set_online_dir(None)
+
+
+from PySide6.QtWidgets import QLabel as QLabel_  # noqa: E402
+
+
+SETTINGS = """db hub_7_asm1
+position chr1:100-200
+hub_7_sig full
+hub_7_hic dense
+hub_7_off hide
+knownGene pack
+gold dense
+hgt.labelWidth 17
+ctfile_hub_7_asm1 {base}/trash/ct/ct_x.bed
+assumesHub 7={base}/hub.txt
+"""
+
+
+def test_ucsc_session_brings_genome_place_and_track_files(server, qapp, tmp_path,
+                                                         monkeypatch):
+    """qian 2026-12-09: a UCSC session link opens here: its genome, place, hub tracks
+    that are on, custom tracks with bigDataUrl and UCSC tracks that UCSC offers as
+    files; the rest is named."""
+    from genomebrowser.backends import ucsc_session as us
+    from genomebrowser.widgets import web_open as wo
+
+    root, base = server
+    (root / "hub.txt").write_text(
+        "hub h\nshortLabel H\nlongLabel Hub\nuseOneFile on\nemail a@b.c\n\n"
+        "genome asm1\ntwoBitPath asm1.2bit\ndefaultPos chr1:1-50\n\n"
+        "track sig\ntype bigWig\nbigDataUrl sig.bw\nshortLabel My signal\n\n"
+        "track hic\ntype hic\nbigDataUrl a.hic\nshortLabel Contacts\n\n"
+        "track off\ntype bigWig\nbigDataUrl off.bw\nshortLabel Off\n")
+    (root / "trash" / "ct").mkdir(parents=True)
+    (root / "trash" / "ct" / "ct_x.bed").write_text(
+        'track type=bigWig name="My peaks" bigDataUrl=https://ex.org/p.bw\n'
+        "track name=pasted description=x\nchr1 1 10\n")
+    text = SETTINGS.format(base=base)
+    parts = us.parse_settings(text)
+    assert parts.db == "hub_7_asm1" and parts.position == "chr1:100-200"
+    assert parts.hubs == {"7": f"{base}/hub.txt"}
+    assert parts.hub_tracks == {"7": ["sig", "hic"]} and parts.native == ["knownGene", "gold"]
+    monkeypatch.setattr(wf, "probe", lambda u: {"size": 10 if u.endswith(
+        "/gbdb/asm1/knownGene.bb") else None})
+    # a link: the session is read in two steps (as UCSC's My Sessions page does)
+    asked = []
+
+    def fake_get(url, cookie=""):
+        asked.append((url, cookie))
+        if "doOtherUser" in url:
+            return '<a href="hgTracks?hgsid=123_AbC">x</a>', "hguid=9"
+        return text, cookie
+
+    monkeypatch.setattr(us, "_get", fake_get)
+    link = "https://genome.ucsc.edu/s/someone/My%20Session"
+    assert us.session_ref(link).name == "My Session"
+    plan = wo.resolve([link], "", lambda *_: None, lambda: False, wo.GENOME)
+    assert "hgS_otherUserName=someone" in asked[0][0]
+    assert "hgsid=123_AbC" in asked[1][0] and "hgS_doSaveLocal" in asked[1][0]
+    assert asked[1][1] == "hguid=9"
+    assert plan.genome_url == f"{base}/asm1.2bit" and plan.position == "chr1:100-200"
+    urls = [u for u, _st in plan.tracks]
+    assert urls == [f"{base}/sig.bw", f"{th.UCSC_DOWNLOAD}/gbdb/asm1/knownGene.bb",
+                    "https://ex.org/p.bw"]
+    assert plan.tracks[2][1]["label"] == "My peaks"
+    assert plan.session_name == "UCSC My Session" and not plan.hubs
+    note = plan.notes[0]
+    assert "Contacts" in note and "gold" in note and "pasted" in note
+    # the same settings saved from the UCSC browser as a file open too
+    f = tmp_path / "ucsc settings.txt"
+    f.write_text(text)
+    plan2 = wo.resolve([str(f)], "", lambda *_: None, lambda: False, wo.GENOME)
+    assert plan2.genome_url == plan.genome_url and plan2.session_name == "ucsc settings"
+    # Add tracks points a session to Open genome; hgsid links stay refused
+    p3 = wo.resolve([link], "x", lambda *_: None, lambda: False, wo.TRACKS)
+    assert not p3.tracks and "Open genome from the web" in p3.notes[0]
+    p4 = wo.resolve(["https://genome.ucsc.edu/cgi-bin/hgTracks?hgsid=1_x"], "",
+                    lambda *_: None, lambda: False, wo.GENOME)
+    assert "hgsid" in p4.notes[0]
+
+
+def test_ucsc_session_says_when_ucsc_asks_for_a_person(monkeypatch):
+    from genomebrowser.backends import ucsc_session as us
+
+    monkeypatch.setattr(us, "_get", lambda url, cookie="": (
+        "<html>Please complete the captcha</html>", ""))
+    with pytest.raises(us.SessionError, match="Save settings to a local file"):
+        us.fetch_settings(us.SessionRef("genome.ucsc.edu", "a", "b"))
+
+
+def test_ucsc_files_come_from_the_faster_copy(monkeypatch):
+    """UCSC download addresses are asked at UCSC's S3 copy first; a file S3 does
+    not have comes from UCSC; other servers are untouched."""
+    from genomebrowser.backends import web_files as wf
+
+    u = "https://hgdownload.soe.ucsc.edu/gbdb/hg38/knownGene.bb"
+    assert wf.fast_copy(u) == "https://s3.amazonaws.com/genome-browser/gbdb/hg38/knownGene.bb"
+    assert wf.fast_copy("https://hgdownload.soe.ucsc.edu/cgi-bin/hgTables?x=1") is None
+    assert wf.fast_copy("https://example.org/goldenPath/a.bb") is None
+
+    class R:
+        def __init__(self, status):
+            self.status = status
+
+        def read(self):
+            return b""
+
+    asked = []
+
+    def direct(url, headers=None, method="GET"):
+        asked.append(url)
+        return R(404 if "s3.amazonaws" in url and "missing" in url else 206), url
+
+    monkeypatch.setattr(wf, "_request_direct", direct)
+    monkeypatch.setattr(wf, "_fast_missing", set())
+    monkeypatch.setattr(wf, "_fast_down", [None])
+    _r, final = wf._request(u)                       # noqa: SLF001
+    assert final.startswith(wf.UCSC_FAST)
+    miss = "https://hgdownload.soe.ucsc.edu/goldenPath/hg38/missing.bw"
+    asked.clear()
+    _r, final = wf._request(miss)                    # noqa: SLF001
+    assert final == miss and len(asked) == 2
+    asked.clear()
+    wf._request(miss)                                # noqa: SLF001 - remembered: UCSC only
+    assert asked == [miss]
+    monkeypatch.setenv("GENOMEBROWSER_NO_FAST_COPY", "1")
+    assert wf.fast_copy(u) is None
+
+
+def test_same_file_across_ucsc_and_its_copy():
+    from genomebrowser.backends import web_files as wf
+
+    old = {"size": 10, "etag": "a", "modified": "x", "via": ""}
+    assert wf._same_file(old, {"size": 10, "etag": "b-100", "modified": "y", "via": "s3"})  # noqa: SLF001
+    assert not wf._same_file(old, {"size": 11, "etag": "a", "modified": "x", "via": "s3"})  # noqa: SLF001
+    assert not wf._same_file(old, {"size": 10, "etag": "b", "modified": "x", "via": ""})  # noqa: SLF001
+
+
+def test_old_group_name_becomes_animals_and_fungi():
+    import json
+
+    from PySide6.QtCore import QSettings
+
+    from genomebrowser.widgets import common_genomes as cg
+
+    assert cg.COMMON_GENOMES[0].group == "Animals and fungi"
+    d = cg.COMMON_GENOMES[0].to_dict()
+    d["group"] = "Animals and yeast"
+    QSettings().setValue(cg.SETTINGS_KEY, json.dumps([d]))
+    try:
+        assert cg.genome_list()[0].group == "Animals and fungi"
+    finally:
+        cg.restore_genome_list()
+
+
+_GI = """# accession\tassembly\tscientific name\tcommon name\ttaxonId\tGenArk clade
+GCF_000001735.4\tTAIR10.1\tArabidopsis thaliana\tthale cress (tair10.1 Columbia 2018)\t3702\tplants
+GCA_000001735.1\tTAIR9\tArabidopsis thaliana\tthale cress (2001)\t3702\tplants(L)
+GCF_034140825.1\tASM3414082v1\tOryza sativa Japonica Group\tJapanese rice (2023)\t39947\tplants
+GCA_040436485.1\tASM4043648v1\tCorcyra cephalonica\trice moth (NJ 2024)\t271623\tinvertebrate
+"""
+_UCSC = {"ucscGenomes": {
+    "hg38": {"organism": "Human", "scientificName": "Homo sapiens", "active": 1,
+             "description": "Dec. 2013 (GRCh38/hg38)", "orderKey": 1, "taxId": 9606,
+             "defaultPos": "chr7:155,592,223-155,605,565"},
+    "hg19": {"organism": "Human", "scientificName": "Homo sapiens", "active": 1,
+             "description": "Feb. 2009 (GRCh37/hg19)", "orderKey": 2, "taxId": 9606},
+    "old1": {"organism": "Gone", "active": 0}}}
+
+
+def test_genome_catalog_lists_and_searches_every_genome(tmp_path, monkeypatch):
+    """All genomes: UCSC's own (API) and GenArk's (assembly list), searched by
+    name, species, assembly or accession; best matches first."""
+    from genomebrowser.backends import genome_catalog as gc
+
+    monkeypatch.setattr(wf, "cache_root", lambda: tmp_path)
+    got = []
+
+    def fake_download(url, dest, **_kw):
+        got.append(url)
+        Path(dest).write_text(json.dumps(_UCSC) if "api.genome" in url else _GI)
+        return Path(dest)
+
+    monkeypatch.setattr(wf, "download", fake_download)
+    entries, notes = gc.load()
+    assert not notes and len(entries) == 6 and [e.key for e in entries[:2]] == ["hg38", "hg19"]
+    gc.load()
+    assert len(got) == 2                         # kept for a week
+    assert gc.search(entries, "human")[0].key == "hg38"
+    assert gc.search(entries, "hg19")[0].key == "hg19"
+    rice = gc.search(entries, "rice")
+    assert rice[0].key == "GCF_034140825.1"      # RefSeq (GCF) before GenBank
+    assert gc.search(entries, "arabidopsis")[-1].legacy      # older assembly last
+    assert gc.search(entries, "GCA_000001735.1")[0].key == "GCA_000001735.1"
+    assert gc.search(entries, "thale tair10")[0].key == "GCF_000001735.4"
+    assert gc.search(entries, "nothing like this") == []
+    e = gc.search(entries, "hg38")[0]
+    assert e.default_pos.startswith("chr7") and "UCSC browser genome" in e.detail()
+
+    # offline: the old copy
+    def offline(url, dest, **_kw):
+        raise wf.WebError("Cannot reach the server")
+
+    monkeypatch.setattr(wf, "download", offline)
+    monkeypatch.setattr(gc, "MAX_AGE", -1)
+    assert len(gc.load()[0]) == 6
+
+
+def test_ucsc_genome_tracks_from_the_api(tmp_path, monkeypatch):
+    """A UCSC genome's tracks: files are offered, database-only tracks are grey with
+    a note, built-in genes found as files are offered too."""
+    from genomebrowser.backends import genome_catalog as gc
+
+    monkeypatch.setattr(wf, "cache_root", lambda: tmp_path)
+    data = {"downloadTime": "x", "sacCer3": {
+        "ncbiRefSeqGenomicDiff": {"shortLabel": "RefSeq Diffs", "type": "bigBed 9",
+                                  "group": "genes", "visibility": "hide",
+                                  "bigDataUrl": "/gbdb/sacCer3/ncbiRefSeq/d.bb"},
+        "sgdGene": {"shortLabel": "SGD Genes", "type": "genePred", "group": "genes",
+                    "visibility": "pack"},
+        "ncbiRefSeq": {"shortLabel": "NCBI RefSeq", "type": "genePred",
+                       "group": "genes", "visibility": "dense"},
+        "phastCons7way": {"shortLabel": "Cons", "type": "wig 0 1", "group": "compGeno",
+                          "visibility": "full"}}}
+    monkeypatch.setattr(wf, "download",
+                        lambda url, dest, **_k: Path(dest).write_text(json.dumps(data)))
+    ok = {"https://hgdownload.soe.ucsc.edu/goldenPath/sacCer3/bigZips/genes/"
+          "sacCer3.ncbiRefSeq.gtf.gz",
+          "https://hgdownload.soe.ucsc.edu/goldenPath/sacCer3/phastCons7way/"
+          "sacCer3.phastCons7way.bw"}
+
+    def probe(url):
+        if url in ok:
+            return {"size": 10}
+        raise wf.WebError("Not found on the server")
+
+    monkeypatch.setattr(wf, "probe", probe)
+    g = gc.ucsc_tracks("sacCer3")
+    assert [t.label for t in g.tracks] == ["Genes and gene predictions",
+                                           "Comparative genomics"]
+    by = {t.name: t for t in g.all_tracks()}
+    assert by["ncbiRefSeqGenomicDiff"].url == \
+        "https://hgdownload.soe.ucsc.edu/gbdb/sacCer3/ncbiRefSeq/d.bb"
+    assert by["ncbiRefSeq"].url.endswith("sacCer3.ncbiRefSeq.gtf.gz") \
+        and by["ncbiRefSeq"].supported
+    assert by["phastCons7way"].url.endswith(".bw") and by["phastCons7way"].supported
+    assert not by["sgdGene"].url and by["sgdGene"].note == gc.NOT_A_FILE
+    # shown ones first within a group
+    assert [t.name for t in g.tracks[0].children][0] == "ncbiRefSeq"
+
+
+def test_find_a_genome_in_the_open_window(qapp, monkeypatch):
+    """Typing lists matching genomes; Return opens the one selected; a UCSC genome
+    brings its tracks to tick."""
+    from genomebrowser.backends import genome_catalog as gc
+    from genomebrowser.widgets import genome_finder as gf
+    from genomebrowser.widgets import web_open as wo
+
+    entries = gc.parse_ucsc(_UCSC) + gc.parse_genark(_GI)
+    monkeypatch.setattr(gf, "_entries", entries)
+    dlg = wo.OpenFromWebDialog(None, "", wo.GENOME)
+    f = dlg.finder
+    assert "6 genomes" in f.status.text()
+    f.box.setText("rice")
+    f._search()                                  # noqa: SLF001 - skip the typing delay
+    assert not f.results.isHidden() and f.results.topLevelItemCount() == 2
+    assert f.current().key == "GCF_034140825.1"
+    f.box.setFocus()
+    monkeypatch.setattr(f, "has_focus", lambda: True)
+    dlg.accept()
+    assert dlg.picked.key == "GCF_034140825.1"
+    dlg.close()
+
+    called = {}
+    monkeypatch.setattr(wo, "_genome_for_db", lambda db, p, c: f"https://x/{db}.2bit")
+    monkeypatch.setattr(gc, "ucsc_tracks", lambda db, cancel=None: th.HubGenome(name=db))
+    plan = wo.resolve_found(entries[0], "", lambda *a: None, lambda: False)
+    assert plan.genome_url == "https://x/hg38.2bit" and plan.position.startswith("chr7")
+    assert plan.hubs and plan.hubs[0][1].name == "hg38" and plan.session_name == "Human (hg38)"
+    monkeypatch.setattr(wo, "resolve", lambda lines, *a, **k: called.setdefault("l", lines)
+                        and wo.Plan())
+    wo.resolve_found(entries[-1], "", lambda *a: None, lambda: False)
+    assert called["l"] == [entries[-1].key]

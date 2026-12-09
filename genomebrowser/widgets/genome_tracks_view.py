@@ -90,7 +90,7 @@ INS_TICK_CLASSES = (          # (upper bound exclusive, width); last bound is op
     (3000, 3.8),              # 1000–3000
     (None, 4.5),              # > 3000
 )
-_CLIP = QColor("#3a3f47")   # dark slate end cap: apart from the insertion I-bar and red
+_CLIP = QColor("#8f949b")   # mid grey end cap (qian: not black), apart from the insertion I-bar and red
 _MATE_LINE = QColor("#9aa0a8")
 _DEL_LINE = QColor(34, 34, 34)              # deletion (D) gaps: a dark, thicker line
 _GAP_FAINT = QColor(150, 155, 165, 150)     # a gap not highlighted: a thin light line
@@ -684,6 +684,13 @@ def wrap_track_name(fm: QFontMetrics, name: str, width: int, max_lines: int) -> 
 from genomebrowser.widgets import signal_extras as _sx  # noqa: E402 (ChIP-seq extras)
 
 
+from genomebrowser.widgets import maf_view as _maf  # noqa: E402 (MAF alignments)
+
+
+def _is_maf(t) -> bool:
+    return getattr(t, "kind", None) == _maf.KIND_MAF
+
+
 def _is_signal(t) -> bool:
     return getattr(t, "kind", None) == gt.KIND_SIGNAL
 
@@ -768,7 +775,8 @@ def _edit_modifier(mods) -> bool:
 def _is_custom(t) -> bool:
     """Tracks drawn by their own code (no read rows, no embedded coverage band)."""
     return getattr(t, "kind", None) in (gt.KIND_SIGNAL, gt.KIND_VARIANT,
-                                        gt.KIND_JUNCTION, gt.KIND_COVERAGE)
+                                        gt.KIND_JUNCTION, gt.KIND_COVERAGE,
+                                        _maf.KIND_MAF)
 
 
 # genotype colours (index = GT_* code), light and dark
@@ -933,7 +941,7 @@ class GenomeTracksMixin:
         a tall alignment track. Sessions load with their saved order."""
         at = len(self.tracks)
         upper = (gt.KIND_ANNOTATION, gt.KIND_SIGNAL, gt.KIND_VARIANT,
-                 gt.KIND_JUNCTION, gt.KIND_COVERAGE)
+                 gt.KIND_JUNCTION, gt.KIND_COVERAGE, _maf.KIND_MAF)
         if above_reads and track.kind in upper:
             at = next((i for i, t in enumerate(self.tracks) if t.kind not in upper), at)
         # Display > Coverage default when the track has no saved scale of its own.
@@ -1039,6 +1047,8 @@ class GenomeTracksMixin:
 
     def _row_h(self, t) -> int:
         squished = self._mode(t) == MODE_SQUISHED
+        if _is_maf(t):
+            return _maf.row_h(self, t)
         if _is_variant(t):
             return VAR_SQUISH_H if squished else VAR_ROW_H
         if t.kind == gt.KIND_ANNOTATION:
@@ -1154,6 +1164,8 @@ class GenomeTracksMixin:
             return JUNCTION_H
         if _is_coverage(t):
             return COVERAGE_H
+        if _is_maf(t):
+            return min(SHOW_ALL_MAX_H, _maf.default_height(self, t))
         if _is_variant(t):
             n = len(t.samples)
             if not t.settings.get("show_all"):
@@ -1773,6 +1785,8 @@ class GenomeTracksMixin:
                     self._paint_signal_track(p, t, top, h - 1, bp0, bp1, w)
                 elif _is_variant(t):
                     self._paint_variant_track(p, t, top, h - TRACK_GAP, bp0, bp1, w)
+                elif _is_maf(t):
+                    _maf.paint(self, p, t, top, h - TRACK_GAP, bp0, bp1, w)
                 elif _is_junction(t):
                     # past the read window: no arcs (even with .rvcov), note only
                     if self._aln_reads_here(t):
@@ -2161,11 +2175,13 @@ class GenomeTracksMixin:
         items, gts = t.variants(m.ref_id, a, b)
         if not items:
             return None
-        span = max(1, b - a)
         st = np.fromiter((it.start for it in items), dtype=np.int64, count=len(items))
         en = np.fromiter((it.end for it in items), dtype=np.int64, count=len(items))
-        c0 = np.clip(((st - a) * n) // span, 0, n - 1)
-        c1 = np.clip(-((-(en - a) * n) // span), 0, n)
+        # columns from the bases' own x: counting from base a put every variant up
+        # to a base to the right when the view's left edge was inside a base
+        xb, ppb = self.x_of(0) - x0, self.ppb
+        c0 = np.clip(np.floor(xb + st * ppb).astype(np.int64), 0, n - 1)
+        c1 = np.clip(np.ceil(xb + en * ppb).astype(np.int64), 0, n)
         c1 = np.minimum(np.maximum(c1, c0 + 2), n)          # at least 2 px wide
         return x0, n, a, b, items, gts, c0, c1
 
@@ -2302,6 +2318,8 @@ class GenomeTracksMixin:
         m = self.model
         if m is None or _is_signal(t) or _is_junction(t):
             return 0
+        if _is_maf(t):
+            return _maf.hidden_rows(self, t) if m is not None else 0
         if _is_variant(t):
             rows = max(0, (self.rows_height(t) - VAR_SITE_H - 2) // self._row_h(t))
             return max(0, len(t.samples) - rows)
@@ -2527,6 +2545,9 @@ class GenomeTracksMixin:
                 self._paint_wide_mapping(p, t, top, bp0, bp1, w, mid, note)
             else:
                 # Coverage is its own track: only the zoom note on the BAM row stack.
+                # The rows still go (as _paint_wide_mapping does): kept, the loaders
+                # went on reading tiles for a view that shows no reads.
+                self._release_mapping_region(t)
                 p.setPen(self._note_pen(note, mid))
                 p.drawText(QRectF(self.label_w + 6, top + 2, w - self.label_w - 12, NOTE_H),
                            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, note)
@@ -4128,6 +4149,22 @@ class GenomeTracksMixin:
                     p.drawLine(QPointF(a, mid), QPointF(b, mid))
                     p.fillRect(QRectF(a - 1, y - 1, 2, body_h + 4), hi)
                     p.fillRect(QRectF(b - 1, y - 1, 2, body_h + 4), hi)
+            if shapes and it.info.get("_kept_introns"):
+                # an intron of the model that this isoform keeps (no intron here):
+                # the same blue band and end ticks over its exon, plus a dashed blue
+                # outline, so "deletes intron N" is found at once (qian 2026-12-05)
+                hi = QColor("#2f6fe0")
+                for s0, e0 in it.info["_kept_introns"]:
+                    a, b = x_of(s0), x_of(e0)
+                    if b < cx0 or a > cx1:
+                        continue
+                    w = max(3.0, b - a)
+                    p.fillRect(QRectF(a, y - 1, w, body_h + 4), QColor(47, 111, 224, 90))
+                    p.setPen(QPen(hi, 1.5, Qt.PenStyle.DashLine))
+                    p.setBrush(Qt.BrushStyle.NoBrush)
+                    p.drawRect(QRectF(a, y - 1, w, body_h + 4))
+                    p.fillRect(QRectF(a - 1, y - 3, 2, body_h + 8), hi)
+                    p.fillRect(QRectF(a + w - 1, y - 3, 2, body_h + 8), hi)
             if editable and it.info.get("_preview") is not None \
                     and it.info["_preview"] == getattr(t, "preview_current", None) \
                     and not shapes:
@@ -5618,8 +5655,11 @@ class GenomeTracksMixin:
         shade_sec = bool(t.settings.get("shade_secondary", True))
         clip_min = int(t.settings.get("clip_min", DEFAULT_CLIP_MIN)) \
             if t.settings.get("flag_clips", True) else 0
-        # allele bars need every read here: close zoom only (wide views stay cheap)
-        alleles = {} if close else None     # position -> {base: reads}
+        # allele bars need every read here: close zoom only (wide views stay cheap).
+        # They are drawn on the track's own coverage strip; with no strip (coverage
+        # is its own track) they were painted above the track, out of sight, after
+        # reading every read's mismatches for nothing.
+        alleles = {} if close and self._aln_cov_band(t) else None  # position -> {base: reads}
         pairs = t.pairs and not squished and not collapsed
         chrom = t.resolve(m.ref_id)
         mate_lines: list = []
@@ -5887,7 +5927,7 @@ class GenomeTracksMixin:
                                      letters, min_ins=ins_over + 1)
         if clip_marks:
             # clips at a canonical splice edge of the selected transcript: teal, like
-            # that edge; every other clip stays dark slate (RNA support is the intron line)
+            # that edge; every other clip stays mid grey (RNA support is the intron line)
             span = self.visible_span()
             near = span is not None and span[1] - span[0] <= MATCH_SPAN
             xs = [self.x_of(e) for e, good in self.edge_verdicts(*span).items() if good] \
@@ -6283,6 +6323,8 @@ class GenomeTracksMixin:
     def _sample_label_rows(self, t, top: int, h: int, fm) -> list:
         """A VCF track's sample names beside their rows: (y0, y1, text, width). Names
         beside the track name or note are kept to under half the column."""
+        if _is_maf(t):
+            return _maf.label_rows(self, t, top, h, fm, NAME_LINE_H)
         if not (_is_variant(t) and t.samples and self._row_h(t) >= 8):
             return []
         rh = self._row_h(t)
@@ -6388,6 +6430,8 @@ class GenomeTracksMixin:
             least = int(t.settings.get("min_junction", 1))
             if least > 1:
                 note = f"junctions with ≥ {least} reads"
+        elif _is_maf(t):
+            note = _maf.note(self, t)
         elif _is_variant(t):
             n_s = len(t.samples)
             note = f"{n_s:,} samples" if n_s else "sites only"
@@ -6514,6 +6558,8 @@ class GenomeTracksMixin:
         slack = max(1, int(3 / max(self.ppb, 1e-9)))
         if _is_variant(t):
             return i, [], self._variant_hover(t, pos, y - top)
+        if _is_maf(t):
+            return i, [], _maf.hover(self, t, pos, y - top)
         if _is_junction(t):
             self._link_junctions(t)
             return i, [], self._junction_hover(t, pos, y - top, _h - TRACK_GAP)

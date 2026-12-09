@@ -814,6 +814,82 @@ class _PixelScrollArea(QScrollArea):
             event.accept()
 
 
+class _WrapRow(QWidget):
+    """A row of controls that wraps: all on one line when the side panel is wide
+    enough, the ones that do not fit on a line below. So the row never sets how
+    narrow the panel can be dragged. A control added with right=True sits at the
+    right edge of its line."""
+
+    GAP = 6
+    VGAP = 4
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._items: list[tuple[QWidget, bool]] = []
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+
+    def add(self, w: QWidget, right: bool = False) -> None:
+        w.setParent(self)
+        self._items.append((w, right))
+        self.updateGeometry()
+
+    def _shown(self) -> list[tuple[QWidget, bool]]:
+        return [(w, r) for w, r in self._items if not w.isHidden()]
+
+    def _lines(self, width: int) -> list[list[tuple[QWidget, bool]]]:
+        lines: list[list[tuple[QWidget, bool]]] = [[]]
+        x = 0
+        for w, r in self._shown():
+            sw = w.sizeHint().width()
+            if lines[-1] and x + self.GAP + sw > width:
+                lines.append([])
+                x = 0
+            x += (self.GAP if lines[-1] else 0) + sw
+            lines[-1].append((w, r))
+        return lines
+
+    def _height(self, lines) -> int:
+        hs = [max((w.sizeHint().height() for w, _r in ln), default=0) for ln in lines]
+        return sum(hs) + self.VGAP * max(0, len(hs) - 1)
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        shown = self._shown()
+        w = sum(c.sizeHint().width() for c, _r in shown) + self.GAP * max(0, len(shown) - 1)
+        return QSize(w, self._height([shown]))
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        shown = self._shown()
+        w = max((c.sizeHint().width() for c, _r in shown), default=0)
+        return QSize(w, self._height([shown]))
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._place()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._place()
+
+    def _place(self) -> None:
+        try:
+            lines = self._lines(self.width())
+            y = 0
+            for ln in lines:
+                h = max((w.sizeHint().height() for w, _r in ln), default=0)
+                x = 0
+                for w, r in ln:
+                    sh = w.sizeHint()
+                    left = max(x, self.width() - sh.width()) if r else x
+                    w.setGeometry(left, y + (h - sh.height()) // 2, sh.width(), sh.height())
+                    x = left + sh.width() + self.GAP
+                y += h + self.VGAP
+            need = self._height(lines)
+            if need > 0 and self.height() != need:
+                self.setFixedHeight(need)      # one line or two: the page makes room
+        except Exception:  # noqa: BLE001 - Qt handlers must not raise
+            pass
+
+
 def _fit_list_scroll(area: QScrollArea, n: int, row_h: int,
                      max_rows: int = RAIL_LIST_ROWS) -> None:
     """Cap a nested list viewport so the outer rail stays light to scroll."""
@@ -1355,16 +1431,16 @@ class NavigatorRail(QWidget):
         self.bm_more.setFixedSize(22, RAIL_FIELD_H)
         self._hints.bind(
             self.bm_more,
-            "Import from BED file…",
-            "Export as BED file…")
+            "Import from BED…",
+            "Export to BED…")
         self.bm_more.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.bm_more.setStyleSheet(
             "QToolButton { border: none; padding: 0px 4px; margin: 0px; }"
             "QToolButton::menu-indicator { image: none; width: 0px; }")
         more = QMenu(self.bm_more)
-        self.import_action = more.addAction("Import from BED file…")
+        self.import_action = more.addAction("Import from BED…")
         self.import_action.triggered.connect(self.importBookmarksRequested)
-        self.export_action = more.addAction("Export as BED file…")
+        self.export_action = more.addAction("Export to BED…")
         self.export_action.triggered.connect(self.exportBookmarksRequested)
         self.bm_more.setMenu(more)
         # Order button (menu with a tick) + filter field.
@@ -1480,14 +1556,17 @@ class NavigatorRail(QWidget):
         self.find_section.content.addWidget(self.find_box)
         self.find_section.content.addWidget(self.find_track)
         # searching the bases: how many differences are allowed, one strand or both
-        self.find_opts = QWidget(body)
-        opts = QHBoxLayout(self.find_opts)
+        # it wraps (Both strands and Save BED go to a line below) when the panel is
+        # narrow, so in the Sequence (bases) search the panel can still be dragged narrow
+        self.find_opts = _WrapRow(body)
+        mm = QWidget(self.find_opts)
+        opts = QHBoxLayout(mm)
         opts.setContentsMargins(0, 0, 0, 0)
         opts.setSpacing(6)
-        ml = QLabel("Mismatches", self.find_opts)
+        ml = QLabel("Mismatches", mm)
         ml.setFont(sf)
         ml.setStyleSheet(f"color: {muted};")
-        self.find_mismatches = QSpinBox(self.find_opts)
+        self.find_mismatches = QSpinBox(mm)
         self.find_mismatches.setRange(0, 20)
         self.find_mismatches.setFixedHeight(RAIL_FIELD_H)
         self.find_mismatches.setFont(sf)
@@ -1507,9 +1586,9 @@ class NavigatorRail(QWidget):
         self.find_save.clicked.connect(self.findSaveRequested.emit)
         opts.addWidget(ml)
         opts.addWidget(self.find_mismatches)
-        opts.addWidget(self.find_both)
-        opts.addStretch(1)
-        opts.addWidget(self.find_save)
+        self.find_opts.add(mm)
+        self.find_opts.add(self.find_both)
+        self.find_opts.add(self.find_save, right=True)
         self.find_opts.setVisible(False)
         self.find_mismatches.valueChanged.connect(lambda _v: self._find_now(force=True))
         self.find_both.toggled.connect(lambda _on: self._find_now(force=True))

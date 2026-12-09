@@ -22,7 +22,21 @@ def qapp():
 
 
 @pytest.fixture(autouse=True)
-def _rail_starts_on_browse():
+def _own_settings(tmp_path_factory):
+    """Each test starts with empty settings of its own. QSettings is one file for
+    the whole run (and is kept between runs), so a setting one test saved (recent
+    genomes, Display choices, track heights) changed what later tests saw, and the
+    result depended on which tests ran before."""
+    from PySide6.QtCore import QSettings
+
+    folder = tmp_path_factory.mktemp("settings")
+    QSettings.setDefaultFormat(QSettings.Format.IniFormat)
+    QSettings.setPath(QSettings.Format.IniFormat, QSettings.Scope.UserScope, str(folder))
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _rail_starts_on_browse(_own_settings):
     """Every test starts with the rail on its Browse page, unfolded (the page in
     front is remembered between runs of the app)."""
     from PySide6.QtCore import QSettings

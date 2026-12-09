@@ -259,7 +259,7 @@ def test_click_read_opens_details_and_drag_pans(qapp, genome):
     panel.grab()
     i = [t.name for t in c.tracks].index("r.paf")
     top, _h = c._extra_spans[i]
-    y = top + 28 + 4 - c.verticalScrollBar().value()      # first read row
+    y = top + 4 - c.verticalScrollBar().value()      # first read row (no coverage strip on top)
     got = []
     c.trackItemClicked.connect(lambda k, it, _p: got.append((k, it.name)))
     _mouse(c, "press", c.x_of(250), y)
@@ -643,8 +643,8 @@ def test_bookmarks_are_flagged_and_saved(qapp, genome, monkeypatch):
 
 
 def test_mismatch_details_draw(qapp, genome, tmp_path):
-    """Base-quality fading, clip marks, insertion lengths and allele-coloured coverage
-    all draw (smoke test at base zoom)."""
+    """Base-quality fading, clip marks and insertion lengths draw (smoke test at base
+    zoom). Coverage is its own track now, so the reads start at the track's top."""
     pysam = pytest.importorskip("pysam")
     seq = "ACGT" * 2500
     lines = ["@SQ\tSN:chr1\tLN:10000"]
@@ -668,18 +668,21 @@ def test_mismatch_details_draw(qapp, genome, tmp_path):
     _wait_tracks(qapp, panel, 1)
     c = panel.canvas
     c.show_range(100, 220)
+    _wait_reads(qapp, c)
     img = c.viewport().grab().toImage()
     top, _h = c._extra_spans[0]
     v = c.verticalScrollBar().value()
-    y = int(top + 20 - v)
-    from genomebrowser.widgets.genome_tracks_view import _COV_FILL
+    y = int(top + 4 - v)                     # the first read row
 
     def px(bp):
         return img.pixelColor(int(c.x_of(bp) + c.ppb / 2), y).name()
 
-    # all 12 reads carry T/G at 150: that coverage bar takes the base's colour
-    assert px(140) == _COV_FILL.name()
-    assert px(150) != _COV_FILL.name()
+    # the first read (r0, 100-143) is drawn; the reads over 150 mark its SNP
+    read = px(130)
+    assert read != "#ffffff"
+    col = {img.pixelColor(int(c.x_of(150) + c.ppb / 2), yy).name()
+           for yy in range(int(top - v), int(top + _h - v))}
+    assert c._colors["T"][0].name() in col     # every read there has T (reference G)
     for key in ("shade_quality", "flag_clips"):
         panel._set_track_setting(0, key, False)
         c.viewport().grab()
@@ -737,6 +740,7 @@ def test_sort_by_base_puts_the_variant_reads_on_top(qapp, genome, tmp_path):
     c.viewport().grab()
     t = c.tracks[0]
     panel.sort_track(0, "base", 150)
+    _wait_reads(qapp, c)          # the rows are sorted once the reads are in
     c.viewport().grab()
     placed = sorted((yoff, it.name) for it, yoff in c._placed(t, 150, 151) if yoff is not None)
     names = [n for _y, n in placed]
@@ -751,9 +755,11 @@ def test_group_by_sample_draws_bands(qapp, genome, tmp_path):
     _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
     c = panel.canvas
     c.show_range(100, 220)
+    _wait_reads(qapp, c)             # the heights below are of loaded reads (a busy run)
     c.viewport().grab()
     h0 = c._extra_track_h(c.tracks[0])
     panel._set_track_setting(0, "group_by", "sample")
+    _wait_reads(qapp, c)
     c.viewport().grab()
     qapp.processEvents()
     groups, _h = c._layout(c.tracks[0])
@@ -864,7 +870,9 @@ def test_genome_menu_lists_recent_genomes(qapp, genome):
     assert acts[-1].isChecked()
     acts[0].trigger()
     acts[-1].trigger()
-    assert asked == [None, session]
+    # a genome's working session (<fasta>_browser.rvgb) opens as the genome alone:
+    # a session loads only when it is chosen in Sessions (qian, 2026-11-19)
+    assert asked == [None, genome]
     # the genome is a drop-down chip right after Back / Forward, before the sequence
     crumbs = win.panel._crumbs
     assert crumbs.genome.isVisible() and crumbs.genome.menu() is win.genome_menu
@@ -1389,7 +1397,8 @@ def test_browser_window_menu_bar_has_file_and_tracks(qapp, genome):
     win.open_session()
     _wait_tracks(qapp, win.panel, 1)
     titles = [a.text() for a in win.menuBar().actions()]
-    assert titles == ["&File", "&Tools", "&Tracks", "&Genes", "T&eam", "&Bookmarks",
+    # Genes and Team became one Curation menu (Nov 2026)
+    assert titles == ["&File", "&Tools", "&Tracks", "&Curation", "&Bookmarks",
                       "&View", "&Help"]
     win._fill_file_menu()
     texts = [a.text() for a in win.file_menu.actions()]
@@ -1902,12 +1911,19 @@ def test_rail_sessions_under_gene_editor(qapp, genome, tmp_path, monkeypatch):
     assert rail._pages["curate"]["extra"].indexOf(gene_h) > -1     # the Curate tab
     assert rail._pages["team"]["extra"].indexOf(team_h) > -1       # its own Team tab
     assert rail._pages["display"]["body"].isAncestorOf(panel.layout_panel)
+    # the genome's own working session is not listed (a genome opened on its own);
+    # a saved session is
     sp.refresh(session)
+    assert sp.current.text() == ""
+    saved = tmp_path / "mine.rvgb"
+    gt.write_session(saved, genome, [{"path": str(genome.parent / "a.gff3")}])
+    gbw.remember_session(saved)
+    sp.refresh(saved)
     assert "Current:" in sp.current.text()
     assert sp._list.count() >= 1
     # a recent session's info window: name, full path, genome, tracks, saved
     row = sp._list.itemAt(0).widget()
-    assert row.tip_lines[:2] == [session.name, str(session)]
+    assert row.tip_lines[:2] == [saved.name, str(saved)]
     assert f"Genome: {genome.name}" in row.tip_lines
     assert any(t.startswith("Tracks: ") for t in row.tip_lines)
     assert row.toolTip() == "" and not row.tip_compact
@@ -2051,8 +2067,8 @@ def test_browser_saves_and_opens_sessions_and_has_a_bookmarks_menu(
     # Bookmarks menu: add the view, import / export, then the bookmarks
     win._fill_bookmarks_menu()
     acts = {a.text(): a for a in win.bookmarks_menu.actions()}
-    assert {"Import BED…", "Export BED…"} <= set(acts)
-    assert not acts["Export BED…"].isEnabled()
+    assert {"Import from BED…", "Export to BED…"} <= set(acts)
+    assert not acts["Export to BED…"].isEnabled()
     win.panel.canvas.show_range(2000, 3000)
     acts["Add bookmark for the view (B)"].trigger()
     assert len(win.panel._bookmarks) == 1
@@ -2084,6 +2100,8 @@ def test_track_height_show_all_fits_every_row(qapp, genome, tmp_path, monkeypatc
     _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
     c = panel.canvas
     c.show_range(100, 220)
+    # until the reads are in, Show all keeps the tallest height (a busy run was slower)
+    _wait_reads(qapp, c)
     c.viewport().grab()
     t = next(x for x in c.tracks if x.kind == gt.KIND_ALIGNMENT)
     i = c.tracks.index(t)
@@ -2256,10 +2274,10 @@ def test_bam_loads_in_the_background_and_neighbour_tiles_are_drawn_ahead(
     monkeypatch.setattr(t, "_decode_tile",
                         lambda bam, key, tile: gate.wait(5) and real(bam, key, tile))
     notes = []
-    head = c._paint_alignment_head
-    monkeypatch.setattr(c, "_paint_alignment_head",
-                        lambda p, t_, top, a, b, w, mid, note=None:
-                        notes.append(note) or head(p, t_, top, a, b, w, mid, note=note))
+    # coverage is its own track: the BAM track says why its rows are not drawn yet
+    span_of = c._reads_span
+    monkeypatch.setattr(c, "_reads_span",
+                        lambda t_, a, b, w: notes.append(span_of(t_, a, b, w)) or notes[-1])
     c.show_range(100, 220)
     t0 = time.monotonic()
     c.viewport().grab()
@@ -2516,7 +2534,7 @@ def test_removing_coverage_track_does_not_restore_embedded_strip(
     assert c._aln_cov_band(aln) == 0
 
 
-def test_junction_track_hidden_past_read_window(qapp, genome, tmp_path):
+def test_junction_track_hidden_past_read_window(qapp, genome, tmp_path, request):
     """Past BAM_READ_WINDOW: no junction arcs (even with a junction cache) — zoom-in note only."""
     from genomebrowser.backends import genome_tracks as gt
     from genomebrowser.widgets import genome_tracks_view as gtv
@@ -2526,10 +2544,17 @@ def test_junction_track_hidden_past_read_window(qapp, genome, tmp_path):
     gt.build_bam_coverage(bam, bin_size=100)
     _session, panel = _open_bam(qapp, genome, bam)
     c = panel.canvas
+    # the test genome is 10 kb: show reads up to 1 kb (Display > Reads up to) so a
+    # whole-sequence view is past the read window. It passed only when an earlier
+    # test had left a small window behind.
+    old = gt.BAM_READ_WINDOW
+    gt.set_read_limits(1_000)
+    request.addfinalizer(lambda: gt.set_read_limits(old))
     aln_i = next(i for i, x in enumerate(c.tracks) if x.kind == gt.KIND_ALIGNMENT)
     panel._toggle_junction_track(aln_i, True)
-    j = c.tracks[0]
-    assert j.kind == gt.KIND_JUNCTION and j.has_junction_cache()
+    # the BAM's coverage track may sit above it
+    j = next(x for x in c.tracks if x.kind == gt.KIND_JUNCTION)
+    assert j.has_junction_cache()
     wide = gt.BAM_READ_WINDOW + 50_000
     c.show_range(0, wide)
     qapp.processEvents()
@@ -2537,9 +2562,9 @@ def test_junction_track_hidden_past_read_window(qapp, genome, tmp_path):
     assert c._extra_track_h(j) == gtv.WIDE_JUNCTION_H + gtv.TRACK_GAP
     got = c._junction_arcs(j, 0, wide, c.viewport().width())
     assert isinstance(got, str) and "Zoom in below" in got and "junctions" in got
-    c.show_range(0, 2000)
+    c.show_range(0, 900)
     qapp.processEvents()
-    arcs = c._junction_arcs(j, 0, 2000, c.viewport().width())
+    arcs = c._junction_arcs(j, 0, 900, c.viewport().width())
     assert isinstance(arcs, tuple) and len(arcs[0]) > 0
 
 
@@ -2859,7 +2884,7 @@ def test_rail_control_hints_use_hover_card(qapp, monkeypatch):
     tip = r._hints._tip
     assert tip is not None and tip.objectName() == "trackHoverCard"
     plains = [p.text().replace("\u200b", "") for p in tip.findChildren(QLabel, "plain")]
-    assert plains == ["Import from BED file…", "Export as BED file…"]
+    assert plains == ["Import from BED…", "Export to BED…"]
     r._hints.hide()
     r.close()
 
@@ -3143,10 +3168,10 @@ def test_alignment_more_rows_counts_only_the_view(qapp, tmp_path):
     c = panel.canvas
     t = c.tracks[0]
     c.show_range(50, 250)
-    qapp.processEvents()
+    _wait_reads(qapp, c)                # counted from loaded reads (a busy run is slower)
     assert c._hidden_rows(t) > 0
     c.show_range(5900, 6200)
-    qapp.processEvents()
+    _wait_reads(qapp, c)
     assert c._hidden_rows(t) == 0
     panel.close()
 
@@ -3859,9 +3884,10 @@ def test_bam_zoom_stretches_tiles_instead_of_flashing(qapp, genome, tmp_path):
     while time.time() - t0 < 8:
         c.viewport().repaint()
         qapp.processEvents()
-        if any(k[0] == id(c.tracks[0]) for k in (c._tile_cache or {})):
+        # the tile cache is made with the first drawn tile (after the reads load)
+        if any(k[0] == id(c.tracks[0]) for k in (getattr(c, "_tile_cache", None) or {})):
             break
-    assert any(k[0] == id(c.tracks[0]) for k in (c._tile_cache or {}))
+    assert any(k[0] == id(c.tracks[0]) for k in (getattr(c, "_tile_cache", None) or {}))
     drawn = len(c._tile_cache)
     t = c.tracks[0]
     top, h = c._extra_spans[0]
@@ -4159,7 +4185,9 @@ def test_show_coverage_builds_the_bigwig_and_bigwig_tracks_scale(qapp, genome, t
     assert not gt.bam_bigwig_path(bam).exists()
     panel._toggle_coverage_track(aln_i, True)
     end = time.time() + 90                     # a separate process scans the BAM
-    while not gt.bam_bigwig_path(bam).exists() and time.time() < end:
+    # the junctions file is written just after the bigWig: wait for both
+    while not (gt.bam_bigwig_path(bam).exists() and gt.bam_junctions_path(bam).exists()) \
+            and time.time() < end:
         qapp.processEvents()
         time.sleep(0.02)
     assert gt.bam_bigwig_path(bam).is_file() and gt.bam_junctions_path(bam).is_file()

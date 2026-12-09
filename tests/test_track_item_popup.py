@@ -198,6 +198,11 @@ def test_hover_tip_binder_replaces_qt_tooltip(qapp, monkeypatch):
     monkeypatch.setattr(QApplication, "widgetAt", staticmethod(lambda _p: btn))
     QApplication.sendEvent(btn, QEvent(QEvent.Type.Enter))
     QTest.qWait(HOVER_HINT_DELAY_MS + 80)
+    # after a long run (many windows of earlier tests) the timer can fire later
+    for _ in range(100):
+        if binder._tip is not None:
+            break
+        QTest.qWait(20)
     tip = binder._tip
     assert tip is not None and tip.objectName() == "trackHoverCard"
     plains = [p.text().replace("\u200b", "") for p in tip.findChildren(QLabel, "plain")]
