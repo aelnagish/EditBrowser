@@ -290,6 +290,10 @@ def ensure_indexed_bam(path: Path, progress=None, reference_fasta: Path | None =
 
 def needs_index_prep(path: Path) -> bool:
     """True when opening this alignment will need convert/sort/index first."""
+    from .web_files import is_web_path
+
+    if is_web_path(path):
+        return False          # a web file: its index comes from the server
     path = Path(path)
     if needs_conversion(path):
         made = converted_bam(path)

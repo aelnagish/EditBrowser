@@ -1307,6 +1307,10 @@ def find_missing(editor, saved: busco.Saved, wait: bool = False):
     if not ids:
         QMessageBox.information(parent, TITLE, "No BUSCO gene is missing.")
         return None
+    from genomebrowser.widgets.web_open import whole_genome_ready
+
+    if not whole_genome_ready(parent, editor.owner._reference_fasta()):  # web genome
+        return None
     seqs = list(genome_sequences(editor, t))
     if not seqs:
         QMessageBox.warning(parent, TITLE, "The genome sequence can't be read.")

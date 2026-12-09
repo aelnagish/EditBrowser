@@ -946,6 +946,30 @@ class TeamMore(TeamSafety):
 
         if not self.team_on(t):
             return t.doc.set_tag(tid, tag)
+        change = self.tag_change(t, tag)
+        t.doc._in_transcript(f"Tag: {tag}" if tag else "Remove tag", tid, change)
+        # a manager's approval is the confirm too: marked now, so the card shows
+        # Approved and Confirmed together on the same click (recorded a moment later)
+        g = t.doc.genes.get(t.doc.tx_gene.get(tid, ""))
+        if g is not None:
+            if tag == "Approved" and tl.gene_done(g) and self.is_manager(self.repo(t)):
+                self._confirm_due.add(g.id)
+                self._confirm_timer.start()
+            elif tag != "Approved":
+                self._confirm_due.discard(g.id)
+
+    def tag_change(self, t, tag: str):
+        """change(transcript) that gives it the status ``tag`` (in a team with who
+        approved it, when, and with which RNA tracks); for one edit over many."""
+        from genomebrowser.backends import gene_models as gm
+
+        if not self.team_on(t):
+            def plain(tr) -> None:
+                if tag:
+                    tr.attrs[gm.TAG_KEY] = gm.escape(tag)
+                else:
+                    tr.attrs.pop(gm.TAG_KEY, None)
+            return plain
         repo = self.repo(t)
         who = gm.escape(repo.user or "")
         when = _now()
@@ -969,17 +993,7 @@ class TeamMore(TeamSafety):
             else:
                 for k in (tl.APPROVED_BY, tl.APPROVED_AT, tl.APPROVED_WITH, gm.EDITED_BY):
                     tr.attrs.pop(k, None)
-
-        t.doc._in_transcript(f"Tag: {tag}" if tag else "Remove tag", tid, change)
-        # a manager's approval is the confirm too: marked now, so the card shows
-        # Approved and Confirmed together on the same click (recorded a moment later)
-        g = t.doc.genes.get(t.doc.tx_gene.get(tid, ""))
-        if g is not None:
-            if tag == "Approved" and tl.gene_done(g) and self.is_manager(repo):
-                self._confirm_due.add(g.id)
-                self._confirm_timer.start()
-            elif tag != "Approved":
-                self._confirm_due.discard(g.id)
+        return change
 
     def confirmed_now(self, t, gid: str) -> bool:
         repo = self.repo(t)

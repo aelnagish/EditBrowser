@@ -2773,13 +2773,21 @@ def curated_path(source: Path) -> Path:
 
 def can_edit(path: Path) -> bool:
     name = Path(path).name.lower().removesuffix(".gz")
-    return name.endswith((".gff", ".gff3", ".gtf"))
+    if name.endswith((".gff", ".gff3", ".gtf")):
+        return True
+    from genomebrowser.backends import annotation_sources as asrc
+
+    return asrc.is_converted_source(path)       # GenBank, bigBed: curated as GFF3
 
 
 def has_gene_models(path: Path, lines: int = 20_000) -> bool:
     """A quick look: does this GFF3 / GTF hold exons or CDS?"""
     if not can_edit(path):
         return False
+    from genomebrowser.backends import annotation_sources as asrc
+
+    if asrc.is_converted_source(path):
+        return asrc.has_gene_models(path)
     opener = gzip.open if Path(path).name.lower().endswith(".gz") else open
     try:
         with opener(path, "rt", encoding="utf-8", errors="replace") as fh:
@@ -2802,6 +2810,19 @@ def start_curation(source: Path, target: Path | None = None) -> Path:
     if target.exists():
         return target
     plain = source.suffix.lower() in (".gff", ".gff3")
+    from genomebrowser.backends import annotation_sources as asrc
+
+    if asrc.is_converted_source(source):
+        # GenBank / bigBed: their gene models written as GFF3, then checked
+        part = target.with_name(target.name + ".new")
+        asrc.write_gff3_copy(source, part)
+        try:
+            GeneDocument(part, journal=False)
+        except gt.TrackError:
+            part.unlink(missing_ok=True)
+            raise
+        part.replace(target)
+        return target
     try:
         if plain:
             GeneDocument(source, journal=False)     # refuses a file without gene models
@@ -2905,6 +2926,10 @@ class GeneEditTrack(gt.Track):
                 have = set(base.introns()) if base is not None else set()
                 new = [(a[1], b[0]) for a, b in zip(exons, exons[1:])
                        if (a[1], b[0]) not in have]
+                # and its introns that it keeps unspliced (qian 2026-12-05: "deletes
+                # intron 6" was hard to find on the row)
+                kept = [(s, e) for s, e in sorted(have)
+                        if any(a <= s and e <= b for a, b in exons)]
                 # its number in the list it came from (the card shows one of them)
                 no = getattr(c, "number", None) or k + 1
                 items.append(gt.TrackItem(
@@ -2914,6 +2939,7 @@ class GeneEditTrack(gt.Track):
                         else f"{no}. {c.kind} ({c.reads:,})"),
                     "predicted", info={"ID": f"prediction {k + 1}", "Parent": g.id,
                                        "_preview": k, "_new_introns": new,
+                                       "_kept_introns": kept,
                                        "_orf": c.kind == "ORF"},
                     blocks=[(s, e, 0) for s, e in exons], thick=list(c.cds)))
             # earlier versions of the gene (Show history models), under all of that

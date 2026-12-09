@@ -53,7 +53,12 @@ def session_tip_lines(path: Path) -> list[str]:
         data = None
     if data:
         ref = Path(data.get("reference") or "")
-        if ref.name:
+        from genomebrowser.backends import web_sessions as wsx
+
+        url = wsx.genome_url_of(path)
+        if url:
+            lines.append(f"Online genome: {url}")
+        elif ref.name:
             lines.append(f"Genome: {ref.name}")
         n = len(data.get("tracks") or ())
         lines.append(f"Tracks: {n:,}")
@@ -205,6 +210,7 @@ class SessionsPanel(QWidget):
         paths = list(recent) if recent is not None else gbw.recent_sessions()
         # only sessions that were saved or loaded, not a genome's own working file
         paths = [p for p in paths if not gbw.is_working_session(p)]
+        paths = self._move_online_out_of_cache(paths, cur)
         # recent order with the current session first (Sort: Recent)
         shown: list[Path] = []
         if cur is not None and cur.is_file():
@@ -215,6 +221,31 @@ class SessionsPanel(QWidget):
         self._paths = shown
         self._selected = [p for p in getattr(self, "_selected", []) if p in shown]
         self._rebuild()
+
+    def _move_online_out_of_cache(self, paths: list[Path], cur: Path | None) -> list[Path]:
+        """Online sessions an earlier version saved in the web cache go to the online
+        sessions folder (clearing the cache must not take them); the list follows."""
+        from genomebrowser.backends import web_sessions as wsx
+        from genomebrowser.widgets import genome_browser_window as gbw
+
+        out = []
+        for p in paths:
+            new = None
+            if p != cur:
+                try:
+                    new = wsx.move_out_of_cache(p)
+                except Exception:  # noqa: BLE001 - it stays where it is
+                    new = None
+            if new is not None:
+                self._refreshing = True
+                try:
+                    gbw.rename_recent_session(p, new)
+                finally:
+                    self._refreshing = False
+                out.append(new)
+            else:
+                out.append(p)
+        return out
 
     def _recent_changed(self) -> None:
         if not getattr(self, "_refreshing", False):
@@ -245,11 +276,32 @@ class SessionsPanel(QWidget):
         q = self.filter.text().strip().lower()
         rows = self._shown_paths()
         row_h = SESSION_ROW_H
-        for path in rows:
+        from genomebrowser.backends import web_sessions as wsx
+
+        online = {p for p in rows if wsx.is_online_session(p)}
+        headed = bool(online)          # only local ones: no headings (as before)
+        n_heads = 0
+        for i, path in enumerate(rows):
+            if headed and (i == 0 or (path in online and rows[i - 1] not in online)):
+                head = QLabel("Online, genome from the web" if path in online
+                              else "Local, genome on this computer", self.scroll.widget())
+                head.setObjectName("sessGroup")
+                f = _small_font(self.font())
+                f.setBold(True)
+                head.setFont(f)
+                head.setStyleSheet(f"color: {self._muted}; padding: 4px 2px 0px 2px;")
+                self._list.addWidget(head)
+                n_heads += 1
             row = _ListRow(path.name, str(path.parent), name_first=True,
                            show_note=False, tip_delay_ms=0, parent=self.scroll.widget())
+            if path in online:
+                row.title.setText("🌐 " + row.title.full_text())
             if path == self._current_path:
                 row.setProperty("current", True)        # its name stays bold
+                # bold only, no blue tint: the row style tints a "current" row (the
+                # Curate list's clicked gene), which is not meant for this list
+                row.setStyleSheet("QFrame#navRow { border-radius: 6px; }"
+                                  "QFrame#navRow:hover { background: palette(alternate-base); }")
             else:
                 # only the session open now is in bold
                 tf = row.title.font()
@@ -267,8 +319,8 @@ class SessionsPanel(QWidget):
             row.menuRequested.connect(lambda pos, p=path: self._row_menu(p, pos))
             self._list.addWidget(row)
             row_h = max(row_h, row.sizeHint().height())
-        _fit_list_scroll(self.scroll, len(rows), row_h + self._list.spacing(),
-                         max_rows=SESSION_LIST_ROWS)
+        _fit_list_scroll(self.scroll, len(rows) + (n_heads + 1) // 2,
+                         row_h + self._list.spacing(), max_rows=SESSION_LIST_ROWS)
         n = len(self._paths)
         if n < 1:
             self.count.setText("")
@@ -325,8 +377,13 @@ class SessionsPanel(QWidget):
         return paths
 
     def _shown_paths(self) -> list[Path]:
+        """Local sessions first, then online ones (their genome is a web address)."""
+        from genomebrowser.backends import web_sessions as wsx
+
         q = self.filter.text().strip().lower()
-        return [p for p in self._ordered_paths() if not q or q in str(p).lower()]
+        rows = [p for p in self._ordered_paths() if not q or q in str(p).lower()]
+        local = [p for p in rows if not wsx.is_online_session(p)]
+        return local + [p for p in rows if p not in local]
 
     def select_sessions(self, paths: list[Path]) -> None:
         self._selected = [Path(p) for p in paths]

@@ -35,6 +35,13 @@ class SyntenyError(ValueError):
 
 def read_fai(fasta: Path) -> dict[str, int]:
     """Sequence names and lengths of a FASTA, from its .fai ({} when there is none)."""
+    if str(fasta).lower().endswith(".2bit"):         # a .2bit holds its own index
+        from genomebrowser.backends.genome_tracks import TrackError, fasta_index
+
+        try:
+            return {n: e.length for n, e in fasta_index(Path(fasta)).items()}
+        except (TrackError, OSError):
+            return {}
     fai = Path(str(fasta) + ".fai")
     out: dict[str, int] = {}
     try:

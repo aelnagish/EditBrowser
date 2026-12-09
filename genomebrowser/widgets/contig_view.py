@@ -118,6 +118,13 @@ IUPAC = {
 # --------------------------------------------------------------------------
 
 
+def _is_reads_track(t) -> bool:
+    """A BAM / SAM / CRAM of reads: these get a coverage track when opened. A PAF or
+    BLAST table is an alignment track too, but of whole sequences; its coverage
+    is only shown when asked for (track menu)."""
+    return t.kind == gt.KIND_ALIGNMENT and getattr(t, "format", "") == "bam"
+
+
 def wrap_name_lines(name: str, fm: QFontMetrics, width: int, max_lines: int = 5) -> list[str]:
     """Break a file name (often with no spaces) anywhere so each line fits ``width``;
     at most ``max_lines`` lines, the last one ending in "…" when the name goes on."""
@@ -5918,7 +5925,14 @@ class ContigViewPanel(QWidget):
         ref = self._reference_fasta()
         fai = getattr(self, "_fai", {}) or {}
         e = fai.get(entry["id"])
-        if ref is not None and e is not None and e.length <= self.BROWSER_SEQ_LIMIT:
+        from genomebrowser.widgets.web_open import web_sequence_later
+
+        # a genome from the web: the bases come in the background (web_open.py)
+        later = web_sequence_later(self, ref, e) if e is not None \
+            and e.length <= self.BROWSER_SEQ_LIMIT else None
+        if later is not None:
+            seq = later
+        elif ref is not None and e is not None and e.length <= self.BROWSER_SEQ_LIMIT:
             QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
             try:
                 seq = gt.fetch_sequence(ref, e)
@@ -5941,6 +5955,9 @@ class ContigViewPanel(QWidget):
         menu.clear()
         self.canvas.track_menu_bp = None          # sorts from here use the view middle
         menu.addAction("Add track…", self._add_track_dialog)
+        from genomebrowser.widgets.web_open import add_tracks_menu_action
+
+        add_tracks_menu_action(self, menu)         # by web address (web_open.py)
         undo = self._track_undo_text()
         if undo:
             menu.addAction(undo, self._undo_track_removal)
@@ -5986,6 +6003,13 @@ class ContigViewPanel(QWidget):
             from genomebrowser.widgets import signal_extras
 
             signal_extras.fill_peak_menu(self, menu, i)
+
+        maf = getattr(t, "format", "") == "maf"
+        if maf:                             # MAF genome alignments
+            from genomebrowser.widgets import maf_view
+
+            modes = modes[:2]               # Expanded, Squished
+            maf_view.fill_menu(self, menu, i)
 
         menu.addSection("Display")
         for label, value in modes:
@@ -6055,7 +6079,7 @@ class ContigViewPanel(QWidget):
                 act = side.addAction(label, lambda v=value: self._set_blast_side(i, v))
                 act.setCheckable(True)
                 act.setChecked(t.genome_side == value)
-        if t.kind not in (gt.KIND_ANNOTATION, gt.KIND_VARIANT) and not signal:
+        if t.kind not in (gt.KIND_ANNOTATION, gt.KIND_VARIANT) and not signal and not maf:
             menu.addSection("Arrange reads")
             has_c = self._has_coverage_track(t)
             self._fill_color_menu(menu.addMenu("Colour by"), i)
@@ -6554,8 +6578,12 @@ class ContigViewPanel(QWidget):
         files, _f = QFileDialog.getOpenFileNames(
             self, "Add tracks", start,
             "Track files (*.gff *.gff3 *.gtf *.bed *.vcf *.gz *.paf *.sam *.bam *.cram "
-            "*.bw *.bigwig *.bedgraph *.bdg *.narrowPeak *.broadPeak *.gappedPeak *.bedmethyl *.cov "
-            "*.out *.tabular *.outfmt6 *.m8 *.blast *.blastn *.tsv *.txt *.tab);;"
+            "*.bw *.bigwig *.bb *.bigbed *.bigGenePred *.bigNarrowPeak "
+            "*.gb *.gbk *.gbff *.genbank "
+            "*.bedgraph *.bdg *.narrowPeak *.broadPeak *.gappedPeak *.bedmethyl *.cov "
+            "*.maf *.out *.tabular *.outfmt6 *.m8 *.blast *.blastn *.tsv *.txt *.tab);;"
+            "bigBed, bigGenePred, bigNarrowPeak (*.bb *.bigbed *.bigGenePred "
+            "*.bigNarrowPeak);;GenBank (*.gb *.gbk *.gbff *.genbank *.gz);;"
             "RepeatMasker (*.out *.out.gz *.tabular);;All files (*)")
         if files:
             self.genes.add_files([Path(f) for f in files])
@@ -6835,7 +6863,7 @@ class ContigViewPanel(QWidget):
                 self.canvas.add_track(t, above_reads=remember)
                 # New BAM/SAM from the UI: coverage is its own track by default.
                 # Session restore already lists coverage entries — do not double-add.
-                if (remember and t.kind == gt.KIND_ALIGNMENT
+                if (remember and _is_reads_track(t)
                         and t.settings.get("show_coverage", True)
                         and not self._has_coverage_track(t)):
                     self._insert_coverage_track(t)
@@ -6852,7 +6880,7 @@ class ContigViewPanel(QWidget):
             # coverage bigWig (when built; else it goes: "Show coverage" builds it).
             if not remember:
                 for t in list(self.canvas.tracks):
-                    if (t.kind == gt.KIND_ALIGNMENT
+                    if (_is_reads_track(t)
                             and t.settings.get("show_coverage", True)
                             and (not self._has_coverage_track(t)
                                  or (isinstance(t, gt.IndexedBamTrack)
@@ -8010,10 +8038,14 @@ class ContigViewPanel(QWidget):
         if t.resolve(chrom) is None:
             return None
         if t.kind == gt.KIND_ANNOTATION:
-            row = [0.0] * bins
-            for it, _r in t.fetch(chrom, 0, n):
-                row[min(bins - 1, int(it.start * bins / n))] += 1
-            return row
+            # feature starts from the index: packing the whole sequence into rows
+            # (fetch) took minutes for a genome-wide gene set such as hg38 knownGene
+            ix = t.index(chrom)
+            if ix is None or not len(ix.starts):
+                return [0.0] * bins
+            b = np.minimum(bins - 1, (np.asarray(ix.starts, dtype=np.float64)
+                                      * bins / n).astype(np.int64))
+            return np.bincount(b, minlength=bins)[:bins].astype(float).tolist()
         vals = t.signal(chrom, 0, n, bins)
         if vals is None:
             return None
@@ -8081,9 +8113,11 @@ class ContigViewPanel(QWidget):
         tracks = self._density_tracks()
         choice = self._density_track
         if choice is None:
-            # by default the first feature track
-            src = ([t for t in tracks if t.kind == gt.KIND_ANNOTATION]
-                   or [t for t in tracks if t.kind == gt.KIND_SIGNAL])[:1]
+            # by default the first feature track; not a web track (shading every
+            # sequence would fetch all of it at once): chosen by hand, it is read
+            local = [t for t in tracks if getattr(t, "web", None) is None]
+            src = ([t for t in local if t.kind == gt.KIND_ANNOTATION]
+                   or [t for t in local if t.kind == gt.KIND_SIGNAL])[:1]
         else:
             src = [t for t in tracks if str(t.path) == choice]
         key = (tuple(str(t.path) for t in tracks), tuple(id(t) for t in src))

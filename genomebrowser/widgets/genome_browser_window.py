@@ -141,13 +141,22 @@ def session_for(path: Path, parent: QWidget | None = None,
     if path.suffix.lower() == gt.SESSION_SUFFIX:
         ref = session_reference(path)
         if ref is None:
+            # an online session: its genome is opened from the web again (web_sessions)
+            from genomebrowser.widgets.web_open import reopen_session_genome
+
+            ref = reopen_session_genome(path, parent)
+        if ref is None:
             raise gt.TrackError(f"The reference of {path.name} cannot be found.")
         index_reference(ref, parent)
         return path, ref
+    # gzipped FASTA (a bgzip or plain copy), GenBank (its FASTA + itself as a track)
+    from genomebrowser.widgets.genome_files import prepare_genome
+
+    path, first_tracks = prepare_genome(path, parent)
     index_reference(path, parent)
     session = path.with_name(path.name + "_browser" + gt.SESSION_SUFFIX)
     if not (is_open is not None and session.is_file() and is_open(session)):
-        gt.write_session(session, path, [])
+        gt.write_session(session, path, first_tracks)
     return session, path
 
 
@@ -1479,7 +1488,7 @@ class GenomeBrowserWindow(QMainWindow):
     # -------------------------------------------------------------------- menus
 
     def _fill_file_menu(self) -> None:
-        """File: open a genome, the recent ones, then the files of this session."""
+        """File: open a genome (also from the web), the recent ones, sessions, export."""
         menu = self.file_menu
         self._fill_genome_menu(menu)
         menu.addSeparator()
@@ -1490,11 +1499,7 @@ class GenomeBrowserWindow(QMainWindow):
         act = menu.addAction("Export Image…", lambda: self.panel.save_image())
         act.setShortcut(QKeySequence("Ctrl+Shift+E"))
         act.setToolTip("The view as PNG, PDF or SVG (both vector), every track at full height")
-        files = self.panel._files_menu
-        files.setTitle("Files")
-        if files.actions():
-            menu.addSeparator()
-            menu.addMenu(files)
+        # no Files submenu here (qian 2026-12-08)
         menu.addSeparator()
         act = menu.addAction("Close tab", lambda: self.close_tab(self.active_pane.currentIndex()))
         act.setShortcut(QKeySequence("Ctrl+Shift+W"))
@@ -1610,6 +1615,13 @@ class GenomeBrowserWindow(QMainWindow):
             return None
         if path is None:
             start = self.session.parent / f"{self.reference.name}_session.rvgb"
+            from genomebrowser.backends import web_files as _wf
+            from genomebrowser.backends import web_sessions as _wsx
+
+            if _wf.is_web_path(self.reference):
+                # a web genome: an online session, kept out of the web cache
+                start = _wsx.unique_path(_wsx.online_session_path(
+                    f"{self.reference.name}_session"))
             path, _ = QFileDialog.getSaveFileName(self, "Save Session", str(start),
                                                   self._SESSION_FILTER)
         if not path:
@@ -1639,8 +1651,8 @@ class GenomeBrowserWindow(QMainWindow):
         menu.addAction("Add bookmark for the view (B)",
                        lambda: panel._add_bookmark(whole_view=True))
         menu.addSeparator()
-        menu.addAction("Import BED…", lambda: panel._import_bookmarks())
-        act = menu.addAction("Export BED…", lambda: panel._export_bookmarks())
+        menu.addAction("Import from BED…", lambda: panel._import_bookmarks())
+        act = menu.addAction("Export to BED…", lambda: panel._export_bookmarks())
         act.setEnabled(bool(panel._bookmarks))
         if panel._bookmarks:
             menu.addSeparator()
@@ -1653,6 +1665,10 @@ class GenomeBrowserWindow(QMainWindow):
         menu.clear()
         act = menu.addAction("Open genome…", lambda: self.genomeRequested.emit(None))
         act.setShortcut(QKeySequence.StandardKey.Open)
+        from genomebrowser.widgets.web_open import add_file_menu_action
+
+        # genomes, tracks, hubs by web address (web_open.py)
+        add_file_menu_action(self, menu, shortcut=menu is self.file_menu)
         tabs = self.genome_tabs()
         if len(tabs) > 1:
             menu.addSeparator()

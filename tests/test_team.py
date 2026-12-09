@@ -265,26 +265,31 @@ def test_sync_with_team_and_the_panel(qapp, tmp_path, monkeypatch):
     arepo = a.team.repo(at)
     assert not arepo.merging()
     [two] = arepo.two_versions()
-    assert (two.shown_by, two.kept_by) == ("Alice", "Bob")   # the later edit is shown
-    assert at.doc.find("t2")[1].exons == [(999, 1300)]
+    # Which one is shown: the block holder's, else the one edited on the later day
+    # (edits are stamped with the UTC date, qian 2026-11-26), else the same pick on
+    # every computer. Both edits here are made on one day.
+    shown, kept = two.shown_by, two.kept_by
+    assert {shown, kept} == {"Alice", "Bob"}
+    model = {"Alice": [(999, 1300)], "Bob": [(999, 1450)]}
+    assert at.doc.find("t2")[1].exons == model[shown]
     a.refresh()
     assert "1 Sync conflict (with Bob)" in a.team_panel.waiting_lines()
     # Bob's next Sync shows him the same; a third curator could look but not settle
     g.team.sync()
     assert [x.unit for x in g.team.repo(t).two_versions()] == ["g2"]
-    assert t.doc.find("t2")[1].exons == [(999, 1300)]
+    assert t.doc.find("t2")[1].exons == model[shown]
     # both versions are on the track as separate transcripts, each with its name
     # (qian 2026-11-26)
-    assert t.doc.find("t2.Bob")[1].exons == [(999, 1450)]
+    assert t.doc.find(f"t2.{kept}")[1].exons == model[kept]
     labels = g.team.curator_labels(t)
-    assert labels["t2"] == "Sync conflict: Alice's version", labels
-    assert labels["t2.Bob"] == "Sync conflict: Bob's version", labels
+    assert labels["t2"] == f"Sync conflict: {shown}'s version", labels
+    assert labels[f"t2.{kept}"] == f"Sync conflict: {kept}'s version", labels
     # everyone can solve a Sync conflict (qian 2026-11-26)
     assert a.team.two_is_mine(arepo, type("X", (), {"shown_by": "Carol",
                                                     "kept_by": "Dave"})())
     # Alice asks a manager (Bob made the team: he is one); then takes Bob's version
     assert a.team.ask_manager("g2") and arepo.two_versions()[0].ask == "Alice"
-    assert a.team.settle_two("g2", "kept")
+    assert a.team.settle_two("g2", "kept" if kept == "Bob" else "shown")
     assert at.doc.find("t2")[1].exons == [(999, 1450)]
     a.team.sync()
     g.team.sync()
