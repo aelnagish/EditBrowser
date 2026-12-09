@@ -27,25 +27,26 @@ window; tracks then load through the browser's usual track loader.
 from __future__ import annotations
 
 import json
+import logging
 import re
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QEventLoop, QObject, QSettings, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QGuiApplication, QKeySequence
+from PySide6.QtGui import QFont, QGuiApplication, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QApplication,
     QCheckBox,
     QComboBox,
+    QHBoxLayout,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMessageBox,
     QPlainTextEdit,
+    QPushButton,
     QSpinBox,
     QTextEdit,
-    QTreeWidget,
-    QTreeWidgetItem,
     QWidget,
 )
 
@@ -174,6 +175,9 @@ _jobs: list = []
 # --------------------------------------------------------------------------- plan
 
 
+log = logging.getLogger(__name__)
+
+
 class Plan:
     """What the addresses ask for, worked out by the worker."""
 
@@ -186,6 +190,7 @@ class Plan:
         self.notes: list[str] = []
         self.session_name = ""
         self.mode = TRACKS
+        self.hub_ticked: set[str] | None = None     # tracks ticked in the hub picker
 
 
 def _genome_for_db(db: str, progress, cancel) -> str:
@@ -201,7 +206,7 @@ def _genome_for_db(db: str, progress, cancel) -> str:
             info = wf.probe(u)
         except wf.WebError as exc:
             last = str(exc)
-            if "Cannot reach" in last:
+            if exc.kind in wf.CONNECTION_KINDS:
                 raise                    # no network, or a certificate problem: say so
             continue
         if info.get("size"):
@@ -459,18 +464,23 @@ class OpenFromWebDialog(Dialog):
             from genomebrowser.widgets.common_genomes import GenomeTiles
 
             self.common = None
-            self.heading("Common genomes")
+            self.picked = None
+            self.finder = None
+            head = self.heading("Common genomes")
+            # every UCSC and GenArk genome: the Available online genomes window (qian
+            # 2026-12-09: no search box here)
+            browse = QPushButton("Browse all genomes…", self)
+            browse.setFlat(True)
+            browse.setCursor(Qt.CursorShape.PointingHandCursor)
+            browse.setStyleSheet("QPushButton { color: #2a6fdb; border: none; "
+                                 "padding: 0px; text-align: right; }")
+            browse.setToolTip("All UCSC, GenArk and VGP genomes, by group, with "
+                              "favourites (File › Available online genomes…)")
+            browse.clicked.connect(self._browse_all)
+            self._put_beside(head, browse)
             self.tiles = GenomeTiles(self, address=lambda: self.edit.text())
             self.tiles.chosen.connect(self._choose_common)
             self.body.addWidget(self.tiles)
-            # every UCSC and GenArk genome, searched by name (genome_finder.py)
-            from genomebrowser.widgets.genome_finder import GenomeFinder
-
-            self.picked = None
-            self.heading("All genomes")
-            self.finder = GenomeFinder(self)
-            self.finder.picked.connect(self._choose_found)
-            self.body.addWidget(self.finder)
             self.heading("Or an address")
         else:
             super().__init__(parent, "Add tracks from the web",
@@ -523,6 +533,29 @@ class OpenFromWebDialog(Dialog):
         self.picked = entry
         self.accept()
 
+    def _browse_all(self) -> None:
+        from genomebrowser.widgets.genome_finder import AvailableGenomesDialog
+
+        d = AvailableGenomesDialog(self)
+        if d.exec() == Dialog.DialogCode.Accepted and d.picked is not None:
+            self._choose_found(d.picked)
+        else:
+            self.tiles.reload()          # a card may have been added
+
+    def _put_beside(self, label: QWidget, widget: QWidget) -> None:
+        """``widget`` at the right end of the row of heading ``label``."""
+        lay = self.body
+        i = lay.indexOf(label)
+        if i < 0:
+            lay.addWidget(widget)
+            return
+        lay.takeAt(i)
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addWidget(label, 1)
+        row.addWidget(widget, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom)
+        lay.insertLayout(i, row)
+
     def accept(self) -> None:  # noqa: D102 - Return in the search box opens its pick
         finder = getattr(self, "finder", None)
         if (finder is not None and self.picked is None and self.common is None
@@ -561,34 +594,58 @@ class HubTracksDialog(Dialog):
     (their reason in the hover); the hub's own default tracks come ticked."""
 
     def __init__(self, parent, hub: th.Hub, genome: th.HubGenome, *,
-                 genome_open: bool, mode: str = TRACKS) -> None:
-        title = hub.label or hub.name or "Track hub"
-        super().__init__(parent, title, subtitle=hub.long_label or wf.url_name(hub.url),
-                         width=0)
+                 genome_open: bool, mode: str = TRACKS, ticked: set | None = None,
+                 title: str = "", action: str = "Add tracks") -> None:
+        title = title or hub.label or hub.name or "Track hub"
+        self._ticked = ticked          # tracks shown now (Available tracks), else None
+        super().__init__(parent, title, subtitle=readable_subtitle(hub, genome), width=0)
         self.hub, self.genome = hub, genome
-        self.genome_box = QComboBox(self)
+        from genomebrowser.widgets.genome_finder import app_combo
+
+        self.genome_box = app_combo(self)
         for g in hub.genomes:
             self.genome_box.addItem(f"{g.name}  {g.label}".strip(), g.name)
         self.genome_box.setCurrentIndex(max(0, [g.name for g in hub.genomes].index(genome.name)))
         self.genome_box.currentIndexChanged.connect(self._genome_changed)
         if len(hub.genomes) > 1:
             self.row("Genome", self.genome_box)
+        else:
+            self.genome_box.hide()       # not in the layout: it sat over the title
         self.open_genome = QCheckBox("Open the hub's genome (downloaded once)", self)
         self.body.addWidget(self.open_genome)
+        from genomebrowser.widgets.genome_navigator import _search_icon
+        from genomebrowser.widgets.track_tree import TrackTree
+
         self.filter = QLineEdit(self)
-        self.filter.setPlaceholderText("Filter tracks")
+        self.filter.setPlaceholderText("Filter tracks…")
         self.filter.setClearButtonEnabled(True)
+        self.filter.addAction(_search_icon("#8a929c"), QLineEdit.ActionPosition.LeadingPosition)
         self.filter.textChanged.connect(self._apply_filter)
         self.body.addWidget(self.filter)
-        self.tree = QTreeWidget(self)
-        self.tree.setHeaderLabels(["Track", "Type"])
-        self.tree.setMinimumSize(560, 360)
-        self.tree.setUniformRowHeights(True)
-        self.body.addWidget(self.tree)
+        self.tree = TrackTree(self, key=_file_key)
+        self.tree.setMinimumWidth(520)
+        self.tree.setStyleSheet(
+            "QTreeWidget { background: palette(base); border: 1px solid palette(midlight);"
+            " border-radius: 8px; outline: 0; padding: 4px; }")
+        self.tree.toggled.connect(lambda _c: self._count())
+        self.tree.itemExpanded.connect(lambda _i: self._fit_rows())
+        self.tree.itemCollapsed.connect(lambda _i: self._fit_rows())
+        from PySide6.QtWidgets import QHBoxLayout
+
+        from genomebrowser.widgets.track_tree import sort_button
+
+        sort_row = QHBoxLayout()
+        sort_row.setContentsMargins(0, 0, 0, 0)
+        sort_row.addStretch(1)
+        small = QFont(self.font())
+        small.setPointSizeF(max(8.0, (small.pointSizeF() or 12.0) - 1.0))
+        self.sort_btn = sort_button(self, self.tree, "#8a929c", small, after=self._sorted)
+        sort_row.addWidget(self.sort_btn)
+        self.body.addLayout(sort_row)
+        self.body.addWidget(self.tree, 1)
         self.count = self.hint("")
-        self.tree.itemChanged.connect(lambda *_: self._count())
         self.button("Cancel", self.reject)
-        self.button("Add tracks", self.accept, default=True)
+        self.button(action, self.accept, default=True)
         self._genome_open_default = genome_open
         self._mode = mode
         self._fill()
@@ -610,74 +667,114 @@ class HubTracksDialog(Dialog):
         # Open genome: the hub's genome always opens (no box); Add tracks: never
         self.open_genome.setVisible(False)
         self.open_genome.setChecked(g.assembly_hub and self._mode == GENOME)
-        self.tree.blockSignals(True)
-        self.tree.clear()
-        ticked = [0]
-
-        def add(parent, t: th.HubTrack) -> None:
-            it = QTreeWidgetItem([t.label or t.name, (t.type.split() or [""])[0]])
-            it.setData(0, Qt.ItemDataRole.UserRole, t)
-            tip = t.long_label or t.label
-            if t.note:
-                tip = f"{tip}\n{t.note}" if tip else t.note
-            it.setToolTip(0, tip)
-            if t.url:
-                if t.supported:
-                    on = t.visible and ticked[0] < TICK_MAX
-                    ticked[0] += int(on)
-                    it.setCheckState(0, Qt.CheckState.Checked if on else Qt.CheckState.Unchecked)
-                else:
-                    it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsEnabled)
-                    it.setText(1, f"{it.text(1)} (not shown)")
-            if parent is None:
-                self.tree.addTopLevelItem(it)
-            else:
-                parent.addChild(it)
-            for c in t.children:
-                add(it, c)
-
-        for t in g.tracks:
-            add(None, t)
-        self.tree.expandToDepth(0)
-        self.tree.resizeColumnToContents(0)
-        self.tree.blockSignals(False)
+        ticked = None if self._ticked is None else {_file_key(u) for u in self._ticked}
+        self.tree.fill(g, ticked, default_max=TICK_MAX)
+        if self._ticked is None:
+            # the groups holding ticked tracks open
+            for k in range(self.tree.topLevelItemCount()):
+                it = self.tree.topLevelItem(k)
+                if self.tree.topLevelItemCount() <= 3 or _holds_ticked(it):
+                    it.setExpanded(True)
+        self._fit_rows()
         self._count()
 
+    def _sorted(self) -> None:
+        self.tree.apply_filter(self.filter.text())
+        if not self.filter.text().strip():
+            for k in range(self.tree.topLevelItemCount()):
+                it = self.tree.topLevelItem(k)
+                if self.tree.topLevelItemCount() <= 3 or _holds_ticked(it):
+                    it.setExpanded(True)
+        self._fit_rows()
+
+    def _fit_rows(self) -> None:
+        """The window as tall as its list, growing and shrinking as groups open and
+        close (qian 2026-12-09), up to most of the screen; then the list scrolls.
+        The top edge stays where it is. Several opens at once fit once."""
+        t = getattr(self, "_fit_timer", None)
+        if t is None:
+            t = self._fit_timer = QTimer(self)
+            t.setSingleShot(True)
+            t.setInterval(0)
+            t.timeout.connect(self._fit_window)
+        t.start()
+
+    def _layout_height(self) -> int:
+        lay = self.layout()
+        w = max(self.width(), self.minimumSizeHint().width())
+        if lay.hasHeightForWidth():
+            return int(lay.totalHeightForWidth(w))
+        return int(lay.totalSizeHint().height())
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        if not getattr(self, "_shown_fit", False):
+            self._shown_fit = True       # fit again at the width it opens with
+            self._fit_rows()
+
+    def _fit_window(self) -> None:
+        try:
+            lay = self.layout()
+            if lay is None:
+                return
+            screen = self.screen() or QGuiApplication.primaryScreen()
+            avail = screen.availableGeometry().height() if screen is not None else 900
+            lay.invalidate()
+            lay.activate()
+            # the list's part of the hint is its height set last (minimum = maximum);
+            # wrapped text measured at the window's own width (at a narrower one the
+            # count line took several lines: the window opened too tall)
+            others = max(0, self._layout_height() - self.tree.minimumHeight())
+            most = max(200, int(avail * 0.85) - others)
+            h = max(140, min(most, self.tree.rows_height(most) + 10))
+            self.tree.setMinimumHeight(h)
+            self.tree.setMaximumHeight(h)
+            lay.invalidate()
+            lay.activate()
+            top = self.geometry().top()
+            self.setMinimumHeight(0)
+            self.resize(self.width(), self._layout_height())
+            if self.isVisible() and self.geometry().top() != top:
+                g = self.geometry()
+                g.moveTop(top)
+                self.setGeometry(g)
+        except RuntimeError:          # the window is gone
+            pass
+
     def _apply_filter(self, text: str) -> None:
-        text = text.strip().lower()
-
-        def walk(it: QTreeWidgetItem) -> bool:
-            kids = [walk(it.child(k)) for k in range(it.childCount())]
-            mine = not text or text in it.text(0).lower() or text in (it.toolTip(0) or "").lower()
-            show = mine or any(kids)
-            it.setHidden(not show)
-            return show
-
-        for k in range(self.tree.topLevelItemCount()):
-            walk(self.tree.topLevelItem(k))
+        self.tree.apply_filter(text)
+        self._fit_rows()
+        self._count()
 
     def chosen(self) -> list[th.HubTrack]:
-        out = []
-
-        def walk(it: QTreeWidgetItem) -> None:
-            t = it.data(0, Qt.ItemDataRole.UserRole)
-            if t is not None and t.url and it.checkState(0) == Qt.CheckState.Checked:
-                out.append(t)
-            for k in range(it.childCount()):
-                walk(it.child(k))
-
-        for k in range(self.tree.topLevelItemCount()):
-            walk(self.tree.topLevelItem(k))
-        return out
+        return self.tree.chosen()
 
     def _count(self) -> None:
-        n = len(self.chosen())
-        data = self.genome.data_tracks()
-        off = sum(1 for t in data if not t.supported)
-        text = f"{n} of {len(data)} tracks ticked"
-        if off:
-            text += f", {off} cannot be shown yet (grey; hover for why)"
-        self.count.setText(text)
+        n = len(self.tree.ticked_keys())
+        self.count.setText(f"{n:,} of {self.tree.total:,} tracks ticked. Tracks that "
+                           "are not supported are in the grey rows at the end.")
+
+
+def _holds_ticked(it) -> bool:
+    if it.childCount() == 0:
+        return it.flags() & Qt.ItemFlag.ItemIsUserCheckable and \
+            it.checkState(0) == Qt.CheckState.Checked
+    return any(_holds_ticked(it.child(k)) for k in range(it.childCount()))
+
+
+def readable_subtitle(hub, genome) -> str:
+    """The hub's long name, readable: GenArk's "maize/Zea mays/GCF_902167145.1_Zm-B73-
+    REFERENCE-NAM-5.0 genome assembly" becomes "Zea mays, Zm-B73-REFERENCE-NAM-5.0
+    (GCF_902167145.1)"."""
+    text = hub.long_label or ""
+    if text.count("/") >= 2:
+        parts = [x.strip() for x in text.split("/")]
+        sci, last = parts[1], parts[-1]
+        last = re.sub(r"\s+genome assembly$", "", last)
+        m = re.match(r"(GC[AF]_\d+\.\d+)_(.+)", last)
+        asm = f"{m.group(2)} ({m.group(1)})" if m else last
+        return f"{sci}, {asm}" if sci else asm
+    return text or genome.label or wf.url_name(hub.url)
 
 
 class WebCacheDialog(Dialog):
@@ -798,16 +895,20 @@ def open_from_web(parent: QWidget | None, text: str = "", mode: str | None = Non
             return
         entry = getattr(dlg, "picked", None)
         if entry is not None:                     # found under All genomes
-            remember_addresses([entry.key], GENOME)
-            current = _current_genome_name(win)
-            run_with_progress(win or parent, _title(GENOME), f"Reading {entry.title()}",
-                              lambda p, c: resolve_found(entry, current, p, c),
-                              lambda plan, err: _after_resolve(win or parent, plan, err))
+            open_found(win or parent, entry)
             return
         common = getattr(dlg, "common", None)
         if common is not None:                    # a Common genomes tile
             from genomebrowser.widgets.common_genomes import needs_resolve, plan_for
 
+            from genomebrowser.backends import genome_catalog as gc
+
+            if not needs_resolve(common) and gc.genome_source(common.genome_url):
+                # UCSC or GenArk: every track it has to pick from, the card's ticked
+                run_with_progress(win or parent, _title(GENOME), f"Reading {common.name}",
+                                  lambda p, c: _card_with_tracks(common, p, c),
+                                  lambda plan, err: _after_resolve(win or parent, plan, err))
+                return
             if not needs_resolve(common):
                 _after_resolve(win or parent, plan_for(common), "")
                 return
@@ -840,6 +941,164 @@ def _resolve_common(common, current: str, progress, cancel) -> Plan:
     return plan
 
 
+def ask_try_again(parent, title: str, heading: str, error: str) -> bool:
+    """A web read failed: the plain reason (no system words) and Try again / Close.
+    True: try again."""
+    q = QMessageBox.StandardButton
+    got = QMessageBox.warning(parent, title, f"{heading}\n\n{error or 'Unknown error.'}",
+                              q.Retry | q.Close, q.Retry)
+    return got == q.Retry
+
+
+def _file_key(url: str) -> str:
+    """One key for a file of UCSC's download servers or their fast copy, whichever
+    address names it; the address itself for any other."""
+    import urllib.parse
+
+    u = wf.as_url(url)
+    parts = urllib.parse.urlsplit(u)
+    host = (parts.hostname or "").lower()
+    if host.startswith("api.") and parts.query:
+        return u                         # a UCSC table: the query names it
+    if host in wf.UCSC_HOSTS:
+        return parts.path
+    if u.startswith(wf.UCSC_FAST + "/"):
+        return u[len(wf.UCSC_FAST):]
+    return u
+
+
+def _step(progress, text: str, lo: float, hi: float):
+    """A worker's ``progress(text, fraction)`` for one step: 0..1 -> lo..hi."""
+    return lambda f: progress(text, lo + (hi - lo) * f) if f >= 0 else None
+
+
+def _card_with_tracks(common, progress, cancel) -> Plan:
+    """A Common genomes card of a UCSC or GenArk genome, opened as one picked under
+    Available online genomes (qian 2026-12-09): every track UCSC has for it is
+    offered, the card's own tracks ticked."""
+    from genomebrowser.backends import genome_catalog as gc
+    from genomebrowser.widgets.common_genomes import plan_for
+
+    plan = plan_for(common)
+    progress("Reading the list of tracks", 0.2)
+    try:
+        got = gc.tracks_for(common.genome_url, cancel=cancel,
+                            progress=_step(progress, "Reading the list of tracks", 0.2, 0.95))
+    except Exception as exc:  # noqa: BLE001 - the card's own tracks still open
+        if str(exc) == "Cancelled.":
+            raise
+        log.warning("track list of %s: %s", common.genome_url, exc)
+        got = None
+    if not got:
+        return plan
+    hub, g = got
+    hub.label = plan.genome_label or hub.label
+    offered = {_file_key(t.url) for t in g.data_tracks()}
+    mine = [u for u, _st in plan.tracks if _file_key(u) in offered]
+    plan.tracks = [(u, st) for u, st in plan.tracks if _file_key(u) not in offered]
+    plan.hubs.append((hub, g))
+    plan.hub_ticked = {_file_key(u) for u in mine}
+    progress("Done", 1.0)
+    return plan
+
+
+def open_found(win, entry) -> None:
+    """Open a genome of the catalogue (All genomes, Available genomes)."""
+    remember_addresses([entry.key], GENOME)
+    current = _current_genome_name(_window_of(win) if win is not None else None)
+    run_with_progress(win, _title(GENOME), f"Reading {entry.title()}",
+                      lambda p, c: resolve_found(entry, current, p, c),
+                      lambda plan, err: _after_resolve(win, plan, err))
+
+
+def available_genomes(parent: QWidget | None) -> None:
+    """File › Available online genomes…: the table of every UCSC and GenArk genome."""
+    try:
+        from genomebrowser.widgets.genome_finder import AvailableGenomesDialog
+
+        win = _window_of(parent)
+        d = AvailableGenomesDialog(win or parent)
+        if d.exec() == Dialog.DialogCode.Accepted and d.picked is not None:
+            open_found(win or parent, d.picked)
+    except Exception as exc:  # noqa: BLE001 - a Qt slot must not raise
+        QMessageBox.warning(parent, "Available online genomes", f"Something went wrong.\n\n{exc}")
+
+
+def genome_web_url(win) -> str:
+    """The web address of the genome in front ("" for a local genome)."""
+    from genomebrowser.backends import web_sessions as wsx_
+
+    if win is None or getattr(win, "blank", True):
+        return ""
+    sess = getattr(win, "session", None)
+    url = wsx_.genome_url_of(sess) if sess else ""
+    ref = getattr(win, "reference", None)
+    if not url and ref is not None and wf.is_web_path(ref):
+        url = wf.url_of(ref) or ""
+    return url
+
+
+def _shown_urls(panel) -> dict[str, int]:
+    """Web address -> index, for the tracks open in ``panel``."""
+    out: dict[str, int] = {}
+    for i, t in enumerate(panel.canvas.tracks):
+        u = (getattr(t, "settings", {}) or {}).get("url") or ""
+        if not u:
+            try:
+                u = wf.url_of(t.path) or ""
+            except Exception:  # noqa: BLE001
+                u = ""
+        if u:
+            out.setdefault(wf.as_url(u), i)
+    return out
+
+
+def available_tracks(parent: QWidget | None) -> None:
+    """Tracks › Available tracks…: every track UCSC has for the genome in front (a
+    UCSC or GenArk genome), grouped; ticked ones are shown, unticking hides them."""
+    from genomebrowser.backends import genome_catalog as gc
+
+    win = _window_of(parent)
+    try:
+        url = genome_web_url(win)
+        if gc.genome_source(url) is None:
+            QMessageBox.information(win or parent, "Available tracks",
+                                    "Available tracks lists UCSC's tracks for a UCSC or "
+                                    "GenArk genome opened from the web (File › Open "
+                                    "genome from the web…). For this genome, add track "
+                                    "files with Tracks › Add tracks from the web….")
+            return
+        got, err = run_and_wait(win or parent, "Available tracks", "Reading the list of "
+                                "tracks", lambda p, c: gc.tracks_for(
+                                    url, cancel=c,
+                                    progress=_step(p, "Reading the list of tracks",
+                                                   0.05, 0.95)))
+        if err or not got:
+            if err != "Cancelled.":
+                QMessageBox.warning(win or parent, "Available tracks",
+                                    f"Could not read the list of tracks.\n\n{err}")
+            return
+        hub, g = got
+        panel = win.panel
+        shown = _shown_urls(panel)
+        offered = {t.url for t in g.data_tracks()}
+        ticked = {u for u in shown if u in offered}
+        d = HubTracksDialog(win, hub, g, genome_open=True, mode=TRACKS, ticked=ticked,
+                            title="Available tracks", action="Show")
+        if d.exec() != Dialog.DialogCode.Accepted:
+            return
+        want = {t.url: t for t in d.chosen()}
+        gone = [shown[u] for u in ticked if u not in want]
+        if gone:
+            panel._remove_tracks(gone)  # noqa: SLF001
+        new = [(u, _hub_track_settings(t)) for u, t in want.items() if u not in ticked]
+        if new:
+            _add_tracks(win, new)
+    except Exception as exc:  # noqa: BLE001 - a Qt slot must not raise
+        QMessageBox.warning(win or parent, "Available tracks",
+                            f"Something went wrong.\n\n{exc}")
+
+
 def resolve_found(entry, current: str, progress, cancel) -> Plan:
     """A genome picked under All genomes: a GenArk one is read as its assembly hub;
     a UCSC browser genome gets its sequence and the tracks UCSC lists for it."""
@@ -856,7 +1115,8 @@ def resolve_found(entry, current: str, progress, cancel) -> Plan:
     plan.genome_label = entry.key
     plan.position = entry.default_pos
     progress("Reading the list of tracks", 0.4)
-    g = gc.ucsc_tracks(entry.key, cancel=cancel)
+    g = gc.ucsc_tracks(entry.key, cancel=cancel,
+                       progress=_step(progress, "Reading the list of tracks", 0.4, 0.95))
     g.label = entry.title()
     hub = th.Hub(url=gc.API, name=entry.key, label=entry.title(),
                  long_label=entry.detail(), genomes=[g])
@@ -882,7 +1142,12 @@ def _after_resolve(win, plan: Plan | None, err: str) -> None:
     title = _title(plan.mode)
     for hub, g in plan.hubs:
         genome_open = bool(_current_genome_name(win)) and not g.assembly_hub
-        d = HubTracksDialog(win, hub, g, genome_open=genome_open, mode=plan.mode)
+        if plan.hub_ticked is not None:          # a Common genomes card
+            ticked = {t.url for t in g.data_tracks() if _file_key(t.url) in plan.hub_ticked}
+            d = HubTracksDialog(win, hub, g, genome_open=genome_open, mode=plan.mode,
+                                ticked=ticked, title=hub.label, action="Open")
+        else:
+            d = HubTracksDialog(win, hub, g, genome_open=genome_open, mode=plan.mode)
         if d.exec() != Dialog.DialogCode.Accepted:
             continue
         g = d.genome
@@ -904,13 +1169,17 @@ def _after_resolve(win, plan: Plan | None, err: str) -> None:
 
         def done(path, error: str) -> None:
             if error or path is None:
-                QMessageBox.warning(win, title,
-                                    f"Could not open the genome.\n\n{error}")
+                if error != "Cancelled." and ask_try_again(
+                        win, title, "Could not open the genome.", error):
+                    start()
                 return
             _open_genome_with_tracks(win, Path(path), plan)
 
-        run_with_progress(win, title, "Opening the genome",
-                          lambda p, c: _genome_and_tracks(url, plan.tracks, p, c), done)
+        def start() -> None:
+            run_with_progress(win, title, "Opening the genome",
+                              lambda p, c: _genome_and_tracks(url, plan.tracks, p, c), done)
+
+        start()
         return
     if plan.tracks:
         _add_tracks(win, plan.tracks, plan.position)
@@ -942,11 +1211,13 @@ def _open_genome_with_tracks(win, fasta: Path, plan: Plan) -> None:
             win.genomeRequested.emit(fasta)
         return
     stem = re.sub(r"[^\w.-]+", "_", plan.session_name or fasta.name).strip("_") or "web"
-    if wf.is_web_path(fasta) and plan.session_name:
-        # an online session: kept in its own folder, never in the cache (qian)
-        session = wsx.online_session_path(plan.session_name)
+    # a working session only (not in the Sessions list): a session is listed once
+    # the user saves it (qian 2026-12-09)
+    if wf.is_web_path(fasta):
+        # online: in its own folder, never in the cache (cleared at times)
+        session = wsx.working_session_path(plan.session_name or fasta.name)
     else:
-        session = fasta.with_name(f"{stem}{gt.SESSION_SUFFIX}" if plan.session_name
+        session = fasta.with_name(f"{stem}_browser{gt.SESSION_SUFFIX}" if plan.session_name
                                   else fasta.name + "_browser" + gt.SESSION_SUFFIX)
     tracks = [{"path": url, "name": st.get("label") or wf.url_name(url), "settings": st,
                "url": url} for url, st in plan.tracks]
@@ -1164,6 +1435,9 @@ def add_file_menu_action(win, menu, shortcut: bool = True):
     second.setToolTip("Track files, track hubs or UCSC links with hubs, by web address, "
                       "for the genome in front")
     second.setEnabled(bool(_current_genome_name(win)))
+    third = menu.addAction("Available online genomes…", lambda: available_genomes(win))
+    third.setToolTip("Every genome of the UCSC Genome Browser and its GenArk "
+                     "collection, by group, with favourites")
     if shortcut:
         act.setShortcut(QKeySequence("Ctrl+Shift+O"))
         second.setShortcut(QKeySequence("Ctrl+Alt+O"))
@@ -1171,8 +1445,17 @@ def add_file_menu_action(win, menu, shortcut: bool = True):
 
 
 def add_tracks_menu_action(panel, menu) -> None:
-    """Tracks › Add tracks from the web…"""
+    """Tracks › Add tracks from the web… and Available tracks…"""
     menu.addAction("Add tracks from the web…", lambda: add_tracks_from_web(panel))
+    act = menu.addAction("Available tracks…", lambda: available_tracks(panel))
+    act.setToolTip("Every track UCSC has for this genome (a UCSC or GenArk genome "
+                   "opened from the web), by group: tick to show, untick to hide")
+    try:
+        from genomebrowser.backends import genome_catalog as gc
+
+        act.setEnabled(gc.genome_source(genome_web_url(_window_of(panel))) is not None)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 # --------------------------------------------------------------------------- web genomes
@@ -1224,10 +1507,10 @@ def reopen_session_genome(session: Path, parent: QWidget | None = None) -> Path 
                              "from the web", lambda p, c: wg.open_genome(url, progress=p,
                                                                          cancel=c))
     if err or path is None:
-        if err != "Cancelled.":
-            QMessageBox.warning(parent, "Open session",
-                                f"Could not open the genome of {Path(session).name} "
-                                f"from the web.\n\n{err}")
+        if err != "Cancelled." and ask_try_again(
+                parent, "Open session",
+                f"Could not open the genome of {Path(session).name} from the web.", err):
+            return reopen_session_genome(session, parent)
         return None
     try:
         wsx.set_reference(Path(session), Path(path))
@@ -1350,3 +1633,124 @@ def _apply_sequence(pref, name: str, seq, error: str) -> None:
             canvas.viewport().update()
     except Exception:  # noqa: BLE001 - a Qt slot must not raise
         pass
+
+
+# --------------------------------------------------------------------------- download
+
+
+def track_url(t) -> str:
+    """The web address a track is read from ("" for a file on this computer)."""
+    u = (getattr(t, "settings", None) or {}).get("url") or ""
+    m = getattr(t, "web", None)
+    if not u and m is not None:
+        u = getattr(m, "url", "") or ""
+    if not u:
+        try:
+            u = wf.url_of(t.path) or ""
+        except Exception:  # noqa: BLE001
+            u = ""
+    return wf.as_url(u) if u else ""
+
+
+def _whole_copy(url: str, size: int | None) -> Path | None:
+    """The cached copy of ``url`` when it holds the whole file already."""
+    p = wf.mirror_path(url)
+    try:
+        parts = p.with_name(p.name + ".gbweb.parts")
+        if size and p.is_file() and p.stat().st_size == size and not parts.exists():
+            return p
+        if parts.exists():
+            meta = json.loads(wf.meta_path(p).read_text(encoding="utf-8"))
+            m = wf.Mirror(p, meta)
+            if m.complete:
+                return p
+    except (OSError, ValueError, KeyError):
+        pass
+    return None
+
+
+def _index_of(url: str) -> Path | None:
+    """The index downloaded beside the mirror (BAM / VCF / tabix), if any."""
+    try:
+        meta = json.loads(wf.meta_path(wf.mirror_path(url)).read_text(encoding="utf-8"))
+        ip = meta.get("index")
+        return Path(ip) if ip and Path(ip).is_file() else None
+    except (OSError, ValueError):
+        return None
+
+
+def download_track(panel, i: int) -> None:
+    """Track menu › Download to this computer… (qian 2026-12-09): the whole file
+    (and its index) into a folder the user picks; the track then reads that copy."""
+    from PySide6.QtWidgets import QFileDialog
+
+    title = "Download to this computer"
+    try:
+        t = panel.canvas.tracks[i]
+        url = track_url(t)
+        if not url:
+            return
+        got, err = run_and_wait(panel, title, "Asking the server for the size",
+                                lambda p, c: wf.probe(url))
+        if err:
+            if err != "Cancelled.":
+                QMessageBox.warning(panel, title, f"Could not reach the file.\n\n{err}")
+            return
+        size = (got or {}).get("size")
+        start = QSettings().value("web/download_dir", "") or str(Path.home() / "Downloads")
+        folder = QFileDialog.getExistingDirectory(panel, title, start)
+        if not folder:
+            return
+        QSettings().setValue("web/download_dir", folder)
+        name = wf.url_name(url)
+        dest = Path(folder) / name
+        how = f" ({wg.size_text(size)})" if size else " (size not known)"
+        q = f"Download {name}{how} to {folder}?"
+        if dest.exists():
+            q += f"\n\n{name} is there already and will be replaced."
+        if QMessageBox.question(panel, title, q) != QMessageBox.StandardButton.Yes:
+            return
+        index = _index_of(url)
+
+        def work(progress, cancel) -> Path:
+            have = _whole_copy(url, size)
+            if have is not None:
+                import shutil
+
+                progress("Copying the file already downloaded", 0.5)
+                shutil.copyfile(have, dest)
+            else:
+                def on(done: int, total: int) -> None:
+                    total = total or size or 0
+                    text = (f"{wg.size_text(done)} of {wg.size_text(total)}" if total
+                            else wg.size_text(done))
+                    progress(text, done / total if total else 0.0)
+
+                wf.download(url, dest, progress=on, cancel=cancel)
+            if index is not None:
+                import shutil
+
+                shutil.copyfile(index, dest.with_name(dest.name + index.suffix))
+            return dest
+
+        def done(path, error: str) -> None:
+            if error or path is None:
+                QMessageBox.warning(panel, title, f"The download stopped.\n\n{error}")
+                return
+            _use_local_copy(panel, t, Path(path))
+
+        run_with_progress(panel, title, f"Downloading {name}", work, done)
+    except Exception as exc:  # noqa: BLE001 - a Qt slot must not raise
+        QMessageBox.warning(panel, title, f"Something went wrong.\n\n{exc}")
+
+
+def _use_local_copy(panel, t, path: Path) -> None:
+    """The track reads the downloaded file from now on (same name and settings)."""
+    tracks = panel.canvas.tracks
+    if t not in tracks:
+        return
+    i = tracks.index(t)
+    st = {k: v for k, v in (t.settings or {}).items() if k not in ("url", "index_url")}
+    st.setdefault("label", t.name)
+    panel._remove_tracks([i])  # noqa: SLF001
+    panel._load_tracks([path], [st], remember=True)  # noqa: SLF001

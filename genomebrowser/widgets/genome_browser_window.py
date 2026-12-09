@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import gc
 import json
+import re
 import time
 from pathlib import Path
 
@@ -34,6 +35,7 @@ from PySide6.QtWidgets import (
 )
 
 from genomebrowser.widgets.contig_view import ContigViewPanel
+from genomebrowser.widgets.common import menu_name
 
 _GEOMETRY_KEY = "genome_browser/geometry"
 RECENT_KEY = "genome_browser/recent"        # session files, last used first
@@ -116,6 +118,11 @@ def session_reference(session: Path) -> Path | None:
     return Path(ref) if ref and Path(ref).is_file() else None
 
 
+# files that are never a genome, though an older version let one be opened as one
+_NOT_GENOMES = (".npz", ".bam", ".bai", ".bw", ".bigwig", ".bb", ".bigbed", ".vcf",
+                ".vcf.gz", ".gff", ".gff3", ".gtf", ".bed", ".rvgb", ".rvmap")
+
+
 def is_working_session(path: Path) -> bool:
     """The genome's own ``<fasta>_browser.rvgb``: the file a genome opened on its own
     keeps its tracks in while it is open, not a session the user saved (the Sessions
@@ -125,7 +132,12 @@ def is_working_session(path: Path) -> bool:
     from genomebrowser.backends import genome_tracks as gt
 
     name = Path(path).name
-    return bool(re.fullmatch(r".+_browser(_\d+)?" + re.escape(gt.SESSION_SUFFIX), name))
+    if re.fullmatch(r".+_browser(_\d+)?" + re.escape(gt.SESSION_SUFFIX), name):
+        return True
+    # an online session an earlier version made by itself on opening a web genome
+    from genomebrowser.backends import web_sessions as wsx
+
+    return wsx.is_auto_session(Path(path))
 
 
 def session_for(path: Path, parent: QWidget | None = None,
@@ -1277,6 +1289,7 @@ class GenomeBrowserWindow(QMainWindow):
             act = QAction(title, self)
             act.setShortcut(QKeySequence(keys))
             act.setMenuRole(QAction.MenuRole.NoRole)
+            act.setData(key)
             act.triggered.connect(lambda _on=False, k=key: self.press_rail_page(k))
             self.addAction(act)
             self.rail_actions.append(act)
@@ -1305,7 +1318,10 @@ class GenomeBrowserWindow(QMainWindow):
         side.setToolTipsVisible(True)
         rail = self._front_rail()
         for act in self.rail_actions:
-            act.setEnabled(rail is not None)
+            hidden = rail is not None and rail.page_hidden(str(act.data()))
+            act.setEnabled(rail is not None and not hidden)
+            if hidden:
+                act.setToolTip("Shown for a genome opened from the web")
             side.addAction(act)
         menu.addSeparator()
         menu.addAction(self.unload_action)
@@ -1620,8 +1636,11 @@ class GenomeBrowserWindow(QMainWindow):
 
             if _wf.is_web_path(self.reference):
                 # a web genome: an online session, kept out of the web cache
+                # named after the genome it was opened as (Human (hg38))
+                name = re.sub(r"_browser(_\d+)?$", "", self.session.stem) \
+                    if self.session.parent == _wsx.online_dir() else ""
                 start = _wsx.unique_path(_wsx.online_session_path(
-                    f"{self.reference.name}_session"))
+                    name or f"{self.reference.name}_session"))
             path, _ = QFileDialog.getSaveFileName(self, "Save Session", str(start),
                                                   self._SESSION_FILTER)
         if not path:
@@ -1638,6 +1657,9 @@ class GenomeBrowserWindow(QMainWindow):
         except OSError as exc:
             QMessageBox.warning(self, "Save Session", f"Could not save {out.name}.\n\n{exc}")
             return None
+        from genomebrowser.backends import web_sessions as _wsx2
+
+        _wsx2.forget_auto(out)          # saved by the user: listed again
         self.session = out
         panel._path = out
         remember_session(out)
@@ -1675,22 +1697,33 @@ class GenomeBrowserWindow(QMainWindow):
             head = menu.addAction("Open in this window")
             head.setEnabled(False)
             for t in tabs:
-                a = menu.addAction(t.reference.name, lambda t_=t: self.activate(t_))
+                a = menu.addAction(menu_name(menu, t.reference.name),
+                                   lambda t_=t: self.activate(t_))
                 a.setToolTip(str(t.session))
         open_sessions = {t.session for t in tabs}
-        recent = [p for p in recent_sessions() if session_reference(p) is not None]
+        open_refs = {t.reference for t in tabs}
+        # one line per genome (several sessions of one genome: the latest), and only
+        # genomes (a coverage cache once opened as a "genome" is left out)
+        recent: list[tuple[Path, Path]] = []
+        seen: set[Path] = set()
+        for p in recent_sessions():
+            ref = session_reference(p)
+            if ref is None or ref in seen or ref.name.lower().endswith(_NOT_GENOMES):
+                continue
+            seen.add(ref)
+            recent.append((p, ref))
         if recent:
             menu.addSeparator()
             head = menu.addAction("Recent genomes")
             head.setEnabled(False)
-            for sess in recent:
-                ref = session_reference(sess)
+            for sess, ref in recent:
                 # a genome opened on its own opens on its own again (no old tracks)
                 target = ref if is_working_session(sess) else sess
-                a = menu.addAction(ref.name, lambda s_=target: self.genomeRequested.emit(s_))
+                a = menu.addAction(menu_name(menu, ref.name),
+                                   lambda s_=target: self.genomeRequested.emit(s_))
                 a.setToolTip(str(ref))
                 a.setCheckable(True)
-                a.setChecked(sess in open_sessions)
+                a.setChecked(sess in open_sessions or ref in open_refs)
 
     def open_session(self) -> None:
         """Show the window, then load (the first fit uses the real window width)."""

@@ -51,7 +51,10 @@ class GffFeature:
         if "Name" not in self.attributes and self.attributes.get("Target"):
             # a protein / EST aligned to the genome (miniprot): named after it
             return str(self.attributes["Target"]).split()[0]
-        for key in ("Name", "ID", "gene", "locus_tag", "product"):
+        for key in ("Name", "ID", "gene", "locus_tag", "product",
+                    # GTF: the gene's name, else the IDs (a UCSC GTF line has no
+                    # Name or ID; every transcript was called "transcript")
+                    "gene_name", "transcript_name", "transcript_id", "gene_id"):
             if key in self.attributes:
                 return self.attributes[key]
         return self.feature_type

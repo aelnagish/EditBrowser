@@ -492,7 +492,9 @@ def test_rail_folds_hides_and_picks_the_density_track(qapp, genome):
     assert not r.genome.body.isVisible() and r.tracks_section.body.isVisible()
     r.genome.set_open(True)
     assert panel._side_btn.isHidden() and r.isVisible() and not panel._side.isVisible()
-    assert r.side_tabs.names == ["Browse", "Bookmarks", "Display", "Find", "Curate", "Team"]
+    assert r.side_tabs.names == ["Browse", "Bookmarks", "Display", "Find", "Curate", "Team",
+                                 "Online"]
+    assert r.page_hidden("online")         # a local genome: no Online tab
     r.show_page("browse")
     r.side_tabs.currentClicked.emit()
     assert r.folded and not r._stack.isVisible() and r.side_tabs.isVisible()

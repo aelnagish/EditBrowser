@@ -73,7 +73,105 @@ _URL_RE = re.compile(r"^(https?|ftp):/+", re.I)
 
 
 class WebError(OSError):
-    """A web file could not be fetched (no network, not found, refused…)."""
+    """A web file could not be fetched (no network, not found, refused…). Its text
+    is plain words for people; ``kind`` says which ("offline", "no_server",
+    "slow", "unreachable", "missing", "refused", "server", "" for others) and
+    ``detail`` keeps the system's own words (for the errors log)."""
+
+    def __init__(self, text: str = "", *, kind: str = "", detail: str = "") -> None:
+        super().__init__(text)
+        self.kind = kind
+        self.detail = detail
+
+    def __str__(self) -> str:
+        return str(self.args[0]) if self.args else ""
+
+    @property
+    def offline(self) -> bool:
+        return self.kind == "offline"
+
+
+CONNECTION_KINDS = ("offline", "no_server", "slow", "unreachable")
+OFFLINE_TEXT = ("No internet connection. Check your connection and try again. "
+                "Genomes and tracks already kept on this computer still open.")
+
+
+def _name_lookup_failed(exc: BaseException) -> bool:
+    import socket
+
+    seen = 0
+    while exc is not None and seen < 5:
+        seen += 1
+        if isinstance(exc, socket.gaierror):
+            return True
+        text = str(exc).lower()
+        if any(w in text for w in ("nodename nor servname", "name or service not known",
+                                   "temporary failure in name resolution",
+                                   "getaddrinfo failed", "no address associated")):
+            return True
+        reason = getattr(exc, "reason", None)          # urllib's URLError
+        exc = reason if isinstance(reason, BaseException) else exc.__cause__
+    return False
+
+
+_online_check: list = [0.0, None]
+
+
+def internet_up() -> bool:
+    """Can this computer look up well-known web names? (Kept for 20 seconds.)"""
+    import socket
+
+    now = time.monotonic()
+    if _online_check[1] is not None and now - _online_check[0] < 20:
+        return _online_check[1]
+    up = False
+    for host in ("s3.amazonaws.com", "www.ncbi.nlm.nih.gov", "github.com"):
+        try:
+            socket.getaddrinfo(host, 443)
+            up = True
+            break
+        except OSError:
+            continue
+    _online_check[:] = [now, up]
+    return up
+
+
+def connection_error(host: str, exc: BaseException) -> WebError:
+    """Plain words for a request that never got an answer (qian 2026-12-09: the raw
+    "[Errno 8] nodename nor servname provided" meant nothing)."""
+    import errno
+    import socket
+
+    host = host or "the server"
+    detail = f"{host}: {exc}"
+    no_net = (errno.ENETUNREACH, errno.ENETDOWN, getattr(errno, "EHOSTUNREACH", -1))
+    if getattr(exc, "errno", None) in no_net or "network is unreachable" in str(exc).lower():
+        return WebError(OFFLINE_TEXT, kind="offline", detail=detail)
+    if _name_lookup_failed(exc):
+        if not internet_up():
+            return WebError(OFFLINE_TEXT, kind="offline", detail=detail)
+        return WebError(f"The server {host} could not be found. Check the address, or "
+                        "try again later.", kind="no_server", detail=detail)
+    if isinstance(exc, (TimeoutError, socket.timeout)) or "timed out" in str(exc).lower():
+        return WebError(f"The server {host} did not answer in time. Your connection "
+                        "may be slow, or the server busy; try again later.",
+                        kind="slow", detail=detail)
+    if isinstance(exc, ssl.SSLError) or "certificate" in str(exc).lower():
+        return WebError(f"A secure connection to {host} could not be made (its "
+                        "certificate could not be checked).", kind="unreachable",
+                        detail=detail)
+    return WebError(f"Could not connect to {host}. Check your connection and try "
+                    "again.", kind="unreachable", detail=detail)
+
+
+def as_web_error(exc: BaseException, url: str = "") -> BaseException:
+    """``exc`` in plain words when it is a connection problem (else ``exc``)."""
+    if isinstance(exc, WebError):
+        return exc
+    if isinstance(exc, (OSError, http.client.HTTPException)):
+        host = urllib.parse.urlsplit(as_url(url)).hostname if url else ""
+        return connection_error(host or "", exc)
+    return exc
 
 
 class WebNotReady(OSError):
@@ -430,7 +528,7 @@ def _request_direct(url: str, headers: dict | None = None, method: str = "GET"):
             except (http.client.HTTPException, OSError) as exc:
                 _drop_connection(conn)
                 if attempt:
-                    raise WebError(f"Cannot reach {u.hostname}: {exc}") from exc
+                    raise connection_error(u.hostname or "", exc) from exc
         assert resp is not None
         if resp.status in (301, 302, 303, 307, 308):
             loc = resp.getheader("Location") or ""
@@ -455,11 +553,20 @@ def _status_error(resp, url: str) -> WebError:
         resp.read()
     except Exception:  # noqa: BLE001
         pass
-    if resp.status == 404:
-        return WebError(f"Not found on the server: {url}")
+    name = url_name(url)
+    host = urllib.parse.urlsplit(as_url(url)).hostname or "the server"
+    detail = f"HTTP {resp.status} {resp.reason}: {url}"
+    if resp.status in (404, 410):
+        return WebError(f"{name} is not on the server (it may have moved or been "
+                        "removed).", kind="missing", detail=detail)
     if resp.status in (401, 403):
-        return WebError(f"The server refused access (HTTP {resp.status}): {url}")
-    return WebError(f"HTTP {resp.status} {resp.reason}: {url}")
+        return WebError(f"The server refused access to {name}.", kind="refused",
+                        detail=detail)
+    if resp.status == 429:
+        return WebError(f"The server {host} asks to slow down; try again in a minute.",
+                        kind="server", detail=detail)
+    return WebError(f"The server {host} had a problem sending {name} (error "
+                    f"{resp.status}); try again later.", kind="server", detail=detail)
 
 
 def probe(url: str) -> dict:
@@ -533,9 +640,12 @@ def fetch_text(url: str, limit: int = 32 * 1024 ** 2) -> str:
     """A small text file (hub.txt, trackDb.txt…), whole."""
     url = as_url(url)
     if url.lower().startswith("ftp:"):
-        with urllib.request.urlopen(url, timeout=TIMEOUT,  # noqa: S310
-                                    context=_ssl_context()) as fh:
-            data = fh.read(limit + 1)
+        try:
+            with urllib.request.urlopen(url, timeout=TIMEOUT,  # noqa: S310
+                                        context=_ssl_context()) as fh:
+                data = fh.read(limit + 1)
+        except OSError as exc:
+            raise as_web_error(exc, url) from exc
     else:
         resp, final = _request(url)
         if resp.status != 200:
@@ -577,8 +687,11 @@ def download(url: str, dest: Path, *, progress: Callable[[int, int], None] | Non
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_name(dest.name + ".part")
     if url.lower().startswith("ftp:"):
-        fh = urllib.request.urlopen(url, timeout=TIMEOUT,  # noqa: S310
-                                    context=_ssl_context())
+        try:
+            fh = urllib.request.urlopen(url, timeout=TIMEOUT,  # noqa: S310
+                                        context=_ssl_context())
+        except OSError as exc:
+            raise as_web_error(exc, url) from exc
         total = int(fh.headers.get("Content-Length") or 0)
         close = fh.close
     else:
@@ -617,12 +730,14 @@ def download(url: str, dest: Path, *, progress: Callable[[int, int], None] | Non
                     progress(done, total)
             if unz is not None:
                 out.write(unz.flush())
-    except BaseException:
+    except BaseException as exc:
         close()
         try:
             part.unlink()
         except OSError:
             pass
+        if isinstance(exc, (TimeoutError, ConnectionError, http.client.HTTPException)):
+            raise as_web_error(exc, url) from exc       # cut off on the way
         raise
     close()
     os.replace(part, dest)
@@ -1154,8 +1269,8 @@ def open_mirror(url: str, kind: str, *, index_url: str | None = None,
                 got = dest
                 break
             except WebError as exc:
-                if str(exc) == "Cancelled.":
-                    raise
+                if str(exc) == "Cancelled." or exc.kind in CONNECTION_KINDS:
+                    raise                # no network: not a missing index
                 errors.append(str(exc))
         if got is None:
             raise WebError(f"No index found for {url_name(url)} (looked for "

@@ -98,7 +98,7 @@ def _open_in_pieces(url, kind, progress, cancel) -> Path:
             try:
                 got = wf.probe(_with_suffix(url, suffix))
             except wf.WebError as exc:
-                if str(exc).startswith("Not found") or "HTTP 4" in str(exc):
+                if exc.kind in ("missing", "refused") or "HTTP 4" in exc.detail:
                     raise _Whole(f"No {suffix} index on the server.") from exc
                 raise
             if not got.get("size"):

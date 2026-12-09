@@ -83,6 +83,7 @@ SHORTCUTS: list[tuple[str, str, list[tuple[str, tuple[str, ...]]]]] = [
         ("Find tab", ("Ctrl+4",)),
         ("Curate tab", ("Ctrl+5",)),
         ("Team tab", ("Ctrl+6",)),
+        ("Online tab (a genome opened from the web)", ("Ctrl+7",)),
         ("Fold the panel to its tabs, or open it (the tab in front, or its key)",
          ("Click",)),
         ("Next or previous tab (over the tabs)", ("Wheel",)),
@@ -1674,11 +1675,25 @@ MANUAL.append(("Open files from the web", "File › Open genome from the web… 
      "address, tracks, place it opens at, colour and icon (one of the built-in icons or "
      "your own SVG or PNG picture); the + card adds a genome, filled in from the "
      "address you typed. Restore the original list goes back to the list the app "
-     "came with. Under All genomes, search every genome UCSC offers (its own "
-     "browser genomes and about 55,000 GenArk assemblies) by name, species, "
-     "assembly or accession; double-click one (or press Return) to open it and tick "
-     "its tracks. Tracks UCSC keeps only in its database are grey; open those on "
-     "the UCSC site. The list is fetched once and read again weekly. "
+     "came with. "
+     "File › Available online genomes… (or Browse all genomes… beside Common "
+     "genomes) lists every genome UCSC offers (its own browser genomes and about "
+     "55,000 GenArk assemblies), fetched once and read again weekly; search by "
+     "name, species, assembly or accession, and open one to tick its tracks. "
+     "Tracks UCSC keeps as tables in its database are read through UCSC's data "
+     "service, one sequence at a time; the ones the app cannot read are grey under "
+     "Not supported (hover one for why). It shows them all "
+     "as a table by group (UCSC browser genomes, the Vertebrate Genomes Project (VGP) "
+     "assemblies, each GenArk clade, Favourites): click ☆ "
+     "to keep a genome under Favourites, right-click to make it a Common genomes "
+     "card. Tracks › Available tracks… lists every track UCSC has for the UCSC or "
+     "GenArk genome in front, by group, with the shown ones ticked: tick to show, "
+     "untick to hide. A track read from the web says \"Online\" under its name; "
+     "right-click it and choose Download to this computer… to keep the whole file "
+     "(and its index) in a folder: the track then reads that copy. "
+     "The same list is the Online tab of the side panel (⌘7), "
+     "which shows only while the genome in front was opened from the web: ticking "
+     "a track there shows it at once, unticking hides it. "
      "Add tracks takes several addresses at once: "
      "paste many (one per line, or separated by spaces or commas) or select several "
      "under Recent with Shift or ⌘-click."),

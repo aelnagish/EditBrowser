@@ -6461,9 +6461,13 @@ class GenomeTracksMixin:
                 note = f"depth max {peak:,.0f}"
         elif self.model is not None:
             n = t.count(self.model.ref_id)
-            note = f"{n:,} features" if n else "none on this sequence"
+            note = (f"{n:,} feature" + ("" if n == 1 else "s")) if n \
+                else "none on this sequence"
             if _is_gene_edit(t):
                 note = f"Editing, {note}"
+        if _is_online(t):
+            # read from the web (qian 2026-12-09); right-click downloads it
+            note = f"{ONLINE}; {note}" if note else ONLINE
         return note
 
     def _paint_label_block(self, p: QPainter, t, top: float, h: int, spec, font, small, *,
@@ -6522,9 +6526,21 @@ class GenomeTracksMixin:
                 lines = note.split("; ", 1)
             for j, text in enumerate(lines):
                 yy = y_ + 11 * j
+                x0 = 6.0
+                if text.startswith(ONLINE):
+                    # "Online" in bold (qian 2026-12-09), the rest as before
+                    bold = QFont(small)
+                    bold.setBold(True)
+                    p.setFont(bold)
+                    p.drawText(QRectF(x0, yy, self.label_w - 10, 12),
+                               Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                               ONLINE)
+                    x0 += QFontMetrics(bold).horizontalAdvance(ONLINE)
+                    p.setFont(small)
+                    text = text[len(ONLINE):]
                 text = fm_small.elidedText(text, Qt.TextElideMode.ElideRight,
-                                           int(room(yy + 1, yy + 11)))
-                p.drawText(QRectF(6, yy, self.label_w - 10, 12),
+                                           int(room(yy + 1, yy + 11) - (x0 - 6)))
+                p.drawText(QRectF(x0, yy, max(0.0, self.label_w - 4 - x0), 12),
                            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
         if samples:
             # sample names beside their rows
@@ -7594,7 +7610,10 @@ class GenomeTracksMixin:
             if self.model is not None and x1 - x0 >= 4:
                 a, b = max(0, self.bp_at(x0)), self.bp_at(x1)
                 self._paint_ruler_edges(p, x0, x1, a + 1, b)
-        if self._track_drag is not None and self._track_drop is not None and self._extra_spans:
+        if self._track_drag is not None and self._track_drop is not None and \
+                self._extra_spans and not getattr(self, "_pinned_pass", False):
+            # (once: the pinned rows' pass paints in unscrolled page y, so a second
+            # line showed a few pixels off, through a track's name; qian 2026-12-09)
             spans = self._extra_spans
             k = self._track_drop
             y = spans[k][0] if k < len(spans) else spans[-1][0] + spans[-1][1]
@@ -7606,7 +7625,8 @@ class GenomeTracksMixin:
             for i in moving:
                 top, hh = spans[i]
                 p.fillRect(QRectF(0, top, self.label_w - 1, hh - 1), QColor(31, 95, 191, 25))
-            p.fillRect(QRectF(0, y - 1.5, self.viewport().width(), 3), QColor("#1f5fbf"))
+            # in the gap between the tracks, above the next one's name
+            p.fillRect(QRectF(0, y - 3, self.viewport().width(), 2.5), QColor("#1f5fbf"))
 
 
 class _RegionChip(QWidget):
@@ -7653,3 +7673,25 @@ class _RegionChip(QWidget):
         if self.label.text() != text:
             self.label.setText(text)
             self.adjustSize()
+
+
+ONLINE = "Online"        # the name cell's word for a track read from the web
+
+
+def _is_online(t) -> bool:
+    """A track read from a web address (not a file on this computer)."""
+    try:
+        if getattr(t, "web", None) is not None or (getattr(t, "settings", None) or {}).get("url"):
+            return True
+        hit = getattr(t, "_online_path", None)
+        if hit is None or hit[0] != str(t.path):
+            from genomebrowser.backends import web_files as wf
+
+            hit = (str(t.path), bool(wf.is_web_path(t.path)))
+            try:
+                t._online_path = hit
+            except Exception:  # noqa: BLE001 - a track without a __dict__
+                pass
+        return hit[1]
+    except Exception:  # noqa: BLE001 - only a label
+        return False

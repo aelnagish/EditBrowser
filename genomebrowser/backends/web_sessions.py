@@ -139,3 +139,72 @@ def set_reference(path: Path, reference: Path) -> None:
     data["reference"] = str(reference)
     Path(path).write_text(json.dumps(data, indent=1), encoding="utf-8")
     _cache.pop(str(path), None)
+
+
+# --------------------------------------------------------------------------- not saved
+# Opening a web genome makes a working session (``<name>_browser.rvgb``), which the
+# Sessions list leaves out; a session is listed once the user saves it (qian
+# 2026-12-09: "only save as a session when save"). Online sessions made by opening
+# a genome before that change are kept on disk but counted as working ones too.
+
+AUTO_KEY = "web/auto_online_sessions"
+_auto: set[str] | None = None
+
+
+def working_session_path(name: str) -> Path:
+    """``<online folder>/<name>_browser.rvgb``: where an opened web genome keeps its
+    tracks until the user saves a session."""
+    from .genome_tracks import SESSION_SUFFIX
+
+    folder = online_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder / f"{safe_name(name)}_browser{SESSION_SUFFIX}"
+
+
+def _settings():
+    from PySide6.QtCore import QSettings
+
+    return QSettings()
+
+
+def hide_earlier_auto_sessions() -> None:
+    """Once: the online sessions an earlier version made by itself on opening a
+    genome (all the online folder held then) count as working sessions."""
+    global _auto
+    try:
+        st = _settings()
+        if st.value(AUTO_KEY) is not None:
+            return
+        from .genome_tracks import SESSION_SUFFIX
+
+        folder = online_dir()
+        found = sorted(str(p) for p in folder.glob(f"*{SESSION_SUFFIX}")
+                       if not p.name.endswith(f"_browser{SESSION_SUFFIX}")) \
+            if folder.is_dir() else []
+        st.setValue(AUTO_KEY, json.dumps(found))
+        _auto = set(found)
+    except Exception:  # noqa: BLE001 - never stops the Sessions list
+        pass
+
+
+def is_auto_session(path: Path) -> bool:
+    global _auto
+    if _auto is None:
+        try:
+            raw = _settings().value(AUTO_KEY)
+            _auto = set(json.loads(raw)) if raw else set()
+        except Exception:  # noqa: BLE001
+            _auto = set()
+    return str(Path(path)) in _auto
+
+
+def forget_auto(path: Path) -> None:
+    """The user saved over one of them: it is theirs now, listed again."""
+    global _auto
+    if not is_auto_session(path):
+        return
+    _auto.discard(str(Path(path)))
+    try:
+        _settings().setValue(AUTO_KEY, json.dumps(sorted(_auto)))
+    except Exception:  # noqa: BLE001
+        pass
