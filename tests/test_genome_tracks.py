@@ -1270,3 +1270,27 @@ def test_decoded_reads_of_all_bam_tracks_share_one_memory_budget():
     a.clear()
     b.clear()
     assert pool.total == 0
+
+
+def test_packed_reads_count_at_their_size_until_drawn():
+    """Compiled tiles keep reads packed (~400 bytes for a 150 bp read) and make Python
+    objects only for the reads drawn. Counting every read as an object filled the
+    shared budget at a third of it: eight RNA-seq tracks then dropped and re-read the
+    same tiles on every zoom step (zooming took 160 ms a step instead of 40)."""
+    n = 1000
+    starts = np.arange(n, dtype=np.int64) * 10
+    cols = (starts, starts + 150, np.zeros(n, np.int64), np.full(n, 60, np.int64))
+    reads = gt._LazyReads(None, cols)
+    packed = gt._reads_bytes(reads)
+    assert packed == n * (gt._LAZY_READ_BYTES + 2 * 150)
+    assert packed < 0.5 * (700 * n + 2 * 150 * n)          # the old count
+    pool = gt._ReadMemory(budget=10**9)
+    cache = gt._WindowCache(size=10, pool=pool)
+    cache.put(("t", 0), (reads, False))
+    assert pool.total == packed
+    for k in range(200):                                   # drawn: objects made
+        reads._memo[k] = object()
+    assert cache.get(("t", 0))[0] is reads
+    assert pool.total == packed + 200 * gt._ITEM_BYTES
+    cache.clear()
+    assert pool.total == 0

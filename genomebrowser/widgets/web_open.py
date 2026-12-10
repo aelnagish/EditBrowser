@@ -1903,8 +1903,8 @@ class _PartFetch:
         self.known: set[int] = set()
         self.busy = False
         self.failed_at = 0.0
-        self.buf = bytearray(b"N" * entry.length)
-        self.current = wg.PartRef(self.buf.decode("ascii"), (), self.want)
+        self.buf = None              # made by the worker when the first part comes
+        self.current = wg.PartRef("N" * entry.length, (), self.want)
 
     def want(self, start: int, end: int, ahead: int = 0) -> None:
         import threading
@@ -1968,6 +1968,8 @@ class _PartFetch:
                     self._emit(None, str(exc) or type(exc).__name__)
                     break
                 piece = seq.encode("ascii", "replace")[:b - a]
+                if self.buf is None:
+                    self.buf = bytearray(b"N") * n
                 self.buf[a:a + len(piece)] = piece
                 with self.lock:
                     self.known.update(run)
@@ -2045,7 +2047,14 @@ def _view_bases(pref) -> None:
         if span is None or span[1] - span[0] > VIEW_BASES_SPAN:
             return
         a, b = span
-        ref.want(a, b, ahead=max(wg.PART_BLOCK, (b - a) // 2))
+        # Each landing part is posted as a new copy of the whole chromosome (tens of
+        # ms holding the interpreter, a hitch while scrolling). So when the view
+        # (and half a view either side) misses bases, ask for two views either side
+        # at once, at least 8 blocks: one post per few views scrolled, not per block.
+        half = (b - a) // 2
+        if ref.is_known(max(0, a - half), min(len(ref), b + half)):
+            return
+        ref.want(a, b, ahead=max(8 * wg.PART_BLOCK, 2 * (b - a)))
     except Exception:  # noqa: BLE001 - a Qt slot must not raise
         pass
 
@@ -2074,9 +2083,16 @@ def _apply_sequence(pref, name: str, seq, error: str) -> None:
         if canvas.model is mdl:
             for t in getattr(canvas, "tracks", None) or []:
                 getattr(t, "__dict__", {}).pop("_flag_cache", None)   # checks re-read
-            fn = getattr(canvas, "_tracks_changed", None)
-            if fn is not None:
-                fn()
+            B = wg.PART_BLOCK
+            came = sorted(set(seq.known) - set(getattr(old, "known", ()) or ()))
+            part = getattr(canvas, "_reference_parts_changed", None)
+            if part is not None and isinstance(old, wg.PartRef) and came:
+                # only the tiles over the parts that came are made again
+                part([(i * B, (i + 1) * B) for i in came])
+            else:
+                fn = getattr(canvas, "_tracks_changed", None)
+                if fn is not None:
+                    fn()
             canvas.viewport().update()
     except Exception:  # noqa: BLE001 - a Qt slot must not raise
         pass
