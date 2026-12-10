@@ -1834,6 +1834,10 @@ def _strand_from_pysam(aln) -> int:
     return 2
 
 
+_LAZY_READ_BYTES = 150    # a packed read's record and arrays, besides its bases
+_ITEM_BYTES = 700         # a read made into a Python object (and what is drawn from it)
+
+
 def _reads_bytes(items, starts=None, ends=None) -> int:
     """About how much memory a list of reads takes: ~700 bytes each (the read, its
     record and what is worked out from it) plus ~2 bytes per aligned base (bases and
@@ -1841,6 +1845,17 @@ def _reads_bytes(items, starts=None, ends=None) -> int:
     n = len(items) if items is not None else 0
     if not n:
         return 0
+    memo = getattr(items, "_memo", None)
+    if memo is not None and starts is None:
+        # a compiled tile (_LazyReads): its reads stay packed records (measured ~400
+        # bytes for a 150 bp read, bases and qualities included) until drawn; only
+        # the reads made into Python objects (``_memo``) take the full ~700 more.
+        # Counting every read at 700 filled the budget at about a third of it, so
+        # eight RNA-seq tracks dropped and re-read their tiles on every zoom step.
+        cols = items.cols
+        if cols is not None and len(cols[0]) == n:
+            return (_LAZY_READ_BYTES * n + 2 * int(np.subtract(cols[1], cols[0]).sum())
+                    + _ITEM_BYTES * len(memo))
     if starts is None:
         cols = getattr(items, "cols", None)
         if cols is not None and len(cols[0]) == n:
@@ -1908,6 +1923,7 @@ class _WindowCache:
         self.pool = pool
         self._ticks: dict = {}
         self._bytes: dict = {}
+        self._memo_seen: dict = {}
         self._lock = pool.lock if pool is not None else threading.RLock()
         if pool is not None:
             with self._lock:
@@ -1924,10 +1940,28 @@ class _WindowCache:
         with self._lock:
             if key in self._data:
                 self._data.move_to_end(key)
+                value = self._data[key]
                 if self.pool is not None:
                     self._ticks[key] = self.pool.tick()
-                return self._data[key]
+                    self._recount(key, value)
+                return value
             return None
+
+    def _recount(self, key, value) -> None:
+        """A compiled tile grows as its reads are drawn (Python objects made): keep
+        its share of the pool up to date (the next put lets go of the oldest)."""
+        try:
+            items = value[0]
+            memo = items._memo
+        except (AttributeError, TypeError, IndexError, KeyError):
+            return
+        seen = self._memo_seen.get(key, 0)
+        grown = len(memo) - seen
+        if grown > 64:
+            b = grown * _ITEM_BYTES
+            self._memo_seen[key] = len(memo)
+            self._bytes[key] = self._bytes.get(key, 0) + b
+            self.pool.total += b
 
     def _drop(self, key) -> None:
         gone = self._data.pop(key, None)
@@ -1935,6 +1969,7 @@ class _WindowCache:
             return
         self._reads -= self._weight(gone)
         self._ticks.pop(key, None)
+        self._memo_seen.pop(key, None)
         b = self._bytes.pop(key, 0)
         if self.pool is not None:
             self.pool.total -= b
@@ -1956,6 +1991,9 @@ class _WindowCache:
                 except (TypeError, IndexError, KeyError):
                     b = 0
                 self._bytes[key] = b
+                memo = getattr(value[0] if isinstance(value, tuple) and value else None,
+                               "_memo", None)
+                self._memo_seen[key] = len(memo) if memo is not None else 0
                 self._ticks[key] = self.pool.tick()
                 self.pool.total += b
             while len(self._data) > 1 and (

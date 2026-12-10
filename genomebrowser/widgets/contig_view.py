@@ -5929,8 +5929,15 @@ class ContigViewPanel(QWidget):
                           [t.get("settings", {}) for t in session.get("tracks", [])],
                           remember=False)
         if self._contig.count():
-            self._on_contig_changed(0)
             locus = gt.parse_locus(session.get("locus", "") or "")
+            # start on the saved place's sequence: the first one used to be read
+            # (a whole chromosome from the FASTA, or a web genome's) and then left
+            i = self._contig.findData(locus[0]) if locus else -1
+            if i > 0:
+                self._contig.blockSignals(True)
+                self._contig.setCurrentIndex(i)
+                self._contig.blockSignals(False)
+            self._on_contig_changed(max(0, i))
             if locus:
                 self._goto.setText(session["locus"])
                 self._go_to()
@@ -8054,7 +8061,14 @@ class ContigViewPanel(QWidget):
         self._rail.set_view(m.ref_id, a, b)
         self._nav_flags()
         self._nav_density()
-        self._nav_tracks()
+        # the track list (and the Online tab's ticks) only when the tracks changed:
+        # remade on every scroll step it was a tenth of a sideways scroll's frame
+        sig = (id(m), str((getattr(self, "_data", None) or {}).get("browser_reference", "")),
+               tuple((id(t), t.name, bool(t.settings.get("hidden")), str(t.path))
+                     for t in self.canvas.tracks))
+        if sig != getattr(self, "_nav_tracks_sig", None):
+            self._nav_tracks_sig = sig
+            self._nav_tracks()
         if record and not self._nav_applying:
             self._nav_timer.start()
 

@@ -125,7 +125,8 @@ def _values(view, x, ref_id: str, a: int, b: int, n: int):
         if len(memo) > 96:
             memo.clear()
         try:
-            got = x.signal(ref_id, a, b, n)
+            fn = getattr(view, "_signal_values", None)   # kept tiles while scrolling
+            got = fn(x, ref_id, a, b, n) if fn is not None else x.signal(ref_id, a, b, n)
         except Exception:  # noqa: BLE001 - a broken file draws nothing
             got = None
         memo[key] = got

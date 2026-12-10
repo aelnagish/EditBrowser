@@ -5045,3 +5045,65 @@ def test_removed_tracks_come_back_with_undo_and_remove_all_asks_first(
     panel._undo_track_removal()
     assert [t.name for t in panel.canvas.tracks] == names
     assert panel._track_undo_text() == ""
+
+
+def test_bases_coming_for_a_part_remake_only_the_read_tiles_there(qapp, genome, tmp_path):
+    """A web genome's bases come part by part. Each part used to drop every tile of
+    every track (the whole page baked again while scrolling); now only the read
+    tiles over that part go, and a tile still being made from the old bases is
+    not kept when it lands."""
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    c = panel.canvas
+    c.show_range(100, 400)
+    _wait_reads(qapp, c)
+    c.viewport().repaint()
+    qapp.processEvents()
+    assert c._tile_cache
+    epoch = c._tiles_epoch
+    tw = float(c.TILE_PX)
+
+    def span_of(key):
+        return key[-1] * tw / key[2], (key[-1] + 1) * tw / key[2]
+
+    keys = list(c._tile_cache)
+    far = max(span_of(k)[1] for k in keys) + 10 * max(span_of(k)[1] - span_of(k)[0] for k in keys)
+    c._reference_parts_changed([(int(far), int(far) + 100)])
+    assert set(keys) <= set(c._tile_cache) and c._tiles_epoch == epoch   # nothing there
+    a, b = span_of(keys[0])
+    c._tile_bake_pending.add(keys[0][:-1] + (keys[0][-1] + 1,))
+    c._reference_parts_changed([(int(a), int(b))])
+    assert keys[0] not in c._tile_cache and c._tiles_epoch == epoch
+    assert keys[0][:-1] + (keys[0][-1] + 1,) in c._bake_void
+    from PySide6.QtGui import QImage
+    img = QImage(4, 4, QImage.Format.Format_ARGB32_Premultiplied)
+    c._on_tile_baked(keys[0][:-1] + (keys[0][-1] + 1,), img, epoch)
+    assert keys[0][:-1] + (keys[0][-1] + 1,) not in c._tile_cache        # old bases: dropped
+    _wait_reads(qapp, c)
+    assert keys[0] in c._tile_cache                                        # made again
+
+
+def test_session_starts_on_the_saved_place_without_reading_the_first_sequence(
+        qapp, tmp_path, monkeypatch):
+    """Reopening a session read the first sequence (a whole chromosome from the
+    FASTA, or a web genome's) and then went to the saved place on another one."""
+    fa = tmp_path / "two.fa"
+    fa.write_text(">chrA\n" + "ACGT" * 500 + "\n>chrB\n" + "TTGCA" * 400 + "\n")
+    session = gt.session_path_for(fa)
+    gt.write_session(session, fa, [], "chrB:101-300")
+    built = []
+    orig = cv.ContigViewPanel._browser_model
+
+    def spy(self, entry):
+        built.append(entry["id"])
+        return orig(self, entry)
+
+    monkeypatch.setattr(cv.ContigViewPanel, "_browser_model", spy)
+    panel = cv.ContigViewPanel(session)
+    panel.resize(900, 600)
+    panel.show()
+    qapp.processEvents()
+    assert built == ["chrB"]
+    assert panel.canvas.model.ref_id == "chrB" and panel._contig.currentData() == "chrB"
+    a, b = panel.canvas.visible_span()
+    assert a < 300 and b > 101
+    panel.close()

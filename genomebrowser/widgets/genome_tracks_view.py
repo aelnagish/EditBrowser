@@ -292,6 +292,130 @@ def _in_clip_pieces(p: QPainter, rect: QRectF, draw) -> None:
         p.restore()
 
 
+def _bars_as_image(p: QPainter, x0: float, zero_y: float, ys, has, color) -> bool:
+    """A signal track's bars (column i from ``zero_y`` to ``ys[i]`` where ``has``),
+    made with NumPy as one image and drawn in one call: pixel for pixel what the
+    step outlines drawn with QPolygonF give (no antialiasing, opaque colour; Qt puts
+    corners on 1/64 of a device pixel and fills a pixel whose centre lies below the
+    top edge and on or above the bottom one). Each QPointF made in Python lets go of
+    the interpreter lock, so with files loading behind, the outlines took 20 ms a
+    frame. False when it cannot be used here (the caller draws the outlines)."""
+    try:
+        n = len(ys)
+        if not n or not has.any() or color.alpha() != 255 \
+                or p.renderHints() & QPainter.RenderHint.Antialiasing:
+            return False
+        T = p.deviceTransform()
+        if T.m12() or T.m21() or T.m11() != T.m22() or T.m11() <= 0:
+            return False
+        dpr = float(T.m11())
+        dx, dy = T.dx(), T.dy()
+        if dx != int(dx) or dy != int(dy) or x0 * dpr != int(x0 * dpr) \
+                or dpr != int(dpr):
+            return False
+        d = int(dpr)
+        ys = np.asarray(ys, dtype=np.float64)
+        y_dev = np.round((ys * dpr + dy) * 64) / 64
+        z_dev = round((float(zero_y) * dpr + dy) * 64) / 64
+        lo = np.where(has, np.minimum(y_dev, z_dev), np.inf)
+        hi = np.where(has, np.maximum(y_dev, z_dev), -np.inf)
+        r0 = int(np.floor(lo[has].min())) - 1
+        r1 = int(np.ceil(hi[has].max())) + 1
+        H = r1 - r0
+        if H <= 0 or H * n * d > 40_000_000:
+            return False
+        centre = (np.arange(r0, r1, dtype=np.float64) + 0.5)[:, None]
+        m = (centre > lo[None, :]) & (centre <= hi[None, :])
+        if d > 1:
+            m = np.repeat(m, d, axis=1)
+        px = np.uint32(0xFF000000 | (color.red() << 16) | (color.green() << 8) | color.blue())
+        buf = np.ascontiguousarray(np.where(m, px, np.uint32(0)), dtype=np.uint32)
+        from PySide6.QtGui import QImage
+
+        W = n * d
+        img = QImage(buf.data, W, H, W * 4, QImage.Format.Format_ARGB32_Premultiplied)
+        img.setDevicePixelRatio(dpr)
+        p.save()
+        p.resetTransform()
+        # what is left is the screen's scale and any offset of a grab of a parent
+        B = p.deviceTransform()
+        if B.m12() or B.m21() or B.m11() != dpr or B.m22() != dpr:
+            p.restore()
+            return False
+        p.drawImage(QPointF((x0 * dpr + dx - B.dx()) / dpr, (r0 - B.dy()) / dpr), img)
+        p.restore()
+        return True
+    except Exception:  # noqa: BLE001 - draw the outlines instead
+        return False
+
+
+def _painter_x_span(p) -> tuple[float, float] | None:
+    """The x range (painter coordinates) that ``p`` can draw in, or None when unsure."""
+    try:
+        T = p.worldTransform()
+        if T.m12() or T.m21() or T.m11() <= 0:
+            return None
+        dev = p.device()
+        inv, ok = T.inverted()
+        if not ok or dev is None:
+            return None
+        lo, hi = inv.map(QPointF(0, 0)).x(), inv.map(QPointF(dev.width(), 0)).x()
+        if p.hasClipping():
+            r = p.clipBoundingRect()
+            if not r.isEmpty():
+                lo, hi = max(lo, r.left()), min(hi, r.right())
+        return lo, hi
+    except Exception:  # noqa: BLE001 - draw them all
+        return None
+
+
+_SIG_POOL = None
+_SIG_PENDING: set = set()
+
+
+def _signal_tile_later(store: dict, t, ref_id: str, key: tuple, k: int, T: int,
+                       ppb: float, length: int) -> None:
+    """Work out signal tile ``k`` of track ``t`` on a worker thread and keep it in
+    ``store`` under ``key`` (nothing is drawn from here; the next paint finds it)."""
+    global _SIG_POOL
+    if key in _SIG_PENDING or len(_SIG_PENDING) > 32:
+        return
+    ta = int(k * T / ppb)
+    tb = min(length, max(ta + 1, int((k + 1) * T / ppb)))
+    if tb <= ta:
+        return
+    if _SIG_POOL is None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        _SIG_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="signal-tiles")
+    _SIG_PENDING.add(key)
+
+    def run() -> None:
+        try:
+            got = t.signal(ref_id, ta, tb, T)
+            if got is not None and len(got) == T and key not in store:
+                if len(store) > 512:
+                    store.clear()
+                store[key] = np.asarray(got, dtype=np.float32)
+        except Exception:  # noqa: BLE001 - made on the window thread when drawn
+            pass
+        finally:
+            _SIG_PENDING.discard(key)
+
+    try:
+        _SIG_POOL.submit(run)
+    except RuntimeError:            # shutting down
+        _SIG_PENDING.discard(key)
+
+
+def _settings_key(t) -> tuple:
+    """A track's settings as a hashable key (what it reads may depend on them)."""
+    try:
+        return tuple(sorted((str(k), repr(v)) for k, v in t.settings.items()))
+    except Exception:  # noqa: BLE001
+        return ()
+
+
 def _blit(p: QPainter, x: float, y: float, pm) -> None:
     """``p.drawPixmap(QPointF(x, y), pm)``, only where the clip lets it draw."""
     d = max(pm.devicePixelRatioF(), 1e-9)
@@ -1038,6 +1162,43 @@ class GenomeTracksMixin:
         self._update_scrollbars()
         self.viewport().update()
         self.viewChanged.emit()
+
+    def _reference_parts_changed(self, spans) -> None:
+        """Bases of the reference came for ``spans`` ([start, end) pairs; a web
+        genome's parts). Only the tiles over those stretches of tracks that draw
+        against the bases (reads, the editing track, anything not a plain gene or
+        signal track) are made again; dropping every tile made each landing part
+        re-bake the whole page while scrolling."""
+        cache = getattr(self, "_tile_cache", None)
+        tw = float(self.TILE_PX)
+        keep = {id(t) for t in self.tracks
+                if (t.kind == gt.KIND_ANNOTATION and not _is_gene_edit(t)
+                    and not _is_custom(t)) or _is_signal(t)}
+        spans = [(int(a), int(b)) for a, b in spans if b > a]
+
+        def touched(key) -> bool:
+            try:
+                if key[0] in keep:
+                    return False
+                ppb, k = float(key[2]), int(key[-1])
+                t0, t1 = k * tw / ppb, (k + 1) * tw / ppb
+            except (TypeError, ValueError, IndexError, ZeroDivisionError):
+                return True
+            # a little either side: reads drawn in a tile reach past its edges
+            return any(a - 2 * (t1 - t0) < t1 and t0 < b + 2 * (t1 - t0) for a, b in spans)
+
+        if cache:
+            drop = [key for key in cache if touched(key)]
+            for key in drop:
+                cache.pop(key, None)
+        pending = getattr(self, "_tile_bake_pending", None)
+        if pending:
+            # tiles being made from the old bases: not kept when they come
+            void = self.__dict__.setdefault("_bake_void", set())
+            for key in [k for k in pending if touched(k)]:
+                pending.discard(key)
+                void.add(key)
+        self.viewport().update()
 
     # ---------------------------------------------------------------- geometry
 
@@ -1886,9 +2047,80 @@ class GenomeTracksMixin:
         if n <= 0 or h <= 4:
             return
         a, b = self.bp_at(x0), max(self.bp_at(x0) + 1, self.bp_at(x1))
-        vals = t.signal(m.ref_id, a, b, n)
-        # shared autoscale and the overlaid control count in the range
-        lo, hi = self._signal_scale(t, _sx.scale_values(self, t, vals, a, b, n))
+        # read in fixed pixel tiles of the whole sequence (kept): a sideways scroll
+        # asks only for the new columns; whole views read again took most of every
+        # frame (a web bigWig: 50-100 ms a frame)
+        self._sig_grid = self._signal_grid(x0, a, b, n)
+        try:
+            vals = self._signal_values(t, m.ref_id, a, b, n)
+            # shared autoscale and the overlaid control count in the range
+            lo, hi = self._signal_scale(t, _sx.scale_values(self, t, vals, a, b, n))
+            self._paint_signal_body(p, t, top, h, x0, x1, a, b, n, vals, lo, hi)
+        finally:
+            self._sig_grid = None
+
+    _sig_grid = None
+    SIGNAL_TILE = 512          # pixel columns per kept tile of a signal track
+
+    def _signal_grid(self, x0, a: int, b: int, n: int):
+        """(a, b, n, first column in sequence pixels) when the columns sit on whole
+        pixels of the sequence (the usual view), else None (read as one window)."""
+        if self._wrap_origin is not None or self.wrap_active() or self._exporting:
+            return None
+        g0 = x0 - self.label_w + self._hval()
+        if g0 != int(g0) or self.ppb <= 0:
+            return None
+        return (a, b, n, int(g0))
+
+    def _signal_values(self, t, ref_id: str, a: int, b: int, n: int):
+        """``t.signal(ref_id, a, b, n)`` for the columns being drawn, put together
+        from kept tiles of SIGNAL_TILE columns when the window is the one being
+        drawn. A tile not read yet (a web file still loading) is left empty; the
+        others draw."""
+        grid = self._sig_grid
+        if grid is None or grid[:3] != (a, b, n):
+            return t.signal(ref_id, a, b, n)
+        g0 = grid[3]
+        T = self.SIGNAL_TILE
+        m = self.model
+        length = m.length if m is not None else b
+        ppb = float(self.ppb)
+        store = self.__dict__.setdefault("_sig_tiles", {})
+        sig = (id(t), str(t.path), ref_id, ppb, _settings_key(t),
+               getattr(t, "revision", 0))
+        k0, k1 = g0 // T, (g0 + n - 1) // T
+        parts, missing = [], False
+        for k in range(k0, k1 + 1):
+            key = (*sig, k)
+            got = store.get(key)
+            if got is None:
+                ta = int(k * T / ppb)
+                tb = min(length, max(ta + 1, int((k + 1) * T / ppb)))
+                got = t.signal(ref_id, ta, tb, T) if tb > ta else None
+                if got is None or len(got) != T:
+                    missing = True
+                    got = np.full(T, np.nan, dtype=np.float32)
+                else:
+                    got = np.asarray(got, dtype=np.float32)
+                    if len(store) > 512:
+                        store.clear()
+                    store[key] = got
+            parts.append(got)
+        if isinstance(t, gt.BigWigTrack):
+            # the tiles just off screen are worked out on a worker, so a scroll
+            # finds them made (a bigWig reader may be read from any thread); a web
+            # bigWig then need not read its whole neighbouring views ahead as well
+            t.tiles_read_ahead = True
+            last = max(0, (length - 1)) * ppb // T
+            for k in (k1 + 1, k0 - 1, k1 + 2, k0 - 2):
+                if 0 <= k <= last and (*sig, k) not in store:
+                    _signal_tile_later(store, t, ref_id, (*sig, k), k, T, ppb, length)
+        out = np.concatenate(parts)[g0 - k0 * T:g0 - k0 * T + n]
+        if missing and not np.isfinite(out).any():
+            return None
+        return out
+
+    def _paint_signal_body(self, p, t, top, h, x0, x1, a, b, n, vals, lo, hi) -> None:
         self._signal_range = getattr(self, "_signal_range", {})
         self._signal_range[id(t)] = (lo, hi)
         scale = str(t.settings.get("coverage_scale", "linear"))
@@ -1920,7 +2152,10 @@ class GenomeTracksMixin:
         # columns with data in runs, each run one filled step outline
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(color)
-        idx = np.flatnonzero(np.diff(np.concatenate(([0], has.view(np.int8), [0]))))
+        if _bars_as_image(p, x0, zero_y, ys, has, color):
+            idx = np.zeros(0, dtype=np.int64)
+        else:
+            idx = np.flatnonzero(np.diff(np.concatenate(([0], has.view(np.int8), [0]))))
         for r0, r1 in zip(idx[::2].tolist(), idx[1::2].tolist()):
             pts = [QPointF(x0 + r0, zero_y)]
             for i, y in enumerate(ys[r0:r1].tolist(), start=r0):
@@ -3416,6 +3651,10 @@ class GenomeTracksMixin:
         if pending is not None:
             pending.discard(key)
         if epoch != getattr(self, "_tiles_epoch", 0):
+            return
+        void = self.__dict__.get("_bake_void")
+        if void and key in void:
+            void.discard(key)              # made before new bases came
             return
         if image is None or image.isNull():
             return
@@ -5506,21 +5745,33 @@ class GenomeTracksMixin:
             return
         step = 14
         d = 2.5 if strand == "+" else -2.5
+        ad = abs(d)
         out_ln, in_ln = [], []
-        x = x0 + step / 2
-        while x < x1 - 3:
-            if skip is not None and skip.left() - 3 <= x <= skip.right() + 3:
-                x += step
-                continue
-            on = inside is not None and any(a <= x - abs(d) and x + abs(d) <= b
-                                            for a, b in inside)
-            if inside is not None and not on and any(a - abs(d) < x < b + abs(d)
-                                                     for a, b in inside):
-                x += step       # straddles an exon edge: skip it
-                continue
-            (in_ln if on else out_ln).extend((
+        # the same x positions as adding 14 again and again, made with NumPy and
+        # kept only where the painter can draw: a long gene used to walk (and test
+        # every exon at) each chevron along its whole length, mostly off the tile
+        first = x0 + step / 2
+        if not first < x1 - 3:
+            return
+        cnt = int((x1 - 3 - first) // step) + 3
+        xs = np.add.accumulate(np.concatenate(([first], np.full(cnt - 1, float(step)))))
+        xs = xs[xs < x1 - 3]
+        span = _painter_x_span(p)
+        if span is not None:
+            xs = xs[(xs >= span[0] - 8) & (xs <= span[1] + 8)]
+        if skip is not None and len(xs):
+            xs = xs[~((skip.left() - 3 <= xs) & (xs <= skip.right() + 3))]
+        on = np.zeros(len(xs), dtype=bool)
+        if inside is not None and len(xs):
+            near = np.zeros(len(xs), dtype=bool)
+            for a, b in inside:
+                on |= (a <= xs - ad) & (xs + ad <= b)
+                near |= (a - ad < xs) & (xs < b + ad)
+            keep = on | ~near        # straddles an exon edge: skip it
+            xs, on = xs[keep], on[keep]
+        for x, o in zip(xs.tolist(), on.tolist()):
+            (in_ln if o else out_ln).extend((
                 QLineF(x - d, y - 2.5, x, y), QLineF(x - d, y + 2.5, x, y)))
-            x += step
         if out_ln:
             p.setPen(QPen(color, 1))
             p.drawLines(out_ln)

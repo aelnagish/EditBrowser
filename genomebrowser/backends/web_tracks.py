@@ -354,7 +354,7 @@ class WebBigWigTrack(gt.BigWigTrack):
         except (OSError, ValueError, struct.error, zlib.error):
             return None
         span = int(end) - int(start)
-        if span > 0 and wf._on_main_thread():
+        if span > 0 and wf._on_main_thread() and not getattr(self, "tiles_read_ahead", False):
             for a in (int(start) - span, int(end)):
                 if a >= 0:
                     self._later(key, a, a + span, n, tell=False)
