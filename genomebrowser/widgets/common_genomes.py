@@ -52,7 +52,7 @@ class CommonGenome:
     tracks: list = field(default_factory=list)   # (address, label)
     position: str = ""
     icon: str = ""            # an emoji, a name in assets/species (dna), or a picture file
-    group: str = "Animals and fungi"
+    group: str = "Animals"
     genome: str = ""          # the 2bit's address when not UCSC's goldenPath one
     note: str = ""
     label: str = ""           # the small text under the name (else db or assembly)
@@ -101,6 +101,23 @@ def _genes_gtf(db: str, file: str) -> str:
 
 
 PLANTS = "Plants"
+MY_GENOMES = "My genomes"
+# The groups a card can be put in (qian 2026-12-10: more than animals, fungi and
+# plants); a name typed in the Group box makes a group of its own.
+GROUPS = ["Animals", "Mammals", "Birds", "Fish", "Other vertebrates", "Invertebrates",
+          PLANTS, "Algae", "Fungi", "Protists", "Bacteria", "Archaea", "Viruses",
+          MY_GENOMES]
+# GenArk's clades as card groups
+CLADE_GROUPS = {"primates": "Mammals", "mammals": "Mammals", "birds": "Birds",
+                "fish": "Fish", "vertebrate": "Other vertebrates",
+                "invertebrate": "Invertebrates", "plants": PLANTS, "fungi": "Fungi",
+                "bacteria": "Bacteria", "archaea": "Archaea", "viral": "Viruses"}
+
+
+def _old_group(g: "CommonGenome") -> str:
+    """Saved lists had one "Animals and fungi" group: yeast goes to Fungi."""
+    fungus = g.db.startswith("sacCer") or "yeast" in g.name.lower()
+    return "Fungi" if fungus else "Animals"
 _GENARK_NOTE = ("Sequence names are NCBI's (for example NC_003070.9), as in NCBI's own "
                 "files.")
 
@@ -144,7 +161,7 @@ COMMON_GENOMES: list[CommonGenome] = [
     ], icon="noto-worm"),
     CommonGenome("Yeast", "R64", "sacCer3", "#7a4a78", [
         (_genes_gtf("sacCer3", "sacCer3.ncbiRefSeq.gtf.gz"), "NCBI RefSeq genes"),
-    ], icon="noto-microbe"),
+    ], icon="noto-microbe", group="Fungi"),
 ]
 
 COMMON_GENOMES += [
@@ -226,8 +243,8 @@ def genome_list() -> list[CommonGenome]:
         if raw:
             got = [CommonGenome.from_dict(d) for d in json.loads(raw) if isinstance(d, dict)]
             for g in got:
-                if g.group == "Animals and yeast":       # renamed (qian, 2026-12-09)
-                    g.group = "Animals and fungi"
+                if g.group in ("Animals and yeast", "Animals and fungi"):
+                    g.group = _old_group(g)          # split (qian, 2026-12-10)
                 # the mouse GTF had no gene names: UCSC's GENCODE bigBed instead
                 g.tracks = [(_OLD_TRACKS.get(u, u), lab) for u, lab in g.tracks]
             return [g for g in got if g.name]
@@ -497,7 +514,7 @@ class _AddTile(QAbstractButton):
 
 
 class GenomeTiles(QWidget):
-    """The tiles, one row per group (up to 7 a row), a "+" tile at the end and an
+    """The tiles by group (small groups share a line of up to 7), a "+" tile at the end and an
     "Edit list" button; ``chosen`` when one is clicked. Right-click a tile to edit
     or remove it. ``address`` (a callable) gives the address typed in the window,
     used to fill in a new genome."""
@@ -543,40 +560,53 @@ class GenomeTiles(QWidget):
         if not groups:
             groups[""] = []
         names = list(groups)
+        # small groups share a line, each with its name above its cards, while the
+        # line holds at most PER_ROW cards (qian 2026-12-10); a bigger group takes
+        # lines of its own
+        lines: list[list] = []
+        used = self.PER_ROW + 1
         for gi, name in enumerate(names):
-            top = QHBoxLayout()
-            top.setSpacing(4)
-            lab = QLabel(name, self)
-            lab.setStyleSheet("color: palette(placeholder-text); font-size: 11px;")
-            top.addWidget(lab)
-            top.addStretch(1)
-            if gi == 0:
-                top.addWidget(self.edit_btn)
-            self._outer.addLayout(top)
-            items = groups[name]
-            rows = [items[k:k + self.PER_ROW] for k in range(0, len(items), self.PER_ROW)] or [[]]
-            for ri, chunk in enumerate(rows):
-                row = QHBoxLayout()
-                row.setSpacing(6)
+            items = list(groups[name])
+            if gi == len(names) - 1:
+                items.append((-1, None))              # the "+" tile
+            for k in range(0, max(len(items), 1), self.PER_ROW):
+                chunk = items[k:k + self.PER_ROW]
+                if k or used + len(chunk) > self.PER_ROW:
+                    lines.append([])
+                    used = 0
+                lines[-1].append((name if k == 0 else "", chunk))
+                used += len(chunk)
+        for li, line in enumerate(lines):
+            row = QHBoxLayout()
+            row.setSpacing(6)
+            for name, chunk in line:
+                block = QVBoxLayout()
+                block.setSpacing(4)
+                lab = QLabel(name, self)
+                lab.setStyleSheet("color: palette(placeholder-text); font-size: 11px;")
+                block.addWidget(lab)
+                self._fit_label(lab, len(chunk))
+                tiles = QHBoxLayout()
+                tiles.setSpacing(6)
                 for i, g in chunk:
+                    if g is None:
+                        self.add_tile = _AddTile(self)
+                        self.add_tile.clicked.connect(self.add)
+                        tiles.addWidget(self.add_tile)
+                        continue
                     t = GenomeTile(g, self)
                     t.clicked.connect(lambda _c=False, g_=g: self.chosen.emit(g_))
                     t.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
                     t.customContextMenuRequested.connect(
                         lambda pos, i_=i, t_=t: self._tile_menu(i_, t_, pos))
-                    row.addWidget(t)
+                    tiles.addWidget(t)
                     self.tiles.append(t)
-                if gi == len(names) - 1 and ri == len(rows) - 1:
-                    if len(chunk) >= self.PER_ROW:
-                        row.addStretch(1)
-                        self._outer.addLayout(row)
-                        row = QHBoxLayout()
-                        row.setSpacing(6)
-                    self.add_tile = _AddTile(self)
-                    self.add_tile.clicked.connect(self.add)
-                    row.addWidget(self.add_tile)
-                row.addStretch(1)
-                self._outer.addLayout(row)
+                block.addLayout(tiles)
+                row.addLayout(block)
+            row.addStretch(1)
+            if li == 0:
+                row.addWidget(self.edit_btn, 0, Qt.AlignmentFlag.AlignTop)
+            self._outer.addLayout(row)
         self._outer.invalidate()
         self._outer.activate()
         self.adjustSize()
@@ -586,6 +616,21 @@ class GenomeTiles(QWidget):
             from PySide6.QtCore import QTimer
 
             QTimer.singleShot(0, self._fit_window)
+
+    def _fit_label(self, lab: QLabel, cards: int) -> None:
+        """A group name no wider than its cards (a long one ends in "…"), so the
+        cards keep one grid across lines."""
+        from PySide6.QtGui import QFont, QFontMetrics
+
+        name = lab.text()
+        f = QFont(lab.font())
+        f.setPixelSize(11)
+        w = cards * GenomeTile.W + (cards - 1) * 6
+        short = QFontMetrics(f).elidedText(name, Qt.TextElideMode.ElideRight, w)
+        if short != name:
+            lab.setText(short)
+            lab.setToolTip(name)
+        lab.setMaximumWidth(w)
 
     def _fit_window(self) -> None:
         try:
@@ -623,6 +668,20 @@ class GenomeTiles(QWidget):
         return False
 
     def add(self) -> None:
+        """+ Add: straight to the Common genomes window with a new empty card; its
+        "Fill in from online genomes…" button picks one from the list (qian
+        2026-12-10: one place instead of a two-item menu)."""
+        try:
+            self.add_custom()
+        except Exception:  # noqa: BLE001 - a Qt handler must not raise
+            pass
+
+    def add_from_list(self) -> None:
+        g = pick_from_list(self.window())
+        if g is not None:
+            self.edit(new=g)
+
+    def add_custom(self) -> None:
         addr = ""
         try:
             addr = (self._address() if callable(self._address) else "") or ""
@@ -645,6 +704,51 @@ class GenomeTiles(QWidget):
             pass
 
 
+_ICON_WORDS = [
+    ("noto-human", ("human", "homo sapiens")), ("noto-monkey", ("chimp", "macaque",
+     "gorilla", "orangutan", "monkey", "baboon", "marmoset", "lemur")),
+    ("noto-rat", ("rat", "rattus")), ("noto-mouse", ("mouse", "mus musculus")),
+    ("noto-fish", ("fish", "zebrafish", "danio", "salmon", "trout", "medaka", "cod")),
+    ("noto-fly", ("fruit fly", "drosophila")), ("noto-mosquito", ("mosquito",
+     "anopheles", "aedes")), ("noto-bee", ("bee", "apis")),
+    ("noto-chicken", ("chicken", "gallus")), ("noto-bird", ("bird", "finch", "duck",
+     "zebra finch", "turkey", "sparrow", "owl", "eagle")),
+    ("noto-dog", ("dog", "canis")), ("noto-cat", ("cat", "felis")),
+    ("noto-cow", ("cow", "cattle", "bos taurus")), ("noto-pig", ("pig", "sus scrofa")),
+    ("noto-horse", ("horse", "equus")), ("noto-rabbit", ("rabbit", "oryctolagus")),
+    ("noto-frog", ("frog", "xenopus")), ("noto-snake", ("snake",)),
+    ("noto-microbe", ("yeast", "saccharomyces", "bacteria", "coli")),
+    ("noto-mushroom", ("fungus", "mushroom", "aspergillus", "neurospora")),
+    ("noto-corn", ("maize", "zea mays", "corn")), ("noto-rice-plant", ("rice", "oryza")),
+    ("noto-tomato", ("tomato", "solanum lycopersicum")), ("noto-potato", ("potato",
+     "solanum tuberosum")), ("noto-grapes", ("grape", "vitis")),
+    ("noto-beans", ("soybean", "glycine max", "bean")), ("noto-seedling",
+     ("arabidopsis", "thale cress")), ("noto-herb", ("wheat", "barley", "triticum",
+     "hordeum")), ("noto-pine", ("pine", "spruce")), ("noto-tree", ("poplar", "tree")),
+]
+
+
+def icon_guess(text: str) -> str:
+    """An icon for a genome from its names ("Rat", "Zea mays"), else ""."""
+    low = f" {(text or '').lower()} "
+    for icon, words in _ICON_WORDS:
+        for w in words:
+            if f" {w} " in low or f" {w}," in low or f"({w}" in low or f" {w})" in low:
+                return icon if icon_file(icon) is not None else ""
+    return ""
+
+
+def pick_from_list(parent, g: CommonGenome | None = None) -> CommonGenome | None:
+    """A card filled in from a genome picked in Available online genomes (``g``
+    changed when given), or None."""
+    from genomebrowser.widgets.genome_finder import AvailableGenomesDialog, card_for
+
+    d = AvailableGenomesDialog(parent, pick="Use this genome")
+    if d.exec() != d.DialogCode.Accepted or d.picked is None:
+        return None
+    return card_for(d.picked, g)
+
+
 def new_genome(address: str = "") -> CommonGenome:
     """A new entry; ``address`` (a typed genome address) fills in the genome."""
     name = ""
@@ -654,7 +758,7 @@ def new_genome(address: str = "") -> CommonGenome:
             if name.lower().endswith(suf):
                 name = name[: -len(suf)]
     return CommonGenome(name=name[:30], assembly="", db="", color=COLORS[len(name) % len(COLORS)],
-                        genome=address, icon="noto-dna", group="My genomes", origin="user")
+                        genome=address, icon="noto-dna", group=MY_GENOMES, origin="user")
 
 
 # --------------------------------------------------------------------------- the editor
@@ -778,7 +882,7 @@ class CommonGenomesDialog(_dialog_base()):
         btns = QHBoxLayout()
         btns.setSpacing(4)
         # four small square buttons, so the list column stays narrow (qian)
-        self.add_btn = self._small("+", self._add, "Add a genome")
+        self.add_btn = self._small("+", self._add, "Add a genome card")
         self.remove_btn = self._small("−", self._remove, "Remove the selected genome")
         self.up_btn = self._small("↑", lambda: self._move(-1), "Move up")
         self.down_btn = self._small("↓", lambda: self._move(1), "Move down")
@@ -803,7 +907,7 @@ class CommonGenomesDialog(_dialog_base()):
         form.setVerticalSpacing(6)
         form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
         self.name = QLineEdit(self)
-        self.name.setPlaceholderText("Human")
+        self.name.setPlaceholderText("The name on the card")
         self.label = QLineEdit(self)
         self.label.setPlaceholderText("hg38 (the small text under the name)")
         # the app's rounded drop-down with a thin chevron (as in the side panel)
@@ -836,6 +940,19 @@ class CommonGenomesDialog(_dialog_base()):
                                        "https://example.org/genes.bb  Genes")
         self.tracks.setMinimumHeight(96)
         self.tracks.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        # one clear way to fill the whole card from the online genomes list (qian)
+        fill = QHBoxLayout()
+        fill.setSpacing(8)
+        self.choose_btn = self._small("Fill in from online genomes…", self._choose_genome,
+                                      "Pick a genome from the online genomes list "
+                                      "(UCSC, GenArk, Ensembl and others)")
+        fill.addWidget(self.choose_btn)
+        self.fill_note = QLabel("Fills in the name, the text under it, the group, the "
+                                "genome, where it opens and the icon", self)
+        self.fill_note.setWordWrap(True)
+        self.fill_note.setStyleSheet("color: palette(placeholder-text); font-size: 11px;")
+        fill.addWidget(self.fill_note, 1)
+        form.addRow("", fill)
         form.addRow("Name", self.name)
         form.addRow("Under the name", self.label)
         form.addRow("Group", self.group)
@@ -866,8 +983,14 @@ class CommonGenomesDialog(_dialog_base()):
         self.icons.setGridSize(QSize(32, 32))
         self.icons.setMovement(QListView.Movement.Static)
         self.icons.setResizeMode(QListView.ResizeMode.Adjust)
-        self.icons.setMinimumHeight(108)
-        self.icons.setStyleSheet("QListWidget::item { border-radius: 5px; }"
+        # three whole rows in a framed box of its own height, so the button below
+        # always keeps its own row (qian 2026-12-10: it overlapped on the Mac)
+        self.icons.setFixedHeight(3 * 32 + 12)
+        self.icons.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.icons.verticalScrollBar().setSingleStep(16)
+        self.icons.setStyleSheet("QListWidget { border: 1px solid #d4d4d4; border-radius: 6px;"
+                                 " background: palette(base); padding: 4px; }"
+                                 "QListWidget::item { border-radius: 5px; }"
                                  "QListWidget::item:selected { background: palette(highlight); }")
         self.icons.setMinimumWidth(330)
         self.icons.setSpacing(0)
@@ -878,7 +1001,7 @@ class CommonGenomesDialog(_dialog_base()):
             it.setToolTip(n.replace("noto-", "").replace("-", " ").capitalize())
             self.icons.addItem(it)
         iconbox = QVBoxLayout()
-        iconbox.setSpacing(4)
+        iconbox.setSpacing(10)
         iconbox.addWidget(self.icons)
         pic = QHBoxLayout()
         self.pic_btn = self._small("Your own picture…", self._pick_picture,
@@ -914,7 +1037,9 @@ class CommonGenomesDialog(_dialog_base()):
         self.button("Restore the original list", self._restore, left=True)
         self.button("Cancel", self.reject)
         self.save_btn = self.button("Save", self.accept, default=True)
-        self.resize(800, 700)
+        # never smaller than the form needs, so no row is drawn over another
+        self.setMinimumHeight(self.minimumSizeHint().height())
+        self.resize(800, max(700, self.minimumHeight()))
         self._fill_list()
         if new is not None:
             self.genomes.append(new)
@@ -959,8 +1084,7 @@ class CommonGenomesDialog(_dialog_base()):
         text = self.group.currentText()
         self.group.blockSignals(True)
         self.group.clear()
-        seen = list(dict.fromkeys([g.group for g in self.genomes if g.group]
-                                  + ["Animals and fungi", PLANTS, "My genomes"]))
+        seen = list(dict.fromkeys(GROUPS + [g.group for g in self.genomes if g.group]))
         self.group.addItems(seen)
         self.group.setEditText(text)
         self.group.blockSignals(False)
@@ -998,6 +1122,7 @@ class CommonGenomesDialog(_dialog_base()):
         orig = original_of(cur) if cur is not None else None
         self.reset_btn.setEnabled(orig is not None
                                   and orig.to_dict() != cur.to_dict())
+        self.reset_btn.setVisible(orig is not None)   # only for the app's own genomes
         self.reset_btn.setToolTip(
             "Put this genome's links, name, tracks, colour and icon back as the app came "
             "with them" if orig is not None else "Only for the genomes the app came with")
@@ -1109,6 +1234,34 @@ class CommonGenomesDialog(_dialog_base()):
             self._set_icon(path)
 
     def _add(self) -> None:
+        """+ : a new empty card; "Fill in from online genomes…" fills it."""
+        try:
+            self._add_custom()
+        except Exception:  # noqa: BLE001 - a Qt slot must not raise
+            pass
+
+    def _add_from_list(self) -> None:
+        g = pick_from_list(self)
+        if g is None:
+            return
+        cur = self._current()
+        if cur is not None and cur.origin == "user":
+            g.group = cur.group
+        self.genomes.append(g)
+        self._fill_list()
+        self.list.setCurrentRow(len(self.genomes) - 1)
+
+    def _choose_genome(self) -> None:
+        g = self._current()
+        if g is None:
+            return
+        if pick_from_list(self, g) is None:   # fills the whole card (qian)
+            return
+        self._show(self.list.currentRow())
+        self._refresh_item()
+        self._update_reset()
+
+    def _add_custom(self) -> None:
         g = new_genome()
         cur = self._current()
         if cur is not None:

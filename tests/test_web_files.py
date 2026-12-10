@@ -33,6 +33,14 @@ class _Handler(http.server.SimpleHTTPRequestHandler):
 
     def do_GET(self):  # noqa: N802
         path = Path(self.translate_path(self.path.split("?")[0]))
+        if path.is_dir() and self.path.split("?")[0].endswith("/"):
+            names = sorted(c.name + ("/" if c.is_dir() else "") for c in path.iterdir())
+            body = "".join(f'<a href="{n}">{n}</a>\n' for n in names).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if not path.is_file():
             self.send_response(404)
             self.send_header("Content-Length", "0")
@@ -1266,12 +1274,36 @@ def test_old_group_name_becomes_animals_and_fungi():
 
     from genomebrowser.widgets import common_genomes as cg
 
-    assert cg.COMMON_GENOMES[0].group == "Animals and fungi"
+    assert cg.COMMON_GENOMES[0].group == "Animals"
+    yeast = next(g for g in cg.COMMON_GENOMES if g.db == "sacCer3")
+    assert yeast.group == "Fungi"
+    assert "Bacteria" in cg.GROUPS and "Viruses" in cg.GROUPS
     d = cg.COMMON_GENOMES[0].to_dict()
     d["group"] = "Animals and yeast"
-    QSettings().setValue(cg.SETTINGS_KEY, json.dumps([d]))
+    y = yeast.to_dict()
+    y["group"] = "Animals and fungi"
+    QSettings().setValue(cg.SETTINGS_KEY, json.dumps([d, y]))
     try:
-        assert cg.genome_list()[0].group == "Animals and fungi"
+        assert [g.group for g in cg.genome_list()] == ["Animals", "Fungi"]
+    finally:
+        cg.restore_genome_list()
+
+
+def test_small_groups_share_a_line(qapp):
+    from genomebrowser.widgets import common_genomes as cg
+
+    def g(name, group):
+        return cg.CommonGenome(name, "", name, "#555555", group=group)
+
+    cg.save_genome_list([g(f"A{i}", "Animals") for i in range(6)] + [g("Y", "Fungi")]
+                        + [g(f"P{i}", "Plants") for i in range(6)] + [g("E", "Bacteria")])
+    try:
+        t = cg.GenomeTiles()
+        lines = [t._outer.itemAt(i).layout() for i in range(t._outer.count())]
+        # Animals + Fungi on one line (7 cards); Plants; Bacteria + Add
+        assert len(lines) == 3
+        assert [lines[0].itemAt(k).layout() is not None for k in range(2)] == [True, True]
+        assert len(t.tiles) == 14 and t.add_tile is not None
     finally:
         cg.restore_genome_list()
 
@@ -1302,7 +1334,9 @@ def test_genome_catalog_lists_and_searches_every_genome(tmp_path, monkeypatch):
     def fake_download(url, dest, **_kw):
         got.append(url)
         Path(dest).write_text(json.dumps(_UCSC) if "api.genome" in url else
-                              "genome GCA_040436485.1\n" if "/VGP/" in url else _GI)
+                              "genome GCA_040436485.1\n" if "/VGP/" in url else
+                              "" if "genomes.txt" in url else
+                              '{"species": {}}' if "species.json" in url else _GI)
         return Path(dest)
 
     monkeypatch.setattr(wf, "download", fake_download)
@@ -1310,7 +1344,7 @@ def test_genome_catalog_lists_and_searches_every_genome(tmp_path, monkeypatch):
     assert not notes and len(entries) == 6 and [e.key for e in entries[:2]] == ["hg38", "hg19"]
     assert [e.key for e in entries if e.vgp] == ["GCA_040436485.1"]
     gc.load()
-    assert len(got) == 3                         # kept for a week
+    assert len(got) == 8       # UCSC, GenArk, 5 collections, Ensembl; kept for a week
     assert gc.search(entries, "human")[0].key == "hg38"
     assert gc.search(entries, "hg19")[0].key == "hg19"
     rice = gc.search(entries, "rice")
@@ -1466,7 +1500,8 @@ def test_available_genomes_table(qapp, monkeypatch):
 
     entries = gc.parse_ucsc(_UCSC) + gc.parse_genark(_GI)
     monkeypatch.setattr(gf, "_entries", entries)
-    assert gc.groups(entries) == ["favourites", "ucsc", "invertebrate", "plants", "all"]
+    assert gc.groups(entries) == ["favourites", "ucsc", "invertebrate", "plants", "legacy",
+                                  "all"]
     d = gf.AvailableGenomesDialog(None)
     assert d.group.currentData() == "ucsc"                # no favourites yet
     assert [e.key for e in d.model.rows] == ["hg38", "hg19"]
@@ -1599,9 +1634,11 @@ def test_online_tab_follows_the_genome(qapp, monkeypatch):
     p = Panel()
     rail = p._rail
     ot.sync(p)
-    assert rail.page_hidden("online")                     # a local genome
-    rail.press_page("online")
-    assert rail.current_page() != "online"
+    # a local genome (qian 22:10): the tab stays, to link the file to a genome online
+    assert not rail.page_hidden("online")
+    pg = p._online_page
+    assert not pg.link_btn.isHidden() and pg.tree.isHidden()
+    assert "Link it to the same genome online" in pg.link_text.text()
     p._session = {"reference": "/c/hg38.2bit", "reference_url":
                   "https://hgdownload.soe.ucsc.edu/goldenPath/hg38/bigZips/hg38.2bit"}
     ot.sync(p)
@@ -1634,7 +1671,10 @@ def test_online_tab_follows_the_genome(qapp, monkeypatch):
     assert not leaf["https://h/b.bb"].isHidden()
     p._session = {"reference": "/x/genome.fa"}            # a local genome again
     ot.sync(p)
-    assert rail.page_hidden("online") and rail.current_page() == "browse"
+    assert not page.link_btn.isHidden() and page.tree.isHidden()
+    p._data = {}                                          # no genome: no tab
+    ot.sync(p)
+    assert rail.page_hidden("online")
 
 
 def test_vgp_group_in_the_catalogue():
@@ -1646,9 +1686,9 @@ def test_vgp_group_in_the_catalogue():
     assert acc == {"GCA_040436485.1", "GCA_999999999.1"}
     assert gc.VGP_GROUP not in gc.groups(entries)
     gc.mark_vgp(entries, acc)
-    assert gc.groups(entries)[:3] == ["favourites", "ucsc", "vgp"]
+    assert gc.groups(entries)[:5] == ["favourites", "ucsc", "invertebrate", "plants", "vgp"]
     assert [e.key for e in gc.in_group(entries, gc.VGP_GROUP)] == ["GCA_040436485.1"]
-    assert gc.group_label("vgp") == "VGP (Vertebrate Genomes Project)"
+    assert gc.group_label("vgp") == "UCSC GenArk, VGP (Vertebrate Genomes Project)"
     assert gc.search(entries, "vgp")[0].key == "GCA_040436485.1"
 
 
@@ -1687,7 +1727,6 @@ def test_common_genome_card_offers_every_track(monkeypatch):
 def test_download_an_online_track(qapp, server, tmp_path, monkeypatch):
     """qian: a web track says "online"; right-click downloads it (with its size
     asked first) and the track then reads the copy on this computer."""
-    from PySide6.QtWidgets import QFileDialog, QMessageBox
 
     from genomebrowser.backends import gff_features as gf
     from genomebrowser.widgets import genome_tracks_view as gtv
@@ -1716,10 +1755,8 @@ def test_download_an_online_track(qapp, server, tmp_path, monkeypatch):
     assert gtv._is_online(T()) and wo.track_url(T()) == url        # noqa: SLF001
     out = tmp_path / "mine"
     out.mkdir()
-    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *a, **k: str(out))
     asked = []
-    monkeypatch.setattr(QMessageBox, "question",
-                        lambda p, t, q, *a: asked.append(q) or QMessageBox.StandardButton.Yes)
+    _accept_place(monkeypatch, out, asked)
     monkeypatch.setattr(wo, "run_and_wait", lambda p, t, h, fn: (fn(lambda *a: None,
                                                                      lambda: False), ""))
     monkeypatch.setattr(wo, "run_with_progress", lambda p, t, h, fn, done:
@@ -1747,6 +1784,7 @@ def test_ucsc_database_table_read_through_the_data_service(tmp_path, monkeypatch
 
     monkeypatch.setattr(wf, "cache_root", lambda: tmp_path)
     monkeypatch.setattr(ua, "GAP_S", 0.0)
+    monkeypatch.setattr(gt, "_ALIASES", {})
     asked = []
     answers = {
         "gap": [{"bin": 585, "chrom": "chr1", "chromStart": 0, "chromEnd": 10000,
@@ -1839,3 +1877,423 @@ def test_plain_words_when_the_web_cannot_be_reached(monkeypatch):
         assert exc.kind in wf.CONNECTION_KINDS and "Errno" not in str(exc)
     else:
         raise AssertionError("expected a WebError")
+
+
+def test_a_downloaded_genome_keeps_its_online_tracks(qapp, tmp_path, monkeypatch):
+    """qian 2026-12-09: a genome file on this computer is linked to its assembly
+    (from its name, or Tracks › Link to an online genome…); the assembly's other
+    sequence names (chromAlias) put UCSC's chr1 tracks on NC_ sequences."""
+    from genomebrowser.backends import genome_links as gl
+    from genomebrowser.widgets import online_tracks as ot
+
+    monkeypatch.setattr(wf, "cache_root", lambda: tmp_path)
+    monkeypatch.setattr(gt, "_ALIASES", {})
+    assert gl.guess_key("GCF_902167145.1_Zm-B73-REFERENCE-NAM-5.0_genomic.fna") == \
+        "GCF_902167145.1"
+    assert gl.guess_key("rn7.fa.gz") == "rn7" and gl.guess_key("my_rat.fa") == ""
+    assert gl.key_url("rn7").endswith("/goldenPath/rn7/bigZips/rn7.2bit")
+    assert gl.key_url("GCF_902167145.1").endswith(
+        "/hubs/GCF/902/167/145/GCF_902167145.1/GCF_902167145.1.2bit")
+    alias = ("# ucsc\tassembly\tgenbank\trefseq\n"
+             "chr1\t1\tCM026974.1\tNC_051336.1\nchrZ9\t9\tCM0\tNC_ZZZ.1\n")
+    asked = []
+
+    def download(url, dest, **_k):
+        asked.append(url)
+        Path(dest).parent.mkdir(parents=True, exist_ok=True)
+        Path(dest).write_text(alias)
+        return Path(dest)
+
+    monkeypatch.setattr(wf, "download", download)
+    assert gl.load_aliases("rn7") == 2 and asked[0].endswith("rn7.chromAlias.txt")
+    assert gt.match_chrom(["chr1", "chr2"], "NC_051336.1") == "chr1"
+    assert gt.match_chrom(["NC_051336.1"], "chr1") == "NC_051336.1"
+    assert gl.names_match(["NC_051336.1", "NC_ZZZ.1", "other"], gl.cached_aliases("rn7")) \
+        == (2, 3)
+    assert gl.load_aliases("rn7") == 2 and len(asked) == 1        # kept on this computer
+    # checking a link: names (any of them) and lengths against the assembly
+    sizes = "chr1\t260522016\nchrZ9\t100\n"
+
+    def download2(url, dest, **_k):
+        Path(dest).write_text(sizes if "chrom.sizes" in url else alias)
+        return Path(dest)
+
+    monkeypatch.setattr(wf, "download", download2)
+    res = gl.check("rn7", {"NC_051336.1": 260522016, "NC_ZZZ.1": 99, "other": 5})
+    assert res["same"] == 1 and res["other_length"] == ["NC_ZZZ.1"] \
+        and res["unknown"] == ["other"]
+    text, right = gl.check_text(res, "Rat (rn7)")
+    assert not right and "1 of 3 sequences match Rat (rn7)" in text
+    text, right = gl.check_text(gl.check("rn7", {"chr1": 260522016}), "Rat (rn7)")
+    assert right and text.startswith("All 1 sequences match")
+
+    fa = tmp_path / "rn7.fa"
+    fa.write_text(">NC_051336.1\nACGT\n")
+    mine = tmp_path / "rat_assembly.fa"
+    mine.write_text(">NC_051336.1\nACGT\n")
+
+    class C:
+        def viewport(self):
+            return type("V", (), {"update": lambda self: None})()
+
+    class P:
+        _data = {"contigs": [1]}
+        _path = None
+        canvas = C()
+
+    p = P()
+    p._session = {"reference": str(fa)}
+    assert ot.web_genome_url(p) == "" and ot.panel_genome_url(p).endswith("rn7.2bit")
+    p._session = {"reference": str(mine)}
+    assert ot.panel_genome_url(p) == ""                        # its name says nothing
+    gl.set_link(mine, "rn7")
+    assert gl.key_for(mine) == "rn7" and ot.panel_genome_url(p).endswith("rn7.2bit")
+    gl.set_link(fa, "-")                                       # unlinked by the user
+    p._session = {"reference": str(fa)}
+    assert ot.panel_genome_url(p) == ""
+    p._session = {"reference": "https://hgdownload.soe.ucsc.edu/goldenPath/rn7/bigZips/"
+                               "rn7.2bit"}
+    assert ot.web_genome_url(p)
+
+
+def test_add_a_card_from_the_online_genomes_list(qapp, monkeypatch):
+    """qian 2026-12-09: + Add offers the online genomes list or a custom genome; a
+    picked genome comes back as a filled-in card (name, address, icon)."""
+    from genomebrowser.backends import genome_catalog as gc
+    from genomebrowser.widgets import common_genomes as cg
+    from genomebrowser.widgets import genome_finder as gf
+
+    entries = gc.parse_ucsc(_UCSC) + gc.parse_genark(_GI)
+    rat = gc.Entry(key="rn7", source="ucsc", name="Rat", scientific="Rattus norvegicus",
+                   assembly="Nov. 2020 (mRatBN7.2/rn7)", default_pos="chr1:1-1000")
+    maize = next(e for e in entries if e.source == "genark")
+    g = gf.card_for(rat)
+    assert (g.name, g.db, g.genome, g.label, g.position) == \
+        ("Rat", "rn7", "", "rn7", "chr1:1-1000")
+    assert g.icon == "noto-rat" and g.origin == "user"
+    assert g.genome_url.endswith("/goldenPath/rn7/bigZips/rn7.2bit")
+    m = gf.card_for(maize)
+    assert m.genome == maize.key and not m.db
+    assert cg.icon_guess("Zea mays (maize)") == "noto-corn"
+    assert cg.icon_guess("Something unknown") == ""
+
+    picked = []
+
+    class D:
+        DialogCode = gf.AvailableGenomesDialog.DialogCode
+
+        def __init__(self, parent, pick=""):
+            picked.append(pick)
+            self.picked = rat
+
+        def exec(self):
+            return self.DialogCode.Accepted
+
+    monkeypatch.setattr(gf, "AvailableGenomesDialog", D)
+    d = cg.CommonGenomesDialog(None)
+    n = len(d.genomes)
+    d._add_from_list()                                    # noqa: SLF001
+    assert picked == ["Use this genome"] and len(d.genomes) == n + 1
+    cur = d._current()                                    # noqa: SLF001
+    assert cur.name == "Rat" and d.genome.text().endswith("rn7.2bit")
+    assert d.reset_btn.isHidden()                         # a card of the user's own
+    d._add()                                    # noqa: SLF001 - + : a new empty card
+    assert d._current().name == "" and d.name.placeholderText() == "The name on the card"
+    assert d.choose_btn.text() == "Fill in from online genomes…"
+    d._choose_genome()                          # noqa: SLF001 - fills the whole card
+    assert d._current().name == "Rat" and d._current().db == "rn7"
+    assert d.list.currentItem().text() == "Rat" and d.name.text() == "Rat"
+    d.reject()
+    # + Add under the cards: no menu, straight to the window with a new empty card
+    opened = []
+    monkeypatch.setattr(cg.GenomeTiles, "edit",
+                        lambda self, index=None, new=None: opened.append(new))
+    tiles = cg.GenomeTiles()
+    tiles.add()
+    assert len(opened) == 1 and opened[0].name == "" and not opened[0].genome
+
+
+def test_not_supported_only_once(qapp):
+    """qian 2026-12-09: one "Not supported" group on top, none nested inside it."""
+    from genomebrowser.widgets.track_tree import CANNOT, TrackTree
+
+    def T(n, ty="bigBed 12", url=True):
+        t = th.HubTrack(name=n, label=n, type=ty, url=f"https://h/{n}.bb" if url else "")
+        th._classify(t)  # noqa: SLF001
+        return t
+
+    comp = th.HubTrack(name="group_compGeno", label="Comparative genomics",
+                       children=[T("chainA", "chain", False), T("chainB", "chain", False)])
+    genes = th.HubTrack(name="group_genes", label="Genes", children=[T("g1")])
+    tree = TrackTree(None)
+    tree.fill(th.HubGenome(name="x", tracks=[genes, comp]), set())
+    tops = [tree.topLevelItem(k).text(0) for k in range(tree.topLevelItemCount())]
+    assert tops == ["Genes", CANNOT]
+    box = tree.topLevelItem(1)
+    assert box.child(0).text(0) == "Comparative genomics"
+    assert [box.child(0).child(k).text(0) for k in range(box.child(0).childCount())] == \
+        ["chainA", "chainB"]
+
+
+def test_edit_an_online_gene_track(qapp, server, tmp_path, monkeypatch):
+    """qian 2026-12-10: Edit on an online track did nothing. It is downloaded, the
+    track reads the download, and a working copy opens to edit; repeats and other
+    kinds of data offer no Edit."""
+
+    from genomebrowser.backends import genome_tracks as gt
+    from genomebrowser.widgets import contig_view as cv
+    from genomebrowser.widgets import gene_editor as ge
+    from genomebrowser.widgets import web_open as wo
+    from tests.test_file_formats import GENEPRED_AS, GP_ROWS, write_bigbed
+
+    root, base = server
+    write_bigbed(root / "genes.bb", [("chr1", 10000), ("chr2", 40000)], GP_ROWS,
+                 GENEPRED_AS, 20)
+    write_bigbed(root / "plain.bb", [("chr1", 10000)],
+                 [("chr1", 100, 200, "r1", "0", "+")], "", 6)
+    fa = tmp_path / "g.fa"
+    fa.write_text(">chr1\n" + "A" * 10000 + "\n>chr2\n" + "C" * 40000 + "\n")
+    session = tmp_path / "g.fa_browser.rvgb"
+    gt.write_session(session, fa, [])
+    panel = cv.ContigViewPanel(session)
+    panel.show()
+    for _ in range(50):
+        qapp.processEvents()
+    panel._load_tracks([Path(f"{base}/genes.bb"), Path(f"{base}/plain.bb")],
+                       [{}, {}])
+    t0 = time.time()
+    while len(panel.canvas.tracks) < 2 and time.time() - t0 < 10:
+        qapp.processEvents()
+    genes, plain = panel.canvas.tracks[:2]
+    assert wo.web_gene_models(genes) is True and wo.web_gene_models(plain) is False
+    assert ge._web_ok(genes) and not ge._web_ok(plain)
+    dl = tmp_path / "dl"
+    dl.mkdir()
+    asked = []
+    _accept_place(monkeypatch, dl, asked)
+    panel.genes.start_editing(0)
+    t0 = time.time()
+    while time.time() - t0 < 15 and not any(
+            getattr(t, "path", None) and str(t.path).endswith("gb_curated.gff3")
+            for t in panel.canvas.tracks):
+        qapp.processEvents()
+    assert asked and "is online. To edit its gene models" in asked[0]
+    assert "genes.gb_curated.gff3" in asked[0]
+    assert (dl / "genes.bb").is_file()
+    paths = [Path(str(t.path)).name for t in panel.canvas.tracks]
+    assert "genes.bb" in paths and "genes.gb_curated.gff3" in paths
+    assert not wo.track_url(next(t for t in panel.canvas.tracks
+                                 if Path(str(t.path)).name == "genes.bb"))
+    assert any(ge._is_editable(t) for t in panel.canvas.tracks)
+    panel.close()
+
+
+def _accept_place(monkeypatch, folder, asked):
+    """The download place window: its texts noted, the folder given, Download."""
+    from PySide6.QtCore import QSettings
+    from PySide6.QtWidgets import QLabel
+
+    from genomebrowser.widgets import web_open as wo
+
+    QSettings().setValue("web/download_dir", str(folder))
+
+    def run(self):
+        asked.append(" ".join(lab.text() for lab in self.findChildren(QLabel)))
+        return wo.Dialog.DialogCode.Accepted
+
+    monkeypatch.setattr(wo.DownloadPlaceDialog, "exec", run)
+
+
+def test_download_place_window(qapp, tmp_path):
+    from PySide6.QtCore import QSettings
+
+    from genomebrowser.widgets import web_open as wo
+
+    QSettings().setValue("web/download_dir", str(tmp_path))
+    (tmp_path / "a.bb").write_text("x")
+    d = wo.DownloadPlaceDialog(None, "Download to edit", "a.bb", 2_000_000,
+                               intro="Augustus is online.", action="Download and edit")
+    assert d.folder.text() == str(tmp_path) and d.ok.text() == "Download and edit"
+    assert "will be replaced" in d.state.text() and "2 MB" in d.file_line.text()
+    d.folder.setText(str(tmp_path / "new"))
+    assert d.state.text() == "" and d.ok.isEnabled()
+    assert d.dest() == tmp_path / "new" / "a.bb"
+    d.folder.setText("")
+    assert not d.ok.isEnabled()
+
+
+def _ensembl_site(root, monkeypatch, base):
+    """A tiny copy of the new Ensembl FTP: one yeast-like genome and gene set."""
+    import pysam
+
+    from genomebrowser.backends import genome_catalog as gc
+
+    d = root / "GCA/000/146/045/2/community/2018_10"
+    (d / "genome").mkdir(parents=True)
+    (d / "geneset").mkdir(parents=True)
+    plain = root / "g.fa"
+    plain.write_text(">I\n" + "ACGT" * 5000 + "\n>II\n" + "GGCC" * 3000 + "\n")
+    pysam.tabix_compress(str(plain), str(d / "genome/unmasked.fa.bgz"))
+    pysam.faidx(str(d / "genome/unmasked.fa.bgz"))
+    gff = root / "genes.gff3"
+    gff.write_text("##gff-version 3\n"
+                   "I\tsgd\tgene\t101\t900\t.\t+\t.\tID=YAL001C;Name=TFC3\n"
+                   "I\tsgd\tmRNA\t101\t900\t.\t+\t.\tID=t1;Parent=YAL001C\n"
+                   "I\tsgd\texon\t101\t900\t.\t+\t.\tParent=t1\n"
+                   "II\tsgd\tgene\t201\t600\t.\t-\t.\tID=YBL001C;Name=ECM15\n")
+    pysam.tabix_compress(str(gff), str(d / "geneset/genes.gff3.bgz"))
+    pysam.tabix_index(str(d / "geneset/genes.gff3.bgz"), preset="gff", csi=True,
+                      force=True)
+    old = root / "GCA/000/146/045/2/community/2018_04/geneset"
+    old.mkdir(parents=True)
+    (old / "genes.gff3.bgz").write_bytes((d / "geneset/genes.gff3.bgz").read_bytes())
+    var = d / "variation/2026_06_25"
+    var.mkdir(parents=True)
+    vcf = root / "v.vcf"
+    vcf.write_text("##fileformat=VCFv4.2\n##contig=<ID=I>\n#CHROM\tPOS\tID\tREF\tALT\t"
+                   "QUAL\tFILTER\tINFO\nI\t5\t.\tA\tG\t.\t.\t.\n")
+    pysam.tabix_compress(str(vcf), str(var / "short_variant-eva.vcf.gz"))
+    pysam.tabix_index(str(var / "short_variant-eva.vcf.gz"), preset="vcf", csi=True,
+                      force=True)
+    data = {"last_updated": "2026-11-18", "species": {"Saccharomyces_cerevisiae_S288C": {
+        "taxid": 559292, "scientific_name": "Saccharomyces cerevisiae",
+        "common_name": "baker's yeast", "strain": "S288C",
+        "assemblies": {"GCA_000146045.2": {"name": "R64-1-1", "genebuild_providers": {
+            "community": {"2018_04": {}, "2018_10": {}}}}}}}}
+    (root / "species.json").write_text(json.dumps(data))
+    monkeypatch.setattr(gc, "ENSEMBL_FTP", base)
+    monkeypatch.setattr(gc, "ENSEMBL_LIST", f"{base}/species.json")
+
+
+def test_ensembl_genomes(qapp, server, monkeypatch):
+    """qian 2026-12-10: the new Ensembl's genomes in Available online genomes; the
+    genome and gene set are read in pieces (.bgz with .fai/.gzi and .csi)."""
+    from genomebrowser.backends import genome_catalog as gc
+    from genomebrowser.backends import gff_features as gf
+    from genomebrowser.backends import web_genome as wg
+    from genomebrowser.backends import web_tracks as wt
+    from genomebrowser.widgets import web_open as wo
+
+    root, base = server
+    _ensembl_site(root, monkeypatch, base)
+    got = gc.load_ensembl()
+    assert len(got) == 1
+    e = got[0]
+    assert e.key == "GCA_000146045.2 community 2018_10"      # the newest gene set
+    assert e.name == "baker's yeast (S288C)" and e.assembly == "R64-1-1"
+    assert e.genome_url.endswith("/2018_10/genome/unmasked.fa.bgz")
+    assert gc.ENSEMBL_GROUP in gc.groups(got) and gc.in_group(got, gc.ENSEMBL_GROUP) == [e]
+    assert "Ensembl" in e.source_label() and "2018-10" in e.detail()
+    assert gc.search(got, "yeast") == [e]
+    plan = wo.resolve_found(e, "", lambda *a: None, lambda: False)
+    assert plan.genome_url == e.genome_url
+    assert plan.tracks[0][0].endswith("geneset/genes.gff3.bgz")
+    assert plan.tracks[0][1]["label"] == "Genes (community, 2018-10)"
+    path = wg.open_genome(e.genome_url)
+    assert wf.is_web_path(path)
+    t = wt.open_web_track(plan.tracks[0][0], reference_names=["I", "II"])
+    assert t is not None and wf.local_name(plan.tracks[0][0]) == "genes.gff3.gz"
+    names = {f.info.get("Name") for f, _r in t.fetch("I", 0, 20000)}
+    assert "TFC3" in names
+    # read again after a week: the cut-down list is kept, species.json is not
+    assert (gc._dir() / "ensembl_genomes.json").is_file()
+    assert not (gc._dir() / "ensembl_species.json").exists()
+    # the Online tab lists what Ensembl keeps for the assembly (qian: not UCSC)
+    assert gc.list_source(e.genome_url) == "Ensembl" and gc.genome_source(e.genome_url) is None
+    hub, g = gc.tracks_for(e.genome_url)
+    boxes = {t.label: t for t in g.tracks}
+    assert [c.label for c in boxes["Gene sets"].children] == ["Genes (community, 2018-10)",
+                                                             "Genes (community, 2018-04)"]
+    assert boxes["Gene sets"].children[0].visible and gc.showable(boxes["Gene sets"])
+    assert [c.label for c in boxes["Variation"].children] == ["Variants, eva (2026-06-25)"]
+    assert g.name == "GCA_000146045.2"
+    # Ensembl's IDs carry their type: shown without it
+    f = gf.GffFeature("I", "e", "gene", 1, 10, "+", ".", ".", {"ID": "gene:YAL001C"})
+    assert f.label() == "YAL001C"
+    # the genome's tab says what it is, not "unmasked.fa.gz"
+    wf.set_label(path, "baker's yeast (S288C) R64-1-1")
+    assert wf.shown_name(path) == "baker's yeast (S288C) R64-1-1"
+
+
+def test_genark_collections():
+    from genomebrowser.backends import genome_catalog as gc
+
+    entries = [gc.Entry("GCA_018471515.1", "genark", "human", "Homo sapiens", "x",
+                        "primates", "9606"),
+               gc.Entry("GCA_000001405.1", "genark", "human old", "Homo sapiens", "y",
+                        "primates", "9606", legacy=True)]
+    text = ("genome GCA_018471515.1\ntaxId 9606\ndescription human (HG00438.mat 2021)\n\n"
+            "genome GCA_044165215.1\ntaxId 9606\ndescription human (HG00097 hap1 2024)\n"
+            "organism HG00097 hap1\n")
+    gc.mark_collection(entries, "hprc", gc.parse_collection(text))
+    assert [e.key for e in gc.in_group(entries, "hprc")] == ["GCA_018471515.1",
+                                                             "GCA_044165215.1"]
+    assert entries[2].name == "human (HG00097 hap1 2024)"
+    gs = gc.groups(entries)
+    assert gs.index("primates") < gs.index("hprc") < gs.index(gc.LEGACY_GROUP) < gs.index(gc.ALL)
+    assert gc.group_label("hprc").startswith("UCSC GenArk, HPRC")
+    assert [e.key for e in gc.in_group(entries, gc.LEGACY_GROUP)] == ["GCA_000001405.1"]
+    assert "HPRC" in entries[0].source_label()
+    # a genome kept in the collection's own hub opens from that hub
+    gc.mark_collection(entries, "global", gc.parse_collection(
+        "genome GCA_003601015.1_HG03807_prelim_1.0\ndescription Bengali, Bangladesh\n"
+        "scientificName Homo sapiens\n"), hub_url="https://h/hubs/globalReference/hub.txt")
+    e = gc.in_group(entries, "global")[0]
+    assert e.source == "hub" and e.path.endswith("globalReference/hub.txt")
+    assert e.source_label() == "UCSC hub, Global human reference genomes"
+
+
+def test_a_file_changed_online_is_said_once(server):
+    """qian 2026-12-10: online files change; the new version is read and the track
+    says so once."""
+    root, base = server
+    (root / "a.gff3").write_text("chr1\t.\tgene\t1\t10\t.\t+\t.\tID=a\n")
+    url = f"{base}/a.gff3"
+    p = wf.open_whole(url)
+    assert wf.take_change_note(p) == ""
+    time.sleep(1.1)
+    (root / "a.gff3").write_text("chr1\t.\tgene\t1\t20\t.\t+\t.\tID=a\nchr1\t.\tgene\t30"
+                                 "\t40\t.\t+\t.\tID=b\n")
+    p = wf.open_whole(url)
+    assert "ID=b" in p.read_text()
+    note = wf.take_change_note(p)
+    assert note.startswith("This file changed online since you last opened it")
+    assert wf.take_change_note(p) == ""                   # said once
+    assert wf.local_name(f"{base}/x/genes.gff3.bgz") == "genes.gff3.gz"
+
+
+def test_busy_server_is_asked_again(monkeypatch):
+    """EBI's FTP refuses about 1 connection in 5: asked again after a wait."""
+    import http.client
+
+    calls, waits = [], []
+    monkeypatch.setattr(wf, "BUSY_WAITS", (0.5, 1.0, 2.0))
+    monkeypatch.setattr(wf.time, "sleep", lambda s: waits.append(s))
+
+    class Conn:
+        def request(self, *a, **k):
+            calls.append(1)
+            if len(calls) < 3:
+                raise ConnectionRefusedError(61, "Connection refused")
+
+        def getresponse(self):
+            r = type("R", (), {"status": 200, "getheader": lambda s, k, d=None: d,
+                               "read": lambda s: b""})()
+            return r
+
+    monkeypatch.setattr(wf, "_connection", lambda *a: Conn())
+    monkeypatch.setattr(wf, "_drop_connection", lambda c: None)
+    resp, _u = wf._request_direct("https://ftp.example.org/a.txt")
+    assert resp.status == 200 and len(calls) == 3 and waits == [0.5]
+    calls.clear()
+    waits.clear()
+
+    class Down(Conn):
+        def request(self, *a, **k):
+            calls.append(1)
+            raise ConnectionRefusedError(61, "Connection refused")
+
+    monkeypatch.setattr(wf, "_connection", lambda *a: Down())
+    with pytest.raises(wf.WebError):
+        wf._request_direct("https://ftp.example.org/a.txt")
+    assert len(calls) == 5 and waits == [0.5, 1.0, 2.0]

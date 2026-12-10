@@ -449,11 +449,41 @@ def items_coverage(items: Iterable[TrackItem], start: int, end: int, n: int) -> 
 # --------------------------------------------------------------------------
 
 
+_ALIASES: dict[str, list] = {}      # a sequence name -> the name groups holding it
+ALIAS_VERSION = [0]                 # bumped when names are added (tracks look again)
+
+
+def add_aliases(groups) -> None:
+    """Other names of the same sequences (an assembly's chromAlias table: chr1,
+    NC_051336.1, CM026974.1, 1), used when a track's names differ from the
+    genome's."""
+    n = 0
+    for g in groups:
+        names = tuple(dict.fromkeys(str(x) for x in g if str(x)))
+        if len(names) < 2:
+            continue
+        for name in names:
+            have = _ALIASES.setdefault(name, [])
+            if names not in have:      # chr1 is a name in many assemblies
+                have.append(names)
+                n += 1
+    if n:
+        ALIAS_VERSION[0] += 1
+
+
 def match_chrom(names: Iterable[str], wanted: str) -> str | None:
-    """Track sequence name for reference ``wanted`` (exact, then chr/Chr/version-insensitive)."""
+    """Track sequence name for reference ``wanted`` (exact, then chr/Chr/version-insensitive,
+    then the assembly's other names for it, ``add_aliases``)."""
     names = list(names)
     if wanted in names:
         return wanted
+    groups = _ALIASES.get(wanted)
+    if groups:
+        have = set(names)
+        for other in groups:
+            for n in other:
+                if n in have:
+                    return n
 
     def norm(s: str) -> str:
         s = s.split()[0] if s.split() else s
@@ -500,6 +530,9 @@ class Track:
         return list(self._chroms)
 
     def resolve(self, ref_id: str) -> str | None:
+        if getattr(self, "_alias_ver", 0) != ALIAS_VERSION[0]:
+            self._alias_ver = ALIAS_VERSION[0]     # new other names: look again
+            self._alias = {k: v for k, v in self._alias.items() if v is not None}
         if ref_id not in self._alias:
             self._alias[ref_id] = match_chrom(self.chrom_names(), ref_id)
         return self._alias[ref_id]

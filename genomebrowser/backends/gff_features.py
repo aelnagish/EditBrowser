@@ -31,6 +31,10 @@ def _open_annotation_text(path: Path):
     return path.open(encoding="utf-8", errors="replace")
 
 
+_TYPE_PREFIX = re.compile(r"^(?:gene|transcript|mRNA|CDS|exon|five_prime_UTR|"
+                          r"three_prime_UTR|ncRNA_gene|pseudogene):(?=.)")
+
+
 @dataclass(frozen=True)
 class GffFeature:
     seqid: str
@@ -56,7 +60,11 @@ class GffFeature:
                     # Name or ID; every transcript was called "transcript")
                     "gene_name", "transcript_name", "transcript_id", "gene_id"):
             if key in self.attributes:
-                return self.attributes[key]
+                val = self.attributes[key]
+                if key == "ID":
+                    # Ensembl's IDs carry their type: "gene:ENSG…", "transcript:…"
+                    val = _TYPE_PREFIX.sub("", str(val)) or val
+                return val
         return self.feature_type
 
 

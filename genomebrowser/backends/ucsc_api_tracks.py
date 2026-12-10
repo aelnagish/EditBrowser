@@ -281,13 +281,30 @@ def _track_class():
             self._web_init(_Web(url))
             self.url = url
             self._seen: dict = {}
+            self._db_names: dict = {}
             self._setup(names)
 
+        def _db_chrom(self, chrom: str) -> str:
+            """UCSC's name for the genome's sequence (a local NCBI FASTA says
+            NC_051336.1 where UCSC says chr1: ``genome_links`` aliases)."""
+            if not gt._ALIASES.get(chrom):  # noqa: SLF001 - no other names known
+                return chrom
+            got = self._db_names.get(chrom)
+            if got is None:
+                try:
+                    got = gt.match_chrom(chrom_names(self.url), chrom) or chrom
+                except Exception:  # noqa: BLE001 - asked as it is
+                    got = chrom
+                self._db_names[chrom] = got
+            return got
+
         def _local_ready(self, chrom: str) -> bool:
-            return _cache_file(self.url, chrom).is_file()
+            if gt._ALIASES.get(chrom) and not (folder(self.url) / "chromosomes.json").is_file():  # noqa: SLF001
+                return False
+            return _cache_file(self.url, self._db_chrom(chrom)).is_file()
 
         def _features(self, chrom: str) -> list:
-            return features(chrom_rows(self.url, chrom), chrom, self._seen)
+            return features(chrom_rows(self.url, self._db_chrom(chrom)), chrom, self._seen)
 
     return UcscApiTrack
 

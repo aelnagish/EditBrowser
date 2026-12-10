@@ -203,6 +203,15 @@ def url_name(url: str) -> str:
     return name or "index"
 
 
+def local_name(url: str) -> str:
+    """The name the cached copy gets: ``.bgz`` (Ensembl's bgzip files) is kept as
+    ``.gz``, the ending every reader here knows (bgzip is gzip)."""
+    name = url_name(url)
+    if name.lower().endswith(".bgz"):
+        name = name[:-4] + ".gz"
+    return name
+
+
 def join_url(base: str, rel: str) -> str:
     return urllib.parse.urljoin(as_url(base), rel.strip())
 
@@ -260,12 +269,12 @@ def genomes_dir() -> Path:
 
 def mirror_path(url: str) -> Path:
     """Where the mirror of ``url`` is (made or not): ``tracks/<key>/<name>``."""
-    return tracks_dir() / _key(url) / url_name(url)
+    return tracks_dir() / _key(url) / local_name(url)
 
 
 def genome_path(url: str) -> Path:
     """Where a downloaded genome goes: ``genomes/<key>/<name>`` (``.gz`` dropped)."""
-    name = url_name(url)
+    name = local_name(url)
     if name.lower().endswith(".gz"):
         name = name[:-3]
     return genomes_dir() / _key(url) / name
@@ -500,9 +509,13 @@ def _request(url: str, headers: dict | None = None, method: str = "GET"):
     return _request_direct(url, headers, method)
 
 
+BUSY_WAITS = (2.0, 5.0, 10.0)      # seconds before asking a busy server again
+
+
 def _request_direct(url: str, headers: dict | None = None, method: str = "GET"):
     """(response, final address). Follows redirects (remembered for 10 minutes);
-    retries once on a dropped kept-alive connection."""
+    retries once at once on a dropped connection, then (a busy server refusing or
+    dropping connections, or answering 502-504) after waits of ``BUSY_WAITS``."""
     url = as_url(url)
     first = url
     hit = _redirects.get(url)
@@ -518,17 +531,28 @@ def _request_direct(url: str, headers: dict | None = None, method: str = "GET"):
         h = {"User-Agent": USER_AGENT, "Accept-Encoding": "identity"}
         h.update(headers or {})
         resp = None
-        for attempt in (0, 1):
+        for attempt in range(len(BUSY_WAITS) + 2):
             conn = _connection(u.scheme, u.hostname or "", u.port)
             try:
                 path = url if getattr(conn, "_gb_absolute", False) else target
                 conn.request(method, path, headers=h)
                 resp = conn.getresponse()
+                if resp.status in (502, 503, 504) and attempt < len(BUSY_WAITS):
+                    resp.read()                   # busy: wait, then ask again
+                    time.sleep(BUSY_WAITS[attempt])
+                    continue
                 break
             except (http.client.HTTPException, OSError) as exc:
                 _drop_connection(conn)
-                if attempt:
+                # a dropped kept-alive connection: once at once; a busy server that
+                # refuses connections (EBI's FTP does, ~1 in 5): again after a wait
+                busy = isinstance(exc, (ConnectionRefusedError, ConnectionResetError,
+                                        http.client.RemoteDisconnected))
+                if attempt == 0:
+                    continue                      # a new connection, at once
+                if not busy or attempt > len(BUSY_WAITS):
                     raise connection_error(u.hostname or "", exc) from exc
+                time.sleep(BUSY_WAITS[attempt - 1])
         assert resp is not None
         if resp.status in (301, 302, 303, 307, 308):
             loc = resp.getheader("Location") or ""
@@ -613,6 +637,55 @@ def _same_file(old: dict, info: dict) -> bool:
             and (old.get("modified") or "") == info["modified"])
 
 
+def _changed_online(old: dict, info: dict) -> bool:
+    """The server's file is another one than the copy kept (not only another
+    address of the same file)."""
+    if info.get("size") is not None and int(old.get("size", -1)) != info["size"]:
+        return True
+    if (old.get("via") or "") != (info.get("via") or ""):
+        return False
+    return bool(old.get("modified") and info.get("modified")
+                and old["modified"] != info["modified"])
+
+
+def set_label(path: Path, label: str) -> None:
+    """A readable name for a web genome whose file name says little (Ensembl's
+    "unmasked.fa.bgz"): shown on its tab instead of the file name."""
+    meta = _load_meta(Path(path))
+    if meta is None or not label:
+        return
+    meta["label"] = label
+    try:
+        _write_meta(Path(path), meta)
+    except OSError:
+        pass
+
+
+def shown_name(path) -> str:
+    """The name to show for a genome file: its label when it has one."""
+    try:
+        meta = _load_meta(Path(path)) if is_web_path(path) else None
+    except Exception:  # noqa: BLE001
+        meta = None
+    return str((meta or {}).get("label") or Path(path).name)
+
+
+def take_change_note(path: Path) -> str:
+    """A plain note when the web file behind ``path`` changed online since it was
+    last opened ("" else); said once: the note is then cleared."""
+    meta = _load_meta(Path(path))
+    if not meta or not meta.get("was"):
+        return ""
+    when = meta.get("modified") or ""
+    meta.pop("was", None)
+    try:
+        _write_meta(Path(path), meta)
+    except OSError:
+        pass
+    return ("This file changed online since you last opened it; the new version is "
+            "shown" + (f" (dated {when})." if when else "."))
+
+
 def get_range(url: str, start: int, end: int, size: int | None = None) -> bytes:
     """Bytes [start, end) of ``url``. With ``size``, a file of another size (the
     server's copy changed, or UCSC and its S3 copy differ) is an error."""
@@ -621,7 +694,9 @@ def get_range(url: str, start: int, end: int, size: int | None = None) -> bytes:
         m = re.search(r"/(\d+)\s*$", resp.getheader("Content-Range") or "")
         if m and int(m.group(1)) != size:
             resp.read()
-            raise WebError(f"{url_name(url)} changed on the server; open it again.")
+            raise WebError(f"{url_name(url)} was replaced online while it was open. "
+                           "Close it and open it again to read the new version.",
+                           kind="changed")
     if resp.status == 206:
         try:
             data = resp.read()
@@ -1243,6 +1318,8 @@ def open_mirror(url: str, kind: str, *, index_url: str | None = None,
     meta = old if same else {"url": url, "size": info["size"], "etag": info["etag"],
                              "modified": info["modified"], "kind": kind,
                              "made": time.time(), "via": info.get("via", "")}
+    if not same and old is not None and _changed_online(old, info):
+        meta["was"] = old.get("modified") or "an earlier version"   # told once
     if not same:
         with _MIRRORS_LOCK:
             _MIRRORS.pop(str(path), None)
@@ -1321,9 +1398,12 @@ def open_whole(url: str, *, progress: Callable[[str, float], None] | None = None
                      else f"Downloading {_mb(done)}", done / total if total else 0.0)
 
     download(url, path, progress=tick, cancel=cancel)
-    _write_meta(path, {"url": url, "size": path.stat().st_size, "etag": info["etag"],
-                       "modified": info["modified"], "whole": True, "made": time.time(),
-                       "via": info.get("via", "")})
+    meta = {"url": url, "size": path.stat().st_size, "etag": info["etag"],
+            "modified": info["modified"], "whole": True, "made": time.time(),
+            "via": info.get("via", "")}
+    if old is not None and old.get("whole") and _changed_online(old, info):
+        meta["was"] = old.get("modified") or "an earlier version"   # told once
+    _write_meta(path, meta)
     enforce_limit(keep={path})
     return path
 

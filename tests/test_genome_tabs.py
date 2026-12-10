@@ -462,6 +462,38 @@ def test_sessions_new_opens_a_blank_tab_not_a_genome_picker(qapp, manager, genom
     assert win.reference == b
 
 
+def test_plus_opens_a_blank_tab_like_the_start_window(qapp, manager, genomes):
+    """The + after the tabs: a blank tab on that side, as when the app starts with
+    nothing to open (qian 2026-12-10), not the Open genome window; a second + shows
+    the same blank tab; the next genome opened takes its place."""
+    a, b, c = genomes
+    manager.open_path(a)
+    win = manager.windows[0]
+    win.genomeRequested.emit(b)
+    asked = []
+    win.genomeRequested.connect(lambda p: asked.append(p) if p is None else None)
+    win._new_tab_button(win.tab_widget).click()
+    qapp.processEvents()
+    assert asked == []                                   # no genome picker
+    assert win.blank and win.tab_widget.count() == 3
+    assert win.tab_widget.tabText(2) == "No genome"
+    win.tab_widget.setCurrentIndex(0)
+    win._new_tab_button(win.tab_widget).click()          # again: the same blank tab
+    qapp.processEvents()
+    assert win.blank and win.tab_widget.count() == 3
+    win.genomeRequested.emit(c)
+    qapp.processEvents()
+    assert not win.blank and win.tab_widget.count() == 3
+    assert _names(win)[-1] == c.name
+    # split window: the blank tab goes to the side whose + was pressed
+    assert win.move_to_other_side() and win.split
+    right = win._panes[1]
+    n = right.count()
+    win._new_tab_button(right).click()
+    qapp.processEvents()
+    assert right.count() == n + 1 and win.active_pane is right and win.blank
+
+
 def test_side_panel_tabs_switch_with_ctrl_digit_keys(qapp, manager, genomes):
     """⌘1 … ⌘6 bring the side panel's tabs to the front; the key of the tab in front
     folds the panel to its tabs and opens it again; the wheel over the tabs steps;

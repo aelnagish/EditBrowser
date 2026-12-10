@@ -330,7 +330,7 @@ class Link:
 
 
 GENOME_ENDINGS = (".fa", ".fasta", ".fna", ".fas", ".fsa", ".fa.gz", ".fasta.gz",
-                  ".fna.gz", ".fas.gz", ".2bit")
+                  ".fna.gz", ".fas.gz", ".2bit", ".fa.bgz", ".fasta.bgz", ".fna.bgz")
 
 
 def genark_hub(acc: str) -> str:

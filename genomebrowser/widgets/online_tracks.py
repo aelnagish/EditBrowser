@@ -10,7 +10,9 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -47,10 +49,11 @@ class _Reader(QThread):
         try:
             got = gc.tracks_for(self.url,
                                 progress=lambda f: self.progressed.emit(self.url, f))
+
             if got:
                 _lists[self.url] = got
             else:
-                _errors[self.url] = "UCSC has no track list for this genome."
+                _errors[self.url] = "There is no list of tracks for this genome."
         except Exception as exc:  # noqa: BLE001 - shown on the page
             from genomebrowser.backends import web_files as wf
 
@@ -117,6 +120,65 @@ def read_list(url: str) -> None:
 
 
 def panel_genome_url(panel) -> str:
+    """The address whose tracks the Online tab lists: the genome's web address, or,
+    for a genome file on this computer, its linked or recognised assembly
+    (``genome_links``; qian 2026-12-09). "" for none."""
+    url = web_genome_url(panel)
+    if url:
+        return url
+    return linked_url(panel)
+
+
+def local_reference(panel) -> str:
+    """The genome file of ``panel`` when it is on this computer ("" otherwise)."""
+    sess = getattr(panel, "_session", None)
+    if not isinstance(sess, dict) or not getattr(panel, "_data", None):
+        return ""
+    ref = str(sess.get("reference") or "")
+    if not ref or wf.is_url(ref) or wf.is_web_path(ref):
+        return ""
+    return ref
+
+
+def linked_url(panel) -> str:
+    """For a genome file on this computer: the address of the assembly it is
+    linked to (or its file name gives), else ""."""
+    sess = getattr(panel, "_session", None)
+    if not isinstance(sess, dict) or not getattr(panel, "_data", None):
+        return ""
+    ref = str(sess.get("reference") or "")
+    if not ref or wf.is_url(ref) or wf.is_web_path(ref):
+        return ""
+    from genomebrowser.backends import genome_links as gl
+
+    key = gl.key_for(ref)
+    if not key:
+        return ""
+    if not gl.load_aliases(key, fetch=False) and key not in _alias_jobs:
+        # the assembly's other sequence names (chr1 = NC_051336.1): fetched once on
+        # a worker; tracks look again when they land (genome_tracks.ALIAS_VERSION)
+        import threading
+
+        _alias_jobs.add(key)
+        threading.Thread(target=_fetch_aliases, args=(key,), daemon=True,
+                         name="chrom-alias").start()
+    return gl.key_url(key)
+
+
+_alias_jobs: set = set()
+
+
+def _fetch_aliases(key: str) -> None:
+    try:
+        from genomebrowser.backends import genome_links as gl
+
+        if gl.load_aliases(key):
+            wf._tell()  # noqa: SLF001 - views draw again (web pieces landed)
+    except Exception:  # noqa: BLE001 - names then stay as they are
+        log.exception("chromAlias %s", key)
+
+
+def web_genome_url(panel) -> str:
     """The web address of the genome of ``panel`` ("" for a local or no genome)."""
     sess = getattr(panel, "_session", None)
     if not isinstance(sess, dict) or not getattr(panel, "_data", None):
@@ -152,9 +214,17 @@ def sync(panel) -> None:
         rail = getattr(panel, "_rail", None)
         if rail is None or not hasattr(rail, "set_page_hidden"):
             return
+        canvas = getattr(panel, "canvas", None)
+        online = bool(web_genome_url(panel))
+        if canvas is not None and getattr(canvas, "genome_online", None) != online:
+            canvas.genome_online = online            # "Online" beside the sequence
+            vp = getattr(canvas, "viewport", None)
+            if callable(vp):
+                vp().update()
         url = panel_genome_url(panel)
         page = getattr(panel, "_online_page", None)
-        if not url:
+        local = local_reference(panel)
+        if not url and not local:
             rail.set_page_hidden(PAGE, True)
             if page is not None:
                 page.set_genome("")
@@ -163,6 +233,8 @@ def sync(panel) -> None:
             page = OnlineTracksPage(panel, rail)
             rail.page_layout(PAGE).addWidget(page, 1)
             panel._online_page = page  # noqa: SLF001
+        # a genome file on this computer: the tab stays, to link it by hand (qian)
+        page.set_local(local)
         page.set_genome(url)
         rail.set_page_hidden(PAGE, False)
         page.refresh_ticks()
@@ -218,6 +290,9 @@ class OnlineTracksPage(QWidget):
         self._timer.setInterval(180)
         self._timer.timeout.connect(self._apply_filter)
         self.filter.textChanged.connect(lambda _t: self._timer.start())
+        # a genome file on this computer: which genome online it is (qian 2026-12-09)
+        self.local = ""
+        self._build_link_card(lay, small, RAIL_FIELD_H)
         lay.addWidget(self.filter)
         row = QHBoxLayout()
         row.setContentsMargins(0, 0, 0, 0)
@@ -251,11 +326,128 @@ class OnlineTracksPage(QWidget):
         self.tree.confirm_many = self._confirm_many
         self.tree.toggled.connect(self._toggled)
         lay.addWidget(self.tree, 1)
+        self._spacer = QWidget(self)      # fills the page while the list is hidden
+        lay.addWidget(self._spacer, 1)
+        self._spacer.hide()
         _relay().ready.connect(self._arrived)
         _relay().progressed.connect(self._progressed)
         rail.pageChanged.connect(self._page_changed)
 
     # -- the genome ---------------------------------------------------------
+    def set_local(self, ref: str) -> None:
+        """``ref``: the genome file on this computer ("" for a web genome)."""
+        self.local = ref
+        self._show_link()
+
+    def _build_link_card(self, lay, small, field_h: int) -> None:
+        """A small rounded card on top: the genome file, whether it is linked to
+        a genome online, and the buttons (qian 2026-12-10: tidy, nothing floating)."""
+        from genomebrowser.widgets.genome_navigator import rail_button_qss
+
+        pal = self.palette()
+        win = pal.color(pal.ColorRole.Window)
+        dark = win.lightness() < 128
+        fill = win.lighter(118 if dark else 104).name()
+        edge = (win.lighter(150) if dark else win.darker(115)).name()
+        self.link_card = QFrame(self)
+        self.link_card.setObjectName("onlineLinkCard")
+        self.link_card.setStyleSheet(
+            f"QFrame#onlineLinkCard {{ background: {fill}; border: 1px solid {edge};"
+            " border-radius: 8px; }"
+            "QFrame#onlineLinkCard QLabel { background: transparent; border: none; }")
+        card = QVBoxLayout(self.link_card)
+        card.setContentsMargins(10, 8, 10, 9)
+        card.setSpacing(3)
+        bold = QFont(small)
+        bold.setWeight(QFont.Weight.DemiBold)
+        self.link_name = QLabel("", self.link_card)
+        self.link_name.setFont(bold)
+        self.link_name.setMinimumWidth(1)
+        card.addWidget(self.link_name)
+        self.link_state = QLabel("", self.link_card)
+        self.link_state.setFont(small)
+        self.link_state.setWordWrap(True)
+        card.addWidget(self.link_state)
+        self.link_text = QLabel("", self.link_card)
+        self.link_text.setFont(small)
+        self.link_text.setWordWrap(True)
+        self.link_text.setStyleSheet(f"color: {self._muted};")
+        card.addWidget(self.link_text)
+        card.addSpacing(4)
+        links = QHBoxLayout()
+        links.setContentsMargins(0, 0, 0, 0)
+        links.setSpacing(6)
+        self.link_btn = QPushButton("Link to an online genome…", self.link_card)
+        self.unlink_btn = QPushButton("Unlink", self.link_card)
+        qss = rail_button_qss("railButton", "QPushButton")
+        for b in (self.link_btn, self.unlink_btn):
+            b.setObjectName("railButton")
+            b.setStyleSheet(qss)
+            b.setFont(small)
+            b.setFixedHeight(field_h)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            links.addWidget(b)
+        links.addStretch(1)
+        card.addLayout(links)
+        self.link_btn.setToolTip("Pick the genome online (UCSC, GenArk) that this file "
+                                 "is; its sequence names and lengths are checked")
+        self.unlink_btn.setToolTip("This file is not that genome: stop offering its "
+                                   "online tracks")
+        self.link_btn.clicked.connect(self._link)
+        self.unlink_btn.clicked.connect(self._unlink)
+        lay.addWidget(self.link_card)
+        self.link_card.hide()
+
+    def _show_link(self) -> None:
+        from genomebrowser.backends import genome_links as gl
+
+        ref = self.local
+        self.link_card.setVisible(bool(ref))
+        if not ref:
+            self._spacer.hide()
+            return
+        key = gl.key_for(ref)
+        name = Path(ref).name
+        self.link_name.setText(name)
+        self.link_name.setToolTip(ref)
+        if not key:
+            self.link_state.setText("On this computer, not linked")
+            self.link_state.setStyleSheet(f"color: {self._muted};")
+            self.link_text.setText("Link it to the same genome online to add "
+                                   "UCSC tracks for it.")
+            self.link_text.show()
+            self.link_btn.setText("Link to an online genome…")
+            self.unlink_btn.hide()
+        else:
+            how = "linked by you" if gl.linked_key(ref) else "found from the file name"
+            self.link_state.setText(f"Linked to <b>{key}</b> online ({how})")
+            self.link_state.setStyleSheet("")
+            self.link_text.hide()
+            self.link_btn.setText("Change…")
+            self.unlink_btn.show()
+        for w in (self.filter, self.count, self.sort_btn, self.tree):
+            w.setVisible(bool(key))
+        self._spacer.setVisible(not key)
+
+    def _link(self) -> None:
+        try:
+            from genomebrowser.widgets.web_open import link_genome
+
+            link_genome(self.panel)
+        except Exception:  # noqa: BLE001 - a Qt slot must not raise
+            log.exception("Online tab")
+
+    def _unlink(self) -> None:
+        try:
+            from genomebrowser.backends import genome_links as gl
+
+            if self.local:
+                gl.set_link(self.local, "-")
+                sync(self.panel)
+                self._show_link()
+        except Exception:  # noqa: BLE001 - a Qt slot must not raise
+            log.exception("Online tab")
+
     def set_genome(self, url: str) -> None:
         if url == self.url:
             return
@@ -278,7 +470,7 @@ class OnlineTracksPage(QWidget):
 
         if not self.url:
             return
-        if gc.genome_source(self.url) is not None and self.url not in _errors:
+        if gc.list_source(self.url) and self.url not in _errors:
             read_list(self.url)
         self._show_state()
 
@@ -312,10 +504,11 @@ class OnlineTracksPage(QWidget):
         if not url:
             self._clear()
             return
-        if gc.genome_source(url) is None:
+        if not gc.list_source(url):
             self._clear()
-            self.status.setText("UCSC keeps no track list for this genome. Add track "
-                                "files with Tracks › Add tracks from the web….")
+            self.status.setText("The source of this genome keeps no list of tracks "
+                                "for it. Add track files with Tracks › Add tracks "
+                                "from the web….")
             self.status.show()
             return
         if url in _lists:
@@ -335,7 +528,7 @@ class OnlineTracksPage(QWidget):
         elif url in _jobs:
             from genomebrowser.widgets.genome_finder import set_progress
 
-            self.status.setText("Reading the list of tracks from UCSC…")
+            self.status.setText(f"Reading the list of tracks from {gc.list_source(url)}…")
             set_progress(self.bar, _progress.get(url, -1.0))
         else:
             self.status.setText("The list of tracks is read when this tab is shown.")
