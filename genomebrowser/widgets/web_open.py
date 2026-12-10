@@ -1870,7 +1870,6 @@ class _SequencePost(QObject):
 
 
 _seq_post: _SequencePost | None = None
-_seq_busy: set = set()
 
 
 def _sequence_post() -> _SequencePost:
@@ -1881,11 +1880,131 @@ def _sequence_post() -> _SequencePost:
     return _seq_post
 
 
+VIEW_BASES_SPAN = 2_000_000    # views this wide or narrower fetch their bases
+
+
+class _PartFetch:
+    """Fetches one chromosome's bases block by block for a ``web_genome.PartRef``:
+    the blocks asked last first, a few blocks at a time, in a thread of its own
+    (the web pool's workers fetch the pieces it waits for). Each batch that lands
+    is posted to the window as a new PartRef (its bytes spliced in here, off the
+    window thread)."""
+
+    RUN = 32                  # blocks fetched in one go (2 Mb)
+    QUEUE = 256               # older asks beyond this are dropped
+    POST_GAP = 0.8            # s between posts while more is still coming
+
+    def __init__(self, pref, ref, entry, post) -> None:
+        import threading
+
+        self.pref, self.ref, self.entry, self.post = pref, Path(ref), entry, post
+        self.lock = threading.Lock()
+        self.queue: list[int] = []
+        self.known: set[int] = set()
+        self.busy = False
+        self.failed_at = 0.0
+        self.buf = bytearray(b"N" * entry.length)
+        self.current = wg.PartRef(self.buf.decode("ascii"), (), self.want)
+
+    def want(self, start: int, end: int, ahead: int = 0) -> None:
+        import threading
+        import time
+
+        B = wg.PART_BLOCK
+        n = self.current.n_blocks
+        lo = max(0, (start - ahead) // B)
+        hi = min(n - 1, (end + ahead - 1) // B)
+        mid = (start + end) // 2 // B
+        with self.lock:
+            if time.monotonic() - self.failed_at < 10.0:
+                return                      # the server failed just now: not again yet
+            new = [i for i in range(lo, hi + 1)
+                   if i not in self.known and i not in self.queue]
+            if not new:
+                return
+            new.sort(key=lambda i: abs(i - mid))   # what is in view first
+            self.queue[:0] = new
+            del self.queue[self.QUEUE:]
+            if self.busy:
+                return
+            self.busy = True
+        threading.Thread(target=self._run, name="web-bases", daemon=True).start()
+
+    def _take(self) -> list[int]:
+        first = self.queue.pop(0)
+        run = [first]
+        for step in (1, -1):
+            j = first + step
+            while j in self.queue and len(run) < self.RUN:
+                self.queue.remove(j)
+                run.append(j)
+                j += step
+        return sorted(run)
+
+    def _run(self) -> None:
+        import time
+
+        from genomebrowser.backends import genome_tracks as gt
+
+        B = wg.PART_BLOCK
+        n = self.entry.length
+        last_post = 0.0
+        fresh = False
+        try:
+            while True:
+                with self.lock:
+                    if not self.queue or self.pref() is None:
+                        self.busy = False
+                        break
+                    run = self._take()
+                a, b = run[0] * B, min(n, (run[-1] + 1) * B)
+                try:
+                    seq = gt.fetch_sequence(self.ref, self.entry, a, b)
+                except Exception as exc:  # noqa: BLE001 - shown in the window
+                    with self.lock:
+                        self.queue.clear()
+                        self.busy = False
+                        self.failed_at = time.monotonic()
+                    self._emit(None, str(exc) or type(exc).__name__)
+                    break
+                piece = seq.encode("ascii", "replace")[:b - a]
+                self.buf[a:a + len(piece)] = piece
+                with self.lock:
+                    self.known.update(run)
+                    more = bool(self.queue)
+                fresh = True
+                if not more or time.monotonic() - last_post >= self.POST_GAP:
+                    self._post_current()
+                    last_post = time.monotonic()
+                    fresh = False
+        except Exception:  # noqa: BLE001 - a worker thread must not raise
+            with self.lock:
+                self.busy = False
+        if fresh:
+            self._post_current()
+
+    def _post_current(self) -> None:
+        with self.lock:
+            known = frozenset(self.known)
+        self.current = wg.PartRef(self.buf.decode("ascii"), known, self.want)
+        if self.current.complete:
+            self.buf = bytearray()          # all here: the window's copy is enough
+        self._emit(self.current, "")
+
+    def _emit(self, seq, error: str) -> None:
+        try:
+            self.post.ready.emit(self.pref, self.entry.name, seq, error)
+        except RuntimeError:
+            pass
+
+
 def web_sequence_later(panel, ref, entry):
     """Hook for the genome browser's chromosome model (contig_view._browser_model):
-    None for a local genome (it reads the bases as usual). For a web genome whose
-    bases of ``entry`` are not in the cache yet: "" now (tracks draw at once) while
-    a worker fetches them; they are put into the model and drawn when they land."""
+    None for a local genome, or when the chromosome's bases are all in the cache
+    (it reads them as usual). For a web genome: a ``web_genome.PartRef`` at once
+    (all N), whose bases are fetched only where they are looked at: the view when
+    it is 2 Mb wide or less (and a little either side), and any stretch something
+    reads. Each part is put into the model and drawn when it lands."""
     if ref is None or entry is None:
         return None
     try:
@@ -1893,35 +2012,42 @@ def web_sequence_later(panel, ref, entry):
             return None
     except Exception:  # noqa: BLE001
         return None
-    import threading
     import weakref
-
-    from genomebrowser.backends import genome_tracks as gt
 
     try:
         pref = weakref.ref(panel)
     except TypeError:
         pref = (lambda p: (lambda: p))(panel)
-    key = (str(ref), entry.name)
-    if key in _seq_busy:
-        return ""
-    _seq_busy.add(key)
-    post = _sequence_post()
-
-    def job() -> None:
+    job = _PartFetch(pref, ref, entry, _sequence_post())
+    canvas = getattr(panel, "canvas", None)
+    sig = getattr(canvas, "viewChanged", None)
+    if sig is not None and not getattr(panel, "_web_bases_hooked", False):
         try:
-            seq, err = gt.fetch_sequence(Path(ref), entry), ""
-        except Exception as exc:  # noqa: BLE001 - shown in the model's place
-            seq, err = None, str(exc) or type(exc).__name__
-        _seq_busy.discard(key)
-        try:
-            post.ready.emit(pref, entry.name, seq, err)
-        except RuntimeError:
+            sig.connect(lambda: _view_bases(pref))
+            panel._web_bases_hooked = True
+        except Exception:  # noqa: BLE001
             pass
+    if sig is not None:
+        QTimer.singleShot(0, lambda: _view_bases(pref))
+    return job.current
 
-    # its own thread: the web pool's workers fetch the pieces this waits for
-    threading.Thread(target=job, name="web-genome", daemon=True).start()
-    return ""
+
+def _view_bases(pref) -> None:
+    """The view moved: ask for its bases when it is narrow enough to use them."""
+    try:
+        panel = pref()
+        canvas = getattr(panel, "canvas", None) if panel is not None else None
+        m = getattr(canvas, "model", None)
+        ref = getattr(m, "reference", None)
+        if not isinstance(ref, wg.PartRef) or ref.complete or ref.want is None:
+            return
+        span = canvas.visible_span()
+        if span is None or span[1] - span[0] > VIEW_BASES_SPAN:
+            return
+        a, b = span
+        ref.want(a, b, ahead=max(wg.PART_BLOCK, (b - a) // 2))
+    except Exception:  # noqa: BLE001 - a Qt slot must not raise
+        pass
 
 
 def _apply_sequence(pref, name: str, seq, error: str) -> None:
@@ -1931,17 +2057,23 @@ def _apply_sequence(pref, name: str, seq, error: str) -> None:
             return
         models = getattr(panel, "_contig_models", None)
         mdl = models.get(name) if models is not None else None
-        if mdl is None or mdl.reference:
+        if mdl is None:
             return
         if seq is None:
-            models.pop(name, None)            # fetched again when chosen again
             title = getattr(panel, "_title", None)
             if title is not None:
                 title.setToolTip(f"The bases of {name} could not be fetched: {error}")
             return
+        old = mdl.reference
+        if old and not isinstance(old, wg.PartRef):
+            return                          # read whole meanwhile
+        if isinstance(old, wg.PartRef) and len(old.known) > len(seq.known):
+            return                          # an older post that came late
         mdl.reference = seq
         canvas = panel.canvas
         if canvas.model is mdl:
+            for t in getattr(canvas, "tracks", None) or []:
+                getattr(t, "__dict__", {}).pop("_flag_cache", None)   # checks re-read
             fn = getattr(canvas, "_tracks_changed", None)
             if fn is not None:
                 fn()
