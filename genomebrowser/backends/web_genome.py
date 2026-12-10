@@ -20,6 +20,11 @@ Reads go through the mirror from ``seq_files._Source`` (2bit, bgzip) and
 a sparse file. They wait for the network; the genome browser loads a
 chromosome's bases in the background (``widgets.web_open.web_sequence_later``) so
 the window does not wait for them.
+
+Bases are fetched only where they are looked at (``PartRef``), the way IGV and
+JBrowse do it: a wide view fetches none; a view of 2 Mb or less fetches its blocks
+and a little either side; anything that reads a stretch it does not have yet asks
+for it. A whole chromosome is never fetched just because it was opened.
 """
 
 from __future__ import annotations
@@ -318,3 +323,60 @@ _MB = 1024 * 1024
 
 def size_text(n: int) -> str:
     return f"{n / 1e9:.1f} GB" if n >= 1e9 else f"{max(1, round(n / _MB))} MB"
+
+
+# --------------------------------------------------------------------------- bases in parts
+
+PART_BLOCK = 1 << 16          # bases are fetched in blocks of 64 kb
+PART_ASK_MAX = 2_000_000      # a read of a longer stretch does not fetch it by itself
+
+
+class PartRef(str):
+    """A chromosome of a web genome whose bases come block by block. It is a full
+    length ``str`` (so everything that reads a reference reads it as usual); bases
+    not fetched yet read as N, which read differences and checks skip. Reading a
+    stretch that is not here yet asks ``want(start, end)`` for it, so it comes."""
+
+    def __new__(cls, text: str, known=frozenset(), want=None):
+        s = super().__new__(cls, text)
+        s.known = frozenset(known)
+        s.want = want
+        return s
+
+    @property
+    def n_blocks(self) -> int:
+        return (len(self) + PART_BLOCK - 1) // PART_BLOCK
+
+    @property
+    def complete(self) -> bool:
+        return len(self.known) >= self.n_blocks
+
+    def is_known(self, start: int, end: int) -> bool:
+        if end <= start:
+            return True
+        k = self.known
+        return all(i in k for i in range(max(0, start) // PART_BLOCK,
+                                         (min(end, len(self)) - 1) // PART_BLOCK + 1))
+
+    def upper(self) -> str:          # already upper case (fetch_sequence, N)
+        return self
+
+    def __getitem__(self, key):
+        out = str.__getitem__(self, key)
+        want = self.want
+        if want is not None and len(self.known) < self.n_blocks:
+            try:
+                if isinstance(key, slice):
+                    a, b, _step = key.indices(len(self))
+                else:
+                    a = key + len(self) if key < 0 else key
+                    b = a + 1
+                if 0 < b - a <= PART_ASK_MAX and not self.is_known(a, b):
+                    want(a, b)
+            except Exception:  # noqa: BLE001 - a read never fails for this
+                pass
+        return out
+
+    def __reduce__(self):            # copies and pickles are plain text
+        return (str, (str(self),))
+

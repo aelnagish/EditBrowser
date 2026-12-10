@@ -3210,10 +3210,16 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         font = _mono(int(min(11, max(7, self.ppb * 0.85))))
         p.setFont(font)
         dot_color = QColor("#9a9a96")
+        # a genome from the web whose bases here are still coming: a quiet grey bar
+        known = getattr(seq, "is_known", None)
+        part = known is not None and not known(bp0, min(bp1, len(seq)))
         for bp in range(bp0, min(bp1, len(seq))):
             rect = QRectF(self.x_of(bp), y, self.ppb, rect_h)
             if not covered(bp):
                 self._hatch(p, rect)
+                continue
+            if part and not known(bp, bp + 1):
+                p.fillRect(rect.adjusted(0, 4, 0, -2), QColor("#e2e2e2"))
                 continue
             c = seq[bp]
             bg_c, fg_c = self._colors.get(c.upper(), _FALLBACK)
@@ -7838,6 +7844,8 @@ class ContigViewPanel(QWidget):
             a = b = 0
             what = ""
         ref = m.reference or ""
+        if ref and b > a and not getattr(ref, "is_known", lambda *_: True)(a, b):
+            ref = ""            # a genome from the web: those bases are not here yet
         if ref and b > a:
             where = f"{m.ref_id}:{a + 1}-{b}"
             menu.addAction(f"Copy sequence of the {what} ({b - a:,} bp)",

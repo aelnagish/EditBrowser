@@ -643,7 +643,12 @@ def test_web_fasta_without_index_is_downloaded_whole(server):
 
 
 def test_browser_gets_web_bases_in_the_background(server, qapp):
+    """qian 2026-12-10: a web genome fetches bases only where they are looked at
+    (a view of 2 Mb or less, or a stretch something reads), never a whole
+    chromosome just because it was opened."""
     from types import SimpleNamespace
+
+    from PySide6.QtCore import QObject, Signal
 
     from genomebrowser.backends import web_genome as wg
     from genomebrowser.widgets import web_open as wo
@@ -655,10 +660,18 @@ def test_browser_gets_web_bases_in_the_background(server, qapp):
     e = gt.fasta_index(p)["chr2"]
     model = SimpleNamespace(reference="", ref_id="chr2")
     drawn = []
+    span = [(0, 10_000_000)]
 
-    class Canvas:
+    class Canvas(QObject):
+        viewChanged = Signal()
+
         def __init__(self):
+            super().__init__()
             self.model = model
+            self.tracks = []
+
+        def visible_span(self):
+            return span[0]
 
         def _tracks_changed(self):
             drawn.append("tiles")
@@ -672,17 +685,39 @@ def test_browser_gets_web_bases_in_the_background(server, qapp):
     panel = Panel()
     panel._contig_models = {"chr2": model}
     panel.canvas = Canvas()
+    n = len(recs["chr2"])
     t0 = time.perf_counter()
-    assert wo.web_sequence_later(panel, p, e) == ""      # at once, no waiting
-    assert time.perf_counter() - t0 < 0.5
-    deadline = time.time() + 30
-    while not model.reference and time.time() < deadline:
+    ref = wo.web_sequence_later(panel, p, e)
+    assert time.perf_counter() - t0 < 0.5                # at once, no waiting
+    assert isinstance(ref, wg.PartRef) and len(ref) == n and not ref.known
+    assert set(ref) <= {"N"}
+    model.reference = ref
+    before = len(_Handler.requests)
+    for _ in range(20):                                  # a wide view: nothing fetched
         qapp.processEvents()
         time.sleep(0.02)
-    assert model.reference == recs["chr2"]
-    assert drawn == ["tiles", "update"]
-    # now in the cache: the browser reads it as usual
-    assert wo.web_sequence_later(panel, p, e) is None
+    assert len(_Handler.requests) == before and model.reference is ref
+
+    def wait(test):
+        deadline = time.time() + 30
+        while not test() and time.time() < deadline:
+            qapp.processEvents()
+            time.sleep(0.02)
+
+    a, b = 1000, 1100                                    # zoomed in: the view comes
+    span[0] = (a, b)
+    panel.canvas.viewChanged.emit()
+    wait(lambda: model.reference.is_known(a, b))
+    got = model.reference
+    assert got[a:b] == recs["chr2"][a:b] and drawn[:2] == ["tiles", "update"]
+    if n > 3 * wg.PART_BLOCK:
+        assert not got.complete                          # not the whole chromosome
+    # reading a stretch that is not here asks for it
+    far = n - 50
+    if not got.is_known(far, n):
+        assert got[far:n] == "N" * 50
+        wait(lambda: model.reference.is_known(far, n))
+    assert model.reference[far:n] == recs["chr2"][far:n]
     # a local genome is left alone
     assert wo.web_sequence_later(panel, root / "g.2bit", e) is None
 
