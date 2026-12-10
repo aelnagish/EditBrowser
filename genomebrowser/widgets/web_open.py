@@ -493,7 +493,21 @@ class OpenFromWebDialog(Dialog):
         self.body.addWidget(self.edit)
         recent = recent_addresses(mode)
         if recent:
-            self.heading("Recent")
+            # hidden until asked for (qian 2026-12-10): a grey button shows the list
+            from genomebrowser.widgets.genome_navigator import rail_button_qss
+
+            self.recent_btn = QPushButton(f"Show recent ({len(recent)})", self)
+            self.recent_btn.setObjectName("recentBtn")
+            self.recent_btn.setStyleSheet(rail_button_qss("recentBtn", "QPushButton"))
+            self.recent_btn.setFixedHeight(24)
+            self.recent_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.recent_btn.setToolTip("The addresses you opened before")
+            self.recent_btn.clicked.connect(self._toggle_recent)
+            brow = QHBoxLayout()
+            brow.setContentsMargins(0, 0, 0, 0)
+            brow.addWidget(self.recent_btn)
+            brow.addStretch(1)
+            self.body.addLayout(brow)
             self.recent = QListWidget(self)
             self.recent.setMaximumHeight(min(140, 22 * len(recent) + 6))
             self.recent.setTextElideMode(Qt.TextElideMode.ElideMiddle)
@@ -509,14 +523,15 @@ class OpenFromWebDialog(Dialog):
                 self.recent.addItem(it)
             self.recent.itemDoubleClicked.connect(self._add_recent)
             self.body.addWidget(self.recent)
+            self.recent.hide()
         if mode == GENOME:
             self.hint("A 2bit, or a FASTA with its .fai on the server, opens at once and "
                       "is read in pieces; other FASTA files are downloaded once. The "
                       "genome opens in a new tab. An assembly hub or a UCSC link also "
                       "lists its tracks to pick.")
         else:
-            self.hint("Add several at once: paste many addresses, or select several "
-                      "under Recent (Shift or ⌘-click). One that fails does not stop the "
+            self.hint("Add several at once: paste many addresses, or show recent ones "
+                      "and select several (Shift or ⌘-click). One that fails does not stop the "
                       "others. BAM, bigWig, VCF, bigBed and indexed GFF / BED files are "
                       "read in pieces and kept in the web cache; other files are "
                       "downloaded whole once.")
@@ -565,6 +580,22 @@ class OpenFromWebDialog(Dialog):
                 return                       # nothing found yet: stay open
             self.picked = entry
         super().accept()
+
+    def _toggle_recent(self) -> None:
+        try:
+            show = self.recent.isHidden()
+            self.recent.setVisible(show)
+            n = self.recent.count()
+            self.recent_btn.setText("Hide recent" if show else f"Show recent ({n})")
+            if not show:
+                self.recent.clearSelection()     # hidden ones are not added
+            lay = self.layout()
+            if lay is not None:
+                lay.invalidate()
+                lay.activate()
+            self.fit()
+        except Exception:  # noqa: BLE001 - a Qt slot must not raise
+            log.exception("Recent addresses")
 
     def _add_recent(self, item: QListWidgetItem) -> None:
         if self.mode == GENOME:
@@ -1060,13 +1091,13 @@ def available_tracks(parent: QWidget | None) -> None:
 
     win = _window_of(parent)
     try:
-        url = genome_web_url(win)
+        url = genome_web_url(win) or _linked_url(win)
         if gc.genome_source(url) is None:
             QMessageBox.information(win or parent, "Available tracks",
                                     "Available tracks lists UCSC's tracks for a UCSC or "
-                                    "GenArk genome opened from the web (File › Open "
-                                    "genome from the web…). For this genome, add track "
-                                    "files with Tracks › Add tracks from the web….")
+                                    "GenArk genome. Link this genome file to its "
+                                    "assembly first: Tracks › Link to an online "
+                                    "genome….")
             return
         got, err = run_and_wait(win or parent, "Available tracks", "Reading the list of "
                                 "tracks", lambda p, c: gc.tracks_for(
@@ -1104,6 +1135,24 @@ def resolve_found(entry, current: str, progress, cancel) -> Plan:
     a UCSC browser genome gets its sequence and the tracks UCSC lists for it."""
     from genomebrowser.backends import genome_catalog as gc
 
+    if entry.source == "ensembl":
+        # the dated gene set's own genome and genes (both bgzip with an index on
+        # the server: read in pieces)
+        plan = Plan()
+        plan.mode = GENOME
+        plan.genome_url = entry.genome_url
+        plan.genome_label = f"{entry.name} {entry.assembly}".strip()
+        date = entry.path.rsplit("/", 1)[-1].replace("_", "-")
+        plan.tracks.append((entry.genes_url, {"label": f"Genes ({entry.provider}, "
+                                                       f"{date})"}))
+        plan.session_name = f"{entry.name} {entry.assembly} Ensembl".strip()
+        progress("Done", 1.0)
+        return plan
+    if entry.source == "hub":
+        # a genome of a collection's own hub: the hub, with this genome chosen
+        plan = resolve([entry.path], entry.key, progress, cancel, GENOME)
+        plan.session_name = plan.session_name or entry.title()
+        return plan
     if entry.source != "ucsc":
         plan = resolve([entry.key], current, progress, cancel, GENOME)
         plan.session_name = plan.session_name or f"{entry.name} {entry.key}".strip()
@@ -1204,7 +1253,11 @@ def _genome_and_tracks(url: str, tracks, progress, cancel):
 def _open_genome_with_tracks(win, fasta: Path, plan: Plan) -> None:
     """A session beside the downloaded genome (its tracks are web addresses), opened
     as a tab; the browser's own loader then opens the tracks."""
+    from genomebrowser.backends import genome_catalog as gc
     from genomebrowser.backends import genome_tracks as gt
+
+    if plan.genome_label and gc.ensembl_source(plan.genome_url):
+        wf.set_label(fasta, plan.genome_label)     # not "unmasked.fa.gz" on the tab
 
     if not plan.tracks:
         if win is not None:
@@ -1445,17 +1498,279 @@ def add_file_menu_action(win, menu, shortcut: bool = True):
 
 
 def add_tracks_menu_action(panel, menu) -> None:
-    """Tracks › Add tracks from the web… and Available tracks…"""
+    """Tracks › Add tracks from the web…, Available tracks… and Link to an online
+    genome…"""
     menu.addAction("Add tracks from the web…", lambda: add_tracks_from_web(panel))
     act = menu.addAction("Available tracks…", lambda: available_tracks(panel))
-    act.setToolTip("Every track UCSC has for this genome (a UCSC or GenArk genome "
-                   "opened from the web), by group: tick to show, untick to hide")
+    act.setToolTip("Every track UCSC has for this genome (a UCSC or GenArk genome, "
+                   "or a genome file linked to one), by group: tick to show, untick "
+                   "to hide")
     try:
         from genomebrowser.backends import genome_catalog as gc
 
-        act.setEnabled(gc.genome_source(genome_web_url(_window_of(panel))) is not None)
+        win = _window_of(panel)
+        web = genome_web_url(win)
+        act.setEnabled(gc.genome_source(web or _linked_url(win)) is not None)
+        if not web and win is not None and not getattr(win, "blank", True):
+            link = menu.addAction("Link to an online genome…", lambda: link_genome(panel))
+            link.setToolTip("Tell the app which UCSC or GenArk assembly this genome "
+                            "file is, so its online tracks can be shown on it")
     except Exception:  # noqa: BLE001
         pass
+
+
+def _linked_url(win) -> str:
+    """For a genome file on this computer: the address of its linked assembly."""
+    panel = getattr(win, "panel", None)
+    if panel is None:
+        return ""
+    try:
+        from genomebrowser.widgets import online_tracks as ot
+
+        return ot.linked_url(panel)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def link_genome(panel) -> None:
+    """Tracks › Link to an online genome… (qian 2026-12-09): pick the assembly this
+    genome file is (Available online genomes); its sequence names are checked
+    against the assembly's (chromAlias: chr1 = NC_051336.1 …); then the Online tab
+    and Available tracks offer its tracks."""
+    from genomebrowser.backends import genome_links as gl
+    from genomebrowser.widgets.genome_finder import AvailableGenomesDialog
+
+    title = "Link to an online genome"
+    try:
+        sess = getattr(panel, "_session", None) or {}
+        ref = str(sess.get("reference") or "")
+        if not ref:
+            return
+        d = AvailableGenomesDialog(panel)
+        d.setWindowTitle(title)
+        if d.exec() != Dialog.DialogCode.Accepted or d.picked is None:
+            return
+        key = d.picked.key
+        local = {str(c["id"]): int(c.get("length") or 0)
+                 for c in (getattr(panel, "_data", None) or {}).get("contigs", [])}
+        res, err = run_and_wait(panel, title, "Checking the sequence names and lengths",
+                                lambda p, c: gl.check(key, local))
+        if err == "Cancelled.":
+            return
+        groups = gl.cached_aliases(key) or []
+        if res:
+            text, right = gl.check_text(res, d.picked.title())
+            if right:
+                QMessageBox.information(panel, title, f"{text}\n\n{Path(ref).name} is "
+                                        f"now linked to {d.picked.title()}.")
+            else:
+                q = (f"{text}\n\nThis file may be another assembly; tracks of "
+                     f"{d.picked.title()} would be drawn in the wrong places.\n\nLink "
+                     "it anyway?")
+                if QMessageBox.question(panel, title, q) != QMessageBox.StandardButton.Yes:
+                    return
+        elif QMessageBox.question(
+                panel, title, f"The names and lengths of {d.picked.title()} could not be "
+                f"read, so the link cannot be checked.\n\n{err}\n\nLink it anyway?") \
+                != QMessageBox.StandardButton.Yes:
+            return
+        gl.set_link(ref, key)
+        from genomebrowser.widgets import online_tracks as ot
+
+        ot.sync(panel)
+        win = _window_of(panel)
+        rail = getattr(panel, "_rail", None)
+        if rail is not None and not rail.page_hidden(ot.PAGE):
+            rail.show_page(ot.PAGE)
+        page = getattr(panel, "_online_page", None)
+        if page is not None:
+            page._show_link()  # noqa: SLF001
+        if not groups and win is not None and not res:
+            QMessageBox.information(panel, title, "Linked. The assembly's other sequence "
+                                    "names could not be read, so tracks show only where "
+                                    "the names are the same.")
+    except Exception as exc:  # noqa: BLE001 - a Qt slot must not raise
+        QMessageBox.warning(panel, title, f"Something went wrong.\n\n{exc}")
+
+
+class DownloadPlaceDialog(Dialog):
+    """Where a download goes: a folder box with Browse… (the folder window opens
+    only from Browse…, qian 2026-12-10), the file name and size, and a warning when
+    a file of that name is there already."""
+
+    def __init__(self, parent, title: str, name: str, size, *, intro: str = "",
+                 action: str = "Download") -> None:
+        super().__init__(parent, title, width=520)
+        self.name = name
+        if intro:
+            self.text(intro)
+        self.heading("Save in")
+        start = str(QSettings().value("web/download_dir", "") or "") or \
+            str(Path.home() / "Downloads")
+        self.folder = QLineEdit(start, self)
+        self.folder.setMinimumHeight(28)
+        self.browse = self._browse_button()
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        row.addWidget(self.folder, 1)
+        row.addWidget(self.browse)
+        self.body.addLayout(row)
+        how = wg.size_text(size) if size else "size not known"
+        self.file_line = self.hint(f"File: {name} ({how})")
+        from PySide6.QtWidgets import QLabel
+
+        self.state = QLabel("", self)
+        self.state.setWordWrap(True)
+        self.state.setStyleSheet("color: #c0392b; font-size: 12px;")
+        self.body.addWidget(self.state)
+        self.folder.textChanged.connect(self._check)
+        self.button("Cancel", self.reject)
+        self.ok = self.button(action, self.accept, default=True)
+        self._check()
+
+    def _browse_button(self) -> QPushButton:
+        from genomebrowser.widgets.dialogs import footer_button
+
+        b = footer_button("Browse…", self, self.c)
+        b.clicked.connect(self._browse)
+        return b
+
+    def _browse(self) -> None:
+        from PySide6.QtWidgets import QFileDialog
+
+        try:
+            start = self.folder.text().strip()
+            while start and not Path(start).expanduser().is_dir():
+                up = str(Path(start).parent)
+                start = up if up != start else ""
+            got = QFileDialog.getExistingDirectory(self, "Save in", start or str(Path.home()))
+            if got:
+                self.folder.setText(got)
+        except Exception:  # noqa: BLE001 - a Qt slot must not raise
+            log.exception("Browse")
+
+    def dest(self) -> Path | None:
+        t = self.folder.text().strip()
+        return Path(t).expanduser() / self.name if t else None
+
+    def _check(self) -> None:
+        try:
+            d = self.dest()
+            msg = ""
+            if d is None:
+                msg = "Choose a folder."
+            elif d.parent.exists() and not d.parent.is_dir():
+                msg = "This is a file, not a folder."
+            elif d.exists():
+                msg = f"{self.name} is in this folder already and will be replaced."
+            self.state.setText(msg)
+            self.state.setVisible(bool(msg))
+            self.ok.setEnabled(d is not None and not (d.parent.exists()
+                                                       and not d.parent.is_dir()))
+            if self.isVisible():
+                self.fit()
+        except Exception:  # noqa: BLE001 - a Qt slot must not raise
+            log.exception("Download place")
+
+
+def ask_download_place(parent, title: str, name: str, size, *, intro: str = "",
+                       action: str = "Download") -> Path | None:
+    """The file to download to (its folder made if needed), or None."""
+    owner = parent if isinstance(parent, QWidget) else None
+    d = DownloadPlaceDialog(owner, title, name, size, intro=intro, action=action)
+    if d.exec() != Dialog.DialogCode.Accepted:
+        return None
+    dest = d.dest()
+    if dest is None:
+        return None
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        QMessageBox.warning(parent, title, f"Could not make the folder.\n\n{exc}")
+        return None
+    QSettings().setValue("web/download_dir", str(dest.parent))
+    return dest
+
+
+
+def download_genome(panel) -> None:
+    """Right-click on the sequence › Download this genome to this computer… (qian
+    2026-12-09): the genome file (and its index) into a folder; it stays linked to
+    its assembly, and opens in a new tab with the same tracks."""
+
+    from genomebrowser.backends import genome_catalog as gc
+    from genomebrowser.backends import genome_links as gl
+    from genomebrowser.backends import genome_tracks as gt
+    from genomebrowser.widgets import online_tracks as ot
+
+    title = "Download this genome"
+    try:
+        url = ot.web_genome_url(panel)
+        if not url:
+            return
+        got, err = run_and_wait(panel, title, "Asking the server for the size",
+                                lambda p, c: wf.probe(url))
+        if err:
+            if err != "Cancelled.":
+                QMessageBox.warning(panel, title, f"Could not reach the genome.\n\n{err}")
+            return
+        size = (got or {}).get("size")
+        name = wf.url_name(url)
+        dest = ask_download_place(panel, title, name, size,
+                                  intro=f"{name} is saved in this folder and opens from "
+                                        "there, linked to its genome online.")
+        if dest is None:
+            return
+        src = gc.genome_source(url)
+        tracks = [t.to_json() for t in panel.canvas.tracks]
+        try:
+            locus = panel._current_locus()  # noqa: SLF001
+        except Exception:  # noqa: BLE001
+            locus = ""
+
+        def work(progress, cancel) -> Path:
+            import shutil
+
+            whole = wf.genome_path(url)
+            cached = whole.is_file() and wf._load_meta(whole) is not None  # noqa: SLF001
+            if cached and not name.lower().endswith(".gz"):
+                progress("Copying the genome already downloaded", 0.5)
+                shutil.copyfile(whole, dest)
+            else:
+                def on(done: int, total: int) -> None:
+                    total = total or size or 0
+                    text = (f"{wg.size_text(done)} of {wg.size_text(total)}" if total
+                            else wg.size_text(done))
+                    progress(text, done / total if total else 0.0)
+
+                wf.download(url, dest, progress=on, cancel=cancel)
+            if not name.lower().endswith(".2bit"):
+                for suffix in (".fai", ".gzi"):        # its index, when the server has it
+                    try:
+                        wf.download(url + suffix, dest.with_name(dest.name + suffix),
+                                    cancel=cancel)
+                    except wf.WebError as exc:
+                        if str(exc) == "Cancelled.":
+                            raise
+            return dest
+
+        def done(path, error: str) -> None:
+            if error or path is None:
+                if error != "Cancelled.":
+                    QMessageBox.warning(panel, title, f"The download stopped.\n\n{error}")
+                return
+            path = Path(path)
+            if src is not None:
+                gl.set_link(path, src[1])       # its online tracks stay on offer
+            session = path.with_name(path.name + "_browser" + gt.SESSION_SUFFIX)
+            gt.write_session(session, path, tracks, locus)
+            win = _window_of(panel)
+            if win is not None:
+                win.genomeRequested.emit(session)
+
+        run_with_progress(panel, title, f"Downloading {name}", work, done)
+    except Exception as exc:  # noqa: BLE001 - a Qt slot must not raise
+        QMessageBox.warning(panel, title, f"Something went wrong.\n\n{exc}")
 
 
 # --------------------------------------------------------------------------- web genomes
@@ -1679,12 +1994,37 @@ def _index_of(url: str) -> Path | None:
         return None
 
 
-def download_track(panel, i: int) -> None:
-    """Track menu › Download to this computer… (qian 2026-12-09): the whole file
-    (and its index) into a folder the user picks; the track then reads that copy."""
-    from PySide6.QtWidgets import QFileDialog
+def web_gene_models(t) -> bool | None:
+    """None: not an online track. Else whether its gene models can be edited (once
+    downloaded): a bigGenePred or BED12 bigBed, a GFF / GTF; not UCSC database
+    tables (no file to download) or other kinds of data."""
+    url = track_url(t)
+    if not url:
+        return None
+    if "api.genome.ucsc.edu/getData/" in url:
+        return False
+    r = getattr(t, "reader", None)
+    kind = getattr(r, "kind", None)
+    table = str(getattr(r, "table", "") or "").lower()
+    if "rmsk" in table or "rmsk" in wf.url_name(url).lower():
+        return False                     # RepeatMasker's BED12 rows are not genes
+    if kind is not None:
+        return kind == "genepred" or (kind == "bed" and
+                                      getattr(r, "field_count", 0) >= 12)
+    name = wf.url_name(url).lower().removesuffix(".gz")
+    return name.endswith((".gff", ".gff3", ".gtf"))
 
-    title = "Download to this computer"
+
+EDIT_INTRO = ("{name} is online. To edit its gene models, it is first downloaded "
+              "to this computer.")
+
+
+def download_track(panel, i: int, then=None, intro: str = "") -> None:
+    """Track menu › Download to this computer… (qian 2026-12-09): the whole file
+    (and its index) into a folder the user picks; the track then reads that copy.
+    ``then(track, path)``: called with the download instead (Edit gene models)."""
+
+    title = "Download to edit" if then else "Download to this computer"
     try:
         t = panel.canvas.tracks[i]
         url = track_url(t)
@@ -1697,18 +2037,17 @@ def download_track(panel, i: int) -> None:
                 QMessageBox.warning(panel, title, f"Could not reach the file.\n\n{err}")
             return
         size = (got or {}).get("size")
-        start = QSettings().value("web/download_dir", "") or str(Path.home() / "Downloads")
-        folder = QFileDialog.getExistingDirectory(panel, title, start)
-        if not folder:
-            return
-        QSettings().setValue("web/download_dir", folder)
         name = wf.url_name(url)
-        dest = Path(folder) / name
-        how = f" ({wg.size_text(size)})" if size else " (size not known)"
-        q = f"Download {name}{how} to {folder}?"
-        if dest.exists():
-            q += f"\n\n{name} is there already and will be replaced."
-        if QMessageBox.question(panel, title, q) != QMessageBox.StandardButton.Yes:
+        if intro:
+            from genomebrowser.backends import gene_models as gm
+
+            text = (intro.format(name=t.name) + " The file to edit, "
+                    + gm.curated_path(Path(name)).name + ", is made beside it.")
+        else:
+            text = f"{name} is saved in this folder; the track then reads it from there."
+        dest = ask_download_place(panel, title, name, size, intro=text,
+                                  action="Download and edit" if then else "Download")
+        if dest is None:
             return
         index = _index_of(url)
 
@@ -1737,7 +2076,10 @@ def download_track(panel, i: int) -> None:
             if error or path is None:
                 QMessageBox.warning(panel, title, f"The download stopped.\n\n{error}")
                 return
-            _use_local_copy(panel, t, Path(path))
+            if then is not None:
+                then(t, Path(path))
+            else:
+                _use_local_copy(panel, t, Path(path))
 
         run_with_progress(panel, title, f"Downloading {name}", work, done)
     except Exception as exc:  # noqa: BLE001 - a Qt slot must not raise

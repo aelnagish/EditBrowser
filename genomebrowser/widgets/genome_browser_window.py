@@ -55,6 +55,17 @@ def _settings() -> QSettings:
     return QSettings()
 
 
+
+def _shown_name(path) -> str:
+    """A genome's name on its tab: a web genome's label (Ensembl's genome files are
+    all called "unmasked"), else the file name."""
+    try:
+        from genomebrowser.backends import web_files as wf
+
+        return wf.shown_name(path)
+    except Exception:  # noqa: BLE001
+        return Path(path).name
+
 class _RecentSessions(QObject):
     """Tells every window's Sessions list when the recent sessions change, so the
     lists stay the same in all windows and tabs."""
@@ -340,7 +351,7 @@ class _GenomeTabBar(QTabBar):
         self.plus.setText("+")
         self.plus.setFixedSize(self.PLUS_W, self.PLUS_H)
         self.plus.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.plus.setToolTip("Open another genome in a new tab")
+        self.plus.setToolTip("New tab")
         self._restyle()
 
     def _room(self) -> int:
@@ -822,8 +833,11 @@ class GenomeBrowserWindow(QMainWindow):
         return self._panes[min(self._active, len(self._panes) - 1)]
 
     def _new_tab_in(self, pane: QTabWidget) -> None:
+        """The + of a side: a blank tab there, as the window shows when the app starts
+        with nothing to open (qian 2026-12-10; was the Open genome window). If a blank
+        tab is already open it is shown instead (one blank tab at most)."""
         self._set_active(pane)
-        self.genomeRequested.emit(None)
+        self.add_blank(pane)
 
     # -------------------------------------------------------------------- tabs
 
@@ -989,7 +1003,7 @@ class GenomeBrowserWindow(QMainWindow):
             pane.setTabText(i, "No genome")
             pane.setTabToolTip(i, "")
             return
-        pane.setTabText(i, tab.reference.name)
+        pane.setTabText(i, _shown_name(tab.reference))
         tip = str(tab.reference)
         if tab.session.name != tab.reference.name + "_browser.rvgb":
             tip += f"\nsession: {tab.session.name}"
@@ -1011,7 +1025,7 @@ class GenomeBrowserWindow(QMainWindow):
         panel = ContigViewPanel(None, tab.holder)
         panel.openRequested.connect(self.openRequested)
         panel.fileWritten.connect(self.fileWritten)
-        panel._crumbs.set_genome("Open genome" if tab.blank else tab.reference.name,
+        panel._crumbs.set_genome("Open genome" if tab.blank else _shown_name(tab.reference),
                                  self.genome_menu)
         panel._set_browser_tabs(True)
         if tab.blank:

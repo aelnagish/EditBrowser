@@ -31,9 +31,13 @@ class _Loader(QThread):
     done = Signal(object, object)
     progressed = Signal(float)
 
+    def __init__(self, refresh: bool = False) -> None:
+        super().__init__()
+        self.refresh = refresh
+
     def run(self) -> None:
         try:
-            entries, notes = gc.load(progress=self.progressed.emit)
+            entries, notes = gc.load(progress=self.progressed.emit, refresh=self.refresh)
         except Exception as exc:  # noqa: BLE001 - shown under the box
             entries, notes = [], [str(exc) or type(exc).__name__]
         self.done.emit(entries, notes)
@@ -232,8 +236,7 @@ class GenomeFinder(QWidget):
             hits = gc.search(_entries, text, limit=SHOWN + 1)
             items = []
             for e in hits[:SHOWN]:
-                src = (f"UCSC {e.key}" if e.source == "ucsc"
-                       else f"GenArk {e.group}".strip())
+                src = f"UCSC {e.key}" if e.source == "ucsc" else e.source_label()
                 it = QTreeWidgetItem([e.name, e.scientific, e.assembly, src])
                 it.setData(0, Qt.ItemDataRole.UserRole, e)
                 tip = f"{e.title()}\n{e.detail()}\n\nDouble-click to open it"
@@ -356,9 +359,7 @@ class _GenomeModel(QAbstractTableModel):
         if role == Qt.ItemDataRole.DisplayRole:
             if c == 0:
                 return STAR_ON if e.key in self.fav else STAR_OFF
-            src = "UCSC" if e.source == "ucsc" else f"GenArk {e.group}"
-            if e.vgp:
-                src += ", VGP"
+            src = e.source_label()
             return [None, e.key, e.scientific, e.name, e.assembly,
                     src + (" (older)" if e.legacy else "")][c]
         if role == Qt.ItemDataRole.ForegroundRole:
@@ -391,10 +392,13 @@ class AvailableGenomesDialog(Dialog):
     (Favourites, UCSC's browser genomes, a GenArk clade, all), a star per genome
     (favourites), double-click to open. ``picked`` is the genome to open."""
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, *, pick: str = "") -> None:
+        """``pick``: the main button's text when a genome is chosen for something
+        else than opening it (a Common genomes card, a link); no Add button then."""
         super().__init__(parent, "Available online genomes",
-                         subtitle="The UCSC Genome Browser's genomes and its GenArk "
-                                  "collection", width=0)
+                         subtitle="UCSC browser genomes, UCSC GenArk assemblies and "
+                                  "Ensembl genomes", width=0)
+        self._pick = pick
         self.picked: gc.Entry | None = None
         top = QHBoxLayout()
         self.search = QLineEdit(self)
@@ -437,9 +441,13 @@ class AvailableGenomesDialog(Dialog):
         self.body.addWidget(self.table, 1)
         self.hint("Click ☆ to keep a genome under Favourites. Right-click a genome to "
                   "add it to the Common genomes cards.")
-        self.add_btn = self.button("Add to Common genomes", self._add_card, left=True)
+        if not pick:
+            self.add_btn = self.button("Add to Common genomes", self._add_card, left=True)
+        self.refresh_btn = self.button("Refresh lists", self._refresh, left=True)
+        self.refresh_btn.setToolTip("Read the lists of genomes from UCSC and Ensembl "
+                                    "again now (they are read again every week)")
         self.button("Cancel", self.reject)
-        self.open_btn = self.button("Open", self._open, default=True)
+        self.open_btn = self.button(pick or "Open", self._open, default=True)
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.setInterval(150)
@@ -461,10 +469,27 @@ class AvailableGenomesDialog(Dialog):
         except Exception:  # noqa: BLE001 - a Qt slot must not raise
             pass
 
+    def _refresh(self) -> None:
+        global _loader
+        try:
+            if _loader is not None and _loader.isRunning():
+                return
+            _loader = _Loader(refresh=True)
+            _loader.done.connect(self._loaded)
+            _loader.progressed.connect(self._progress)
+            self.refresh_btn.setEnabled(False)
+            self.status.setText("Reading the lists of genomes again…")
+            set_progress(self.bar, -1)
+            _loader.start()
+        except Exception:  # noqa: BLE001 - a Qt slot must not raise
+            pass
+
     def _loaded(self, entries, notes) -> None:
         global _entries, _notes
         try:
             self.bar.hide()
+            if hasattr(self, "refresh_btn"):
+                self.refresh_btn.setEnabled(True)
             if entries:
                 _entries, _notes = entries, list(notes)
             else:
@@ -503,8 +528,10 @@ class AvailableGenomesDialog(Dialog):
             if group == gc.FAVOURITES and not rows and not text:
                 self.status.setText("No favourites yet: click ☆ beside a genome.")
             else:
+                when = gc.lists_date()
                 self.status.setText(f"{len(rows):,} genomes in {where}"
                                     + (f" matching “{text}”" if text else "")
+                                    + (f"; lists read {when}" if when else "")
                                     + (". Not read: " + "; ".join(_notes) if _notes else ""))
             self.status.setStyleSheet("color: #888; font-size: 11px;")
             if rows:
@@ -542,11 +569,12 @@ class AvailableGenomesDialog(Dialog):
             self.table.selectRow(index.row())
             e = self.model.rows[index.row()]
             m = QMenu(self)
-            m.addAction("Open", self._open)
+            m.addAction(getattr(self, "_pick", "") or "Open", self._open)
             fav = e.key in self.model.fav
             m.addAction("Remove from favourites" if fav else "Add to favourites",
                         lambda r=index.row(): self.model.toggle(r))
-            m.addAction("Add to Common genomes", self._add_card)
+            if not getattr(self, "_pick", ""):
+                m.addAction("Add to Common genomes", self._add_card)
             m.exec(self.table.viewport().mapToGlobal(pos))
         except Exception:  # noqa: BLE001 - a Qt slot must not raise
             pass
@@ -560,16 +588,38 @@ class AvailableGenomesDialog(Dialog):
                             "(group My genomes).")
 
 
+def card_for(e: gc.Entry, g=None):
+    """A Common genomes card (or ``g`` changed) for a catalogue genome: its name,
+    label, genome, place to open at, an icon guessed from its name."""
+    from genomebrowser.widgets import common_genomes as cgm
+
+    if g is None:
+        g = cgm.new_genome(e.key if e.source != "ucsc" else "")
+        # GenArk's clade gives the card's group (bacteria, fungi, ...)
+        g.group = cgm.CLADE_GROUPS.get(e.group, g.group)
+    g.name = (e.name.split(" (")[0] or e.key)[:30]
+    if e.source == "ensembl":
+        date = e.path.rsplit("/", 1)[-1].replace("_", "-")
+        g.db, g.genome, g.assembly, g.position = "", e.genome_url, e.assembly, ""
+        g.tracks = [(e.genes_url, f"Genes ({e.provider}, {date})")]
+        g.label = e.assembly or e.key.split()[0]
+        g.icon = cgm.icon_guess(" ".join((e.name, e.scientific))) or g.icon or "noto-dna"
+        return g
+    if e.source == "ucsc":
+        g.db, g.genome, g.assembly = e.key, "", e.assembly
+        g.position = e.default_pos
+    else:
+        g.db, g.genome, g.assembly, g.position = "", e.key, e.assembly, ""
+    g.label = e.key
+    g.icon = cgm.icon_guess(" ".join((e.name, e.scientific))) or g.icon or "noto-dna"
+    return g
+
+
 def add_common_card(e: gc.Entry) -> None:
     """A Common genomes card for a catalogue genome (group My genomes)."""
     from genomebrowser.widgets import common_genomes as cgm
 
-    g = cgm.new_genome(e.key if e.source != "ucsc" else "")
-    g.name = (e.name.split(" (")[0] or e.key)[:30]
-    if e.source == "ucsc":
-        g.db, g.genome, g.assembly = e.key, "", e.assembly
-        g.position = e.default_pos
-    g.label = e.key
+    g = card_for(e)
     items = cgm.genome_list()
     if any((x.db or x.genome) == (g.db or g.genome) for x in items):
         return

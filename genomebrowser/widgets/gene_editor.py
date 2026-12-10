@@ -84,6 +84,29 @@ GAP_PX = 6            # an exon split at a point: an intron this wide, to be dra
 VIEW_PAD = 0.15       # room around a gene jumped to, as a part of its length
 
 
+
+def _online(t) -> bool:
+    """Read from the web (no file on this computer to edit)."""
+    try:
+        from genomebrowser.widgets import web_open as wo
+
+        return bool(wo.track_url(t))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _web_ok(t) -> bool:
+    """Not an online track, or one whose gene models can be edited once downloaded
+    (not repeats, bands or UCSC database tables, qian 2026-12-10)."""
+    try:
+        from genomebrowser.widgets import web_open as wo
+
+        got = wo.web_gene_models(t)
+    except Exception:  # noqa: BLE001
+        return True
+    return True if got is None else bool(got)
+
+
 def _is_editable(t) -> bool:
     return bool(getattr(t, "editable", False))
 
@@ -1743,7 +1766,8 @@ class CurateEmpty(QWidget):
     def update_from(self, tracks) -> None:
         """One "Edit <annotation>" button per gene annotation loaded but not edited."""
         can = [t for t in tracks if t.kind == gt.KIND_ANNOTATION and not _is_editable(t)
-               and getattr(t, "path", None) is not None and gm.can_edit(t.path)]
+               and getattr(t, "path", None) is not None and gm.can_edit(t.path)
+               and _web_ok(t)]
         names = tuple((str(t.path), t.name) for t in can)
         if names == self._names:
             return
@@ -1754,7 +1778,9 @@ class CurateEmpty(QWidget):
                 w.deleteLater()
         for t in can:
             b = rs.button(f"Edit {t.name}", self, elide=True)
-            b.setToolTip(f"Edit the gene models of {t.name} on a copy "
+            b.setToolTip(f"Download {t.name} to this computer, then edit its gene "
+                         "models on a copy" if _web_ok(t) is True and _online(t) else
+                         f"Edit the gene models of {t.name} on a copy "
                          f"({gm.curated_path(t.path).name}); the file stays as it is")
             b.clicked.connect(lambda _c=False, path=t.path: self._edit(path))
             self.rows.addWidget(b)
@@ -3829,11 +3855,42 @@ class GeneEditor(QObject):
     def start_editing(self, i: int) -> None:
         """Edit gene models: a working copy of the annotation opens as a new track, and
         the annotation stays as it is, to compare with."""
+        if _online(self.canvas.tracks[i]):
+            # an online track: download it first, then edit a copy of the download
+            from genomebrowser.widgets import web_open as wo
+
+            if not self.team.one_edit_track(self.canvas.tracks[i].path):
+                return
+            wo.download_track(self.owner, i, then=self._edit_download,
+                              intro=wo.EDIT_INTRO)
+            return
         if not self.team.one_edit_track(self.canvas.tracks[i].path):
             return                               # only one track is edited at a time
         target = self._working_copy(self.canvas.tracks[i].path)
         if target is not None:
             self.owner._load_tracks([target], [{"editable": True}])
+
+    def _edit_download(self, t, path: Path) -> None:
+        """The online track ``t`` now downloaded to ``path``: it reads the download,
+        and a working copy of it opens for editing under it."""
+        try:
+            tracks = self.canvas.tracks
+            if t not in tracks:
+                return
+            i = tracks.index(t)
+            st = {k: v for k, v in (t.settings or {}).items()
+                  if k not in ("url", "index_url")}
+            st.setdefault("label", t.name)
+            target = self._working_copy(Path(path))
+            self.owner._remove_tracks([i])
+            paths, settings = [Path(path)], [st]
+            if target is not None:
+                paths.append(target)
+                settings.append({"editable": True})
+            self.owner._load_tracks(paths, settings, remember=True)
+        except Exception as exc:  # noqa: BLE001 - a Qt slot must not raise
+            QMessageBox.warning(self.owner, "Gene editor",
+                                f"Could not open the download for editing.\n\n{exc}")
 
     def add_files(self, paths: list[Path]) -> None:
         """Files the user adds. A gene annotation can also open for editing: the normal
@@ -3927,6 +3984,11 @@ class GeneEditor(QObject):
                 gm.start_curation(source, target)
         except (gt.TrackError, OSError) as exc:
             QMessageBox.warning(self.owner, "Gene editor", str(exc))
+            return None
+        except Exception as exc:  # noqa: BLE001 - e.g. a damaged or partly read file
+            QMessageBox.warning(self.owner, "Gene editor",
+                                f"Could not read {Path(source).name} to make the copy "
+                                f"to edit. The file may be damaged or incomplete.\n\n{exc}")
             return None
         return target
 
@@ -5809,7 +5871,7 @@ class GeneEditor(QObject):
         t = self.canvas.tracks[i]
         if _is_editable(t):
             self._add(menu, "save", "")
-        elif t.kind == gt.KIND_ANNOTATION and gm.can_edit(t.path):
+        elif t.kind == gt.KIND_ANNOTATION and gm.can_edit(t.path) and _web_ok(t):
             menu.addAction("Edit gene models", lambda: self.start_editing(i))
             menu.addSeparator()
         self.team.fill_track_entries(menu, t)      # RNA tracks: Use for gene checks

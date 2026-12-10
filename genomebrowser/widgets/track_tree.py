@@ -223,8 +223,18 @@ class TrackTree(QTreeWidget):
 
             def add_level(parent, tracks, depth: int) -> int:
                 tracks = order(tracks)
-                ok = [t for t in tracks if showable(t)]
-                bad = [t for t in tracks if not showable(t)]
+                in_box = False
+                up = parent
+                while up is not None:
+                    if up.data(0, ROLE_KIND) == "box":
+                        in_box = True        # one "Not supported" only, on top (qian)
+                        break
+                    up = up.parent()
+                if in_box:
+                    ok, bad = list(tracks), []
+                else:
+                    ok = [t for t in tracks if showable(t)]
+                    bad = [t for t in tracks if not showable(t)]
                 n = 0
                 for t in ok:
                     n += add(parent, t, depth)

@@ -2992,8 +2992,24 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             fm_ref = QFontMetrics(label_font)
             # the browser: just the sequence name
             ref_text = m.ref_id if m.browser else f"Sequence: {m.ref_id}"
+            room = self.label_w - 12
+            if getattr(self, "genome_online", False):
+                # a genome read from the web: "Online" in bold, as on its tracks (qian)
+                from genomebrowser.widgets.genome_tracks_view import ONLINE
+
+                bold = QFont(label_font)
+                bold.setBold(True)
+                bold.setPointSize(8)
+                bw = QFontMetrics(bold).horizontalAdvance(ONLINE)
+                p.save()
+                p.setFont(bold)
+                p.setPen(self.palette().color(self.palette().ColorRole.PlaceholderText))
+                p.drawText(QRectF(self.label_w - 8 - bw, ys["reference"], bw, TRACK_H),
+                           Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, ONLINE)
+                p.restore()
+                room -= bw + 8
             label(ys["reference"], fm_ref.elidedText(ref_text,
-                                                     Qt.TextElideMode.ElideMiddle, self.label_w - 12))
+                                                     Qt.TextElideMode.ElideMiddle, max(10, room)))
             if "revcomp" in ys:
                 label(ys["revcomp"], "reverse complement")
             if "frames" in ys:
@@ -6169,15 +6185,19 @@ class ContigViewPanel(QWidget):
         from genomebrowser.ui.platform import reveal_in_file_manager
         import platform as _platform
 
-        reveal = ("Reveal in Finder" if _platform.system() == "Darwin"
-                  else "Show in Explorer" if _platform.system() == "Windows"
-                  else "Show in File Manager")
-        menu.addAction(reveal, lambda p=Path(t.path): reveal_in_file_manager(p))
-        menu.addAction("Copy file path",
-                       lambda p=str(t.path): QApplication.clipboard().setText(p))
         from genomebrowser.widgets import web_open as _wo
 
         _u = _wo.track_url(t)
+        if _u:      # an online track has no file here to show (qian 2026-12-10)
+            menu.addAction("Copy web address",
+                           lambda u=_u: QApplication.clipboard().setText(u))
+        else:
+            reveal = ("Reveal in Finder" if _platform.system() == "Darwin"
+                      else "Show in Explorer" if _platform.system() == "Windows"
+                      else "Show in File Manager")
+            menu.addAction(reveal, lambda p=Path(t.path): reveal_in_file_manager(p))
+            menu.addAction("Copy file path",
+                           lambda p=str(t.path): QApplication.clipboard().setText(p))
         if _u and "api.genome.ucsc.edu/getData/" not in _u:   # a file on the web: keep a copy here
             act = menu.addAction("Download to this computer…",
                                  lambda: _wo.download_track(self, i))
@@ -7797,6 +7817,17 @@ class ContigViewPanel(QWidget):
             act.setCheckable(True)
             act.setChecked(c.seq_frames == key)
         menu.addSeparator()
+        try:
+            from genomebrowser.widgets import online_tracks as _ot
+            from genomebrowser.widgets import web_open as _wo
+
+            if _ot.web_genome_url(self):
+                # a genome read from the web: keep a copy here (qian 2026-12-09)
+                menu.addAction("Download this genome to this computer…",
+                               lambda: _wo.download_genome(self))
+                menu.addSeparator()
+        except Exception:  # noqa: BLE001 - the menu works without it
+            pass
         sel = c.region_sel
         span = c.visible_span()
         if sel:

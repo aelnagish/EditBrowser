@@ -74,6 +74,9 @@ def _open_local(local, settings, **kw):
         _inner.on = False
     if (settings or {}).get("label"):
         track.name = str(settings["label"])
+    note = wf.take_change_note(Path(local))
+    if note:
+        track.warnings.append(note)
     return track
 
 
@@ -87,7 +90,7 @@ def prefetch(url: str, settings: dict | None = None, cancel=None) -> None:
 
         if is_api_url(url):
             return                  # a UCSC table: read one sequence at a time
-        kind = web_kind(wf.url_name(url))
+        kind = web_kind(wf.local_name(url))
         if kind is None:
             wf.open_whole(url, cancel=cancel)
             return
@@ -149,7 +152,7 @@ def open_web_track(path, *, reference_names=(), reference_fasta=None, settings=N
 
     if ua.is_api_url(url):
         return ua.open_api_track(url, reference_names=reference_names, settings=settings)
-    kind = web_kind(wf.url_name(url))
+    kind = web_kind(wf.local_name(url))
     try:
         if kind is None:
             local = wf.open_whole(url, progress=progress, cancel=cancel)
@@ -198,6 +201,9 @@ def open_web_track(path, *, reference_names=(), reference_fasta=None, settings=N
         track.settings.update(settings)
         if settings.get("label"):
             track.name = str(settings["label"])      # a hub track's own name
+    note = wf.take_change_note(m.path)
+    if note:
+        track.warnings.append(note)
     if progress is not None:
         progress("Done", 1.0)
     return track

@@ -1,6 +1,14 @@
 """Every genome UCSC offers, to search by name: its own browser genomes (hg38, mm39…,
 from the UCSC API) and the GenArk assembly hubs (about 55,000 NCBI assemblies, from
-``hubs/UCSC_GI.assemblyHubList.txt``).
+``hubs/UCSC_GI.assemblyHubList.txt``), with GenArk's collections (VGP, CCGP, HPRC,
+BRC, global human references; their ``genomes.txt``); and the genomes of the new
+Ensembl (about 25,000 assemblies with Ensembl, RefSeq or community gene sets, from
+``ftp.ebi.ac.uk/pub/ensemblorganisms/species.json``).
+
+Sources change: lists are read again after a week (or with Refresh lists), an
+Ensembl genome is kept at its dated gene set (``…/<provider>/<YYYY_MM>/``), so the
+genes of a saved session stay the ones it was made with, and a GenArk or NCBI
+accession names one version of an assembly (``GCA_….1``).
 
 Both lists are downloaded when first needed and kept in the web cache
 (``<cache>/catalog/``); they are read again when older than a week, and an old copy
@@ -14,6 +22,7 @@ from __future__ import annotations
 import json
 import re
 import time
+import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -25,6 +34,16 @@ GENARK_LIST = f"{th.UCSC_DOWNLOAD}/hubs/UCSC_GI.assemblyHubList.txt"
 UCSC_LIST = f"{API}/list/ucscGenomes"
 # the Vertebrate Genomes Project's assemblies (a GenArk hub; all are in GENARK_LIST)
 VGP_LIST = f"{th.UCSC_DOWNLOAD}/hubs/VGP/genomes.txt"
+# GenArk's collections, as JBrowse lists them (qian 2026-12-10): (group, label, hub)
+COLLECTIONS = [
+    ("vgp", "VGP (Vertebrate Genomes Project)", "VGP"),
+    ("ccgp", "CCGP (California Conservation Genomics Project)", "CCGP"),
+    ("hprc", "HPRC (Human Pangenome Reference Consortium)", "HPRC"),
+    ("brc", "BRC (pathogens and vectors, with VEuPathDB)", "BRC"),
+    ("global", "Global human reference genomes", "globalReference"),
+]
+ENSEMBL_FTP = "https://ftp.ebi.ac.uk/pub/ensemblorganisms"
+ENSEMBL_LIST = f"{ENSEMBL_FTP}/species.json"
 MAX_AGE = 7 * 24 * 3600          # lists are read again after a week
 
 
@@ -40,7 +59,38 @@ class Entry:
     legacy: bool = False         # GenArk: replaced by a newer assembly
     rank: int = 0                # UCSC's own order (lower first)
     default_pos: str = ""        # UCSC: where its browser opens
-    vgp: bool = False            # one of the Vertebrate Genomes Project's assemblies
+    sets: tuple = ()             # GenArk collections it is in ("vgp", "hprc"…)
+    path: str = ""               # Ensembl: "GCA/000/146/045/2/community/2018_10"
+    provider: str = ""           # Ensembl: who made the gene set ("ensembl", "refseq"…)
+
+    @property
+    def vgp(self) -> bool:
+        return "vgp" in self.sets
+
+    @vgp.setter
+    def vgp(self, on: bool) -> None:
+        self.sets = tuple(x for x in self.sets if x != "vgp") + (("vgp",) if on else ())
+
+    def source_label(self) -> str:
+        if self.source == "ucsc":
+            return "UCSC"
+        if self.source == "ensembl":
+            return f"Ensembl, {self.provider}" if self.provider else "Ensembl"
+        out = (f"UCSC GenArk, {self.group}".rstrip(", ") if self.source == "genark"
+               else "UCSC hub")
+        names = {k: lab.split(" (")[0] for k, lab, _h in COLLECTIONS}
+        extra = [names.get(x, x) for x in self.sets]
+        return out + (", " + ", ".join(extra) if extra else "")
+
+    @property
+    def genome_url(self) -> str:
+        """Ensembl: the genome (bgzip FASTA with .fai and .gzi, read in pieces)."""
+        return f"{ENSEMBL_FTP}/{self.path}/genome/unmasked.fa.bgz" if self.path else ""
+
+    @property
+    def genes_url(self) -> str:
+        """Ensembl: the gene set (bgzip GFF3 with .csi, read one sequence at a time)."""
+        return f"{ENSEMBL_FTP}/{self.path}/geneset/genes.gff3.bgz" if self.path else ""
 
     @property
     def address(self) -> str:
@@ -54,17 +104,24 @@ class Entry:
         bits = [self.scientific, self.assembly]
         if self.source == "ucsc":
             bits.append("UCSC browser genome")
+        elif self.source == "ensembl":
+            date = self.path.rsplit("/", 1)[-1].replace("_", "-") if self.path else ""
+            bits.append(f"Ensembl, gene set by {self.provider}"
+                        + (f" ({date})" if date else ""))
+        elif self.source == "hub":
+            bits.append("UCSC hub")
         else:
             bits.append(f"GenArk, {self.group}" if self.group else "GenArk")
-        if self.vgp:
-            bits.append("VGP")
+        names = {k: lab.split(" (")[0] for k, lab, _h in COLLECTIONS}
+        bits += [names.get(x, x) for x in self.sets]
         if self.legacy:
             bits.append("older assembly")
         return ", ".join(b for b in bits if b)
 
     def words(self) -> str:
         return " ".join((self.key, self.name, self.scientific, self.assembly,
-                         self.group, self.taxid, "vgp" if self.vgp else "")).lower()
+                         self.group, self.taxid, " ".join(self.sets), self.source,
+                         self.provider)).lower()
 
 
 def _dir() -> Path:
@@ -136,6 +193,94 @@ def mark_vgp(entries: list[Entry], accessions: set[str]) -> None:
             e.vgp = True
 
 
+def parse_collection(text: str) -> dict[str, dict]:
+    """A GenArk hub's genomes.txt: accession -> its stanza (description, taxId…)."""
+    out: dict[str, dict] = {}
+    cur: dict | None = None
+    for ln in text.splitlines():
+        ln = ln.strip()
+        if not ln:
+            cur = None
+            continue
+        k, _, v = ln.partition(" ")
+        if k == "genome":
+            cur = out.setdefault(v.strip(), {})
+        elif cur is not None:
+            cur[k] = v.strip()
+    return out
+
+
+def mark_collection(entries: list[Entry], group: str, stanzas: dict[str, dict],
+                    hub_url: str = "") -> None:
+    """Put ``group`` on the GenArk genomes of a collection; one missing from the
+    GenArk list is added from its stanza (it opens by its accession all the same);
+    a genome kept in the collection's own hub (Global human references) opens from
+    that hub (``source`` "hub", ``path`` its hub.txt)."""
+    seen = set()
+    for e in entries:
+        if e.source == "genark" and e.key in stanzas:
+            if group not in e.sets:
+                e.sets = e.sets + (group,)
+            seen.add(e.key)
+    for acc, st in stanzas.items():
+        if acc in seen:
+            continue
+        desc = st.get("description", "")
+        if not re.match(r"^GC[AF]_\d{9}\.\d+$", acc):
+            if hub_url:
+                sci = st.get("scientificName", "") or st.get("organism", "")
+                entries.append(Entry(acc, "hub", desc or acc, sci, acc, "",
+                                     st.get("taxId", ""), sets=(group,), path=hub_url))
+            continue
+        entries.append(Entry(acc, "genark", desc or acc, st.get("scientificName", ""),
+                             st.get("organism", ""), "", st.get("taxId", ""),
+                             sets=(group,)))
+
+
+def parse_ensembl(data: dict) -> list[Entry]:
+    """The new Ensembl's species.json: one entry per assembly and gene set (its
+    newest date: gene sets are kept by date, so the path names one version)."""
+    out = []
+    species = data.get("species", {}) if isinstance(data, dict) else {}
+    for _key, sp in species.items():
+        if not isinstance(sp, dict):
+            continue
+        sci = str(sp.get("scientific_name") or _key.replace("_", " "))
+        common = str(sp.get("common_name") or "")
+        strain = str(sp.get("strain") or "")
+        name = common or sci
+        if strain and strain.lower() not in name.lower():
+            name = f"{name} ({strain})"
+        taxid = str(sp.get("taxid") or sp.get("species_taxonomy_id") or "")
+        for acc, asm in (sp.get("assemblies") or {}).items():
+            if not isinstance(asm, dict) or not re.match(r"^GC[AF]_\d{9}\.\d+$", acc):
+                continue
+            head, ver = acc[4:].split(".")
+            base = f"{acc[:3]}/{head[:3]}/{head[3:6]}/{head[6:9]}/{ver}"
+            for prov, dates in (asm.get("genebuild_providers") or {}).items():
+                if not isinstance(dates, dict) or not dates:
+                    continue
+                date = max(dates)
+                out.append(Entry(f"{acc} {prov} {date}", "ensembl", name, sci,
+                                 str(asm.get("name") or ""), "ensembl", taxid,
+                                 path=f"{base}/{prov}/{date}", provider=prov))
+    return out
+
+
+def _ensembl_compact(src: Path, dest: Path) -> None:
+    """species.json (about 60 MB) cut to the rows the window shows (a few MB)."""
+    rows = [[e.key, e.name, e.scientific, e.assembly, e.taxid, e.path, e.provider]
+            for e in parse_ensembl(json.loads(src.read_text(encoding="utf-8")))]
+    tmp = dest.with_name(dest.name + ".part")
+    tmp.write_text(json.dumps(rows), encoding="utf-8")
+    tmp.replace(dest)
+
+
+def _ensembl_entries(p: Path) -> list[Entry]:
+    return [Entry(k, "ensembl", n, sci, asm, "ensembl", tax, path=path, provider=prov)
+            for k, n, sci, asm, tax, path, prov in json.loads(p.read_text(encoding="utf-8"))]
+
+
 def parse_ucsc(data: dict) -> list[Entry]:
     out = []
     genomes = data.get("ucscGenomes", data) if isinstance(data, dict) else {}
@@ -166,21 +311,58 @@ def load(*, refresh: bool = False, cancel=None,
         notes.append(f"UCSC genomes: {exc}")
     try:
         p = _cached(GENARK_LIST, "UCSC_GI.assemblyHubList.txt", refresh=refresh,
-                    cancel=cancel, progress=_part(progress, 0.1, 0.9))
+                    cancel=cancel, progress=_part(progress, 0.1, 0.6))
         entries += parse_genark(p.read_text(encoding="utf-8", errors="replace"))
     except (wf.WebError, OSError) as exc:
         if str(exc) == "Cancelled.":
             raise
         notes.append(f"GenArk genomes: {exc}")
+    n = len(COLLECTIONS)
+    for k, (group, label, hub) in enumerate(COLLECTIONS):
+        try:
+            p = _cached(f"{th.UCSC_DOWNLOAD}/hubs/{hub}/genomes.txt",
+                        f"{hub}_genomes.txt", refresh=refresh, cancel=cancel,
+                        progress=_part(progress, 0.6 + 0.1 * k / n,
+                                       0.6 + 0.1 * (k + 1) / n))
+            mark_collection(entries, group, parse_collection(
+                p.read_text(encoding="utf-8", errors="replace")),
+                hub_url=f"{th.UCSC_DOWNLOAD}/hubs/{hub}/hub.txt")
+        except (wf.WebError, OSError) as exc:
+            if str(exc) == "Cancelled.":
+                raise
+            notes.append(f"{label.split(' (')[0]} genomes: {exc}")
     try:
-        p = _cached(VGP_LIST, "VGP_genomes.txt", refresh=refresh, cancel=cancel,
-                    progress=_part(progress, 0.9, 1.0))
-        mark_vgp(entries, parse_vgp(p.read_text(encoding="utf-8", errors="replace")))
-    except (wf.WebError, OSError) as exc:
+        entries += load_ensembl(refresh=refresh, cancel=cancel,
+                                progress=_part(progress, 0.7, 1.0))
+    except (wf.WebError, OSError, ValueError) as exc:
         if str(exc) == "Cancelled.":
             raise
-        notes.append(f"VGP genomes: {exc}")
+        notes.append(f"Ensembl genomes: {exc}")
     return entries, notes
+
+
+def lists_date() -> str:
+    """When the oldest list kept was read ("2026-12-10"), "" before any."""
+    names = ("ucscGenomes.json", "UCSC_GI.assemblyHubList.txt", "ensembl_genomes.json")
+    times = [p.stat().st_mtime for p in (_dir() / n for n in names) if p.is_file()]
+    return time.strftime("%Y-%m-%d", time.localtime(min(times))) if times else ""
+
+
+def load_ensembl(*, refresh: bool = False, cancel=None, progress=None) -> list[Entry]:
+    """The new Ensembl's genomes: species.json read again after a week, kept cut
+    down to what the window shows."""
+    small = _dir() / "ensembl_genomes.json"
+    fresh = small.is_file() and time.time() - small.stat().st_mtime < MAX_AGE
+    if not fresh or refresh:
+        try:
+            big = _cached(ENSEMBL_LIST, "ensembl_species.json", refresh=refresh,
+                          cancel=cancel, progress=progress)
+            _ensembl_compact(big, small)
+            big.unlink(missing_ok=True)       # the cut copy is all that is needed
+        except (wf.WebError, OSError, ValueError):
+            if not small.is_file():
+                raise                         # else: last week's list
+    return _ensembl_entries(small)
 
 
 _ACC = re.compile(r"^gc[af]_\d{9}(\.\d+)?$")
@@ -219,8 +401,9 @@ def search(entries: list[Entry], text: str, limit: int = 300,
             score = 4
         if e.legacy and not older and not exact_acc:
             score += 10                  # older assemblies after the current ones
-        source = 0 if e.source == "ucsc" else 1 if key.startswith("gcf_") else 2
-        microbe = e.group in ("viral", "bacteria", "archaea")
+        source = (0 if e.source == "ucsc" else 3 if e.source == "ensembl"
+                  else 1 if key.startswith("gcf_") else 2)
+        microbe = e.group in ("viral", "bacteria", "archaea") or e.provider == "prokka"
         many[sci] = many.get(sci, 0) + 1
         hits.append([score, microbe, source, e.rank, sci, len(e.name), e])
     for h in hits:
@@ -390,32 +573,46 @@ GENARK_CLADES = ["primates", "mammals", "birds", "fish", "vertebrate", "inverteb
 FAVOURITES = "favourites"
 UCSC_GROUP = "ucsc"
 VGP_GROUP = "vgp"
+LEGACY_GROUP = "legacy"
+ENSEMBL_GROUP = "ensembl"
 ALL = "all"
 
 
 def group_label(group: str) -> str:
+    """The group's name with its source first (qian 2026-12-10: UCSC, Ensembl)."""
     if group == FAVOURITES:
         return "Favourites"
     if group == UCSC_GROUP:
-        return "UCSC browser genomes"
-    if group == VGP_GROUP:
-        return "VGP (Vertebrate Genomes Project)"
+        return "UCSC, browser genomes"
     if group == ALL:
         return "All genomes"
-    return f"GenArk {group}"
+    if group == LEGACY_GROUP:
+        return "UCSC GenArk, legacy (older NCBI assemblies)"
+    if group == ENSEMBL_GROUP:
+        return "Ensembl, genomes with gene sets"
+    for k, label, _hub in COLLECTIONS:
+        if k == group:
+            return f"UCSC GenArk, {label}"
+    return f"UCSC GenArk, {group}"
 
 
 def groups(entries: list[Entry]) -> list[str]:
-    """The groups to pick from: Favourites, UCSC's genomes, the GenArk clades (in
-    UCSC's order, then any others), All."""
-    found = {e.group for e in entries if e.source == "genark"}
+    """The groups to pick from, as JBrowse lists them: Favourites, UCSC's genomes,
+    the GenArk clades (UCSC's order, then any others), GenArk's collections,
+    Legacy, then Ensembl and All."""
+    found = {e.group for e in entries if e.source == "genark" and e.group}
     clades = [c for c in GENARK_CLADES if c in found] + sorted(found - set(GENARK_CLADES))
     out = [FAVOURITES]
     if any(e.source == "ucsc" for e in entries):
         out.append(UCSC_GROUP)
-    if any(e.vgp for e in entries):
-        out.append(VGP_GROUP)
-    return out + clades + [ALL]
+    out += clades
+    sets = {x for e in entries for x in e.sets}
+    out += [k for k, _l, _h in COLLECTIONS if k in sets]
+    if any(e.legacy for e in entries):
+        out.append(LEGACY_GROUP)
+    if any(e.source == "ensembl" for e in entries):
+        out.append(ENSEMBL_GROUP)
+    return out + [ALL]
 
 
 def in_group(entries: list[Entry], group: str, favourites=()) -> list[Entry]:
@@ -428,13 +625,15 @@ def in_group(entries: list[Entry], group: str, favourites=()) -> list[Entry]:
     if group == UCSC_GROUP:
         return [e for e in entries if e.source == "ucsc"]
     if group == ALL:
-        sel = list(entries)
-    elif group == VGP_GROUP:
-        sel = [e for e in entries if e.vgp]
+        return list(entries)
+    if group == LEGACY_GROUP:
+        sel = [e for e in entries if e.legacy]
+    elif group == ENSEMBL_GROUP:
+        sel = [e for e in entries if e.source == "ensembl"]
+    elif group in {k for k, _l, _h in COLLECTIONS}:
+        sel = [e for e in entries if group in e.sets]
     else:
         sel = [e for e in entries if e.source == "genark" and e.group == group]
-    if group == ALL:
-        return sel
     return sorted(sel, key=lambda e: (e.legacy, e.name.lower(), e.key))
 
 
@@ -454,10 +653,120 @@ def genome_source(url: str) -> tuple[str, str] | None:
     return None
 
 
+_ENSEMBL_GENOME = re.compile(
+    r"^(?P<root>.+?)/(?P<asm>GC[AF]/\d{3}/\d{3}/\d{3}/\d+)/"
+    r"(?P<prov>[^/]+)/(?P<date>\d{4}_\d{2})/genome/[^/]+$")
+
+
+def ensembl_source(url: str) -> dict | None:
+    """The parts of a new-Ensembl genome address (root, asm, prov, date), or None."""
+    m = _ENSEMBL_GENOME.match(wf.as_url(url or ""))
+    return m.groupdict() if m else None
+
+
+def list_source(url: str) -> str:
+    """Who keeps a list of tracks for the genome at ``url``: "UCSC", "Ensembl" or
+    "" (none)."""
+    if genome_source(url) is not None:
+        return "UCSC"
+    return "Ensembl" if ensembl_source(url) else ""
+
+
+def _listing(url: str) -> list[str]:
+    """The names in a server's folder page (``name/`` for folders)."""
+    text = wf.fetch_text(url.rstrip("/") + "/", limit=4 * 1024 ** 2)
+    out = []
+    for h in re.findall(r'href="([^"]+)"', text):
+        h = urllib.parse.unquote(h)
+        if h.startswith(("?", "/", "#", "..", "http:", "https:")):
+            continue
+        out.append(h)
+    return list(dict.fromkeys(out))
+
+
+def ensembl_tracks(url: str, *, cancel=None, progress=None) -> th.HubGenome:
+    """What the new Ensembl keeps for the assembly of the genome at ``url``: every
+    gene set (each provider and date; the genome's own first) and the variant files,
+    read from its folders (so a new gene set shows without an app update); kept a
+    week."""
+    src = ensembl_source(url)
+    asm = src["asm"]
+    cache = _dir() / ("ensembl_tracks_" + asm.replace("/", "_") + ".json")
+    if cache.is_file() and time.time() - cache.stat().st_mtime < MAX_AGE:
+        found = json.loads(cache.read_text(encoding="utf-8"))
+    else:
+        base = f"{src['root']}/{asm}"
+        found = {"genes": [], "variants": []}
+        provs = [p.rstrip("/") for p in _listing(base) if p.endswith("/")]
+        for k, prov in enumerate(provs):
+            if cancel is not None and cancel():
+                raise wf.WebError("Cancelled.")
+            if progress is not None:
+                progress((k + 0.5) / max(1, len(provs)))
+            for date in [d.rstrip("/") for d in _listing(f"{base}/{prov}")
+                         if re.fullmatch(r"\d{4}_\d{2}/", d)]:
+                sub = _listing(f"{base}/{prov}/{date}")
+                if "geneset/" in sub:
+                    names = _listing(f"{base}/{prov}/{date}/geneset")
+                    if "genes.gff3.bgz" in names:
+                        found["genes"].append([prov, date,
+                                               f"{base}/{prov}/{date}/geneset/genes.gff3.bgz"])
+                if "variation/" in sub:
+                    for vd in [d.rstrip("/") for d in
+                               _listing(f"{base}/{prov}/{date}/variation") if d.endswith("/")]:
+                        folder = f"{base}/{prov}/{date}/variation/{vd}"
+                        names = _listing(folder)
+                        for n in names:
+                            if n.endswith((".vcf.gz", ".vcf.bgz")) and (
+                                    n + ".tbi" in names or n + ".csi" in names):
+                                found["variants"].append([vd, n, f"{folder}/{n}"])
+        tmp = cache.with_name(cache.name + ".part")
+        tmp.write_text(json.dumps(found), encoding="utf-8")
+        tmp.replace(cache)
+    own = f"{src['prov']}/{src['date']}/"
+    genes = sorted(found["genes"], key=lambda r: (own not in r[2], r[0], r[1]))
+    tracks = []
+    if genes:
+        box = th.HubTrack("genes", label="Gene sets", is_container=True)
+        for prov, date, u in genes:
+            t = th.HubTrack(f"genes_{prov}_{date}", label=f"Genes ({prov}, "
+                            f"{date.replace('_', '-')})", long_label=f"Gene set by {prov}, "
+                            f"{date.replace('_', '-')}" + (" (this genome's own)"
+                                                         if own in u else ""),
+                            type="gff", url=u, kind="tabix", supported=True,
+                            visible=own in u, parent="genes")
+            box.children.append(t)
+        tracks.append(box)
+    seen = set()
+    var = []
+    for vd, n, u in sorted(found["variants"], key=lambda r: r[0], reverse=True):
+        what = re.sub(r"\.vcf\.b?gz$", "", n)
+        src_name = what.split("-", 1)[1] if "-" in what else ""
+        if (src_name, n) in seen:
+            continue                       # the newest file of each kind only
+        seen.add((src_name, n))
+        lab = f"Variants, {src_name} ({vd.replace('_', '-')})" if src_name else \
+            f"Variants ({vd.replace('_', '-')})"
+        var.append(th.HubTrack(f"var_{vd}_{what}", label=lab, long_label=lab, type="vcf",
+                               url=u, kind="vcf", supported=True, visible=False,
+                               parent="variants"))
+    if var:
+        box = th.HubTrack("variants", label="Variation", is_container=True, children=var)
+        tracks.append(box)
+    acc = "{}_{}{}{}.{}".format(*asm.split("/"))
+    return th.HubGenome(name=acc, label=acc, tracks=tracks)
+
+
 def tracks_for(url: str, *, cancel=None,
                progress=None) -> tuple[th.Hub, th.HubGenome] | None:
-    """Every track UCSC offers for the genome at ``url`` (a UCSC genome: from the API;
-    a GenArk one: its hub), or None when the genome is not one of UCSC's."""
+    """Every track the genome's source offers for the genome at ``url`` (a UCSC
+    genome: from the API; a GenArk one: its hub; an Ensembl one: its folders), or
+    None when its source keeps no list."""
+    if ensembl_source(url):
+        g = ensembl_tracks(url, cancel=cancel, progress=progress)
+        return th.Hub(url=url, name=g.name, label=g.name,
+                      long_label=f"Ensembl {g.name}: its gene sets and variants",
+                      genomes=[g]), g
     src = genome_source(url)
     if src is None:
         return None
