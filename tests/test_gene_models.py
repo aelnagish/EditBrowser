@@ -6,8 +6,8 @@ import json
 
 import pytest
 
-from genomebrowser.backends import gene_models as gm
-from genomebrowser.backends import genome_tracks as gt
+from editbrowser.backends import gene_models as gm
+from editbrowser.backends import genome_tracks as gt
 
 #         0         1         2         3         4         5
 #         012345678901234567890123456789012345678901234567890123456789
@@ -263,7 +263,7 @@ def test_a_new_gene_lands_in_order(doc):
            if "\tgene\t" in ln]
     assert ids == ["g1", "mid", "g2"]
     doc.new_gene("chr2", "-", [(1, 5)], name="elsewhere")
-    assert "chr2\tGenomeBrowser\tgene\t2\t5" in doc.text()
+    assert "chr2\tEditBrowser\tgene\t2\t5" in doc.text()
 
 
 def test_split_and_merge(doc):
@@ -422,7 +422,7 @@ def test_start_curation_keeps_the_source_and_resumes(tmp_path):
 
 
 def test_blocks_of_closes_small_deletions():
-    from genomebrowser.backends.genome_tracks import TrackItem
+    from editbrowser.backends.genome_tracks import TrackItem
 
     it = TrackItem(0, 500, "+", blocks=[(0, 100, 0), (103, 200, 0), (400, 500, 0)])
     assert gm.blocks_of(it) == [(0, 200), (400, 500)]
@@ -786,7 +786,7 @@ def test_assemble_keeps_strong_junctions_outside_the_deepest_pileup():
 
 
 def test_an_intron_most_reads_splice_elsewhere_is_not_supported():
-    from genomebrowser.backends import gene_models as gm
+    from editbrowser.backends import gene_models as gm
 
     t = gm.Transcript("t", strand="-", exons=[(100, 200), (252, 400)])
     # 16 reads splice 3 bases to the left, 2 at the model's own ends

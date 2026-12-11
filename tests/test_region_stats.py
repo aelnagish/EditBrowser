@@ -4,8 +4,8 @@ import time
 
 import pytest
 
-from genomebrowser.backends import genome_tracks as gt
-from genomebrowser.backends import region_stats as rs
+from editbrowser.backends import genome_tracks as gt
+from editbrowser.backends import region_stats as rs
 
 
 def test_composition_counts_and_ratios():
@@ -52,8 +52,8 @@ def test_dialog_rows_for_the_selection_with_methylation(qapp, tmp_path):
     pytest.importorskip("PySide6")
     from PySide6.QtGui import QGuiApplication
 
-    from genomebrowser.widgets import contig_view as cv
-    from genomebrowser.widgets import region_stats_view as rv
+    from editbrowser.widgets import contig_view as cv
+    from editbrowser.widgets import region_stats_view as rv
     from tests.test_methylation import CALLS, SEQ, _cx_report
 
     fa = tmp_path / "ref.fa"
@@ -100,8 +100,8 @@ def test_dialog_rows_for_the_selection_with_methylation(qapp, tmp_path):
 
 def test_tools_menu_opens_the_statistics_of_the_selection(qapp, tmp_path):
     pytest.importorskip("PySide6")
-    from genomebrowser.app import WindowManager
-    from genomebrowser.widgets import analysis_tools as at
+    from editbrowser.app import WindowManager
+    from editbrowser.widgets import analysis_tools as at
 
     fa = tmp_path / "g.fa"
     fa.write_text(">chr1\n" + "ACGT" * 500 + "\n")

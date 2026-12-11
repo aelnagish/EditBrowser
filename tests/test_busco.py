@@ -8,12 +8,12 @@ from pathlib import Path
 
 import pytest
 
-from genomebrowser.backends import gene_models as gm
-from genomebrowser.backends import genome_tracks as gt
-from genomebrowser.backends import protein_domains as pd
+from editbrowser.backends import gene_models as gm
+from editbrowser.backends import genome_tracks as gt
+from editbrowser.backends import protein_domains as pd
 
 pyhmmer = pytest.importorskip("pyhmmer")
-from genomebrowser.backends import busco  # noqa: E402
+from editbrowser.backends import busco  # noqa: E402
 
 _AA = "ACDEFGHIKLMNPQRSTVWY"
 _CODON = {"A": "GCT", "C": "TGT", "D": "GAT", "E": "GAA", "F": "TTT", "G": "GGT",
@@ -114,7 +114,7 @@ def test_calls_complete_duplicated_fragmented_and_missing(tmp_path):
     assert len(got) == 1 and got[0].startswith(
         "BUSCO Protein 3at1 (3at1) fragmented: the protein matches ")
     assert got[0].endswith(" of about 300 aa")
-    from genomebrowser.widgets.gene_review import issue_kind
+    from editbrowser.widgets.gene_review import issue_kind
     assert all(issue_kind(i) == "protein" for i in got)
 
 
@@ -196,8 +196,8 @@ def _wait_tracks(qapp, panel, n, timeout=10.0):
 
 
 def test_busco_window_and_curate_line_follow_the_models(qapp, tmp_path):
-    from genomebrowser.widgets import busco_run
-    from genomebrowser.widgets import contig_view as cv
+    from editbrowser.widgets import busco_run
+    from editbrowser.widgets import contig_view as cv
 
     prots = _proteins(3)
     lin = _lineage(tmp_path, prots)
@@ -404,7 +404,7 @@ def test_find_where_a_missing_busco_gene_is(tmp_path):
     assert abs(c.start - 3000) < 30 and abs(c.end - (3000 + len(cds) + len(intron) - 3)) < 30
     assert len(c.parts) == 2
     # on the minus strand too
-    from genomebrowser.backends.gene_models import reverse_complement
+    from editbrowser.backends.gene_models import reverse_complement
     got = busco.scan_genome(lin, ["3at1"], [("chr1", reverse_complement(genome))], cpus=1)
     assert got and got[0].strand == "-"
     lines = busco.candidate_lines(lin, got)
@@ -581,8 +581,8 @@ def test_a_transcriptome_run_maps_by_transcript_id(tmp_path):
 def test_a_genome_run_opens_beside_the_check_of_the_models(qapp, tmp_path):
     """A BUSCO genome mode run of your own opens as a genome check, kept apart from
     a check of the models; both are listed, either shown, and either removed."""
-    from genomebrowser.widgets import busco_run
-    from genomebrowser.widgets import contig_view as cv
+    from editbrowser.widgets import busco_run
+    from editbrowser.widgets import contig_view as cv
 
     prots = _proteins(2)
     lin = _lineage(tmp_path, prots)
@@ -720,7 +720,7 @@ def test_the_lineage_window_lists_what_is_on_this_computer(qapp, tmp_path, monke
     busco_downloads and in added folders are listed, the last one picked first."""
     from PySide6.QtCore import QSettings
 
-    from genomebrowser.widgets import busco_run
+    from editbrowser.widgets import busco_run
 
     monkeypatch.setattr(busco_run, "lineage_home", lambda: tmp_path / "busco_downloads")
     monkeypatch.setattr(busco_run, "default_home", lambda: tmp_path / "busco_downloads")
@@ -758,7 +758,7 @@ def test_the_lineage_list_shows_paths_and_its_right_click(qapp, tmp_path, monkey
     from PySide6.QtCore import QSettings
     from PySide6.QtWidgets import QApplication, QFileDialog
 
-    from genomebrowser.widgets import busco_run
+    from editbrowser.widgets import busco_run
 
     monkeypatch.setattr(busco_run, "default_home", lambda: tmp_path / "busco_downloads")
     s = QSettings()
@@ -860,7 +860,7 @@ def test_download_window_has_the_list_and_where_it_is_saved(qapp, tmp_path,
     from PySide6.QtCore import QSettings
     from PySide6.QtWidgets import QDialog, QFileDialog, QLineEdit, QListWidget
 
-    from genomebrowser.widgets import busco_run, dialogs
+    from editbrowser.widgets import busco_run, dialogs
 
     names, dates = busco_run.parse_versions(
         "fungi_odb12\t2026-05-22\t" + "a" * 32 + "\tEukaryota\tlineages\n"
@@ -924,7 +924,7 @@ def test_lineage_list_falls_back_to_curl_on_a_certificate_error(monkeypatch):
     import urllib.error
     import urllib.request
 
-    from genomebrowser.widgets import busco_run
+    from editbrowser.widgets import busco_run
 
     def bad(*_a, **_k):
         raise urllib.error.URLError(ssl.SSLCertVerificationError(
@@ -942,7 +942,7 @@ def test_lineage_list_falls_back_to_curl_on_a_certificate_error(monkeypatch):
 def test_a_bed_of_transcripts_is_a_gene_track_for_busco(tmp_path):
     """qian 2026-11-30: a protein / transcriptome run can belong to a GFF, GTF or
     BED: a BED12 (blocks, thick part = CDS) is read as genes for BUSCO."""
-    from genomebrowser.widgets import busco_run
+    from editbrowser.widgets import busco_run
 
     prots = _proteins(2)
     lin = _lineage(tmp_path, prots)
@@ -977,3 +977,162 @@ def test_a_bed_of_transcripts_is_a_gene_track_for_busco(tmp_path):
     table = busco.read_full_table(path)
     lines2, _m, counts = busco.import_table(got, table, lin)
     assert counts["matched"] == 2 and counts["unmatched"] == 0
+
+
+def _genome_only(qapp, tmp_path, prots):
+    from editbrowser.widgets import contig_view as cv
+
+    doc, fetch = _genome(tmp_path, [("gA", prots["1at1"]), ("gB", prots["2at1"])])
+    seq = fetch(0, 10 ** 6)
+    fa = tmp_path / "g.fa"
+    fa.write_text(">chr1\n" + "\n".join(seq[i:i + 60] for i in range(0, len(seq), 60))
+                  + "\n")
+    session = tmp_path / "g.fa_browser.rvgb"
+    gt.write_session(session, fa, [])
+    panel = cv.ContigViewPanel(session)
+    panel.resize(1200, 700)
+    panel.show()
+    qapp.processEvents()
+    return panel, doc
+
+
+def _wait_for(qapp, cond, timeout=10.0):
+    import time
+
+    t0 = time.time()
+    while not cond() and time.time() - t0 < timeout:
+        qapp.processEvents()
+    return cond()
+
+
+def test_run_protein_mode_offers_a_gene_file_when_none_is_open(qapp, tmp_path,
+                                                                monkeypatch):
+    """qian 2026-12-11: with only a genome open, both BUSCO buttons did nothing (they
+    were disabled but looked live). Run protein mode now asks for a GFF3 / GTF, opens
+    it and goes on."""
+    from PySide6.QtWidgets import QFileDialog, QMessageBox
+
+    from editbrowser.widgets import busco_run
+
+    panel, _doc = _genome_only(qapp, tmp_path, _proteins(2))
+    ann = tmp_path / "ann.gff3"
+    asked = []
+    monkeypatch.setattr(QMessageBox, "exec", lambda self: asked.append(self.text()) or 0)
+    monkeypatch.setattr(QMessageBox, "clickedButton", lambda self: next(
+        b for b in self.buttons() if b.text().startswith("Add a gene file")))
+    monkeypatch.setattr(QFileDialog, "getOpenFileName",
+                        staticmethod(lambda *a, **k: (str(ann), "")))
+    ran = []
+    monkeypatch.setattr(busco_run, "ask_run",
+                        lambda editor: ran.append(busco_run.target(editor)) or None)
+    try:
+        e = panel.genes
+        w = e.open_busco()
+        assert busco_run.gene_tracks(e) == []
+        assert w.start_text.text() == "No gene track open"
+        assert w.open_btn.isEnabled() and w.start_btn.isEnabled()    # never dead
+        w.start_btn.click()
+        assert asked == ["No gene track is open"]
+        assert _wait_for(qapp, lambda: ran)
+        assert ran[0] is not None and Path(ran[0].path) == ann
+        w.update_now(True)
+        assert w.start_text.text() == "No BUSCO result yet for this gene track"
+        w.close()
+    finally:
+        panel.close()
+        panel.deleteLater()
+        qapp.processEvents()
+
+
+def test_a_genome_run_opens_with_no_gene_track(qapp, tmp_path, monkeypatch):
+    """qian 2026-12-11: Open a BUSCO run must not ask for a gene file first. A genome
+    mode run opens straight away as a track of its BUSCO genes."""
+    from PySide6.QtWidgets import QFileDialog, QMessageBox
+
+    from editbrowser.widgets import busco_run
+
+    prots = _proteins(2)
+    panel, doc = _genome_only(qapp, tmp_path, prots)
+    gA = doc.genes["gA"]
+    run = tmp_path / "busco_out" / "run_test_odb10"
+    run.mkdir(parents=True)
+    rows = [f"1at1\tComplete\tchr1\t{gA.start + 1}\t{gA.end}\t+\t612.3\t300\turl\tP 1",
+            "2at1\tMissing"]
+    (run / "full_table.tsv").write_text(
+        _HEAD + "# Busco id\tStatus\tSequence\tGene Start\tGene End\tStrand\tScore\t"
+        "Length\tOrthoDB url\tDescription\n" + "\n".join(rows) + "\n")
+    told = []
+    monkeypatch.setattr(QMessageBox, "information",
+                        staticmethod(lambda _p, _t, text, *a, **k: told.append(text)))
+    monkeypatch.setattr(QMessageBox, "exec", lambda self: pytest.fail(self.text()))
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", staticmethod(
+        lambda *a, **k: (str(run / "full_table.tsv"), "")))
+    try:
+        e = panel.genes
+        w = e.open_busco()
+        w.open_btn.click()
+        out = tmp_path / ("g.fa.test_odb10.genome" + busco.BUSCO_SUFFIX)
+        assert out.exists()
+        text = out.read_text()
+        assert "BUSCO_complete" in text and "busco=1at1" in text and "2at1" not in \
+            text.split("\n", 3)[-1]
+        assert _wait_for(qapp, lambda: any(str(getattr(x, "path", "")) == str(out)
+                                           for x in panel.canvas.tracks))
+        assert busco_run.gene_tracks(e) == []          # not taken for gene models
+        assert told and "Complete 50.0%" in told[0] and "missing 1" in told[0]
+        assert w.start_text.text().startswith("BUSCO run open as a track: complete 50.0%")
+        w.close()
+    finally:
+        panel.close()
+        panel.deleteLater()
+        qapp.processEvents()
+
+
+def test_a_protein_run_with_no_gene_track_asks_its_annotation(qapp, tmp_path,
+                                                             monkeypatch):
+    from PySide6.QtWidgets import QFileDialog, QMessageBox
+
+    from editbrowser.widgets import busco_run
+
+    panel, _doc = _genome_only(qapp, tmp_path, _proteins(2))
+    ann = tmp_path / "ann.gff3"
+    table = tmp_path / "full_table.tsv"
+    table.write_text(_HEAD + "# Busco id\tStatus\tSequence\tScore\tLength\t"
+                     "OrthoDB url\tDescription\n1at1\tComplete\tgA.t1\t612.3\t300\t"
+                     "url\tP 1\n2at1\tMissing\n")
+    asked = []
+    monkeypatch.setattr(QMessageBox, "exec", lambda self: asked.append(self.text()) or 0)
+    monkeypatch.setattr(QMessageBox, "clickedButton", lambda self: next(
+        b for b in self.buttons() if b.text().startswith("Choose annotation")))
+    files = [str(table), str(ann)]
+    monkeypatch.setattr(QFileDialog, "getOpenFileName",
+                        staticmethod(lambda *a, **k: (files.pop(0), "")))
+    again = []
+    real = busco_run.import_run
+
+    def spy(editor, path=None, *a, **k):
+        if path is not None:
+            again.append(path)
+            return None
+        return real(editor, path, *a, **k)
+    monkeypatch.setattr(busco_run, "import_run", spy)
+    try:
+        e = panel.genes
+        assert real(e) is None
+        assert asked == ["Choose the annotation these proteins came from"]
+        assert _wait_for(qapp, lambda: again)
+        assert Path(again[0]) == table
+        assert [Path(x.path) for x in busco_run.gene_tracks(e)] == [ann]
+    finally:
+        panel.close()
+        panel.deleteLater()
+        qapp.processEvents()
+
+
+def test_disabled_footer_buttons_look_disabled():
+    from PySide6.QtGui import QColor
+
+    from editbrowser.widgets.help_dialogs import _button_qss
+
+    qss = _button_qss("helpButton", {"win": QColor("#ececec"), "dark": False})
+    assert "QPushButton#helpButton:disabled" in qss

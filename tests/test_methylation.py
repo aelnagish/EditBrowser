@@ -6,8 +6,8 @@ import random
 import numpy as np
 import pytest
 
-from genomebrowser.backends import genome_tracks as gt
-from genomebrowser.backends import methylation as me
+from editbrowser.backends import genome_tracks as gt
+from editbrowser.backends import methylation as me
 
 RNG = random.Random(4)
 SEQ = "".join(RNG.choice("ACGT") for _ in range(6000))

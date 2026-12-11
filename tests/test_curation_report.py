@@ -104,7 +104,7 @@ def test_two_curators_report_says_who_and_skips_what_sync_only_carried(tmp_path)
 
 
 def test_report_window(qapp, tmp_path, monkeypatch):
-    from genomebrowser.widgets import curation_report as cr
+    from editbrowser.widgets import curation_report as cr
 
     ann = _ann(tmp_path)
     repo = Repository.init(ann, "qian")
@@ -145,8 +145,8 @@ def test_report_window(qapp, tmp_path, monkeypatch):
 def test_report_in_the_curation_menu_and_in_history(qapp, tmp_path, monkeypatch):
     from PySide6.QtWidgets import QMenu
 
-    from genomebrowser.widgets import curation_report as cr
-    from genomebrowser.widgets import team_ui
+    from editbrowser.widgets import curation_report as cr
+    from editbrowser.widgets import team_ui
     from tests.test_team_curation_v3 import _two
 
     bob, alice, _said, _shared = _two(qapp, tmp_path, monkeypatch)

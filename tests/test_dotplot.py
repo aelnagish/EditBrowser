@@ -5,8 +5,8 @@ import random
 import numpy as np
 import pytest
 
-from genomebrowser.backends import dotplot as dp
-from genomebrowser.backends.seq_search import reverse_complement
+from editbrowser.backends import dotplot as dp
+from editbrowser.backends.seq_search import reverse_complement
 
 
 def _slow(a, b, word, size, rev=False):

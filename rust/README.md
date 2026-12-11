@@ -1,19 +1,19 @@
-# genomebrowser_rs: GenomeBrowser's compiled helpers
+# editbrowser_rs: EditBrowser's compiled helpers
 
-GenomeBrowser is Python and Qt. Everything that touches the reads of a BAM file is done here
-in Rust, as a Python extension module (`genomebrowser_rs`), so deep BAMs are always fast.
+EditBrowser is Python and Qt. Everything that touches the reads of a BAM file is done here
+in Rust, as a Python extension module (`editbrowser_rs`), so deep BAMs are always fast.
 The window, every menu and every setting are the same Python code as before; only the
 number work underneath is Rust.
 
-It is required. GenomeBrowser does not start without it, and there is no slower Python copy
-of these functions to fall back on. `./GenomeBrowser.py` switches to the project's `.venv`
+It is required. EditBrowser does not start without it, and there is no slower Python copy
+of these functions to fall back on. `./EditBrowser.py` switches to the project's `.venv`
 when the Python it is started with lacks the module, and builds it there on the first
 run.
 
 ## Build
 
 ```bash
-rust/build.sh                    # needs Rust (https://rustup.rs); installs into GenomeBrowser's .venv
+rust/build.sh                    # needs Rust (https://rustup.rs); installs into EditBrowser's .venv
 rust/build.sh /path/to/python    # installs for another Python
 ```
 
@@ -28,7 +28,7 @@ rust/build.sh /path/to/python    # installs for another Python
 | Mismatches of a tile's reads (`prime_mismatches`) | straight from the packed bases |
 | Blocks and depth of a tile (`ChromIndex.block_arrays`), filter and sort of a tile | arrays |
 
-The reads come back as `genomebrowser_rs.Record` objects with the names pysam uses
+The reads come back as `editbrowser_rs.Record` objects with the names pysam uses
 (`flag`, `cigartuples`, `get_tag`, `query_sequence`, ...), wrapped in the same
 `BamItem` as before, so drawing, popups, colouring, grouping, pairs and the gene
 editor's evidence code are unchanged.

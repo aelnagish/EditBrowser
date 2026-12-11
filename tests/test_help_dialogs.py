@@ -8,11 +8,11 @@ from pathlib import Path
 
 import pytest
 
-SRC = Path(__file__).resolve().parents[1] / "genomebrowser"
+SRC = Path(__file__).resolve().parents[1] / "editbrowser"
 
 
 def _listed() -> set[str]:
-    from genomebrowser.widgets.help_dialogs import SHORTCUTS
+    from editbrowser.widgets.help_dialogs import SHORTCUTS
 
     out: set[str] = set()
     for _title, _when, rows in SHORTCUTS:
@@ -67,7 +67,7 @@ def test_every_key_handler_is_listed():
 
 
 def test_key_caps_follow_the_platform():
-    from genomebrowser.widgets.help_dialogs import caps_for, shortcut_text
+    from editbrowser.widgets.help_dialogs import caps_for, shortcut_text
 
     assert shortcut_text("Ctrl+Shift+E", mac=True) == "⇧⌘E"
     assert shortcut_text("Alt+Shift+J", mac=True) == "⌥⇧J"
@@ -77,7 +77,7 @@ def test_key_caps_follow_the_platform():
 
 
 def test_help_menu_after_view(qapp, tmp_path):
-    from genomebrowser.widgets.genome_browser_window import GenomeBrowserWindow
+    from editbrowser.widgets.genome_browser_window import GenomeBrowserWindow
 
     win = GenomeBrowserWindow(None, None)
     try:
@@ -117,7 +117,8 @@ def test_help_menu_after_view(qapp, tmp_path):
                                                   "Compare two genomes (synteny)",
                                                   "Show a genome alignment (MAF)",
                                                   "Open files from the web",
-                                                  "Genome and annotation files"]
+                                                  "Genome and annotation files",
+                                                  "The top bar"]
         mw.search.setText("pre-mRNA")
         assert [s.title for s in mw.sections if not s.isHidden()] == [
             "How isoforms are predicted"]
@@ -136,7 +137,7 @@ def test_help_menu_after_view(qapp, tmp_path):
 
 def test_team_questions_answer_the_two_asked_and_use_no_dot_separator():
     """qian 2026-11-26: two members on one gene, and many genes deleted and synced."""
-    from genomebrowser.widgets.help_dialogs import MANUAL
+    from editbrowser.widgets.help_dialogs import MANUAL
 
     qa = next(steps for title, _n, steps in MANUAL if title.startswith("Q&A"))
     questions = [q for q, _a in qa]
@@ -152,8 +153,8 @@ def test_team_questions_answer_the_two_asked_and_use_no_dot_separator():
 
 @pytest.mark.parametrize("scheme", ["classic", "colorblind"])
 def test_colour_window_follows_the_palette(qapp, scheme):
-    from genomebrowser.ui import palette
-    from genomebrowser.widgets.help_dialogs import ColourSchemeWindow, Swatch
+    from editbrowser.ui import palette
+    from editbrowser.widgets.help_dialogs import ColourSchemeWindow, Swatch
 
     old = palette.apply(scheme)
     try:

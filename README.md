@@ -1,15 +1,15 @@
-# GenomeBrowser
+# EditBrowser
 
-GenomeBrowser is a desktop genome browser and gene-model editor for very large data: a
+EditBrowser is a desktop genome browser and gene-model editor for very large data: a
 reference genome, its annotation, and many deep BAM files at once. It opens a reference
 FASTA, adds annotation, alignment, coverage, variant and repeat tracks, lets you move
 around quickly even through BAM files with thousands of reads over every base, and lets
 one curator or a whole team fix gene models by hand.
 
-GenomeBrowser is written in Python with Qt (PySide6). Everything that touches the reads of a
+EditBrowser is written in Python with Qt (PySide6). Everything that touches the reads of a
 BAM file runs in compiled Rust, so it stays fast on very deep data.
 
-- [Where GenomeBrowser comes from](#where-genomebrowser-comes-from)
+- [Where EditBrowser comes from](#where-editbrowser-comes-from)
 - [Install](#install)
 - [Run](#run)
 - [What you can open](#what-you-can-open)
@@ -18,16 +18,16 @@ BAM file runs in compiled Rust, so it stays fast on very deep data.
 - [Deep BAM files and the Rust helpers](#deep-bam-files-and-the-rust-helpers)
 - [Edit gene models](#edit-gene-models)
 - [Curate as a team](#curate-as-a-team)
-- [Files GenomeBrowser writes](#files-genomebrowser-writes)
+- [Files EditBrowser writes](#files-editbrowser-writes)
 - [Settings and environment variables](#settings-and-environment-variables)
-- [Coming from GenomeFlow](#coming-from-genomeflow)
+- [Coming from GenomeBrowser or GenomeFlow](#coming-from-genomebrowser-or-genomeflow)
 - [Project layout](#project-layout)
 - [Test](#test)
 - [Credits](#credits)
 
-## Where GenomeBrowser comes from
+## Where EditBrowser comes from
 
-GenomeBrowser is derived from the **rvmap module of
+EditBrowser is derived from the **rvmap module of
 [RepeatViewer](https://github.com/qjiangzhao/RepeatViewer)**, a desktop toolkit for
 repeat and transposable element (TE) analysis. 
 
@@ -48,15 +48,15 @@ Around the contig view RepeatViewer also has a read-only genome browser for SAM,
 CRAM, GFF, GTF and BED, with indexed BAM files read window by window in background
 threads.
 
-### How the rvmap viewer became GenomeBrowser
+### How the rvmap viewer became EditBrowser
 
 The contig view turned out to be a good genome browser in its own right, and it was
 growing faster than the rest of RepeatViewer. On 6 November 2026 it was split out of
 RepeatViewer into its own program.
 
-### What GenomeBrowser added
+### What EditBrowser added
 
-Everything after the split was written for GenomeBrowser:
+Everything after the split was written for EditBrowser:
 
 - a whole-genome browser with a navigator rail (Browse, Bookmarks, Display, Find, Curate),
   tabs, split view and linked navigation;
@@ -71,23 +71,23 @@ Everything after the split was written for GenomeBrowser:
 - team curation on `genome_vcs`, with names, blocks of genes, two versions of a gene
   when curators disagree, and manager approval.
 
-What GenomeBrowser does **not** do is map reads. Use RepeatViewer's Mapping tool (or any
+What EditBrowser does **not** do is map reads. Use RepeatViewer's Mapping tool (or any
 mapper) to make the BAM, then open it here.
 
 ## Install
 
-GenomeBrowser needs Python 3.10 or newer, PySide6 6.6 or newer, numpy, pysam, and its compiled
-Rust helpers (`genomebrowser_rs`, built from `rust/` with Rust from https://rustup.rs).
+EditBrowser needs Python 3.10 or newer, PySide6 6.6 or newer, numpy, pysam, and its compiled
+Rust helpers (`editbrowser_rs`, built from `rust/` with Rust from https://rustup.rs).
 
 ### The simple way
 
 ```bash
-git clone https://github.com/qjiangzhao/genomebrowser.git
-cd genomebrowser
-./GenomeBrowser.py
+git clone https://github.com/qjiangzhao/editbrowser.git
+cd editbrowser
+./EditBrowser.py
 ```
 
-On the first run `GenomeBrowser.py` makes a `.venv` in this folder, installs the libraries
+On the first run `EditBrowser.py` makes a `.venv` in this folder, installs the libraries
 into it and builds the Rust helpers there (a few minutes, once). After that it starts in
 a second or two. Install Rust first if you do not have it:
 
@@ -100,15 +100,15 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 Use an environment of its own, not conda `base`:
 
 ```bash
-conda create -y -n genomebrowser python=3.12
-conda activate genomebrowser
+conda create -y -n editbrowser python=3.12
+conda activate editbrowser
 pip install -e ".[dev]"
 rust/build.sh "$(which python)"
-python GenomeBrowser.py
+python EditBrowser.py
 ```
 
 > **Apple silicon Macs.** Build the Rust helpers for a native (arm64) Python. An Intel
-> conda Python running under Rosetta works but is much slower; `GenomeBrowser.py` then hands
+> conda Python running under Rosetta works but is much slower; `EditBrowser.py` then hands
 > over to the native `.venv` by itself.
 >
 > **macOS: conda `base` crash.** Started from a conda `base` with Python 3.14 and
@@ -117,22 +117,22 @@ python GenomeBrowser.py
 > messages when a start-up goes wrong:
 >
 > ```bash
-> GENOMEBROWSER_PLAIN=1 GENOMEBROWSER_QUIET_QT=0 python -X faulthandler GenomeBrowser.py
+> EDITBROWSER_PLAIN=1 EDITBROWSER_QUIET_QT=0 python -X faulthandler EditBrowser.py
 > ```
 
 ## Run
 
 From this folder, in any terminal (if the current Python lacks the libraries or the Rust
-helpers, GenomeBrowser starts with the `.venv` here instead):
+helpers, EditBrowser starts with the `.venv` here instead):
 
 ```bash
-./GenomeBrowser.py                  # the genome used last, or asks for a FASTA
-./GenomeBrowser.py genome.fa        # a reference FASTA (.fa, .fasta, .fna, gzipped too)
-./GenomeBrowser.py genome.rvgb      # a saved browser session
+./EditBrowser.py                  # the genome used last, or asks for a FASTA
+./EditBrowser.py genome.fa        # a reference FASTA (.fa, .fasta, .fna, gzipped too)
+./EditBrowser.py genome.rvgb      # a saved browser session
 ```
 
-Or double-click `GenomeBrowser.command` in Finder. On macOS GenomeBrowser starts through a small
-app bundle it keeps in `.app/GenomeBrowser.app`, so it comes to the front at once and pinch
+Or double-click `EditBrowser.command` in Finder. On macOS EditBrowser starts through a small
+app bundle it keeps in `.app/EditBrowser.app`, so it comes to the front at once and pinch
 zoom and menus work without a first click.
 
 A session (`<reference>_browser.rvgb`) sits next to the FASTA and keeps the tracks, the
@@ -146,7 +146,7 @@ unchanged.
 | Reference | FASTA (`.fa`, `.fasta`, `.fna`, `.gz`) | Indexed once (`.fai`) |
 | Annotation | GFF3, GTF, BED | Big files are parsed once and cached |
 | Gene models to edit | GFF3, GTF | Edited in a working copy, see below |
-| Alignments | BAM (sorted, `.bai` or `.csi`) | Read in Rust. SAM and CRAM are converted once to `<name>.sorted.bam` (GenomeBrowser asks first) |
+| Alignments | BAM (sorted, `.bai` or `.csi`) | Read in Rust. SAM and CRAM are converted once to `<name>.sorted.bam` (EditBrowser asks first) |
 | Coverage | bigWig (`.bw`, `.bigwig`), bedGraph | Linear or log scale |
 | Variants | VCF | One row per sample |
 | Repeats | RepeatMasker `.out` / `.out.gz` | Coloured by TE class, as in RepeatViewer |
@@ -180,10 +180,10 @@ time.
 
 ## Deep BAM files and the Rust helpers
 
-Reading BAM files is done in Rust (`rust/`, Python module `genomebrowser_rs`): reading and
+Reading BAM files is done in Rust (`rust/`, Python module `editbrowser_rs`): reading and
 sampling the reads (BGZF inflated in parallel), laying them out in rows, finding
 mismatches, building the coverage bigWig and painting the read bars. So even BAM files
-of more than 10,000x depth scroll smoothly. GenomeBrowser does not start without the helpers;
+of more than 10,000x depth scroll smoothly. EditBrowser does not start without the helpers;
 there is no slower Python copy.
 
 What to expect:
@@ -203,7 +203,7 @@ rust/build.sh                    # into this folder's .venv (needs https://rustu
 rust/build.sh /path/to/python    # into another Python
 ```
 
-Run it again after changing `rust/src`; `GenomeBrowser.py` also rebuilds them when the Python
+Run it again after changing `rust/src`; `EditBrowser.py` also rebuilds them when the Python
 side needs a newer version. More in [rust/README.md](rust/README.md).
 
 ## Edit gene models
@@ -252,12 +252,12 @@ Undo goes back step by step; the gene's **History** reverts it to any earlier ve
 The curated file is saved when the window closes or the track is removed. Genes you did
 not touch are written back line for line. Every edit is also added to
 a table in `<name>.gb_curated.gff3_history_db.sqlite`, so unsaved edits come back after a crash and undo reaches
-past a save or a restart. Features GenomeBrowser writes carry `GenomeBrowser` in the GFF3 source
-column (files written by GenomeFlow say `GenomeFlow`; both read the same).
+past a save or a restart. Features EditBrowser writes carry `EditBrowser` in the GFF3 source
+column (files written before the renames say `GenomeBrowser` or `GenomeFlow`; all read the same).
 
 ## Curate as a team
 
-GenomeBrowser keeps every version of a curated annotation with **genome_vcs**, a version
+EditBrowser keeps every version of a curated annotation with **genome_vcs**, a version
 control engine made for gene models (no git, no server, no account; see
 `genome_vcs/SPEC.md`). Its history lives in `<file>_history_db.sqlite` (formerly `<file>.gvcs`, renamed when opened) beside the annotation, and the
 team shares one more copy in a folder everyone reaches (a network drive, Dropbox, even a
@@ -273,9 +273,9 @@ USB stick).
   them settle it; a manager has the last word.
 - History models on the track show who changed what, and any version can be restored.
 
-## Files GenomeBrowser writes
+## Files EditBrowser writes
 
-All beside the data, never inside the GenomeBrowser folder:
+All beside the data, never inside the EditBrowser folder:
 
 | File | Made by |
 | --- | --- |
@@ -288,52 +288,54 @@ All beside the data, never inside the GenomeBrowser folder:
 | `<file>_history_db.sqlite`, `<team>_team_history_db.sqlite` (old: `.gvcs`, `.team.gvcs`) | version history and team curation |
 | `<bam stem>_<chrom>_<start>-<end>_insertions.fa` | Extract insertion sequences |
 
-Parsed annotation caches go to the user cache folder (`~/Library/Caches/GenomeBrowser` on
-macOS, `~/.cache/genomebrowser` on Linux, `%LOCALAPPDATA%\GenomeBrowser\Cache` on Windows).
+Parsed annotation caches go to the user cache folder (`~/Library/Caches/EditBrowser` on
+macOS, `~/.cache/editbrowser` on Linux, `%LOCALAPPDATA%\EditBrowser\Cache` on Windows).
 
 ## Settings and environment variables
 
 Window layout, recent sessions, Display choices and team names are kept in the Qt
-settings of the app (on macOS `~/Library/Preferences/com.tetrimmer.GenomeBrowser.plist`).
+settings of the app (on macOS `~/Library/Preferences/com.tetrimmer.EditBrowser.plist`).
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `GENOMEBROWSER_PLAIN=1` | off | macOS: start in the terminal instead of through the app bundle |
-| `GENOMEBROWSER_QUIET_QT=0` | 1 | Show Qt's own messages |
-| `GENOMEBROWSER_READ_WORKERS` | 5 | Threads that decode reads (3 is a good choice on most Macs) |
-| `GENOMEBROWSER_CACHE_DIR` | user cache folder | Where parsed annotations are cached |
-| `GENOMEBROWSER_GPU_RECTS=1` | off | Experimental GPU drawing of read rectangles |
+| `EDITBROWSER_PLAIN=1` | off | macOS: start in the terminal instead of through the app bundle |
+| `EDITBROWSER_QUIET_QT=0` | 1 | Show Qt's own messages |
+| `EDITBROWSER_READ_WORKERS` | 5 | Threads that decode reads (3 is a good choice on most Macs) |
+| `EDITBROWSER_CACHE_DIR` | user cache folder | Where parsed annotations are cached |
+| `EDITBROWSER_GPU_RECTS=1` | off | Experimental GPU drawing of read rectangles |
 
-The old `GENOMEFLOW_…` names still work.
+The old `GENOMEBROWSER_…` and `GENOMEFLOW_…` names still work.
 
-## Coming from GenomeFlow
+## Coming from GenomeBrowser or GenomeFlow
 
-GenomeBrowser was called GenomeFlow until November 2026. Nothing you made with it needs to be
-converted:
+EditBrowser was called GenomeBrowser until December 2026, and GenomeFlow before November
+2026. Nothing you made with them needs to be converted:
 
-- **Settings**: the first time GenomeBrowser starts, it copies your GenomeFlow settings (recent
-  sessions, open tabs, Display choices, team name) into its own. GenomeFlow's settings
-  are left in place.
+- **Settings**: the first time EditBrowser starts, it copies your GenomeBrowser settings
+  (or, without those, your GenomeFlow settings: recent sessions, open tabs, Display
+  choices, team name) into its own. The old settings are left in place.
+- **Folders**: `Documents/GenomeBrowser/Online sessions`, `Documents/GenomeBrowser teams`
+  and the GenomeBrowser web cache keep being used until an EditBrowser one exists.
 - **Sessions** (`.rvgb`), curated GFF3 files, journals, `_history_db.sqlite` histories, team folders,
   coverage bigWigs and junction BED files all open as before.
-- **Environment variables**: `GENOMEFLOW_…` names are still read when the `GENOMEBROWSER_…` one
-  is not set.
-- **Rust helpers**: the module is now `genomebrowser_rs`. `GenomeBrowser.py` builds it into the
-  `.venv` on the first start after the rename (Rust must be installed). The old
-  `genomeflow_rs` can be removed with `.venv/bin/pip uninstall genomeflow_rs`.
-- **Code**: the Python package is now `genomebrowser` (`from genomebrowser.widgets import …`). The
-  launcher is `GenomeBrowser.py`, the console command `genomebrowser`.
+- **Environment variables**: `GENOMEBROWSER_…` and `GENOMEFLOW_…` names are still read when
+  the `EDITBROWSER_…` one is not set.
+- **Rust helpers**: the module is now `editbrowser_rs`. `EditBrowser.py` builds it into the
+  `.venv` on the first start after the rename (Rust must be installed). The old modules
+  can be removed with `.venv/bin/pip uninstall genomebrowser genomebrowser_rs genomeflow_rs`.
+- **Code**: the Python package is now `editbrowser` (`from editbrowser.widgets import …`). The
+  launcher is `EditBrowser.py`, the console command `editbrowser`.
 
 ## Project layout
 
 ```
-GenomeBrowser.py            launcher: picks a working Python, builds the Rust helpers, starts the app
-GenomeBrowser.command       double-click launcher for macOS Finder
-genomebrowser/
+EditBrowser.py            launcher: picks a working Python, builds the Rust helpers, starts the app
+EditBrowser.command       double-click launcher for macOS Finder
+editbrowser/
   app.py               QApplication, window manager, opening files
-  cli.py               command line (`genomebrowser [genome.fa | session.rvgb]`)
+  cli.py               command line (`editbrowser [genome.fa | session.rvgb]`)
   backends/            files and data, no drawing
-    genome_tracks.py   every track type, BAM reading through genomebrowser_rs, sessions
+    genome_tracks.py   every track type, BAM reading through editbrowser_rs, sessions
     gene_models.py     GFF3/GTF gene models, edits, checks, journal
     gff_features.py    annotation parsing and feature colours
     bigwig_io.py       bigWig reader and writer
@@ -349,7 +351,7 @@ genomebrowser/
     gene_editor.py, gene_review.py, team_ui.py   curation
   ui/                  theme, platform helpers, GPU drawing
 genome_vcs/            version control for gene models (no Qt; see SPEC.md)
-rust/                  genomebrowser_rs: BAM reading, coverage, row packing, painting
+rust/                  editbrowser_rs: BAM reading, coverage, row packing, painting
 tests/                 pytest suite
 ```
 
@@ -366,5 +368,5 @@ EGL/OpenGL libraries (e.g. `libegl1`).
 
 ## Credits
 
-GenomeBrowser is written by Jiangzhao Qian and [Abdullah EI-nagish](https://github.com/aelnagish). It grew out of the rvmap (Map to Reference) module
+EditBrowser is written by Jiangzhao Qian and [Abdullah EI-nagish](https://github.com/aelnagish). It grew out of the rvmap (Map to Reference) module
 and contig view of [RepeatViewer](https://github.com/qjiangzhao/RepeatViewer).

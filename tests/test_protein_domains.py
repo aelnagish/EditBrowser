@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import time
 
-from genomebrowser.backends import gene_models as gm
-from genomebrowser.backends import genome_tracks as gt
-from genomebrowser.backends import protein_domains as pd
+from editbrowser.backends import gene_models as gm
+from editbrowser.backends import genome_tracks as gt
+from editbrowser.backends import protein_domains as pd
 
 # a protein "MKT…": ATG AAA ACG then GGC repeats, a stop; CDS 101-160 on +
 _CODONS = "ATG" + "AAA" + "ACG" + "TGG" * 3 + "GAA" * 4 + "CAT" * 6 + "GGC" * 4 + "TAA"
@@ -65,7 +65,7 @@ def test_a_domain_is_found_again_wherever_it_moved():
     assert got == ["Protein domain Kinase (PF1) lost or changed"]
     assert [i.text for i in gm.check_transcript(cut, fetch, None, domains=table)
             if i.text.startswith("Protein domain")] == got
-    from genomebrowser.widgets.gene_review import issue_kind
+    from editbrowser.widgets.gene_review import issue_kind
     assert issue_kind(got[0]) == "protein"
 
 
@@ -123,7 +123,7 @@ def _wait_tracks(qapp, panel, n, timeout=10.0):
 
 
 def test_genes_menu_shows_domains_and_flags_an_edit_that_loses_one(qapp, tmp_path):
-    from genomebrowser.widgets import contig_view as cv
+    from editbrowser.widgets import contig_view as cv
 
     seq, fetch = _genome()
     fa = tmp_path / "g.fa"
@@ -201,7 +201,7 @@ def test_a_signal_peptide_must_stay_at_the_start(tmp_path):
 def test_isoform_candidates_are_judged_by_the_domains_of_their_transcript():
     from types import SimpleNamespace
 
-    from genomebrowser.widgets.gene_editor import candidate_checks
+    from editbrowser.widgets.gene_editor import candidate_checks
 
     _seq, fetch = _genome()
     t = _tx()

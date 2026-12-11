@@ -7,9 +7,9 @@ import json
 
 import numpy as np
 
-from genomebrowser.backends import rvmap as mr
-from genomebrowser.backends.features import SequenceFeature
-from genomebrowser.widgets import contig_view as cv
+from editbrowser.backends import rvmap as mr
+from editbrowser.backends.features import SequenceFeature
+from editbrowser.widgets import contig_view as cv
 
 
 def test_pack_lanes():
@@ -229,7 +229,7 @@ def test_contig_statistics_rows():
 
 
 def test_go_to_and_double_click_open_in_rows(qapp, tmp_path):
-    from genomebrowser.widgets.contig_view import ContigViewPanel
+    from editbrowser.widgets.contig_view import ContigViewPanel
 
     ref = "ACGT" * 50
     rows = [{"name": f"r{i}", "start": 10 * i, "end": 10 * i + 40, "strand": "+-"[i % 2],

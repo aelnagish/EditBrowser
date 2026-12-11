@@ -7,7 +7,7 @@ from PySide6.QtWidgets import QInputDialog, QLabel, QMessageBox, QPushButton
 
 @pytest.fixture
 def styled(qapp, monkeypatch):
-    from genomebrowser.widgets import dialogs
+    from editbrowser.widgets import dialogs
 
     # conftest answers QMessageBox statics at once: take Qt's own back first
     for name in ("question", "warning", "information", "critical"):
@@ -20,7 +20,7 @@ def styled(qapp, monkeypatch):
 
 def _look(qapp, seen, press=None):
     def go():
-        from genomebrowser.widgets.dialogs import MessageDialog, InputDialog
+        from editbrowser.widgets.dialogs import MessageDialog, InputDialog
 
         w = qapp.activeModalWidget()
         seen["kind"] = type(w).__name__
@@ -37,7 +37,7 @@ def _look(qapp, seen, press=None):
 
 
 def test_split_message():
-    from genomebrowser.ui.message_boxes import split_message
+    from editbrowser.ui.message_boxes import split_message
 
     assert split_message("One line") == ("One line", "")
     assert split_message("Question?\n\nWhy.\n\nMore.") == ("Question?", "Why.\n\nMore.")
@@ -99,7 +99,7 @@ def test_the_window_title_survives_macos(qapp, styled, monkeypatch):
         w = qapp.activeModalWidget()
         seen["window"] = w.windowTitle()
         w.reject()
-    from genomebrowser.widgets import dialogs
+    from editbrowser.widgets import dialogs
 
     box = QMessageBox()
     box.setWindowTitle("Shared team file not found")
@@ -117,7 +117,7 @@ def test_dont_ask_again_tick_and_the_load_annotation_question(qapp, styled, tmp_
     from PySide6.QtCore import QSettings
     from PySide6.QtWidgets import QCheckBox
 
-    from genomebrowser.widgets import gene_editor
+    from editbrowser.widgets import gene_editor
 
     key = gene_editor._LOAD_MODE_KEY
     QSettings().remove(key)

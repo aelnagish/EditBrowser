@@ -2,7 +2,7 @@
 
 A git-like version control engine for genome annotations. Its unit is the **gene**, not
 the text line, so it can diff and merge what curators actually change. It is pure
-Python + SQLite and does not depend on Qt or GenomeBrowser, so other tools (RepeatViewer)
+Python + SQLite and does not depend on Qt or EditBrowser, so other tools (RepeatViewer)
 can use it.
 
 ## Concepts
@@ -14,7 +14,7 @@ can use it.
 | tree | the state of a commit: `{unit key → blob hash}` |
 | commit | immutable, named by SHA-1: parents, author, time, message, units changed |
 | branch | a name pointing at a commit (`main`, `curator/<name>`) |
-| working tree | the GFF3 file the curator edits in GenomeBrowser |
+| working tree | the GFF3 file the curator edits in EditBrowser |
 | remote | a **shared copy**: one more SQLite file, `<team>_team_history_db.sqlite` (old: `<team>.team.gvcs`), in a folder everyone reaches |
 
 Unit keys are the top feature's `ID` (or `seqid:type:start-end:strand` when it has none).

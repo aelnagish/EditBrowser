@@ -6,9 +6,9 @@ import os
 
 import pytest
 
-from genomebrowser.backends import gene_models as gm
-from genomebrowser.backends import genome_tracks as gt
-from genomebrowser.backends import parse_cache
+from editbrowser.backends import gene_models as gm
+from editbrowser.backends import genome_tracks as gt
+from editbrowser.backends import parse_cache
 
 GFF = """##gff-version 3
 chr1\t.\tregion\t1\t1000\t.\t+\t.\tID=chr1
@@ -29,7 +29,7 @@ chr2\t.\texon\t52\t58\t.\t-\t.\tID=e3;Parent=t2
 @pytest.fixture
 def cached(tmp_path, monkeypatch):
     monkeypatch.delenv("GENOMEFLOW_CACHE_DIR", raising=False)
-    monkeypatch.setenv("GENOMEBROWSER_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("EDITBROWSER_CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.setattr(parse_cache, "MIN_BYTES", 0)
     p = tmp_path / "a.gff3"
     p.write_text(GFF)

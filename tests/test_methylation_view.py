@@ -7,8 +7,8 @@ import pytest
 
 pytest.importorskip("PySide6")
 
-from genomebrowser.backends import genome_tracks as gt  # noqa: E402
-from genomebrowser.widgets import contig_view as cv  # noqa: E402
+from editbrowser.backends import genome_tracks as gt  # noqa: E402
+from editbrowser.widgets import contig_view as cv  # noqa: E402
 from tests.test_methylation import CALLS, SEQ, _bedmethyl, _cx_report, _expected  # noqa: E402
 
 

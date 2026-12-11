@@ -6,7 +6,7 @@ pytest.importorskip("PySide6")
 
 from PySide6.QtGui import QColor, QPalette  # noqa: E402
 
-from genomebrowser.widgets import genome_navigator as gn  # noqa: E402
+from editbrowser.widgets import genome_navigator as gn  # noqa: E402
 
 
 def _ink(tabs, index):

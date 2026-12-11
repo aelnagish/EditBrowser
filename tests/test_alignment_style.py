@@ -7,8 +7,8 @@ import random
 
 import pytest
 
-from genomebrowser.backends import alignment_style as style
-from genomebrowser.backends import genome_tracks as gt
+from editbrowser.backends import alignment_style as style
+from editbrowser.backends import genome_tracks as gt
 
 
 def _paired_sam(n_pairs: int = 60) -> str:

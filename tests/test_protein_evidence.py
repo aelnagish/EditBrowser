@@ -2,10 +2,10 @@
 protein line and the checks comparing a transcript's CDS with the best protein."""
 from __future__ import annotations
 
-from genomebrowser.backends import gene_models as gm
-from genomebrowser.backends import genome_tracks as gt
-from genomebrowser.backends import protein_evidence as pe
-from genomebrowser.backends.protein_evidence import ProteinHit
+from editbrowser.backends import gene_models as gm
+from editbrowser.backends import genome_tracks as gt
+from editbrowser.backends import protein_evidence as pe
+from editbrowser.backends.protein_evidence import ProteinHit
 
 
 def _tx(cds, strand="+", exons=None):
@@ -119,7 +119,7 @@ def test_check_transcript_takes_proteins_and_keys_them_apart():
                                      "or gene split)"]
     assert gm.issue_key(got[0]).startswith("protein:")
     assert gm.check_transcript(t, None, None) == []
-    from genomebrowser.widgets.gene_review import issue_kind
+    from editbrowser.widgets.gene_review import issue_kind
     assert issue_kind(got[0].text) == "protein"
     assert issue_kind("Intron 1,201–1,400 not in protein P1") == "protein"
 
@@ -136,7 +136,7 @@ def test_split_partner_names_the_other_gene():
 
 def test_card_shows_the_protein_line_and_warning(qapp, tmp_path):
     from tests.test_gene_editor import _track, _wait  # noqa: F401 - fixtures' helpers
-    from genomebrowser.widgets import contig_view as cv
+    from editbrowser.widgets import contig_view as cv
 
     seq = list("C" * 6000)
     seq[1100:1103] = "ATG"
@@ -236,7 +236,7 @@ def test_cds_fix_when_only_the_cds_ends_differ():
 
 
 def test_card_names_the_gene_a_protein_also_covers():
-    from genomebrowser.widgets.gene_editor import name_split_partner
+    from editbrowser.widgets.gene_editor import name_split_partner
 
     class _Doc:
         def __init__(self, genes):

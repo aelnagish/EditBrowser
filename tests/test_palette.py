@@ -7,7 +7,7 @@ import pytest
 from PySide6.QtCore import QSettings
 from PySide6.QtGui import QColor, QImage, QPainter
 
-from genomebrowser.ui import palette
+from editbrowser.ui import palette
 
 
 @pytest.fixture(autouse=True)
@@ -18,10 +18,10 @@ def _classic_after(qapp):
 
 
 def test_colour_blind_scheme_rebinds_the_drawing_colours(qapp):
-    from genomebrowser.backends import alignment_style as st
-    from genomebrowser.backends import te_classes
-    from genomebrowser.widgets import common, genome_navigator, team_ui
-    from genomebrowser.widgets import genome_tracks_view as tv
+    from editbrowser.backends import alignment_style as st
+    from editbrowser.backends import te_classes
+    from editbrowser.widgets import common, genome_navigator, team_ui
+    from editbrowser.widgets import genome_tracks_view as tv
 
     assert palette.apply(palette.COLORBLIND) == palette.CLASSIC
     assert tv._INS.name() == "#ff00ff"
@@ -87,8 +87,8 @@ def test_every_mark_draws_in_its_colour(qapp, kind):
 
 
 def test_display_colours_switch_every_view_and_are_saved(qapp, tmp_path):
-    from genomebrowser.backends import genome_tracks as gt
-    from genomebrowser.widgets import contig_view as cv
+    from editbrowser.backends import genome_tracks as gt
+    from editbrowser.widgets import contig_view as cv
 
     fa = tmp_path / "g.fa"
     fa.write_text(">chr1\n" + "ACGT" * 500 + "\n")

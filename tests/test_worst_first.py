@@ -4,7 +4,7 @@ from __future__ import annotations
 from PySide6.QtCore import QSettings
 
 from tests.test_gene_editor import _track, browser  # noqa: F401 - the fixture
-from genomebrowser.widgets import gene_review
+from editbrowser.widgets import gene_review
 
 
 def test_worst_problems_first_orders_the_list_and_the_stepping(qapp, browser):  # noqa: F811

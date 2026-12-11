@@ -8,7 +8,7 @@ from tests.test_team_curation_v3 import _two
 
 
 def test_bar_pieces_and_the_piece_under_the_mouse(qapp):
-    from genomebrowser.widgets import team_panel as tp
+    from editbrowser.widgets import team_panel as tp
 
     bar = tp.ProgressBar(10)
     bar.resize(200, 10)
@@ -24,8 +24,8 @@ def test_bar_pieces_and_the_piece_under_the_mouse(qapp):
 
 
 def test_the_team_page_is_about_people(qapp, tmp_path, monkeypatch):
-    from genomebrowser.widgets import team_panel as tp
-    from genomebrowser.widgets import team_ui
+    from editbrowser.widgets import team_panel as tp
+    from editbrowser.widgets import team_ui
 
     assert team_ui.TeamPanel is tp.TeamPanel
     bob, alice, said, shared = _two(qapp, tmp_path, monkeypatch)
@@ -77,7 +77,7 @@ def test_the_team_page_is_about_people(qapp, tmp_path, monkeypatch):
     assert p.shared_dir.full_text() == tp.short_path(str(Path(str(shared)).parent))
     assert tp.short_path(str(Path.home() / "Dropbox" / "team")) == "~/Dropbox/team"
     shown = []
-    monkeypatch.setattr("genomebrowser.ui.platform.reveal_in_file_manager", shown.append)
+    monkeypatch.setattr("editbrowser.ui.platform.reveal_in_file_manager", shown.append)
     p.reveal_shared()
     assert shown == [Path(str(shared))]
     assert any("Alice: 1 gene approved, waiting for a manager" == t
@@ -124,8 +124,8 @@ def test_the_team_page_is_about_people(qapp, tmp_path, monkeypatch):
 
 
 def test_team_settings_window_and_menu(qapp, tmp_path, monkeypatch):
-    from genomebrowser.widgets import team_panel as tp
-    from genomebrowser.widgets import team_ui
+    from editbrowser.widgets import team_panel as tp
+    from editbrowser.widgets import team_ui
 
     bob, alice, said, shared = _two(qapp, tmp_path, monkeypatch)
     b, a = bob.genes, alice.genes
@@ -167,8 +167,8 @@ def test_team_settings_window_and_menu(qapp, tmp_path, monkeypatch):
 
 def test_add_a_user_with_a_role(qapp, tmp_path, monkeypatch):
     """+ Add a member…: a name and Curator / Manager; a name in the team cannot be added."""
-    from genomebrowser.widgets import team_panel as tp
-    from genomebrowser.widgets import team_ui
+    from editbrowser.widgets import team_panel as tp
+    from editbrowser.widgets import team_ui
 
     bob, alice, said, shared = _two(qapp, tmp_path, monkeypatch)
     b = bob.genes
@@ -201,7 +201,7 @@ def test_add_a_user_with_a_role(qapp, tmp_path, monkeypatch):
 
 
 def test_approval_window_in_the_comment_window_style(qapp, tmp_path, monkeypatch):
-    from genomebrowser.widgets import team_ui
+    from editbrowser.widgets import team_ui
 
     bob, alice, said, shared = _two(qapp, tmp_path, monkeypatch)
     b, a = bob.genes, alice.genes
@@ -219,7 +219,7 @@ def test_approval_window_in_the_comment_window_style(qapp, tmp_path, monkeypatch
 def test_report_and_the_block_size_lock(qapp, tmp_path, monkeypatch):
     """Report: genes, confirmed, transcripts and length per person and for the team,
     each with its share; a new block size leaves the taken blocks as they are."""
-    from genomebrowser.widgets import team_panel as tp
+    from editbrowser.widgets import team_panel as tp
 
     bob, alice, said, shared = _two(qapp, tmp_path, monkeypatch)
     b, a = bob.genes, alice.genes
@@ -246,7 +246,7 @@ def test_report_and_the_block_size_lock(qapp, tmp_path, monkeypatch):
     assert m["team"]["genes"] == 1 and m["team"]["bp"] == 301
     dlg = tp.ReportDialog(bob, m)
     # the team and the totals on rows of their own (qian 2026-11-25)
-    from genomebrowser.widgets import team_live as tl
+    from editbrowser.widgets import team_live as tl
 
     assert dlg.rows[-2][0] == "Team" and dlg.rows[-2][1] == "1  (33%)"
     assert dlg.rows[-2][3] == "1  (33%)"                       # Confirmed after transcripts
@@ -265,7 +265,7 @@ def test_report_and_the_block_size_lock(qapp, tmp_path, monkeypatch):
 
 
 def test_a_block_holds_at_least_200_genes(qapp, tmp_path, monkeypatch):
-    from genomebrowser.widgets import team_ui
+    from editbrowser.widgets import team_ui
 
     bob, alice, said, shared = _two(qapp, tmp_path, monkeypatch)
     asked = []
@@ -279,8 +279,8 @@ def test_a_block_holds_at_least_200_genes(qapp, tmp_path, monkeypatch):
 def test_a_click_on_a_person_shows_their_progress(qapp, tmp_path, monkeypatch):
     """No jump to their region: a window with their numbers, blocks and last actions;
     a double-click on one of their blocks goes to it."""
-    from genomebrowser.widgets import team_panel as tp
-    from genomebrowser.widgets import team_ui
+    from editbrowser.widgets import team_panel as tp
+    from editbrowser.widgets import team_ui
 
     bob, alice, said, shared = _two(qapp, tmp_path, monkeypatch)
     b, a = bob.genes, alice.genes
@@ -339,7 +339,7 @@ def test_history_window_in_the_comment_style(qapp, tmp_path, monkeypatch):
     read, a light selection, small grey buttons."""
     import datetime as dt
 
-    from genomebrowser.widgets import team_ui
+    from editbrowser.widgets import team_ui
 
     now = dt.datetime.now(dt.timezone.utc)
     assert team_ui._when(now.isoformat()).startswith("Today ")
@@ -408,8 +408,8 @@ def test_remove_a_member_asks_and_can_be_undone(qapp, tmp_path, monkeypatch):
     brings it back; their work is kept; only a manager touches the members."""
     import pytest
 
-    from genomebrowser.widgets import team_panel as tp
-    from genomebrowser.widgets import team_ui
+    from editbrowser.widgets import team_panel as tp
+    from editbrowser.widgets import team_ui
 
     bob, alice, said, shared = _two(qapp, tmp_path, monkeypatch)
     b, a = bob.genes, alice.genes
@@ -470,8 +470,8 @@ def test_remove_a_member_asks_and_can_be_undone(qapp, tmp_path, monkeypatch):
 def test_switch_member(qapp, tmp_path, monkeypatch):
     """qian 2026-11-23: Team settings > Switch member… picks a member's name; the
     role and the branch follow, and the edits made before stay under the old name."""
-    from genomebrowser.widgets import team_panel as tp
-    from genomebrowser.widgets import team_ui
+    from editbrowser.widgets import team_panel as tp
+    from editbrowser.widgets import team_ui
 
     bob, alice, said, shared = _two(qapp, tmp_path, monkeypatch)
     b = bob.genes
@@ -623,7 +623,7 @@ def test_the_local_copy_moves_or_another_copy_is_used(qapp, tmp_path, monkeypatc
 
 def test_member_folder_window_and_the_start_window_folder(qapp, tmp_path):
     """qian 2026-11-24: a new local folder must be empty (or new)."""
-    from genomebrowser.widgets import team_ui
+    from editbrowser.widgets import team_ui
 
     full = tmp_path / "full"
     full.mkdir()
@@ -668,7 +668,7 @@ def test_start_a_team_in_your_own_empty_folder(qapp, tmp_path, monkeypatch):
     """qian 2026-11-24: starting a team asks for your own empty folder; your copy is
     made there and the file you opened stays as it was."""
     from genome_vcs import Repository
-    from genomebrowser.widgets import team_ui
+    from editbrowser.widgets import team_ui
     from tests import test_team as tt
 
     p = tt._panel(qapp, tmp_path / "p", tt.GFF)
@@ -697,7 +697,7 @@ def test_start_a_team_in_your_own_empty_folder(qapp, tmp_path, monkeypatch):
 
 
 def test_member_file_names():
-    from genomebrowser.widgets.team_ui import member_file_name
+    from editbrowser.widgets.team_ui import member_file_name
 
     assert member_file_name("bgh_dh14_v4.gb_curated.gff3", "Jiangzhao") == \
         "bgh_dh14_v4.Jiangzhao.gb_curated.gff3"
@@ -754,7 +754,7 @@ def test_another_persons_change_takes_the_approval_away(qapp, tmp_path, monkeypa
 
 
 def test_works_from_names_the_computer_account_and_folder(tmp_path):
-    from genomebrowser.widgets import team_ui
+    from editbrowser.widgets import team_ui
 
     team = tf.TeamFolder(tmp_path / "ann_team_history_db.sqlite")
     team.add_member("Anna")
@@ -771,7 +771,7 @@ def test_works_from_names_the_computer_account_and_folder(tmp_path):
 def test_the_new_shared_file_window_says_what_it_is_made_from(qapp):
     from PySide6.QtWidgets import QLabel
 
-    from genomebrowser.widgets import team_ui
+    from editbrowser.widgets import team_ui
 
     d = team_ui.NameDialog(None, "New shared file", "", ask_name=False,
                            shared_stem="bgh", made_from="bgh.Kallex.gb_curated.gff3.gvcs")
@@ -815,8 +815,8 @@ def test_a_long_name_on_the_card_is_shortened_in_the_middle(qapp):
     """qian 2026-11-25: one line; a long name loses its middle, never wraps."""
     from PySide6.QtWidgets import QWidget
 
-    from genomebrowser.widgets import rail_style as rs
-    from genomebrowser.widgets.team_more import _named_chip
+    from editbrowser.widgets import rail_style as rs
+    from editbrowser.widgets.team_more import _named_chip
 
     card = QWidget()
     card.resize(220, 60)
@@ -830,7 +830,7 @@ def test_a_long_name_on_the_card_is_shortened_in_the_middle(qapp):
 
 def test_team_settings_has_history_and_team_restore_points(qapp, tmp_path, monkeypatch):
     """qian 2026-11-25: history and going back to a point from Team settings."""
-    from genomebrowser.widgets import team_panel as tp
+    from editbrowser.widgets import team_panel as tp
 
     bob, _alice, _said, _shared = _two(qapp, tmp_path, monkeypatch)
     assert bob.genes.team.sync(quiet=True)
@@ -848,7 +848,7 @@ def test_team_settings_has_history_and_team_restore_points(qapp, tmp_path, monke
 def test_history_shows_team_points_and_syncs_that_brought_work(qapp, tmp_path, monkeypatch):
     """qian 2026-11-25: one History window with the team's restore points, and the
     Syncs that brought in others' changes highlighted."""
-    from genomebrowser.widgets import team_ui
+    from editbrowser.widgets import team_ui
 
     bob, alice, _said, _shared = _two(qapp, tmp_path, monkeypatch)
     b, a = bob.genes, alice.genes
@@ -930,9 +930,9 @@ def test_a_manager_restores_the_team_to_a_synced_save_point(qapp, tmp_path, monk
     the strong warning."""
     from PySide6.QtWidgets import QDialog
 
-    from genomebrowser.widgets import team_panel as tp
-    from genomebrowser.widgets import team_safety as ts
-    from genomebrowser.widgets import team_ui
+    from editbrowser.widgets import team_panel as tp
+    from editbrowser.widgets import team_safety as ts
+    from editbrowser.widgets import team_ui
 
     bob, alice, _said, _shared = _two(qapp, tmp_path, monkeypatch)
     b, a = bob.genes, alice.genes
@@ -976,8 +976,8 @@ def test_the_progress_window_shows_every_block(qapp, tmp_path, monkeypatch):
     """qian 2026-11-25: the blocks are in the Progress window (no Blocks window): one
     rectangle per block, filled in its curator's colour as it is done, the name
     under it; a click goes to the block. No grey line under the title."""
-    from genomebrowser.widgets import team_panel as tp
-    from genomebrowser.widgets import team_ui
+    from editbrowser.widgets import team_panel as tp
+    from editbrowser.widgets import team_ui
 
     bob, alice, _said, _shared = _two(qapp, tmp_path, monkeypatch)
     b, a = bob.genes, alice.genes
@@ -1011,7 +1011,7 @@ def test_the_progress_window_shows_every_block(qapp, tmp_path, monkeypatch):
 def test_export_gff3_writes_the_current_annotation(qapp, tmp_path, monkeypatch):
     """qian 2026-11-25: Curation > Export GFF3 writes your annotation as it is now,
     with no version to choose."""
-    from genomebrowser.widgets import team_ui
+    from editbrowser.widgets import team_ui
 
     bob, _alice, _said, _shared = _two(qapp, tmp_path, monkeypatch)
     b = bob.genes
@@ -1034,7 +1034,7 @@ def test_a_click_on_the_team_progress_opens_the_progress_window(qapp, tmp_path,
     from PySide6.QtCore import QPoint, QPointF, Qt
     from PySide6.QtGui import QMouseEvent
 
-    from genomebrowser.widgets import team_panel as tp
+    from editbrowser.widgets import team_panel as tp
 
     bob, _alice, _said, _shared = _two(qapp, tmp_path, monkeypatch)
     opened = []
@@ -1052,7 +1052,7 @@ def test_a_click_on_the_team_progress_opens_the_progress_window(qapp, tmp_path,
 def test_member_row_role_beside_the_name_and_news_on_three_lines(qapp):
     """qian 2026-11-25: the role sits right after the name; the line under them wraps
     to at most three lines and is never cut in the middle with "…"."""
-    from genomebrowser.widgets import team_panel as tp
+    from editbrowser.widgets import team_panel as tp
 
     row = {"name": "Anna", "role": tf.CURATOR, "me": False, "joined": True, "live": True,
            "color": "#3d7be0", "blocks": [2], "line": "", "person": {},
@@ -1152,8 +1152,8 @@ def test_right_click_on_a_block_in_progress_takes_it(qapp, tmp_path, monkeypatch
     a manager gives it to a member or clears it."""
     from PySide6.QtCore import QPoint
 
-    from genomebrowser.widgets import team_panel as tp
-    from genomebrowser.widgets import team_ui
+    from editbrowser.widgets import team_panel as tp
+    from editbrowser.widgets import team_ui
 
     bob, alice, said, shared = _two(qapp, tmp_path, monkeypatch)
     b, a = bob.genes, alice.genes
@@ -1237,8 +1237,8 @@ def test_right_click_on_the_team_page_and_the_sync_window_is_always_shown(
     from PySide6.QtGui import QContextMenuEvent
     from PySide6.QtWidgets import QMenu
 
-    from genomebrowser.widgets import team_panel as tp
-    from genomebrowser.widgets import team_safety
+    from editbrowser.widgets import team_panel as tp
+    from editbrowser.widgets import team_safety
 
     bob, alice, said, shared = _two(qapp, tmp_path, monkeypatch)
     b = bob.genes
@@ -1323,7 +1323,7 @@ def test_join_a_team_opens_your_existing_copy_again(qapp, tmp_path, monkeypatch)
     """qian 2026-11-29: after the annotation track was removed by accident, Join a
     team with your own folder opens the copy that is there (edits and save points
     kept) instead of refusing the folder as not empty."""
-    from genomebrowser.widgets import team_ui
+    from editbrowser.widgets import team_ui
     from tests import test_team as tt
 
     bob, alice, said, shared = _two(qapp, tmp_path, monkeypatch)
@@ -1365,7 +1365,7 @@ def test_join_a_team_remembers_each_members_folder(qapp, tmp_path, monkeypatch):
     this computer (per team and member) and offered again in Join a team."""
     from PySide6.QtCore import QSettings
 
-    from genomebrowser.widgets import team_ui
+    from editbrowser.widgets import team_ui
 
     bob, alice, said, shared = _two(qapp, tmp_path, monkeypatch)
     copy = tmp_path / "alice" / "copy"
@@ -1412,8 +1412,8 @@ def test_view_and_edit_asks_before_opening_a_team_copy(qapp, tmp_path, monkeypat
     """qian 2026-11-30: "View and edit" on an annotation whose working copy in the
     folder was left by team work must not put the window into that team unasked: it
     asks, and offers a new copy of your own."""
-    from genomebrowser.backends import gene_models as gm
-    from genomebrowser.widgets import team_more
+    from editbrowser.backends import gene_models as gm
+    from editbrowser.widgets import team_more
 
     bob, alice, said, shared = _two(qapp, tmp_path, monkeypatch)
     team = alice.genes.team

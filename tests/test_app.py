@@ -5,8 +5,8 @@ from __future__ import annotations
 from PySide6.QtCore import QLoggingCategory
 from PySide6.QtWidgets import QMessageBox
 
-from genomebrowser.app import WindowManager
-from genomebrowser.backends import genome_tracks as gt
+from editbrowser.app import WindowManager
+from editbrowser.backends import genome_tracks as gt
 
 
 def _fasta(tmp_path):
@@ -19,15 +19,15 @@ def test_fasta_opens_a_window_and_writes_a_session(qapp, tmp_path):
     manager = WindowManager()
     assert manager.open_path(_fasta(tmp_path))
     win = manager.windows[0]
-    assert win.windowTitle() == "GenomeBrowser — g.fa"
+    assert win.windowTitle() == "EditBrowser — g.fa"
     assert (tmp_path / "g.fa_browser.rvgb").is_file()
     assert manager.open_path(win.session) and len(manager.windows) == 1    # same window
     win.close()
 
 
 def test_closing_the_last_window_shuts_down_the_gpu_widget(qapp, tmp_path, monkeypatch):
-    """A shown parentless GPU widget would otherwise leave GenomeBrowser in the dock."""
-    from genomebrowser.ui import gpu_rects
+    """A shown parentless GPU widget would otherwise leave EditBrowser in the dock."""
+    from editbrowser.ui import gpu_rects
 
     stopped = []
     monkeypatch.setattr(gpu_rects, "shutdown", lambda: stopped.append(True))
@@ -58,7 +58,7 @@ def test_pointer_messages_stay_out_of_the_terminal(qapp):
 def test_submenus_open_quickly(qapp):
     from PySide6.QtWidgets import QStyle
 
-    from genomebrowser.ui.theme_mode import apply_theme
+    from editbrowser.ui.theme_mode import apply_theme
 
     apply_theme("light")
     delay = qapp.style().styleHint(QStyle.StyleHint.SH_Menu_SubMenuPopupDelay)

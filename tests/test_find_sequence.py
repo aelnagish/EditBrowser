@@ -6,9 +6,9 @@ import pytest
 
 pytest.importorskip("PySide6")
 
-from genomebrowser.backends import genome_tracks as gt  # noqa: E402
-from genomebrowser.widgets import contig_view as cv  # noqa: E402
-from genomebrowser.widgets import genome_navigator as gn  # noqa: E402
+from editbrowser.backends import genome_tracks as gt  # noqa: E402
+from editbrowser.widgets import contig_view as cv  # noqa: E402
+from editbrowser.widgets import genome_navigator as gn  # noqa: E402
 
 SEQ = ("ACGT" * 300 + "GGATCCTTAGCAGCATTA" + "TTGACA" * 200
        + "TAATGCTGCTAAGGATCC" + "ACGT" * 300)          # the motif, then its reverse complement

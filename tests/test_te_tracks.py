@@ -8,9 +8,9 @@ import pytest
 
 from tests.test_genome_tracks_view import genome  # noqa: F401 - fixture
 
-from genomebrowser.backends import gene_models as gm
-from genomebrowser.backends import genome_tracks as gt
-from genomebrowser.backends import te_classes as tc
+from editbrowser.backends import gene_models as gm
+from editbrowser.backends import genome_tracks as gt
+from editbrowser.backends import te_classes as tc
 
 TE_GFF = (
     "##gff-version 3\n"
@@ -61,7 +61,7 @@ def test_a_gff_counts_as_tes_only_when_marked_and_is_remembered(tmp_path):
 
 
 def test_marked_gff_is_coloured_and_keyed_by_te_class(tmp_path):
-    from genomebrowser.widgets.genome_tracks_view import GenomeTracksMixin
+    from editbrowser.widgets.genome_tracks_view import GenomeTracksMixin
 
     t = _track(tmp_path)
     tc.set_te_track(t, True)
@@ -133,7 +133,7 @@ def test_menu_item_tip_shows_as_the_hover_card(qapp):
     from PySide6.QtCore import QEvent
     from PySide6.QtWidgets import QApplication, QMenu
 
-    from genomebrowser.widgets.track_item_popup import install_tooltip_cards
+    from editbrowser.widgets.track_item_popup import install_tooltip_cards
 
     cards = install_tooltip_cards(qapp)
     menu = QMenu()

@@ -13,11 +13,11 @@ from pathlib import Path
 
 import pytest
 
-from genomebrowser.backends import bigbed as bb
-from genomebrowser.backends import bigwig_io as bw
-from genomebrowser.backends import genbank as gbk
-from genomebrowser.backends import genome_tracks as gt
-from genomebrowser.backends import seq_files as sf
+from editbrowser.backends import bigbed as bb
+from editbrowser.backends import bigwig_io as bw
+from editbrowser.backends import genbank as gbk
+from editbrowser.backends import genome_tracks as gt
+from editbrowser.backends import seq_files as sf
 
 # ---------------------------------------------------------------- helpers
 
@@ -279,7 +279,7 @@ def test_bgzip_fasta_index_matches_samtools(tmp_path):
 def test_gzip_fasta_opens_as_its_bgzip_copy(qapp, tmp_path, monkeypatch):
     from PySide6.QtWidgets import QMessageBox
 
-    from genomebrowser.widgets import genome_files as gf
+    from editbrowser.widgets import genome_files as gf
 
     recs = _genome(4)
     fa = _write_fasta(tmp_path / "x.fa", recs)
@@ -340,7 +340,7 @@ def test_genbank_location_forms():
 
 
 def test_genbank_opens_as_genome_with_its_annotation_track(qapp, tmp_path):
-    from genomebrowser.widgets.genome_browser_window import session_for
+    from editbrowser.widgets.genome_browser_window import session_for
 
     p = tmp_path / "t.gbk"
     p.write_text(GENBANK)
@@ -361,7 +361,7 @@ def test_genbank_without_sequence_cannot_be_a_genome(tmp_path):
 
 
 def test_genbank_and_biggenepred_curate_through_a_gff3_copy(tmp_path):
-    from genomebrowser.backends import gene_models as gm
+    from editbrowser.backends import gene_models as gm
 
     p = tmp_path / "t.gbk"
     p.write_text(GENBANK)
@@ -414,7 +414,7 @@ def test_bigbed_bed12_and_bed6(tmp_path):
 
 
 def test_bignarrowpeak_is_a_peak_track(tmp_path):
-    from genomebrowser.backends.peaks import PeakTrack
+    from editbrowser.backends.peaks import PeakTrack
 
     rows = [["chr1", "100", "400", "p1", "50", ".", "5.5", "12.3", "9.1", "150"],
             ["chr1", "1000", "1300", "p2", "900", ".", "40", "80", "75.5", "100"]]
@@ -456,7 +456,7 @@ chr2\tt\texon\t10\t90\t.\t-\t.\tParent=g2.t1
 
 def test_tabix_gff3_reads_one_sequence_at_a_time(tmp_path):
     pysam = pytest.importorskip("pysam")
-    from genomebrowser.backends.tabix_tracks import TabixAnnotationTrack
+    from editbrowser.backends.tabix_tracks import TabixAnnotationTrack
 
     plain = tmp_path / "genes.gff3"
     head, *lines = GFF.splitlines()
@@ -495,7 +495,7 @@ def test_bed12_draws_exons_and_cds(tmp_path):
 
 
 def test_manual_lists_the_formats():
-    from genomebrowser.widgets.help_dialogs import MANUAL
+    from editbrowser.widgets.help_dialogs import MANUAL
 
     topic = next(t for t in MANUAL if t[0] == "Genome and annotation files")
     text = " ".join(a + b for a, b in topic[2])

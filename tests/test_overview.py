@@ -5,7 +5,7 @@ import time
 import numpy as np
 import pytest
 
-from genomebrowser.backends import overview as ov
+from editbrowser.backends import overview as ov
 
 
 def test_main_sequences_leave_out_the_small_scaffolds():
@@ -43,8 +43,8 @@ def test_window_draws_shades_and_goes_to_a_click(qapp, tmp_path):
     pytest.importorskip("PySide6")
     from PySide6.QtCore import QPointF, Qt
 
-    from genomebrowser.app import WindowManager
-    from genomebrowser.widgets import analysis_tools as at
+    from editbrowser.app import WindowManager
+    from editbrowser.widgets import analysis_tools as at
 
     fa = tmp_path / "g.fa"
     fa.write_text(">chr1\n" + "ACGT" * 2500 + "\n>chr2\n" + "ACGT" * 1250 + "\n"

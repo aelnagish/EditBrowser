@@ -5,7 +5,7 @@ import random
 import numpy as np
 import pytest
 
-from genomebrowser.backends import tandem as td
+from editbrowser.backends import tandem as td
 
 
 def _rnd(rng, n):
