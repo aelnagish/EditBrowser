@@ -75,6 +75,7 @@ SHORTCUTS: list[tuple[str, str, list[tuple[str, tuple[str, ...]]]]] = [
         ("Close window", ("std:Close",)),
         ("Split into two sides", ("Ctrl+\\",)),
         ("Keyboard shortcuts (this window)", ("Ctrl+/",)),
+        ("Settings (theme and background)", ("Ctrl+,",)),
     ]),
     ("Side panel", "Anywhere in the window", [
         ("Browse tab", ("Ctrl+1",)),
@@ -945,8 +946,8 @@ class ColourSchemeWindow(HelpWindow):
             self._filter(keep)
         in_use = dict(palette.SCHEMES).get(palette.current(), palette.current())
         self.footer.setText(
-            f"In use: {in_use}. Choose the scheme in Display › Colours; the gene strand "
-            "colours are set in Display too. Read colours are the same in both schemes.")
+            f"In use: {in_use}. Choose the scheme in Display › Colours; dark mode is in "
+            "Settings (⌘,). Read colours are the same in both schemes and in dark mode.")
         self.schemeShown.emit(name)
 
     def _row(self, sec: _Section, swatch: Swatch, name: str, what: str, colors) -> None:
@@ -1819,6 +1820,19 @@ MANUAL.append(
          "The picture: saves the view as PNG, PDF or SVG, like File › Export Image…."),
         ("A narrow window", "When the side is narrow the buttons hide from the right; "
          "widen it to bring them back."),
+    ]))
+
+
+MANUAL.append(
+    ("Dark mode and background", "Settings (⌘,), in the EditBrowser menu on macOS", [
+        ("Theme", "Same as system follows macOS or Windows, also when it changes; "
+         "Light and Dark keep one look."),
+        ("Background",
+         "The colour of the side panel, the top bar, the name column and every "
+         "window: White, Warm white, Cool grey or Grey; in dark mode Graphite, "
+         "Charcoal or Near black. Each theme keeps its own."),
+        ("What stays the same", "Read colours and every mark on them are the same in "
+         "dark mode. Exported images stay light."),
     ]))
 
 

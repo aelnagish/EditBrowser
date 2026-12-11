@@ -82,7 +82,75 @@ _PALETTES: dict[str, dict] = {
     },
 }
 
+# Dark mode (Settings > Theme, ui/theme_mode.py): the few inks drawn straight on the
+# page that would vanish on a dark background. Read fills stay light (IGV-like), so
+# every base, insertion and deletion mark keeps its contrast on them.
+_DARK: dict[str, dict] = {
+    CLASSIC: {
+        "selected": "#f2f2f2",       # the dashed frame of the selected transcript: white
+        "minor": "#b48ae6",          # violet, light enough to read on the dark page
+    },
+    COLORBLIND: {
+        "selected": "#f2f2f2",
+        "minor": "#b48ae6",
+        "evidence": "#c9ced6", "review": "#c9ced6", "tbd": "#c9ced6", "isoform": "#c9ced6",
+    },
+}
+
 _current = CLASSIC
+_dark = False
+
+
+def set_dark(on: bool) -> None:
+    """Dark page or light (set by theme_mode.apply_theme); ``apply`` rebinds the inks."""
+    global _dark
+    _dark = bool(on)
+
+
+def is_dark() -> bool:
+    return _dark
+
+
+class light_export:
+    """``with light_export(canvas):`` draws an exported image on the light page even in
+    dark mode (figures for papers and slides stay light, qian 2026-12-11)."""
+
+    def __init__(self, widget) -> None:
+        self.widget = widget
+        self.was = _dark
+
+    def __enter__(self):
+        if self.was:
+            from PySide6.QtGui import QPalette
+
+            light = QPalette(self.widget.palette())
+            for role, c in ((QPalette.ColorRole.Base, "#ffffff"),
+                            (QPalette.ColorRole.Window, "#ffffff"),
+                            (QPalette.ColorRole.AlternateBase, "#f4f5f7"),
+                            (QPalette.ColorRole.Text, "#212121"),
+                            (QPalette.ColorRole.WindowText, "#212121"),
+                            (QPalette.ColorRole.PlaceholderText, "#8c8c8c"),
+                            (QPalette.ColorRole.Mid, "#c8c8c8"),
+                            (QPalette.ColorRole.Midlight, "#dadde2")):
+                light.setColor(role, QColor(c))
+            self.widget.setPalette(light)
+            set_dark(False)
+            apply(_current)
+        return self
+
+    def __exit__(self, *exc) -> bool:
+        if self.was:
+            from PySide6.QtGui import QPalette
+
+            set_dark(True)
+            apply(_current)
+            self.widget.setPalette(QPalette())
+        return False
+
+
+def pick(light, dark):
+    """``light`` on a light page, ``dark`` in dark mode (read at paint time)."""
+    return dark if _dark else light
 
 
 def saved_scheme() -> str:
@@ -98,11 +166,14 @@ def current() -> str:
 
 
 def colors(name: str | None = None) -> dict:
-    return _PALETTES[name or _current]
+    name = name or _current
+    if _dark:
+        return {**_PALETTES[name], **_DARK.get(name, {})}
+    return _PALETTES[name]
 
 
 def get(key: str):
-    return _PALETTES[_current][key]
+    return colors()[key]
 
 
 def apply(name: str, save: bool = False) -> str:
@@ -112,7 +183,7 @@ def apply(name: str, save: bool = False) -> str:
     if name not in _PALETTES:
         name = CLASSIC
     old, _current = _current, name
-    pal = _PALETTES[name]
+    pal = colors(name)
     if save:
         QSettings().setValue(SETTINGS_KEY, name)
     from editbrowser.backends import te_classes
@@ -133,6 +204,10 @@ def apply(name: str, save: bool = False) -> str:
     tv.GENE_EVIDENCE = QColor(pal["evidence"])
     tv.ANN_STYLE_DEFAULT["forward"] = pal["gene_fwd"]
     tv.ANN_STYLE_DEFAULT["reverse"] = pal["gene_rev"]
+    # inks drawn on the page itself (dark mode: light)
+    tv._DEL_LINE = QColor(225, 225, 225) if _dark else QColor(34, 34, 34)
+    tv._SEL_EDGE = QColor("#6f9ef0" if _dark else "#1f5fbf")
+    tv._SEL_FILL = QColor(111, 158, 240, 34) if _dark else QColor(31, 95, 191, 22)
     contig_view._INSERT_COLOR = QColor(pal["insertion"])
     contig_view._IDENTITY_OK, contig_view._IDENTITY_SOME, contig_view._IDENTITY_MANY = (
         QColor(c) for c in pal["identity"])
@@ -143,7 +218,7 @@ def apply(name: str, save: bool = False) -> str:
     gene_editor._KIND_COLOR.update({"splice": pal["problem"], "minor": pal["minor"],
                                     "reads": pal["problem"], "cds": pal["problem"]}
                                    if name == COLORBLIND else
-                                   {"splice": "#d7191c", "minor": "#5b2a86",
+                                   {"splice": "#d7191c", "minor": pal["minor"],
                                     "reads": "#d7191c", "cds": "#d7191c"})
     return old
 
@@ -177,7 +252,7 @@ WARN_FILL, WARN_INK = "#f5b400", "#26292e"     # ⚠, the same in both schemes
 
 
 def mark_color(shape: str, kind: str, ink: QColor | None = None) -> QColor:
-    pal = _PALETTES[_current]
+    pal = colors()
     if shape == "o":
         return QColor(pal["approved"])
     if shape == "x":
@@ -194,7 +269,7 @@ def mark_color(shape: str, kind: str, ink: QColor | None = None) -> QColor:
         return QColor(pal["minor"])
     if _current == CLASSIC and kind == "review":
         return QColor(pal["review"])
-    return QColor(ink) if ink is not None else QColor("#3a3f47")
+    return QColor(ink) if ink is not None else QColor(pick("#3a3f47", "#c9ced6"))
 
 
 def mark_width(kind: str, size: float) -> float:

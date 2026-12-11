@@ -249,6 +249,10 @@ def run_app(file: Path | None = None) -> int:
     app.setOrganizationDomain("github.com/qjiangzhao/TEtrimmer")
     adopt_old_settings(app)
     apply_theme()
+    # Settings > Theme on Same as system: follow the system's switch while running
+    from editbrowser.ui.theme_mode import watch_system_theme
+
+    watch_system_theme()
     # Display > Colours: Classic or Colour-blind safe, before anything is drawn
     from editbrowser.ui import palette
 

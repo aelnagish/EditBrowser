@@ -54,6 +54,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from editbrowser.ui.palette import pick as _ink
 from editbrowser.backends import genome_tracks as gt
 from editbrowser.backends import rvmap as mr
 from editbrowser.widgets.genome_navigator import TRACK_HOVER_DELAY_MS
@@ -1500,9 +1501,12 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
     def _zoom_anchor(self, anchor_x: float | None) -> tuple[float, float]:
         """Where a zoom step stays fixed: ``(anchor_bp, anchor_x)``.
 
-        Genome browser: a ruler selection always wins (midpoint of the marked
-        columns). Otherwise the pointer (argument, last move over the sequence,
-        or the live cursor), then the middle of the view.
+        Genome browser: a ruler selection on screen wins (midpoint of the marked
+        columns). Otherwise the base under the mouse (the wheel's or pinch's spot,
+        else the live cursor when it is over the tracks), then the middle of the
+        view. A selection scrolled out of view no longer pulls every zoom back to
+        it, and the − / + buttons and the slider no longer zoom around the last
+        place the mouse crossed the tracks (it is on the button then): the middle.
         """
         m = self.model
         assert m is not None
@@ -1514,18 +1518,14 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             x = self.x_of(bp)
             if self.label_w <= x <= self.label_w + self._data_w():
                 return bp, x
-            # selection off-screen: zoom with it brought to the centre
-            return bp, mid_x
+            # selection off-screen: zoom at the mouse as if there were none
         if anchor_x is None and browser:
             hover = getattr(self, "_ruler_hover", None)
+            pos = self.viewport().mapFromGlobal(QCursor.pos())
             if hover is not None and hover >= self.label_w:
                 anchor_x = float(hover)
-            elif getattr(self, "_pointer_x", None) is not None:
-                anchor_x = float(self._pointer_x)
-            else:
-                pos = self.viewport().mapFromGlobal(QCursor.pos())
-                if self.viewport().rect().contains(pos) and pos.x() >= self.label_w:
-                    anchor_x = float(pos.x())
+            elif self.viewport().rect().contains(pos) and pos.x() >= self.label_w:
+                anchor_x = float(pos.x())
         if anchor_x is None:
             anchor_x = mid_x
         if self.wrap_active():
@@ -3188,7 +3188,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
 
         if not letters:
             p.fillRect(QRectF(self.x_of(0), y + 4, m.length * self.ppb, rect_h - 6),
-                       QColor("#b9b9b9"))
+                       QColor(_ink("#b9b9b9", "#5a5e66")))
             for s0, e0 in uncovered:
                 r = QRectF(self.x_of(s0), y + 1, max(1.0, (e0 - s0) * self.ppb), rect_h)
                 p.fillRect(r, pal_base(self))
@@ -3219,17 +3219,17 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
                 self._hatch(p, rect)
                 continue
             if part and not known(bp, bp + 1):
-                p.fillRect(rect.adjusted(0, 4, 0, -2), QColor("#e2e2e2"))
+                p.fillRect(rect.adjusted(0, 4, 0, -2), QColor(_ink("#e2e2e2", "#3c3f45")))
                 continue
             c = seq[bp]
             bg_c, fg_c = self._colors.get(c.upper(), _FALLBACK)
             ambiguous = c.upper() not in "ACGT-"
             if ambiguous and not consensus_track:
                 # ambiguity code in the reference: pale fill, dashed outline
-                p.fillRect(rect, QColor("#fff4d6"))
-                p.setPen(QPen(QColor("#a35f00"), 1, Qt.PenStyle.DashLine))
+                p.fillRect(rect, QColor(_ink("#fff4d6", "#4a3d1f")))
+                p.setPen(QPen(QColor(_ink("#a35f00", "#e0a040")), 1, Qt.PenStyle.DashLine))
                 p.drawRect(rect.adjusted(0.5, 0.5, -0.5, -0.5))
-                p.setPen(QColor("#6b4100"))
+                p.setPen(QColor(_ink("#6b4100", "#f3c77a")))
                 p.drawText(rect, Qt.AlignmentFlag.AlignCenter, c)
                 continue
             if not compare:
@@ -3415,7 +3415,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
                 _draw_directed_feature(p, rect, _READ_FILL_SEL if sel else self._read_fill(r),
                                        forward=r.strand != "-")
                 if sel:
-                    p.setPen(QPen(QColor("#1d1d1f"), 1.5))
+                    p.setPen(QPen(QColor(_ink("#1d1d1f", "#f2f2f2")), 1.5))
                     p.setBrush(Qt.BrushStyle.NoBrush)
                     p.drawRect(rect.adjusted(-1, -1, 1, 1))
                 if show_marks:
@@ -3772,7 +3772,7 @@ class ContigOverview(QWidget):
                        f"{m.ref_id}: {text}")
         x0, sc = self._x0(), self._scale()
         full = m.length * sc
-        p.fillRect(QRectF(x0, h / 2 - 4, full, 8), QColor("#c9d1da"))
+        p.fillRect(QRectF(x0, h / 2 - 4, full, 8), QColor(_ink("#c9d1da", "#4b5058")))
         c = self.canvas
         sel = getattr(c, "region_sel", None)
         if sel is not None:
@@ -4594,7 +4594,7 @@ class ContigViewPanel(QWidget):
         self._nav_rule = QFrame(self._view_page)
         self._nav_rule.setObjectName("navRule")
         self._nav_rule.setFixedHeight(1)
-        self._nav_rule.setStyleSheet("QFrame#navRule { background: #d4d9df; border: none; }")
+        self._nav_rule.setStyleSheet("QFrame#navRule { background: palette(midlight); border: none; }")
         self._nav_rule.hide()
         vp.addWidget(self._nav_rule)
         vp.addWidget(self._view_split, 1)

@@ -5149,3 +5149,23 @@ def test_session_starts_on_the_saved_place_without_reading_the_first_sequence(
     a, b = panel.canvas.visible_span()
     assert a < 300 and b > 101
     panel.close()
+
+
+def test_zoom_stays_at_the_mouse_unless_a_marked_spot_is_in_view(qapp, genome):
+    """A wheel zoom keeps the base under the mouse. A marked spot in view is where
+    zooms stay; one scrolled out of view no longer pulls every zoom back to it. The
+    − / + buttons zoom around the middle (the mouse is on the button), not the last
+    place the mouse crossed the tracks."""
+    _session, panel = _browser(qapp, genome)
+    c = panel.canvas
+    c.show_range(2000, 4000)
+    x = c.label_w + 150.0
+    assert c._zoom_anchor(x)[1] == x                       # no mark: the mouse
+    c.set_region_selection(3000, 3010)                      # a mark in view wins
+    bp, ax = c._zoom_anchor(x)
+    assert abs(bp - 3005) < 1 and ax != x
+    c.set_region_selection(9000, 9010)                      # scrolled out of view
+    assert c._zoom_anchor(x)[1] == x
+    c._pointer_x = x                                        # mouse crossed the tracks
+    mid = c.label_w + c._data_w() / 2
+    assert c._zoom_anchor(None)[1] == mid                   # a button: the middle

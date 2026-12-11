@@ -118,7 +118,8 @@ def test_help_menu_after_view(qapp, tmp_path):
                                                   "Show a genome alignment (MAF)",
                                                   "Open files from the web",
                                                   "Genome and annotation files",
-                                                  "The top bar"]
+                                                  "The top bar",
+                                                  "Dark mode and background"]
         mw.search.setText("pre-mRNA")
         assert [s.title for s in mw.sections if not s.isHidden()] == [
             "How isoforms are predicted"]
