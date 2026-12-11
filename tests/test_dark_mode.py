@@ -163,3 +163,14 @@ def test_exported_image_stays_light_in_dark_mode(qapp, window, back_to_light, tm
     assert corner.lightness() > 240                    # the light page
     assert palette.is_dark()                           # and the screen still dark
     assert canvas.palette().color(QPalette.ColorRole.Base).lightness() < 80
+
+
+def test_track_colours_too_dark_for_the_dark_page_are_drawn_lighter(qapp, back_to_light):
+    tm.switch_theme("dark", save=False)
+    black = palette.visible("#000000")
+    assert black.lightness() > 150                   # GC percent (black) shows
+    navy = palette.visible("#1f4e79")
+    assert navy.lightness() > 150 and navy.hue() == QColor("#1f4e79").hue()
+    assert palette.visible("#3a6ea5").name() == "#3a6ea5"     # light enough: kept
+    tm.switch_theme("light", save=False)
+    assert palette.visible("#000000").name() == "#000000"     # the light page: as set

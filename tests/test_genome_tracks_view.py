@@ -5166,6 +5166,41 @@ def test_zoom_stays_at_the_mouse_unless_a_marked_spot_is_in_view(qapp, genome):
     assert abs(bp - 3005) < 1 and ax != x
     c.set_region_selection(9000, 9010)                      # scrolled out of view
     assert c._zoom_anchor(x)[1] == x
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtGui import QCursor, QNativeGestureEvent, QPointingDevice
+
+    c.set_region_selection(None)
+    vp = c.viewport()
+    # a pinch zooms at the mouse pointer, even when its own position says otherwise
+    QCursor.setPos(vp.mapToGlobal(QPoint(int(x), 300)))
+    bp0 = c.bp_at(x)
+    far = QPointF(c.label_w + 600, 300)
+    ev = QNativeGestureEvent(Qt.NativeGestureType.ZoomNativeGesture,
+                             QPointingDevice.primaryPointingDevice(), 2, far, far,
+                             QPointF(vp.mapToGlobal(far.toPoint())), 0.3, QPointF(0, 0))
+    qapp.sendEvent(vp, ev)
+    assert abs(c.bp_at(x) - bp0) <= 1
+    # the small two-finger scrolls macOS sends along with a pinch do not move the view
+    from PySide6.QtGui import QWheelEvent
+
+    def scroll(dx):
+        w = QWheelEvent(QPointF(x, 300), QPointF(vp.mapToGlobal(QPoint(int(x), 300))),
+                        QPoint(dx, 0), QPoint(dx * 4, 0), Qt.MouseButton.NoButton,
+                        Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.ScrollUpdate, False)
+        qapp.sendEvent(vp, w)
+
+    begin = QNativeGestureEvent(Qt.NativeGestureType.BeginNativeGesture,
+                                QPointingDevice.primaryPointingDevice(), 2, far, far,
+                                QPointF(vp.mapToGlobal(far.toPoint())), 0.0, QPointF(0, 0))
+    qapp.sendEvent(vp, begin)
+    h0 = c._hpx()
+    scroll(40)
+    assert c._hpx() == h0
+    c._pinch_until = 0.0                                   # the pinch long over
+    scroll(40)
+    assert c._hpx() != h0                                  # scrolling works again
+    c.set_region_selection(9000, 9010)
     c._pointer_x = x                                        # mouse crossed the tracks
+    QCursor.setPos(c.viewport().mapToGlobal(QPoint(-500, -500)))   # now on a button
     mid = c.label_w + c._data_w() / 2
     assert c._zoom_anchor(None)[1] == mid                   # a button: the middle

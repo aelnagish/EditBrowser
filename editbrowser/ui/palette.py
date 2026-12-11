@@ -148,6 +148,32 @@ class light_export:
         return False
 
 
+_VISIBLE: dict = {}
+
+
+def visible(color) -> QColor:
+    """A track's own colour as drawn on the page: in dark mode a colour too dark to see
+    there (black GC percent, navy peaks) is drawn lighter in the same hue; on a light
+    page, and for colours light enough, it is the colour itself. The track keeps its
+    colour (sessions, exports)."""
+    c = QColor(color)
+    if not _dark:
+        return c
+    key = c.rgba()
+    got = _VISIBLE.get(key)
+    if got is None:
+        lum = c.lightnessF()
+        if lum >= 0.42:
+            got = c
+        else:
+            got = QColor.fromHslF(max(0.0, c.hslHueF()), min(c.hslSaturationF(), 0.75),
+                                  0.68 + (lum / 0.42) * 0.06, c.alphaF())
+        if len(_VISIBLE) > 4096:
+            _VISIBLE.clear()
+        _VISIBLE[key] = got
+    return QColor(got)
+
+
 def pick(light, dark):
     """``light`` on a light page, ``dark`` in dark mode (read at paint time)."""
     return dark if _dark else light

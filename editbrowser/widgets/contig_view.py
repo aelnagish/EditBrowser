@@ -17,6 +17,7 @@ drawing and are tested in ``tests/test_contig_view.py``.
 from __future__ import annotations
 
 import bisect
+import os
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -693,6 +694,28 @@ def _no_raise(handler):
 
 
 _SEQ_FIND_JOBS: set = set()        # sequence searches still running (see _nav_find_sequence)
+
+
+
+def _zoom_log(canvas, what: str, x, **more) -> None:
+    """EDITBROWSER_ZOOM_LOG=1 (or a file path): one line per zoom event, to see
+    where a zoom is anchored (the pointer, a marked spot, the view middle)."""
+    dest = os.environ.get("EDITBROWSER_ZOOM_LOG")
+    if not dest:
+        return
+    try:
+        import time as _t
+
+        bp = None if x is None else round(canvas.bp_at(float(x)), 1)
+        line = (f"{_t.strftime('%H:%M:%S')} {what} x={x} bp_at_x={bp} "
+                + " ".join(f"{k}={v}" for k, v in more.items()))
+        if dest in ("1", "yes", "on"):
+            print(line, file=sys.stderr, flush=True)
+        else:
+            with open(dest, "a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+    except Exception:  # noqa: BLE001, S110 - a log line never stops a zoom
+        pass
 
 
 class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
@@ -1498,6 +1521,13 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         self.viewport().update()
         self.viewChanged.emit()
 
+    PINCH_SCROLL_QUIET = 0.4   # s after a pinch in which trackpad scrolling is ignored
+
+    def view_middle_x(self) -> float:
+        """The middle of the tracks: where the − / + buttons and the slider zoom
+        (a marked spot in view still wins, see _zoom_anchor)."""
+        return self.label_w + self._data_w() / 2
+
     def _zoom_anchor(self, anchor_x: float | None) -> tuple[float, float]:
         """Where a zoom step stays fixed: ``(anchor_bp, anchor_x)``.
 
@@ -1538,7 +1568,10 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         if self.model is None:
             return
         self.remember_view()
+        asked = anchor_x
         bp, anchor_x = self._zoom_anchor(anchor_x)
+        _zoom_log(self, "zoom", asked, anchor_x=anchor_x, anchor_bp=round(bp, 1),
+                  factor=round(factor, 3), sel=getattr(self, "region_sel", None))
         if self.wrap_active():
             keep = bp
             fit = (self._data_w() - 12) / max(1, self.model.length)
@@ -1579,6 +1612,10 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             got = self._hpx()                      # pixels; a scroll-bar unit may be several
             if abs(got - want) < getattr(self, "_hunit", 1):   # not stopped by the end
                 self._zoom_keep = (self.model.ref_id, bp, anchor_x, got, self.ppb)
+        if os.environ.get("EDITBROWSER_ZOOM_LOG"):
+            err = (anchor_x - self.label_w + self._hpx()) - bp * self.ppb
+            _zoom_log(self, "after", anchor_x, bp_per_px=round(1 / self.ppb, 3),
+                      off_by_px=round(err, 2))
         # Crossing from coverage into reads: start the BAM workers now. Waiting
         # for the settled paint left the window frozen until every tile was in.
         kick = getattr(self, "_kick_bam_reads", None)
@@ -1683,9 +1720,30 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         offer Qt's gesture framework send a QPinchGesture instead."""
         et = event.type()
         if et == QEvent.Type.NativeGesture:
+            import time as _time
+
             kind = event.gestureType()
+            # while two fingers pinch, macOS also sends small two-finger scroll
+            # events (a pinch is never quite even): they slid the view sideways
+            # under the pointer. They are ignored from the pinch's start until
+            # shortly after it ends (wheelEvent, _pinch_until).
+            if kind == Qt.NativeGestureType.BeginNativeGesture:
+                self._pinch_until = float("inf")
+            elif kind == Qt.NativeGestureType.EndNativeGesture:
+                self._pinch_until = _time.monotonic() + self.PINCH_SCROLL_QUIET
+            elif kind == Qt.NativeGestureType.ZoomNativeGesture:
+                self._pinch_until = max(getattr(self, "_pinch_until", 0.0),
+                                        _time.monotonic() + self.PINCH_SCROLL_QUIET)
             if kind == Qt.NativeGestureType.ZoomNativeGesture:
-                x = self.viewport().mapFromGlobal(event.globalPosition().toPoint()).x()
+                # the pointer itself: a pinch's own position was not always where the
+                # mouse pointer is (the zoom did not stay under it on the Mac)
+                vp = self.viewport()
+                cur = vp.mapFromGlobal(QCursor.pos())
+                x = float(cur.x()) if (vp.rect().contains(cur)
+                                       and cur.x() >= self.label_w) else \
+                    vp.mapFromGlobal(event.globalPosition().toPoint()).x()
+                _zoom_log(self, "pinch", x, event_x=vp.mapFromGlobal(
+                    event.globalPosition().toPoint()).x(), cursor_x=cur.x())
                 self._zoom_at(1.0 + float(event.value()), x)
             elif kind == Qt.NativeGestureType.SmartZoomNativeGesture:
                 self.fit()
@@ -1716,6 +1774,17 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         d = event.angleDelta()
         step = d.y() or d.x()           # macOS turns Shift + wheel into a sideways delta
         trackpad = event.phase() != Qt.ScrollPhase.NoScrollPhase
+        if trackpad and time.monotonic() < getattr(self, "_pinch_until", 0.0):
+            # two-finger scroll that comes with a pinch (or its momentum after it):
+            # moving the view then slid the picture away from under the pointer
+            _zoom_log(self, "scroll-ignored", event.position().x(),
+                      dx=event.pixelDelta().x(), dy=event.pixelDelta().y(),
+                      phase=int(event.phase().value))
+            event.accept()
+            return
+        if trackpad:
+            _zoom_log(self, "scroll", event.position().x(), dx=event.pixelDelta().x(),
+                      dy=event.pixelDelta().y(), phase=int(event.phase().value))
         zoom_key = mods & (Qt.KeyboardModifier.ShiftModifier | Qt.KeyboardModifier.ControlModifier
                            | Qt.KeyboardModifier.MetaModifier)
         if zoom_key or (not trackpad and not mods and d.x() == 0):
@@ -1724,6 +1793,8 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             self._mark_view_interaction()
             delta = step or (event.pixelDelta().y() or event.pixelDelta().x()) * 2
             if delta:
+                _zoom_log(self, "wheel", event.position().x(),
+                          cursor_x=self.viewport().mapFromGlobal(QCursor.pos()).x())
                 self._zoom_at(1.25 ** (delta / 120.0), event.position().x())
             event.accept()
             return
@@ -4213,13 +4284,13 @@ class ContigViewPanel(QWidget):
             return b
 
         alt = "Option" if sys.platform == "darwin" else "Alt"
-        zoom_tip = ("Zoom around the selected columns, or the pointer if none are "
-                    f"marked.\nMouse wheel, trackpad pinch and Shift + scroll zoom "
-                    f"the same way; {alt} + wheel moves along")
+        zoom_tip = ("Zoom around the marked columns, or the middle of the view if none "
+                    f"are marked.\nMouse wheel, trackpad pinch and Shift + scroll zoom "
+                    f"around the pointer; {alt} + wheel moves along")
         zoom_out = tool("−", f"Zoom out\n{zoom_tip}",
-                        lambda: self.canvas.zoom(0.66))
+                        lambda: self.canvas.zoom(0.66, self.canvas.view_middle_x()))
         zoom_in = tool("+", f"Zoom in\n{zoom_tip}",
-                       lambda: self.canvas.zoom(1.5))
+                       lambda: self.canvas.zoom(1.5, self.canvas.view_middle_x()))
         fit = tool("Fit", "Show the whole reference (or double-click empty space in the view)",
                    self.canvas.fit)
         bases = tool("Zoom to bases", "Zoom in until every base is written as a letter, "
@@ -4788,13 +4859,14 @@ class ContigViewPanel(QWidget):
         lay = QHBoxLayout(host)
         lay.setContentsMargins(6, 0, 0, 0)
         lay.setSpacing(6)
-        zoom_tip = ("Around the selected columns, or the pointer if none are marked")
+        zoom_tip = ("Around the marked columns, or the middle of the view if none are "
+                    "marked")
         out_ = make_overview_zoom_button("−", host)
         out_.setToolTip(f"Zoom out\n{zoom_tip}")
-        out_.clicked.connect(lambda: self.canvas.zoom(0.66))
+        out_.clicked.connect(lambda: self.canvas.zoom(0.66, self.canvas.view_middle_x()))
         in_ = make_overview_zoom_button("+", host)
         in_.setToolTip(f"Zoom in\n{zoom_tip}")
-        in_.clicked.connect(lambda: self.canvas.zoom(1.5))
+        in_.clicked.connect(lambda: self.canvas.zoom(1.5, self.canvas.view_middle_x()))
         sl = NoWheelSlider(Qt.Orientation.Horizontal, host)
         sl.setObjectName("annotationZoomSlider")
         sl.setRange(0, self.ZOOM_STEPS)
@@ -4898,7 +4970,7 @@ class ContigViewPanel(QWidget):
             return
         fit, top = r
         target = fit * (top / fit) ** (value / self.ZOOM_STEPS)
-        self.canvas.zoom(target / max(1e-12, self.canvas.ppb))
+        self.canvas.zoom(target / max(1e-12, self.canvas.ppb), self.canvas.view_middle_x())
 
     def position_text(self) -> str:
         """The region marked on the ruler, else the view, as chr:start-end (1-based)."""

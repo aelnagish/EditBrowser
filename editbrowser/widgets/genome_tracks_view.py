@@ -950,15 +950,16 @@ def _shade(color: QColor, how: str, factor: int) -> QColor:
 
 
 def _type_color(kind: str, custom: dict[str, str]) -> QColor:
+    # _pal.visible: a colour too dark for the dark page is drawn lighter there
     if kind in custom:
-        return QColor(custom[kind])
+        return _pal.visible(custom[kind])
     if kind == "peak":                  # ChIP / ATAC peaks: the colour scheme's peak colour
         from editbrowser.widgets.signal_extras import peak_color
 
-        return peak_color()
+        return _pal.visible(peak_color())
     from editbrowser.backends.gff_features import _feature_color
 
-    return QColor(_feature_color(kind or "feature"))
+    return _pal.visible(_feature_color(kind or "feature"))
 
 
 
@@ -2139,7 +2140,7 @@ class GenomeTracksMixin:
         v = self._signal_fold(np.clip(np.nan_to_num(vals, nan=0.0), lo, hi), scale)
         ys = bot_y - (v - flo) / (fhi - flo) * (bot_y - top_y)
         has = np.isfinite(vals) & (vals != 0)
-        color = QColor(t.settings.get("color", SIGNAL_COLOR))
+        color = _pal.visible(t.settings.get("color", SIGNAL_COLOR))
         if getattr(t, "zero_is_data", False):
             # methylation: a measured 0 % is not "no data". Every measured column
             # gets a mark on the zero line, so an unmethylated stretch shows as a
@@ -6552,7 +6553,7 @@ class GenomeTracksMixin:
                 continue
             if color:
                 p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(QColor(color))
+                p.setBrush(_pal.visible(color))
                 p.drawRoundedRect(QRectF(x, y + 2, 9, 7), 2, 2)
                 p.setBrush(Qt.BrushStyle.NoBrush)
                 x += 13
