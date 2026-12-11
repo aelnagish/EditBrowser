@@ -341,6 +341,7 @@ class _GenomeTabBar(QTabBar):
 
     PLUS_W, PLUS_H = 22, 20
     MIN_TAB_W = 64          # narrowest a tab gets before the bar scrolls
+    MAX_TAB_W = 260         # widest a tab gets: a longer name is shortened in the middle
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -364,10 +365,14 @@ class _GenomeTabBar(QTabBar):
         """Many tabs share the width (names shortened in the middle) so the + always
         fits after the last one; before, the tabs ran under the + and the scroll arrows."""
         hint = super().tabSizeHint(index)
+        # a long file name no longer makes a very wide tab (… in the middle, the full
+        # name on the hover card)
+        hint.setWidth(min(hint.width(), self.MAX_TAB_W))
         n = self.count()
         if n < 2:
             return hint
-        natural = [super(_GenomeTabBar, self).tabSizeHint(i).width() for i in range(n)]
+        natural = [min(super(_GenomeTabBar, self).tabSizeHint(i).width(), self.MAX_TAB_W)
+                   for i in range(n)]
         room = self._room()
         if sum(natural) <= room:
             return hint
@@ -1371,6 +1376,11 @@ class GenomeBrowserWindow(QMainWindow):
         act = menu.addAction("Manual", self.show_manual)
         act.setMenuRole(QAction.MenuRole.NoRole)
 
+    def show_settings(self):
+        from editbrowser.widgets.settings_window import show_settings
+
+        return show_settings(self)
+
     def show_shortcuts(self):
         from editbrowser.widgets.help_dialogs import show_shortcuts
 
@@ -1556,6 +1566,13 @@ class GenomeBrowserWindow(QMainWindow):
         act.setToolTip("Check the gene models of the track you edit against a BUSCO "
                        "lineage (busco_downloads): every BUSCO gene with its call as the "
                        "models are now, and the missing ones found in the genome")
+        menu.addSeparator()
+        # Settings (theme, panel colour, colours): in the EditBrowser menu on macOS,
+        # as in RepeatViewer; this menu is filled once, so the item stays there
+        act = menu.addAction("Settings…", self.show_settings)
+        act.setShortcut(QKeySequence("Ctrl+,"))
+        act.setMenuRole(QAction.MenuRole.PreferencesRole)
+        self.settings_action = act
 
     def _samtools_action(self, op: str) -> None:
         """Run index / sort / convert on a file chosen by the user."""
@@ -1696,13 +1713,27 @@ class GenomeBrowserWindow(QMainWindow):
                 menu.addAction(f"{bm.name or bm.locus()}",
                                lambda b=bm: panel._nav_go(b.chrom, b.start, b.end, b.name))
 
+    def _add_local_tracks(self) -> None:
+        try:
+            panel = getattr(self, "panel", None)
+            if panel is not None:
+                panel._add_track_dialog()  # noqa: SLF001
+        except Exception as exc:  # noqa: BLE001 - a Qt slot must not raise
+            QMessageBox.warning(self, "Add tracks", f"Something went wrong.\n\n{exc}")
+
     def _fill_genome_menu(self, menu: QMenu | None = None) -> None:
         menu = menu if isinstance(menu, QMenu) else self.genome_menu
         menu.clear()
         act = menu.addAction("Open genome…", lambda: self.genomeRequested.emit(None))
         act.setShortcut(QKeySequence.StandardKey.Open)
-        from editbrowser.widgets.web_open import add_file_menu_action
+        from editbrowser.widgets.web_open import _current_genome_name, add_file_menu_action
 
+        # track files on this computer, as Tracks › Add track… (qian 2026-12-11)
+        add = menu.addAction("Add tracks…", self._add_local_tracks)
+        add.setToolTip("Track files on this computer (GFF, BAM, bigWig, VCF, BED…) for "
+                       "the genome in front")
+        add.setEnabled(bool(_current_genome_name(self)))
+        menu.addSeparator()
         # genomes, tracks, hubs by web address (web_open.py)
         add_file_menu_action(self, menu, shortcut=menu is self.file_menu)
         tabs = self.genome_tabs()

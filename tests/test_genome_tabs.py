@@ -159,6 +159,24 @@ def test_many_tabs_keep_the_plus_after_the_last_tab(qapp, manager, genomes, tmp_
     assert bar.tabRect(bar.count() - 1).right() < plus.geometry().left()
 
 
+def test_a_long_genome_name_makes_no_very_wide_tab(qapp, manager, genomes, tmp_path):
+    """A long file name made its tab very wide. Tabs now stop at MAX_TAB_W (the name
+    shortened in the middle), with the full name on the hover card."""
+    a, _b, _c = genomes
+    manager.open_path(a)
+    win = manager.windows[0]
+    long = _fasta(tmp_path, "879332ZR_3BT17600002_hqv1_chromosomes_renamed_T807.fasta")
+    win.genomeRequested.emit(long)
+    win.resize(2600, 600)
+    win.show()
+    qapp.processEvents()
+    bar = win.tab_widget.tabBar()
+    i = next(k for k in range(bar.count()) if "879332ZR" in bar.tabText(k))
+    assert bar.tabRect(i).width() <= bar.MAX_TAB_W <= 300
+    assert bar.tabRect(1 - i).width() < bar.MAX_TAB_W      # a short name keeps its size
+    assert long.name in bar.tabToolTip(i)
+
+
 def test_closing_a_tab_of_a_split_window_goes_back_to_one_side(qapp, manager, genomes):
     """Split: × on a tab of either side closes it and the window is one side again
     (the side's other tabs join the other side). Open to split window is grey then."""

@@ -27,6 +27,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QWidget
 
 from editbrowser.backends import alignment_style as style
+from editbrowser.ui import palette as _pal
 from editbrowser.backends import genome_tracks as gt
 
 ANN_ROW_H = 14
@@ -2188,7 +2189,7 @@ class GenomeTracksMixin:
         fm = QFontMetrics(font)
         bg = self.palette().color(self.palette().ColorRole.Base)
         bg.setAlpha(200)
-        p.setPen(QColor("#3a4450"))
+        p.setPen(QColor(_pal.pick("#3a4450", "#c3cad3")))
         for text, y in ticks:
             box = QRectF(float(x0) + 4, y, fm.horizontalAdvance(text) + 6, 10)
             p.fillRect(box, bg)
@@ -2539,12 +2540,14 @@ class GenomeTracksMixin:
             self._exporting = False
 
     def save_image(self, path) -> Path:
+        """The view as an image file, on the light page also in dark mode."""
         from editbrowser.widgets.image_export import write_image
 
-        pal = self.palette()
-        return write_image(path, self.viewport().width(), self.page_height(),
-                           self.render_page, pal.color(pal.ColorRole.Base),
-                           self.model.ref_id if self.model is not None else "")
+        with _pal.light_export(self):
+            pal = self.palette()
+            return write_image(path, self.viewport().width(), self.page_height(),
+                               self.render_page, pal.color(pal.ColorRole.Base),
+                               self.model.ref_id if self.model is not None else "")
 
     MORE_H = 14      # the "⋯ N more rows" mark at a track's bottom right
 
@@ -3863,7 +3866,7 @@ class GenomeTracksMixin:
                 if tw + 4 > gw:
                     continue
                 box = QRectF(float(x0[j]) + (gw - tw) / 2, top + float(dy[j]), tw, body)
-                p.fillRect(box, white)
+                p.fillRect(box, QColor(_pal.pick("#ffffff", "#34373c")))
                 p.setPen(_DEL_LINE)
                 p.drawText(box, Qt.AlignmentFlag.AlignCenter, label)
         p.restore()
@@ -4234,7 +4237,7 @@ class GenomeTracksMixin:
         line_h = 10
         bg = self.palette().color(self.palette().ColorRole.Base)
         bg.setAlpha(200)
-        p.setPen(QColor("#3a4450"))
+        p.setPen(QColor(_pal.pick("#3a4450", "#c3cad3")))
         for text, y in ticks:
             box = QRectF(x, y, fm.horizontalAdvance(text) + 6, line_h)
             p.fillRect(box, bg)
@@ -5666,7 +5669,8 @@ class GenomeTracksMixin:
             # gene model: line through introns, exons thin, CDS full height
             mid_y = y + 1 + body_h / 2
             ppb = self.ppb
-            p.setPen(QPen(_shade(color, "d", 130), 1))
+            # the intron line: a shade darker, lighter on a dark page
+            p.setPen(QPen(_shade(color, "l" if _pal.is_dark() else "d", 130), 1))
             p.drawLine(QPointF(x0, mid_y), QPointF(x1, mid_y))
             thin = max(2.0, body_h * 0.55)
             light = _shade(color, "l", 115)
@@ -6168,7 +6172,7 @@ class GenomeTracksMixin:
                 if tw + 4 > gw:
                     continue
                 box = QRectF(x0 + (gw - tw) / 2, y_, tw, body)
-                p.fillRect(box, QColor("#ffffff"))
+                p.fillRect(box, QColor(_pal.pick("#ffffff", "#34373c")))
                 p.setPen(_DEL_LINE)
                 p.drawText(box, Qt.AlignmentFlag.AlignCenter, label)
         if mod_parts:
@@ -7660,13 +7664,13 @@ class GenomeTracksMixin:
         p.setClipRect(QRectF(self.label_w, 0, w - self.label_w, self.RULER_ZONE))
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setFont(f)
-        blue = QColor("#1f5fbf")
+        blue = QColor(_pal.pick("#1f5fbf", "#8fb4f5"))
         for x, text, side in tags:
             tw = fm.horizontalAdvance(text) + 10
             left = x - tw if side < 0 else x if side > 0 else x - tw / 2
             box = QRectF(left, 2, tw, 15)
             p.setPen(QPen(blue, 1))
-            p.setBrush(QColor("#ffffff"))
+            p.setBrush(QColor(_pal.pick("#ffffff", "#2b2d31")))
             p.drawRoundedRect(box.adjusted(0.5, 0.5, -0.5, -0.5), 4, 4)
             p.setPen(blue)
             p.drawText(box, Qt.AlignmentFlag.AlignCenter, text)
@@ -7855,7 +7859,7 @@ class GenomeTracksMixin:
             x0, x1 = sorted(self._ruler_drag)
             p.setClipping(False)
             p.fillRect(QRectF(x0, 0, max(1.0, x1 - x0), h), QColor(31, 95, 191, 40))
-            p.setPen(QPen(QColor("#1f5fbf"), 1))
+            p.setPen(QPen(QColor(_pal.pick("#1f5fbf", "#6f9ef0")), 1))
             p.drawLine(QPointF(x0, 0), QPointF(x0, h))
             p.drawLine(QPointF(x1, 0), QPointF(x1, h))
             if self.model is not None and x1 - x0 >= 4:
@@ -7877,7 +7881,8 @@ class GenomeTracksMixin:
                 top, hh = spans[i]
                 p.fillRect(QRectF(0, top, self.label_w - 1, hh - 1), QColor(31, 95, 191, 25))
             # in the gap between the tracks, above the next one's name
-            p.fillRect(QRectF(0, y - 3, self.viewport().width(), 2.5), QColor("#1f5fbf"))
+            p.fillRect(QRectF(0, y - 3, self.viewport().width(), 2.5),
+                       QColor(_pal.pick("#1f5fbf", "#6f9ef0")))
 
 
 class _RegionChip(QWidget):
