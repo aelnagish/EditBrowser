@@ -4,7 +4,7 @@ import random
 
 import pytest
 
-from genomebrowser.backends import seq_search as ss
+from editbrowser.backends import seq_search as ss
 
 
 def _slow(seq, query, mismatches, both=True, start=0, end=None):

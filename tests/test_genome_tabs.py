@@ -10,7 +10,7 @@ import pytest
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
 
-from genomebrowser.backends import genome_tracks as gt
+from editbrowser.backends import genome_tracks as gt
 
 
 def _fasta(folder: Path, name: str, seq: str = "ACGT" * 2000) -> Path:
@@ -57,7 +57,7 @@ def genomes(tmp_path):
 
 @pytest.fixture
 def manager(qapp, isolated_settings):
-    from genomebrowser.app import WindowManager
+    from editbrowser.app import WindowManager
 
     m = WindowManager()
     yield m
@@ -80,7 +80,7 @@ def test_another_genome_opens_as_a_tab_of_the_same_window(qapp, manager, genomes
     win.genomeRequested.emit(b)
     assert len(manager._visible()) == 1
     assert _names(win) == ["Csat_v2.fa", "Ccart_v1.fa"]
-    assert win.windowTitle() == "GenomeBrowser — Ccart_v1.fa"
+    assert win.windowTitle() == "EditBrowser — Ccart_v1.fa"
     assert win.reference == b and win.session == _session(b)
     assert _wait(qapp, lambda: win._tab().loaded and win.panel.canvas.model is not None)
     # a genome that is open comes forward instead of opening twice
@@ -191,7 +191,7 @@ def test_tabs_go_up_into_the_title_bar_with_more_than_one_genome(qapp, manager, 
     """macOS: one genome keeps the normal title bar; two genomes (or two sides) put the
     tabs in the title bar after the window buttons, and the empty tab row moves the
     window. Elsewhere nothing changes."""
-    from genomebrowser.widgets.genome_browser_window import GenomeBrowserWindow
+    from editbrowser.widgets.genome_browser_window import GenomeBrowserWindow
 
     a, b, _c = genomes
     manager.open_path(a)
@@ -326,7 +326,7 @@ def test_linked_sides_follow_each_other(qapp, manager, genomes):
 
 
 def test_hidden_tabs_unload_and_load_again(qapp, manager, genomes, monkeypatch):
-    from genomebrowser.widgets import genome_browser_window as gbw
+    from editbrowser.widgets import genome_browser_window as gbw
 
     a, b, _c = genomes
     manager.open_path(a)
@@ -352,7 +352,7 @@ def test_hidden_tabs_unload_and_load_again(qapp, manager, genomes, monkeypatch):
 
 
 def test_a_busy_tab_is_not_unloaded(qapp, manager, genomes, monkeypatch):
-    from genomebrowser.widgets import genome_browser_window as gbw
+    from editbrowser.widgets import genome_browser_window as gbw
 
     a, b, _c = genomes
     manager.open_path(a)
@@ -365,7 +365,7 @@ def test_a_busy_tab_is_not_unloaded(qapp, manager, genomes, monkeypatch):
 
 
 def test_tabs_and_sides_come_back_next_time(qapp, manager, genomes):
-    from genomebrowser.app import WindowManager
+    from editbrowser.app import WindowManager
 
     a, b, c = genomes
     manager.open_path(a)
@@ -391,14 +391,14 @@ def test_start_shows_the_browser_with_no_genome_first(qapp, isolated_settings, g
     """Nothing to reopen: the browser window comes up with no genome (rail, toolbar,
     menus, an empty track area with a hint), not a bare file dialog; the genome chosen
     from it takes the empty tab's place."""
-    from genomebrowser.app import WindowManager
+    from editbrowser.app import WindowManager
 
     manager = WindowManager()
     assert manager.open_last()
     assert len(manager.windows) == 1
     win = manager.windows[0]
     qapp.processEvents()
-    assert win.isVisible() and win.blank and win.windowTitle() == "GenomeBrowser"
+    assert win.isVisible() and win.blank and win.windowTitle() == "EditBrowser"
     assert "No genome open" in win.panel.canvas.empty_text
     for fill in (win._fill_file_menu, win._fill_bookmarks_menu, win._fill_genome_menu,
                  lambda: win.panel.fill_tracks_menu(win.tracks_menu)):
@@ -417,7 +417,7 @@ def test_a_fasta_opens_on_its_own_without_old_tracks(qapp, isolated_settings, ge
     """Opening a FASTA loads just the genome: the tracks of an earlier visit (kept in
     its own <fasta>_browser.rvgb) do not come back, and that working file is not
     listed under Sessions (a session loads only when one is chosen)."""
-    from genomebrowser.widgets import genome_browser_window as gbw
+    from editbrowser.widgets import genome_browser_window as gbw
 
     a = genomes[0]
     bed = a.parent / "CroSat.bed"
@@ -431,7 +431,7 @@ def test_a_fasta_opens_on_its_own_without_old_tracks(qapp, isolated_settings, ge
     assert not gbw.is_working_session(saved)
     gbw.remember_session(session)
     gbw.remember_session(saved)
-    from genomebrowser.widgets.sessions_panel import SessionsPanel
+    from editbrowser.widgets.sessions_panel import SessionsPanel
 
     panel = SessionsPanel()
     panel.refresh(session)
@@ -501,8 +501,8 @@ def test_side_panel_tabs_switch_with_ctrl_digit_keys(qapp, manager, genomes):
     from PySide6.QtCore import QPointF
     from PySide6.QtGui import QKeySequence, QWheelEvent
 
-    from genomebrowser.widgets.genome_navigator import RAIL_PAGE_KEYS, RAIL_PAGES
-    from genomebrowser.widgets.help_dialogs import SHORTCUTS
+    from editbrowser.widgets.genome_navigator import RAIL_PAGE_KEYS, RAIL_PAGES
+    from editbrowser.widgets.help_dialogs import SHORTCUTS
 
     a, _b, _c = genomes
     assert manager.open_path(a)
@@ -557,7 +557,7 @@ def test_sequence_search_does_not_stop_the_side_panel_getting_narrower(qapp, man
     """Find in Sequence (bases) shows Mismatches, Both strands and Save BED in a row;
     the row wraps instead of setting the panel's minimum width, so the panel can
     still be dragged narrow in that tab (it could not be before)."""
-    from genomebrowser.widgets.genome_navigator import FIND_SEQUENCE
+    from editbrowser.widgets.genome_navigator import FIND_SEQUENCE
 
     a, b, _c = genomes
     assert manager.open_path(a)

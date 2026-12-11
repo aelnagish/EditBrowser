@@ -5,7 +5,7 @@ import random
 import numpy as np
 import pytest
 
-from genomebrowser.backends import modbases as mb
+from editbrowser.backends import modbases as mb
 
 pysam = pytest.importorskip("pysam")
 COMP = {"A": "T", "C": "G", "G": "C", "T": "A"}

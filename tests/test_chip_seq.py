@@ -9,10 +9,10 @@ import numpy as np
 import pytest
 from PySide6.QtCore import QPointF
 
-from genomebrowser.backends import genome_tracks as gt
-from genomebrowser.backends import peaks as pk
-from genomebrowser.widgets import contig_view as cv
-from genomebrowser.widgets import signal_extras as sx
+from editbrowser.backends import genome_tracks as gt
+from editbrowser.backends import peaks as pk
+from editbrowser.widgets import contig_view as cv
+from editbrowser.widgets import signal_extras as sx
 from tests.test_genome_tracks_view import _wait_tracks
 
 NARROW = ("chr1\t100\t400\tpeak_1\t50\t.\t5.5\t12.3\t9.1\t150\n"
@@ -36,7 +36,7 @@ def test_peak_files_are_known_by_name(tmp_path, name, expected):
 
 
 def test_narrowpeak_reads_values_summits_and_hover_rows(tmp_path):
-    from genomebrowser.backends import alignment_style as style
+    from editbrowser.backends import alignment_style as style
 
     f = tmp_path / "s_peaks.narrowPeak"
     f.write_text("track name=x\n" + NARROW)
@@ -103,7 +103,7 @@ def test_broken_peak_file_gives_a_track_error(tmp_path):
 def test_shaded_colour_runs_from_light_to_full():
     from PySide6.QtGui import QColor
 
-    from genomebrowser.backends.genome_tracks import TrackItem
+    from editbrowser.backends.genome_tracks import TrackItem
 
     base, col = QColor("#ffffff"), QColor("#000000")
     weak = sx.shaded(col, TrackItem(0, 1, info={"_shade": 0.0}), base)
@@ -112,7 +112,7 @@ def test_shaded_colour_runs_from_light_to_full():
 
 
 def test_peak_colour_follows_the_colour_scheme():
-    from genomebrowser.ui import palette
+    from editbrowser.ui import palette
 
     old = palette.current()
     try:

@@ -1,9 +1,9 @@
-"""Time each BAM stage of GenomeBrowser on a deep tile (pure Python path)."""
+"""Time each BAM stage of EditBrowser on a deep tile (pure Python path)."""
 import sys, time
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import numpy as np, pysam
-from genomebrowser.backends import genome_tracks as gt
+from editbrowser.backends import genome_tracks as gt
 bam_path = Path(sys.argv[1])
 ref = "".join(l.strip() for l in open(bam_path.parent / "g.fa") if not l.startswith(">"))
 tr = gt.IndexedBamTrack(bam_path)

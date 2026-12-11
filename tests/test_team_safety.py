@@ -143,13 +143,13 @@ def test_health_check_and_the_whole_file_write(tmp_path):
     assert "missing" in check_file(tmp_path / "gone.gvcs")
 
 
-# -- two curators in GenomeBrowser ---------------------------------------------------
+# -- two curators in EditBrowser ---------------------------------------------------
 
 
 def _team(qapp, tmp_path, monkeypatch):
     """Bob (manager) and Alice (curator) share a team; returns their editors and a
     list of what the app said."""
-    from genomebrowser.widgets import team_safety, team_ui
+    from editbrowser.widgets import team_safety, team_ui
 
     said = []
     monkeypatch.setattr(team_ui.QInputDialog, "getInt", lambda *a, **k: (0, True))
@@ -194,7 +194,7 @@ def _team(qapp, tmp_path, monkeypatch):
 
 
 def test_safe_sync_preview_undo_and_protected_genes(qapp, tmp_path, monkeypatch):
-    from genomebrowser.widgets import team_safety
+    from editbrowser.widgets import team_safety
 
     g, a, said, _texts, _keep = _team(qapp, tmp_path, monkeypatch)
     t, at = g.track(), a.track()
@@ -269,7 +269,7 @@ def test_safe_sync_preview_undo_and_protected_genes(qapp, tmp_path, monkeypatch)
 def test_sync_shows_a_managers_words_even_with_no_gene_changes(qapp, tmp_path, monkeypatch):
     """qian 2026-11-25: after confirming genes, Sync showed no window. Managers' words
     (confirm, return, taken back) going out or coming in now open the preview too."""
-    from genomebrowser.widgets import team_safety
+    from editbrowser.widgets import team_safety
 
     g, a, said, _texts, _keep = _team(qapp, tmp_path, monkeypatch)
     t, at = g.track(), a.track()
@@ -299,7 +299,7 @@ def test_sync_shows_a_managers_words_even_with_no_gene_changes(qapp, tmp_path, m
     assert g.team.sync_preview(repo)["words_out"] == [("g1", "confirm taken back")]
 
 def test_named_versions_and_confirmations_in_gff3(qapp, tmp_path, monkeypatch):
-    from genomebrowser.widgets import team_ui
+    from editbrowser.widgets import team_ui
 
     g, a, said, texts, keep = _team(qapp, tmp_path, monkeypatch)
     t = g.track()
@@ -326,7 +326,7 @@ def test_named_versions_and_confirmations_in_gff3(qapp, tmp_path, monkeypatch):
     # Bob changes g3 later, then brings the named version back
     from PySide6.QtWidgets import QDialog
 
-    from genomebrowser.widgets import team_safety as ts
+    from editbrowser.widgets import team_safety as ts
 
     monkeypatch.setattr(ts.RestorePreviewDialog, "exec",
                         lambda self: QDialog.DialogCode.Accepted)
@@ -336,7 +336,7 @@ def test_named_versions_and_confirmations_in_gff3(qapp, tmp_path, monkeypatch):
     assert g.track().doc.find("t3")[1].exons == [(1999, 2600)]
 
     # a new team from the exported file: g1 is confirmed again, by Bob
-    from genomebrowser.widgets import team_safety
+    from editbrowser.widgets import team_safety
 
     (tmp_path / "next").mkdir()
     (tmp_path / "next" / "ann.gff3").write_text(text)
@@ -350,8 +350,8 @@ def test_named_versions_and_confirmations_in_gff3(qapp, tmp_path, monkeypatch):
 def test_switching_name_is_asked_once_and_shown_to_everyone(qapp, tmp_path, monkeypatch):
     from PySide6.QtWidgets import QMessageBox
 
-    from genomebrowser.widgets import team_panel as tp
-    from genomebrowser.widgets import team_ui
+    from editbrowser.widgets import team_panel as tp
+    from editbrowser.widgets import team_ui
 
     g, a, said, _texts, _keep = _team(qapp, tmp_path, monkeypatch)
     folder = g.team.folder(g.team.repo(g.track()))
@@ -381,7 +381,7 @@ def test_switching_name_is_asked_once_and_shown_to_everyone(qapp, tmp_path, monk
 def test_restore_the_whole_team_to_a_point_and_back(qapp, tmp_path, monkeypatch):
     from PySide6.QtWidgets import QDialog
 
-    from genomebrowser.widgets import team_safety as ts
+    from editbrowser.widgets import team_safety as ts
 
     g, a, said, _texts, _keep = _team(qapp, tmp_path, monkeypatch)
     t, at = g.track(), a.track()
@@ -431,7 +431,7 @@ def test_a_synced_row_with_no_point_takes_blocks_from_the_point_before(
     never leaving blocks as they are now while genes go back."""
     from PySide6.QtWidgets import QDialog
 
-    from genomebrowser.widgets import team_safety as ts
+    from editbrowser.widgets import team_safety as ts
 
     g, a, said, _texts, _keep = _team(qapp, tmp_path, monkeypatch)
     t = g.track()
@@ -470,7 +470,7 @@ def test_one_window_edits_a_copy_and_own_pushes_are_no_news(qapp, tmp_path, monk
     repo = g.team.repo(t)
     mark = g.team._edit_mark(t.path)
     assert mark.is_file()                          # this window edits the copy
-    # another GenomeBrowser (a live process on this computer) holds a second file
+    # another EditBrowser (a live process on this computer) holds a second file
     other = tmp_path / "other.gff3"
     other.write_text(GFF)
     proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
@@ -480,7 +480,7 @@ def test_one_window_edits_a_copy_and_own_pushes_are_no_news(qapp, tmp_path, monk
         g.team._edit_mark(other).write_text(json.dumps(
             {"pid": proc.pid, "host": socket.gethostname()}))
         assert not g.team.claim_edit(other)
-        assert "another GenomeBrowser" in said[-1]
+        assert "another EditBrowser" in said[-1]
     finally:
         proc.kill()
         proc.wait()
@@ -508,7 +508,7 @@ def test_a_lock_left_by_a_crash_here_is_free_and_conflicted_copies_are_found(tmp
 
     folder = _folder(tmp_path)
     proc = subprocess.Popen([sys.executable, "-c", "pass"])
-    proc.wait()                                    # a GenomeBrowser that has ended
+    proc.wait()                                    # a EditBrowser that has ended
     folder.lock_path.write_text(json.dumps(
         {"name": "Alice", "token": "t", "pid": proc.pid, "machine": socket.gethostname()}))
     assert folder.lock_holder() is None and folder.try_lock("Bob")
@@ -537,7 +537,7 @@ def test_sync_moves_conflicted_copies_out_of_the_way(qapp, tmp_path, monkeypatch
 def test_join_window_shows_both_places_and_checks_them(qapp, tmp_path, monkeypatch):
     """Join (qian 2026-11-24): one window with the shared file and your own folder,
     each explained; Continue only when both are right; the shared file is only read."""
-    from genomebrowser.widgets import team_ui
+    from editbrowser.widgets import team_ui
 
     bob, alice, _said, _texts, _w = _team(qapp, tmp_path, monkeypatch)
     shared = bob.team.repo().remote
@@ -596,7 +596,7 @@ def test_genes_and_numbers_move_only_with_sync(qapp, tmp_path, monkeypatch):
 def test_start_window_asks_where_the_shared_file_goes(qapp, tmp_path, monkeypatch):
     """qian 2026-11-24: Start a team project sets the shared folder in its own window
     (path, Browse…, what it is for), with no folder window popping up after it."""
-    from genomebrowser.widgets import team_ui
+    from editbrowser.widgets import team_ui
 
     monkeypatch.setattr(team_ui.QSettings, "value", lambda *a, **k: "")
     own = tmp_path / "mine"
@@ -631,7 +631,7 @@ def test_the_shared_file_can_be_moved_later(qapp, tmp_path, monkeypatch):
     Find it… points your copy (and Sync) to its new place."""
     import shutil
 
-    from genomebrowser.widgets import team_ui
+    from editbrowser.widgets import team_ui
 
     g, a, said, _texts, _keep = _team(qapp, tmp_path, monkeypatch)
     repo, arepo = g.team.repo(g.track()), a.team.repo(a.track())
@@ -668,7 +668,7 @@ def test_the_shared_file_can_be_moved_later(qapp, tmp_path, monkeypatch):
 def test_a_deleted_shared_file_is_made_again_from_my_copy(qapp, tmp_path, monkeypatch):
     """qian 2026-11-24: the shared team file was deleted. Sync offers Make a new one
     from my copy…: genes, teammates' work as last synced and the team's records."""
-    from genomebrowser.widgets import team_ui
+    from editbrowser.widgets import team_ui
 
     g, a, said, _texts, _keep = _team(qapp, tmp_path, monkeypatch)
     repo, arepo = g.team.repo(g.track()), a.team.repo(a.track())
@@ -706,7 +706,7 @@ def test_track_labels_name_the_curator_unless_it_is_their_block(qapp, tmp_path, 
     curator holds the gene's block; Two versions name both curators."""
     from types import SimpleNamespace
 
-    from genomebrowser.widgets import genome_tracks_view as tv
+    from editbrowser.widgets import genome_tracks_view as tv
 
     g, _a, said, _texts, _keep = _team(qapp, tmp_path, monkeypatch)
     t = g.track()
@@ -739,7 +739,7 @@ def test_team_windows_name_a_gene_by_its_transcripts():
     ("maker-…-mRNA-1"); team windows show the transcripts' names, as the track does."""
     from types import SimpleNamespace as NS
 
-    from genomebrowser.widgets.team_safety import gene_label
+    from editbrowser.widgets.team_safety import gene_label
 
     tr = NS(name="BLGH_02316-mRNA-1", id="t1")
     g = NS(name="maker-scaffold_6-augustus-gene-51.43-mRNA-1", id="g1", transcripts=[tr])
@@ -753,7 +753,7 @@ def test_team_windows_name_a_gene_by_its_transcripts():
 def test_history_says_what_a_sync_shared(qapp, tmp_path, monkeypatch):
     """qian 2026-11-26: a Sync row in History says what its genes became
     ("1 gene (1 modification)"), not only how many."""
-    from genomebrowser.widgets.team_ui import _share_size
+    from editbrowser.widgets.team_ui import _share_size
 
     g, _a, said, _texts, _keep = _team(qapp, tmp_path, monkeypatch)
     t = g.track()
@@ -774,7 +774,7 @@ def test_history_says_what_a_sync_shared(qapp, tmp_path, monkeypatch):
 def test_history_shows_the_genes_of_each_sync(qapp, tmp_path, monkeypatch):
     """qian 2026-11-26: a Sync row recorded without kinds (an older app) still gets
     them, and its details list the genes that Sync shared."""
-    from genomebrowser.widgets.team_ui import HistoryDialog
+    from editbrowser.widgets.team_ui import HistoryDialog
 
     g, _a, said, _texts, _keep = _team(qapp, tmp_path, monkeypatch)
     t = g.track()
@@ -814,7 +814,7 @@ def test_history_lists_each_gene_changed_since_the_last_sync(qapp, tmp_path, mon
     """qian 2026-11-26: History shows every gene changed since the last Sync, one row
     each, and one of them can be put back alone; GFF3 escapes show plain."""
     from genome_vcs import diff as vdiff
-    from genomebrowser.widgets.team_ui import HistoryDialog, PendingChange, pending_changes
+    from editbrowser.widgets.team_ui import HistoryDialog, PendingChange, pending_changes
 
     g, _a, said, _texts, _keep = _team(qapp, tmp_path, monkeypatch)
     t = g.track()
@@ -850,8 +850,8 @@ def test_history_lists_each_gene_changed_since_the_last_sync(qapp, tmp_path, mon
 def test_pending_edits_in_the_save_points_own_second(qapp, tmp_path, monkeypatch):
     """Journal and save point times are whole seconds: an edit in the save point's
     own second counts unless the save point already holds it (was flaky)."""
-    from genomebrowser.widgets import team_ui
-    from genomebrowser.widgets.team_ui import pending_changes
+    from editbrowser.widgets import team_ui
+    from editbrowser.widgets.team_ui import pending_changes
 
     g, _a, said, _texts, _keep = _team(qapp, tmp_path, monkeypatch)
     t = g.track()
@@ -875,7 +875,7 @@ def test_pending_edits_in_the_save_points_own_second(qapp, tmp_path, monkeypatch
 def test_restore_says_what_it_takes_back_and_can_be_taken_back(qapp, tmp_path, monkeypatch):
     """qian 2026-11-26: Restore is not Undo. It names the later changes it takes back,
     and the restore's row says which point brings them back."""
-    from genomebrowser.widgets.team_ui import HistoryDialog
+    from editbrowser.widgets.team_ui import HistoryDialog
 
     g, _a, said, _texts, _keep = _team(qapp, tmp_path, monkeypatch)
     t = g.track()
@@ -933,7 +933,7 @@ def test_a_sync_with_nothing_to_do_says_so(qapp, tmp_path, monkeypatch):
 def test_sync_window_keeps_a_gene_on_one_row():
     """qian 2026-11-26: the same transcript together: "changed, confirmed" on one
     row, genes in the order of their names."""
-    from genomebrowser.widgets.team_safety import group_rows
+    from editbrowser.widgets.team_safety import group_rows
 
     names = {"g29": "BLGH_02329-mRNA-1", "g28": "BLGH_02328-mRNA-1",
              "g80": "BLGH_02480-mRNA-1"}
@@ -949,7 +949,7 @@ def test_sync_window_names_transcripts_first_and_both_on_one_row():
     you and a teammate is one row, not two; the conflict copy is not named."""
     from types import SimpleNamespace as NS
 
-    from genomebrowser.widgets.team_safety import gene_title, join_both
+    from editbrowser.widgets.team_safety import gene_title, join_both
 
     g = NS(id="g80", name="bghG0000520", transcripts=[
         NS(id="t1", name="BLGH_02480-mRNA-1"), NS(id="t1.Jiangzhao",
@@ -984,7 +984,7 @@ def test_history_draws_a_restore_as_a_jump(qapp, tmp_path, monkeypatch):
     """qian 2026-11-26: a restore jumps back to its point (dashed line, the point
     tinted when the restore row is picked), the rows it took back are greyed, and
     each dot has its member's colour."""
-    from genomebrowser.widgets.team_ui import DOT_ROLE, JUMP_ROLE, HistoryDialog
+    from editbrowser.widgets.team_ui import DOT_ROLE, JUMP_ROLE, HistoryDialog
 
     g, _a, said, _texts, _keep = _team(qapp, tmp_path, monkeypatch)
     t = g.track()
@@ -1031,7 +1031,7 @@ def test_history_draws_a_restore_as_a_jump(qapp, tmp_path, monkeypatch):
 def test_history_draws_the_path_and_shows_ids(qapp, tmp_path, monkeypatch):
     """qian 2026-11-26: History shows each save point's ID and the path of the
     Syncs like a git tree (Bob's and Alice's lines meet at a Sync)."""
-    from genomebrowser.widgets.team_ui import GRAPH_ROLE, HistoryDialog, pending_changes
+    from editbrowser.widgets.team_ui import GRAPH_ROLE, HistoryDialog, pending_changes
 
     g, a, said, _texts, _keep = _team(qapp, tmp_path, monkeypatch)
     t, at = g.track(), a.track()
@@ -1067,7 +1067,7 @@ def test_one_name_on_two_computers_shows_a_red_sign(qapp, tmp_path, monkeypatch)
     name (Team panel header and Members), with which computer and what to do."""
     import datetime as dt
 
-    from genomebrowser.widgets import team_ui
+    from editbrowser.widgets import team_ui
 
     g, _a, said, _texts, _keep = _team(qapp, tmp_path, monkeypatch)
     assert g.team.sync(), said

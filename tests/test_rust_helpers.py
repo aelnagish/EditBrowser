@@ -1,4 +1,4 @@
-"""The compiled helpers (``rust/``, module ``genomebrowser_rs``), which GenomeBrowser needs,
+"""The compiled helpers (``rust/``, module ``editbrowser_rs``), which EditBrowser needs,
 against pysam and plain reference code: every result must be the same."""
 
 from __future__ import annotations
@@ -10,11 +10,11 @@ import random
 import numpy as np
 import pytest
 
-from genomebrowser.backends import alignment_style as style
-from genomebrowser.backends import genome_tracks as gt
+from editbrowser.backends import alignment_style as style
+from editbrowser.backends import genome_tracks as gt
 
 pysam = pytest.importorskip("pysam")
-import genomebrowser_rs as rs  # GenomeBrowser does not run without it
+import editbrowser_rs as rs  # EditBrowser does not run without it
 
 L = 60_000
 RL = 100
@@ -447,7 +447,7 @@ def test_a_bam_is_never_read_with_pysam(data):
 
 
 def test_without_the_helpers_bams_cannot_open(data, monkeypatch, capsys):
-    from genomebrowser import cli
+    from editbrowser import cli
 
     _d, _ref, bam = data
     monkeypatch.setattr(gt, "_RS", None)
@@ -457,12 +457,12 @@ def test_without_the_helpers_bams_cannot_open(data, monkeypatch, capsys):
     with pytest.raises(gt.TrackError, match="rust/build.sh"):
         gt.pack_rows(np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64))
     assert cli.main([]) == 1
-    assert "genomebrowser_rs" in capsys.readouterr().err
+    assert "editbrowser_rs" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("dpr", [1.0, 2.0])
 def test_compiled_bar_filling_gives_the_same_pixels_as_qt(qapp, dpr):
-    """Read bars, mismatches and insertion ticks are filled by genomebrowser_rs: pixel
+    """Read bars, mismatches and insertion ticks are filled by editbrowser_rs: pixel
     for pixel what QPainter.drawRects gives (rounding at half pixels, see-through
     colours, edges past the image), so pictures look exactly as before."""
     import random
@@ -471,7 +471,7 @@ def test_compiled_bar_filling_gives_the_same_pixels_as_qt(qapp, dpr):
     from PySide6.QtCore import QRectF, Qt
     from PySide6.QtGui import QColor, QImage, QPainter
 
-    from genomebrowser.widgets.genome_tracks_view import _fill_rects_fast
+    from editbrowser.widgets.genome_tracks_view import _fill_rects_fast
 
     rnd = random.Random(7)
     np.random.seed(7)
@@ -512,7 +512,7 @@ def test_compiled_bar_filling_gives_the_same_pixels_as_qt(qapp, dpr):
 def test_insertion_marks_merge_the_same_compiled_or_not(monkeypatch):
     import numpy as np
 
-    from genomebrowser.widgets import genome_tracks_view as v
+    from editbrowser.widgets import genome_tracks_view as v
 
     rng = np.random.default_rng(3)
     n = 400
@@ -538,9 +538,9 @@ def test_read_marks_match_the_python_ones_read_by_read(tmp_path):
     import numpy as np
 
     pysam = pytest.importorskip("pysam")
-    from genomebrowser.backends import alignment_style as style
-    from genomebrowser.backends import genome_tracks as gt
-    from genomebrowser.widgets import genome_tracks_view as gv
+    from editbrowser.backends import alignment_style as style
+    from editbrowser.backends import genome_tracks as gt
+    from editbrowser.widgets import genome_tracks_view as gv
 
     rnd = random.Random(7)
     L = 20_000
@@ -629,7 +629,7 @@ def test_tile_reads_become_objects_only_when_asked_and_give_junctions(tmp_path):
     records (the same as ``item_junctions`` read by read)."""
     import numpy as np
 
-    from genomebrowser.backends import genome_tracks as gt
+    from editbrowser.backends import genome_tracks as gt
 
     lines = ["@SQ\tSN:c1\tLN:60000"]
     for n in range(400):

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 
 def test_marked_before_shows_the_warning_sign(qapp, tmp_path):
-    from genomebrowser.widgets import gene_editor as ge
+    from editbrowser.widgets import gene_editor as ge
     from tests import test_team as tt
 
     gff = tt.GFF.replace("ID=t2;Parent=g2",

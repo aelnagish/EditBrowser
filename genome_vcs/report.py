@@ -7,7 +7,7 @@ and the note that came with it (a status change carries who approved it; a manag
 word carries its note). Rows can be read by transcript (gene -> transcript -> changes)
 or by position (chromosome, then start).
 
-It knows nothing about Qt: the GenomeBrowser window (widgets/curation_report.py) shows
+It knows nothing about Qt: the EditBrowser window (widgets/curation_report.py) shows
 it, and ``to_tsv`` / ``to_html`` write it as files.
 """
 

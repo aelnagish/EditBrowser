@@ -9,8 +9,8 @@ import numpy as np
 import pytest
 from PySide6.QtCore import QPointF
 
-from genomebrowser.backends import genome_tracks as gt
-from genomebrowser.backends import maf_align as ma
+from editbrowser.backends import genome_tracks as gt
+from editbrowser.backends import maf_align as ma
 from tests.test_genome_tracks_view import _wait_tracks
 
 # reference scaffold_6 (row 1), spB aligned with a mismatch, a deletion and an
@@ -156,8 +156,8 @@ def maf_genome(tmp_path):
 
 
 def test_maf_track_in_the_browser(qapp, maf_genome):
-    from genomebrowser.widgets import contig_view as cv
-    from genomebrowser.widgets import maf_view
+    from editbrowser.widgets import contig_view as cv
+    from editbrowser.widgets import maf_view
 
     session = gt.session_path_for(maf_genome)
     gt.write_session(session, maf_genome, [{"path": str(maf_genome.parent / "a.maf")}])

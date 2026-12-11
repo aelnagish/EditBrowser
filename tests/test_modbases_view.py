@@ -9,10 +9,10 @@ import pytest
 pysam = pytest.importorskip("pysam")
 pytest.importorskip("PySide6")
 
-from genomebrowser.backends import genome_tracks as gt  # noqa: E402
-from genomebrowser.backends import modbases as mb  # noqa: E402
-from genomebrowser.widgets import contig_view as cv  # noqa: E402
-from genomebrowser.widgets import genome_tracks_view as gv  # noqa: E402
+from editbrowser.backends import genome_tracks as gt  # noqa: E402
+from editbrowser.backends import modbases as mb  # noqa: E402
+from editbrowser.widgets import contig_view as cv  # noqa: E402
+from editbrowser.widgets import genome_tracks_view as gv  # noqa: E402
 
 COMP = {"A": "T", "C": "G", "G": "C", "T": "A"}
 RNG = random.Random(21)

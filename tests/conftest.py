@@ -1,4 +1,4 @@
-"""Shared pytest fixtures for GenomeBrowser tests."""
+"""Shared pytest fixtures for EditBrowser tests."""
 
 from __future__ import annotations
 
@@ -41,7 +41,7 @@ def _rail_starts_on_browse(_own_settings):
     front is remembered between runs of the app)."""
     from PySide6.QtCore import QSettings
 
-    from genomebrowser.widgets.genome_navigator import RAIL_FOLDED_KEY, RAIL_PAGE_KEY
+    from editbrowser.widgets.genome_navigator import RAIL_FOLDED_KEY, RAIL_PAGE_KEY
 
     for key in (RAIL_PAGE_KEY, RAIL_FOLDED_KEY):
         QSettings().remove(key)
@@ -75,16 +75,16 @@ def _message_boxes_never_wait(monkeypatch):
 def _team_windows_never_wait(monkeypatch):
     """The Sync preview and the name window would wait for a click offscreen: Sync
     goes ahead, and the name comes from QInputDialog (which tests patch)."""
-    from genomebrowser.widgets import team_safety as ts
+    from editbrowser.widgets import team_safety as ts
 
     monkeypatch.setattr(ts.TeamSafety, "ask_sync_preview", lambda self, info: True)
     # "Take block K?" after an edit in a free block: Not now (qian 2026-11-26)
-    from genomebrowser.widgets.team_ui import TeamMenu
+    from editbrowser.widgets.team_ui import TeamMenu
 
     monkeypatch.setattr(TeamMenu, "ask_take_block", lambda self, gene, k: False)
 
     # the name window goes through QInputDialog here, which tests patch
-    from genomebrowser.widgets import team_ui
+    from editbrowser.widgets import team_ui
 
     def name_window(owner, *, title="", subtitle="", names=None, last="", **_k):
         if names:

@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from genomebrowser.backends import genome_tracks as gt
+from editbrowser.backends import genome_tracks as gt
 
 
 def _item(s, e, **kw):
@@ -858,7 +858,7 @@ def test_bam_junctions_of_a_window_match_a_fresh_count(tmp_path):
 def test_quiet_gc_leaves_full_collections_to_idle_moments():
     import gc
 
-    from genomebrowser.ui import gc_tuning
+    from editbrowser.ui import gc_tuning
 
     old = gc.get_threshold()
     try:
@@ -899,7 +899,7 @@ def test_coverage_bigwig_matches_the_reads_and_opens_as_a_track(tmp_path):
 
 
 def test_coverage_bigwig_written_without_pybigwig_is_the_same(tmp_path, monkeypatch):
-    from genomebrowser.backends import bigwig_io
+    from editbrowser.backends import bigwig_io
 
     bam = _spliced_bam(tmp_path)
     gt.build_bam_coverage(bam, bin_size=100)
@@ -931,7 +931,7 @@ def test_old_rvcov_cache_is_still_read(tmp_path):
 def test_bigwig_io_reads_files_from_pybigwig(tmp_path):
     """The built-in reader gives the same maxima as the stored values."""
     pbw = pytest.importorskip("pyBigWig")
-    from genomebrowser.backends.bigwig_io import open_bigwig
+    from editbrowser.backends.bigwig_io import open_bigwig
 
     p = tmp_path / "x.bw"
     w = pbw.open(str(p), "w")
@@ -982,7 +982,7 @@ def test_read_track_without_coverage_or_junctions_still_loads(tmp_path):
 
 
 def test_bigwig_track_reads_without_pybigwig_and_keeps_negative_values(tmp_path):
-    from genomebrowser.backends.bigwig_io import write_bigwig
+    from editbrowser.backends.bigwig_io import write_bigwig
 
     p = tmp_path / "x_rv.bw"
     write_bigwig(p, [("chr1", 1000)], {"chr1": np.array([0, 2, -3, 0] * 25, dtype=np.float32)}, 10)
@@ -991,6 +991,32 @@ def test_bigwig_track_reads_without_pybigwig_and_keeps_negative_values(tmp_path)
     got = t.signal("chr1", 0, 40, 4)
     assert got[1] == 2 and got[2] == -3 and got[0] == 0
     assert np.isnan(t.signal("chr1", 990, 1010, 2)[1])      # past the end: no data
+
+
+def test_gc_percent_bigwig_shows_the_mean_when_zoomed_out(tmp_path):
+    """A GC percent bigWig holds one value per 5 bases (0, 20 ... 100 %): nearly every
+    column of a wide view holds a 100 % window, so the highest value per column
+    filled the whole track black. Its columns now show the mean (each base once);
+    other bigWigs keep the highest value (coverage peaks), and either can be chosen."""
+    from editbrowser.backends.bigwig_io import write_bigwig
+
+    rng = np.random.default_rng(3)
+    vals = rng.binomial(5, 0.4, 20_000).astype(np.float32) * 20      # 100 kb
+    p = tmp_path / "gc5Base.bw"
+    write_bigwig(p, [("chr1", 100_000)], {"chr1": vals}, 5)
+    t = gt.open_track(p)
+    assert t.summary() == "mean"
+    wide = t.signal("chr1", 0, 100_000, 50)
+    assert np.all(wide < 60) and np.all(wide > 20)
+    per_base = np.repeat(vals, 5)
+    assert np.allclose(wide, per_base.reshape(50, -1).mean(axis=1), atol=0.01)
+    close = t.signal("chr1", 1000, 1040, 40)                       # 1 base a column
+    assert np.array_equal(close, per_base[1000:1040])
+    t.settings["summary"] = "max"
+    assert np.mean(t.signal("chr1", 0, 100_000, 50) >= 80) > 0.9   # the old look
+    other = tmp_path / "chip.bw"
+    write_bigwig(other, [("chr1", 100_000)], {"chr1": vals}, 5)
+    assert gt.open_track(other).summary() == "max"
 
 
 def test_early_bam_bw_name_is_still_read_and_replaced(tmp_path):
@@ -1135,7 +1161,7 @@ def _rows_at(t, s, e):
 def _fixed_track(bam, pairs=False):
     import time
 
-    from genomebrowser.backends import alignment_style as style
+    from editbrowser.backends import alignment_style as style
 
     t = gt.IndexedBamTrack(bam)
     t.set_pairs(pairs)

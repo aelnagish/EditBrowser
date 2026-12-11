@@ -1,4 +1,4 @@
-//! BAM reading for GenomeBrowser: header, region scans, tile decoding with the
+//! BAM reading for EditBrowser: header, region scans, tile decoding with the
 //! same sampling rule as the Python reader, and coverage / junction scans.
 
 use std::io;

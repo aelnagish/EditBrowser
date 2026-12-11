@@ -11,10 +11,10 @@ from PySide6.QtCore import QEvent, QPointF, Qt
 from PySide6.QtGui import QColor, QGuiApplication, QMouseEvent, QPainter
 from PySide6.QtWidgets import QInputDialog, QMenu, QPushButton
 
-from genomebrowser.backends import gene_models as gm
-from genomebrowser.backends import genome_tracks as gt
-from genomebrowser.widgets import contig_view as cv
-from genomebrowser.widgets import gene_editor
+from editbrowser.backends import gene_models as gm
+from editbrowser.backends import genome_tracks as gt
+from editbrowser.widgets import contig_view as cv
+from editbrowser.widgets import gene_editor
 
 
 def _wait(qapp, panel, n, timeout=10.0):
@@ -392,7 +392,7 @@ def test_shortcut_keys_are_set(browser):
 
 
 def test_window_has_one_curation_menu(qapp, browser, tmp_path):
-    from genomebrowser.widgets.genome_browser_window import GenomeBrowserWindow
+    from editbrowser.widgets.genome_browser_window import GenomeBrowserWindow
 
     win = GenomeBrowserWindow(tmp_path / "g.fa_browser.rvgb", tmp_path / "g.fa")
     # Genes and Curation in one menu (qian 2026-11-29), where Genes was
@@ -825,7 +825,7 @@ def test_exon_edge_cursor_beats_track_height_latch(qapp, browser):
 def test_exon_edge_cursor_over_lower_tracks(qapp, browser, tmp_path):
     """Green guides cross every track, but the left-right cursor shows only where
     the edge can be dragged: over another track it stays the plain arrow."""
-    from genomebrowser.widgets.genome_tracks_view import _is_gene_edit
+    from editbrowser.widgets.genome_tracks_view import _is_gene_edit
 
     c = browser.canvas
     t = _track(browser)
@@ -1008,7 +1008,7 @@ def test_add_exon_where_the_mouse_is(browser, monkeypatch):
 
 
 def test_split_exon_finds_splice_sites_or_cuts_plainly(qapp, tmp_path):
-    from genomebrowser.widgets import contig_view as cv
+    from editbrowser.widgets import contig_view as cv
 
     seq = list("C" * 3000)
     seq[1100:1102] = "GT"
@@ -1500,7 +1500,7 @@ def test_canonical_edges_are_green_through_the_tracks(qapp, browser, tmp_path, m
 def test_green_match_marks_only_when_zoomed_in(qapp, browser, tmp_path, monkeypatch):
     from PySide6.QtGui import QPainter
 
-    from genomebrowser.widgets import genome_tracks_view as gtv
+    from editbrowser.widgets import genome_tracks_view as gtv
 
     c = browser.canvas
     t = _track(browser)
@@ -1760,7 +1760,7 @@ def test_shift_click_selects_a_range_of_transcripts(browser):
 
 def test_assemble_isoforms_reads_from_the_chosen_mapping_tracks(qapp, browser, tmp_path,
                                                                 monkeypatch):
-    from genomebrowser.widgets import gene_editor as ge
+    from editbrowser.widgets import gene_editor as ge
 
     c = browser.canvas
     t = _track(browser)
@@ -1804,7 +1804,7 @@ def test_assemble_isoforms_reads_from_the_chosen_mapping_tracks(qapp, browser, t
 
 
 def test_isoform_dialog_shift_click_ticks_a_range(qapp):
-    from genomebrowser.widgets import gene_editor as ge
+    from editbrowser.widgets import gene_editor as ge
 
     found = [gm.IsoformCandidate("exon skipping", f"e{k}", [(0, 10), (50, 60)], 5, "t",
                                  "+", (10, 50)) for k in range(5)]
@@ -1827,7 +1827,7 @@ def test_isoform_dialog_shift_click_ticks_a_range(qapp):
 def test_isoform_dialog_checks_column(qapp):
     """Each predicted isoform gets a clicked transcript's checks: splice sites and
     intron reads, ✓ when all pass, the first problem (and how many more) otherwise."""
-    from genomebrowser.widgets import gene_editor as ge
+    from editbrowser.widgets import gene_editor as ge
 
     ref = "A" * 10 + "GT" + "A" * 36 + "AG" + "A" * 10 + "GC" + "A" * 26 + "AC" + "A" * 20
     fetch = lambda s, e: ref[s:e]
@@ -1869,7 +1869,7 @@ def test_transcripts_are_drawn_in_name_order(browser):
 
 
 def test_assemble_isoforms_from_the_gene_bar(qapp, browser, tmp_path, monkeypatch):
-    from genomebrowser.widgets import gene_editor as ge
+    from editbrowser.widgets import gene_editor as ge
 
     c = browser.canvas
     t = _track(browser)
@@ -2046,7 +2046,7 @@ def test_card_isoform_row_counts_as_the_window_does(qapp, browser, tmp_path):
 def test_combined_isoforms_marks_the_source():
     import numpy as np
 
-    from genomebrowser.widgets import gene_editor as ge
+    from editbrowser.widgets import gene_editor as ge
 
     tr = gm.Transcript("t", "+", exons=[(0, 100), (200, 300), (400, 500)])
     g = gm.Gene("g", "c", transcripts=[tr])
@@ -2061,7 +2061,7 @@ def test_combined_isoforms_marks_the_source():
 
 
 def test_short_issue_for_reads_splicing_elsewhere():
-    from genomebrowser.widgets.gene_editor import short_issue
+    from editbrowser.widgets.gene_editor import short_issue
 
     assert short_issue("Intron 201–252 has weak read support: 2 reads, while 16 "
                        "splice 198–252") == "Intron: reads splice elsewhere"
@@ -2082,7 +2082,7 @@ def test_a_row_hover_card_goes_when_the_mouse_leaves_the_row(qapp):
     from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
     from PySide6.QtGui import QHelpEvent, QMouseEvent
     from PySide6.QtWidgets import QListWidget
-    from genomebrowser.widgets.track_item_popup import install_tooltip_cards
+    from editbrowser.widgets.track_item_popup import install_tooltip_cards
 
     cards = install_tooltip_cards(qapp)
     lst = QListWidget()
@@ -2130,8 +2130,8 @@ def test_clicking_an_intron_warning_widens_its_edge_lines(qapp, browser):
 
 
 def test_alternative_splice_sites_are_violet_not_red():
-    from genomebrowser.widgets.gene_editor import _KIND_COLOR, short_issue
-    from genomebrowser.widgets.gene_review import issue_kind
+    from editbrowser.widgets.gene_editor import _KIND_COLOR, short_issue
+    from editbrowser.widgets.gene_review import issue_kind
 
     gc = "Intron 101–200 is GC…AG, not GT…AG"
     at = "Intron 101–200 is AT…AC, not GT…AG"
@@ -2180,7 +2180,7 @@ def test_the_rename_window_is_wide_enough_for_a_long_id(qapp):
     from PySide6.QtCore import QTimer
     from PySide6.QtWidgets import QInputDialog
 
-    from genomebrowser.widgets.dialogs import InputDialog
+    from editbrowser.widgets.dialogs import InputDialog
 
     widths = []
 
@@ -2241,7 +2241,7 @@ def test_show_orfs_draws_them_hides_on_a_click_and_a_double_click_sets_the_cds(
     the CDS (one undoable edit)."""
     from PySide6.QtWidgets import QApplication
 
-    from genomebrowser.backends import gene_models as gm
+    from editbrowser.backends import gene_models as gm
 
     c = browser.canvas
     t = _track(browser)
@@ -2295,7 +2295,7 @@ def test_show_orfs_draws_them_hides_on_a_click_and_a_double_click_sets_the_cds(
 
 
 def test_find_orfs_one_per_stop_longest_first():
-    from genomebrowser.backends import gene_models as gm
+    from editbrowser.backends import gene_models as gm
 
     seq = "CC" + "ATG" + "AAA" * 3 + "ATG" + "CCC" * 2 + "TAA" + "G" + "ATG" + "GGG" * 6
     got = gm.find_orfs(seq, 2)
@@ -2338,7 +2338,7 @@ def test_te_overlap_on_the_card_and_its_threshold(qapp, browser, tmp_path, monke
               if x.info.get("_tid") == "t1")
     assert c._gene_flagged(t, it, support=None)
     assert "te" in t._flag_kinds["t1"]
-    from genomebrowser.widgets.gene_review import issue_kind
+    from editbrowser.widgets.gene_review import issue_kind
     assert issue_kind(rows[rows.index("Overlaps TE: 50% of exons (LTR/Copia)")]) == "te"
     monkeypatch.setattr(QInputDialog, "getInt", staticmethod(lambda *a, **k: (60, True)))
     p.ask_te_share()
@@ -2357,8 +2357,8 @@ def test_confirmed_names_green_and_alternative_site_lines_violet(qapp, browser, 
     """A confirmed gene's model says "· Confirmed" (not "· Approved"), and approved /
     confirmed names are green on the track and the card whatever the checks say; the
     guide lines of an alternative (□ GC-AG) splice site are violet, not red (qian)."""
-    from genomebrowser.ui import palette
-    from genomebrowser.widgets import genome_tracks_view as tv
+    from editbrowser.ui import palette
+    from editbrowser.widgets import genome_tracks_view as tv
 
     c = browser.canvas
     t = _track(browser)
@@ -2466,7 +2466,7 @@ def test_history_of_this_gene_lists_each_change_in_detail(qapp, browser):
     and when), read only: no Restore, Export or Report."""
     from PySide6.QtWidgets import QPushButton
 
-    from genomebrowser.widgets import gene_history as gh
+    from editbrowser.widgets import gene_history as gh
 
     e = browser.genes
     t = e.track()
@@ -2536,7 +2536,7 @@ def test_isoform_warning_counts_its_new_intron_not_the_whole_isoform(qapp):
     track does; the hover keeps the whole isoform's count."""
     import numpy as np
 
-    from genomebrowser.widgets import gene_editor as ge
+    from editbrowser.widgets import gene_editor as ge
 
     tr = gm.Transcript("t", "+", exons=[(0, 100), (200, 600)])
     g = gm.Gene("g", "c", transcripts=[tr])
@@ -2605,7 +2605,7 @@ def test_kept_intron_share_counts_reads_splicing_a_little_elsewhere():
     share counts every read splicing across the intron."""
     import numpy as np
 
-    from genomebrowser.widgets import gene_editor as ge
+    from editbrowser.widgets import gene_editor as ge
 
     tr = gm.Transcript("t", "-", exons=[(0, 100), (244, 600)])
     g = gm.Gene("g", "c", transcripts=[tr])

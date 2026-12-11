@@ -6,8 +6,8 @@ import pytest
 
 pytest.importorskip("PySide6")
 
-from genomebrowser.backends import tandem as td  # noqa: E402
-from genomebrowser.widgets import tandem_view as tv  # noqa: E402
+from editbrowser.backends import tandem as td  # noqa: E402
+from editbrowser.widgets import tandem_view as tv  # noqa: E402
 from tests.test_tandem import _mut, _rnd  # noqa: E402
 
 
@@ -81,8 +81,8 @@ def test_colour_runs_from_red_to_blue():
 
 
 def test_tools_menu_opens_it_on_the_selection(qapp, tmp_path):
-    from genomebrowser.app import WindowManager
-    from genomebrowser.widgets import analysis_tools as at
+    from editbrowser.app import WindowManager
+    from editbrowser.widgets import analysis_tools as at
 
     seq = _array()
     fa = tmp_path / "g.fa"

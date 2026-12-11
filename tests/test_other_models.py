@@ -2,7 +2,7 @@
 from the others easily): listed with how they differ, previewed on hover, put in place
 of the transcript (double-click) or added as an isoform (Alt+double-click), undoable."""
 
-from genomebrowser.backends import gene_models as gm
+from editbrowser.backends import gene_models as gm
 
 OTHER = (
     # two exons where the edit track's g2 has one: differs
@@ -34,7 +34,7 @@ def _setup(qapp, tmp_path):
     p._load_tracks([tmp_path / "p" / "helixer.gff3"])
     tt._wait(qapp, p, 3)
     # the user picks the tracks to compare (qian 2026-12-05): ticked here
-    from genomebrowser.backends import other_models as om
+    from editbrowser.backends import other_models as om
 
     src = next(x for x in p.canvas.tracks if x.path.name == "helixer.gff3")
     om.set_compared(src, True)
@@ -47,7 +47,7 @@ def _rows(panel):
 
 
 def test_difference_words():
-    from genomebrowser.backends import other_models as om
+    from editbrowser.backends import other_models as om
 
     t = gm.Transcript("t", "+", exons=[(0, 100), (200, 300), (400, 500)],
                       cds=[(50, 100), (200, 300), (400, 450)])
@@ -62,7 +62,7 @@ def test_difference_words():
 
 
 def test_card_lists_other_models_and_copies_them(qapp, tmp_path, monkeypatch):
-    from genomebrowser.backends import other_models as om
+    from editbrowser.backends import other_models as om
 
     p = _setup(qapp, tmp_path)
     # without reads nothing scores better: no rows (qian 2026-12-05: only better ones)
@@ -134,7 +134,7 @@ def test_right_click_in_track_offers_in_place_of_the_selected(qapp, tmp_path):
 
 
 def test_rank_recommends_the_model_the_reads_support():
-    from genomebrowser.backends import other_models as om
+    from editbrowser.backends import other_models as om
 
     # the transcript has intron 100-200 that no read shows; 85 reads splice 100-300
     t = gm.Transcript("t2", "+", exons=[(0, 100), (200, 400)])
@@ -159,7 +159,7 @@ def test_rank_recommends_the_model_the_reads_support():
 
 
 def test_problem_list_flags_a_better_model(qapp, tmp_path, monkeypatch):
-    from genomebrowser.widgets import gene_review
+    from editbrowser.widgets import gene_review
 
     p = _setup(qapp, tmp_path)
     ed = p.genes
@@ -177,7 +177,7 @@ def test_problem_list_flags_a_better_model(qapp, tmp_path, monkeypatch):
 def test_only_tracks_ticked_for_compare_are_used(qapp, tmp_path):
     from PySide6.QtWidgets import QMenu
 
-    from genomebrowser.backends import other_models as om
+    from editbrowser.backends import other_models as om
 
     p = _setup(qapp, tmp_path)
     src = next(x for x in p.canvas.tracks if x.path.name == "helixer.gff3")

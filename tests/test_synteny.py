@@ -7,9 +7,9 @@ from pathlib import Path
 
 import pytest
 
-from genomebrowser.backends import gene_models as gm
-from genomebrowser.backends import genome_tracks as gt
-from genomebrowser.backends import synteny as sy
+from editbrowser.backends import gene_models as gm
+from editbrowser.backends import genome_tracks as gt
+from editbrowser.backends import synteny as sy
 
 
 def _paf_line(q, ql, qs, qe, strand, t, tl, ts, te, cigar=None) -> str:
@@ -129,7 +129,7 @@ def isolated_settings(tmp_path, monkeypatch):
 
 @pytest.fixture
 def manager(qapp, isolated_settings):
-    from genomebrowser.app import WindowManager
+    from editbrowser.app import WindowManager
 
     m = WindowManager()
     yield m

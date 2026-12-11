@@ -122,7 +122,7 @@ def test_roles_removed_names_numbers_activity_and_comments(tmp_path):
     team.add_comment("Anna", "Fixed", "Ben", {"kind": "gene", "id": "g1"}, h["id"])
     [th] = team.threads()
     assert th["text"] == "Check intron 3" and [r["text"] for r in th["replies"]] == ["Fixed"]
-    from genomebrowser.widgets import team_live as tl
+    from editbrowser.widgets import team_live as tl
 
     assert tl.thread_is_for(th, "Anna", False) and tl.thread_is_for(th, "Ben", False)
     assert tl.unread([th], "Anna", False, "") == 1
@@ -134,8 +134,8 @@ def test_roles_removed_names_numbers_activity_and_comments(tmp_path):
 
 
 def test_progress_counts_who_approved_and_the_genome_share():
-    from genomebrowser.backends import gene_models as gm
-    from genomebrowser.widgets import team_live as tl
+    from editbrowser.backends import gene_models as gm
+    from editbrowser.widgets import team_live as tl
 
     def gene(gid, start, tags, by):
         trs = [gm.Transcript(f"{gid}.{k}", "+", exons=[(start, start + 100)],
@@ -162,7 +162,7 @@ def test_progress_counts_who_approved_and_the_genome_share():
 def test_the_folder_watcher_sees_a_teammates_file(qapp, tmp_path):
     import time
 
-    from genomebrowser.widgets import team_live as tl
+    from editbrowser.widgets import team_live as tl
 
     team = tf.TeamFolder(tmp_path / "s" / "ann_team_history_db.sqlite")
     team.add_member("Anna", tf.MANAGER)
@@ -185,7 +185,7 @@ def test_the_folder_watcher_sees_a_teammates_file(qapp, tmp_path):
 
 def _two(qapp, tmp_path, monkeypatch, block=1):
     """Bob starts a team (manager, blocks of ``block`` genes), Alice joins."""
-    from genomebrowser.widgets import team_ui
+    from editbrowser.widgets import team_ui
     from tests import test_team as tt
 
     said = []
@@ -331,7 +331,7 @@ def test_approve_and_confirm_people_progress_and_comments(qapp, tmp_path, monkey
     # the author edits her line, the reply goes under it
     from PySide6.QtWidgets import QDialog
 
-    from genomebrowser.widgets import team_live as tl
+    from editbrowser.widgets import team_live as tl
 
     seen = []
 
@@ -438,7 +438,7 @@ def test_my_region_and_the_arrival_strip(qapp, tmp_path, monkeypatch):
 
 
 def test_copy_to_edit_track_and_one_edit_track(qapp, tmp_path, monkeypatch):
-    from genomebrowser.backends import gene_copy
+    from editbrowser.backends import gene_copy
     from tests import test_team as tt
 
     other = ("c\t.\tgene\t1000\t1450\t.\t+\t.\tID=h1\n"
@@ -467,7 +467,7 @@ def test_copy_to_edit_track_and_one_edit_track(qapp, tmp_path, monkeypatch):
     p.genes.team.copy_gene(src, gene, None, "replace", "g3")
     assert [x.exons for x in t.doc.genes["g3"].transcripts] == [[(999, 1100), (1199, 1450)]]
     # a second annotation for editing: asked, and No keeps the one edited
-    from genomebrowser.widgets import team_ui
+    from editbrowser.widgets import team_ui
 
     monkeypatch.setattr(team_ui.TeamMenu, "ask_choice", lambda self, *a: False)
     assert not p.genes.team.one_edit_track(src.path)
@@ -475,7 +475,7 @@ def test_copy_to_edit_track_and_one_edit_track(qapp, tmp_path, monkeypatch):
 
 
 def test_solo_work_starts_a_team_and_own_work_comes_along(qapp, tmp_path, monkeypatch):
-    from genomebrowser.widgets import team_ui
+    from editbrowser.widgets import team_ui
     from tests import test_team as tt
 
     monkeypatch.setattr(team_ui.QInputDialog, "getInt", lambda *a, **k: (1, True))
@@ -512,7 +512,7 @@ def test_a_project_without_a_shared_folder_says_so_and_becomes_a_team(qapp, tmp_
                                                                      monkeypatch):
     """Start a team project, cancel the shared folder: 'only you', a clear
     Make it a team… button; making it a team makes you its manager with Add a name…"""
-    from genomebrowser.widgets import team_ui
+    from editbrowser.widgets import team_ui
     from tests import test_team as tt
 
     said = []
@@ -552,7 +552,7 @@ def test_a_photo_for_each_person(qapp, tmp_path, monkeypatch):
     People; she cannot set Bob's, Bob (manager) can remove hers."""
     from PySide6.QtGui import QColor, QImage
 
-    from genomebrowser.widgets import team_ui
+    from editbrowser.widgets import team_ui
 
     bob, alice, said, shared = _two(qapp, tmp_path, monkeypatch)
     b, a = bob.genes, alice.genes
@@ -577,7 +577,7 @@ def test_a_photo_for_each_person(qapp, tmp_path, monkeypatch):
 def test_blocks_cover_the_genome_and_a_manager_gives_them(tmp_path):
     """Blocks run over whole sequences (gaps split in the middle); a curator takes a
     free block only; a taken block can't be taken again; a manager gives or clears."""
-    from genomebrowser.widgets.team_ui import BLOCK_FREE, block_spans, blocks_gff
+    from editbrowser.widgets.team_ui import BLOCK_FREE, block_spans, blocks_gff
 
     places = {"g1": ("c", 100, 400, "+"), "g2": ("c", 1000, 1400, "+"),
               "g3": ("c", 2000, 2600, "+"), "g4": ("d", 50, 90, "+")}
@@ -683,7 +683,7 @@ def test_blocks_band_on_the_edited_track_and_show_blocks(qapp, tmp_path, monkeyp
     from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QMenu, QWidgetAction
 
-    from genomebrowser.widgets import team_more
+    from editbrowser.widgets import team_more
 
     bob, alice, said, shared = _two(qapp, tmp_path, monkeypatch)
     b = bob.genes
@@ -769,8 +769,8 @@ def test_problem_button_marks_by_hand_and_clears_the_checks(qapp, tmp_path,
     the checks find a problem; a click marks a problem by hand (with a reason, in the
     GFF3), and a click when on says it is not a problem, so the ✕ goes although the
     checks still see it; With problem follows the button."""
-    from genomebrowser.backends import gene_models as gm
-    from genomebrowser.widgets import gene_editor as ge
+    from editbrowser.backends import gene_models as gm
+    from editbrowser.widgets import gene_editor as ge
     from tests import test_team as tt
 
     panel = tt._panel(qapp, tmp_path / "w", tt.GFF)
@@ -848,7 +848,7 @@ def test_problem_button_marks_by_hand_and_clears_the_checks(qapp, tmp_path,
 
 
 def test_old_unsure_mark_reads_as_a_problem():
-    from genomebrowser.backends import gene_models as gm
+    from editbrowser.backends import gene_models as gm
 
     tr = gm.Transcript("x", exons=[(0, 10)], attrs={"curation_flag": "unsure",
                                                      "curation_reason": "weak RNA"})
@@ -882,7 +882,7 @@ def test_old_needs_review_status_reads_as_not_reviewed(qapp, tmp_path):
 def test_unsure_dialog_reason_drop_down_and_note(qapp):
     """The Mark as a problem box: one editable drop-down (qian 2026-11-23): the
     transcript's warnings first (else "RNA support is weak"), or one's own text."""
-    from genomebrowser.widgets import gene_editor as ge
+    from editbrowser.widgets import gene_editor as ge
 
     d = ge.UnsureDialog(None)
     assert d.reason.isEditable() and d.text() == "RNA support is weak"
@@ -900,7 +900,7 @@ def test_comment_windows_look_like_the_help_windows(qapp):
     (no blue), the lines as cards (qian 2026-11-23)."""
     from PySide6.QtWidgets import QFrame, QPushButton
 
-    from genomebrowser.widgets import team_live as tl
+    from editbrowser.widgets import team_live as tl
 
     d = tl.CommentDialog(None, "Comment", "On gene g1", ["Alice"], "Alice")
     assert d.to.isHidden()                        # for everyone: no "To"
@@ -935,7 +935,7 @@ def test_the_sync_preview_shows_confirms_and_comments(qapp, tmp_path, monkeypatc
     """qian 2026-11-24: a Sync with only a confirm still shows the preview, with what
     goes out. Comments reach the team at once and only show on the gene's card
     (qian 2026-11-24 later), so they are not in the preview."""
-    from genomebrowser.widgets import team_safety as ts
+    from editbrowser.widgets import team_safety as ts
 
     bob, alice, said, shared = _two(qapp, tmp_path, monkeypatch)
     b, a = bob.genes, alice.genes

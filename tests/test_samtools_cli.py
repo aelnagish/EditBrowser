@@ -6,8 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from genomebrowser.backends import genome_tracks as gt
-from genomebrowser.backends import samtools_cli as st
+from editbrowser.backends import genome_tracks as gt
+from editbrowser.backends import samtools_cli as st
 
 
 def _sam_text(*, so: str = "coordinate") -> str:
@@ -130,7 +130,7 @@ def test_open_track_after_ensure_indexed(tmp_path):
 def test_tools_menu_has_samtools(qapp, tmp_path):
     fasta = tmp_path / "ref.fa"
     fasta.write_text(">c1\n" + ("A" * 200) + "\n")
-    from genomebrowser.widgets.genome_browser_window import GenomeBrowserWindow
+    from editbrowser.widgets.genome_browser_window import GenomeBrowserWindow
 
     win = GenomeBrowserWindow(tmp_path / "ref.fa_browser.rvgb", fasta)
     try:
@@ -151,7 +151,7 @@ def test_load_tracks_asks_then_indexes_without_a_coverage_prompt(
 
     from PySide6.QtWidgets import QMessageBox
 
-    from genomebrowser.widgets import contig_view as cv
+    from editbrowser.widgets import contig_view as cv
 
     fa = tmp_path / "g.fa"
     fa.write_text(">c1\n" + ("A" * 200) + "\n")
@@ -193,7 +193,7 @@ def test_load_tracks_asks_then_indexes_without_a_coverage_prompt(
 def test_load_tracks_cancel_index_skips_bam(qapp, tmp_path, monkeypatch):
     from PySide6.QtWidgets import QMessageBox
 
-    from genomebrowser.widgets import contig_view as cv
+    from editbrowser.widgets import contig_view as cv
 
     fa = tmp_path / "g.fa"
     fa.write_text(">c1\n" + ("A" * 200) + "\n")

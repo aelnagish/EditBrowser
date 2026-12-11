@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from genomebrowser.backends import isoform_flow as fl
+from editbrowser.backends import isoform_flow as fl
 
 
 def _simulate(isoforms, length=3000, read_len=150, seed=0, pre=0.0):

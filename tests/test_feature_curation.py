@@ -4,9 +4,9 @@ import time
 
 import pytest
 
-from genomebrowser.backends import feature_curation as fc
-from genomebrowser.backends import gene_models as gm
-from genomebrowser.backends import genome_tracks as gt
+from editbrowser.backends import feature_curation as fc
+from editbrowser.backends import gene_models as gm
+from editbrowser.backends import genome_tracks as gt
 
 REPEATMASKER = (
     '##gff-version 2\n'
@@ -110,7 +110,7 @@ def test_history_of_a_repeat_annotation_with_genome_vcs(tmp_path):
 
 def test_edit_button_on_a_repeat_track_opens_it_for_editing(qapp, tmp_path):
     pytest.importorskip("PySide6")
-    from genomebrowser.widgets import contig_view as cv
+    from editbrowser.widgets import contig_view as cv
 
     fa = tmp_path / "g.fa"
     fa.write_text(">chr1\n" + "ACGT" * 2500 + "\n>chr2\n" + "ACGT" * 500 + "\n")
@@ -144,8 +144,8 @@ def test_tools_menu_exports_the_edited_repeats_as_plain_features(qapp, tmp_path,
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QFileDialog, QMessageBox
 
-    from genomebrowser.app import WindowManager
-    from genomebrowser.widgets import analysis_tools as at
+    from editbrowser.app import WindowManager
+    from editbrowser.widgets import analysis_tools as at
 
     said = []
     monkeypatch.setattr(QMessageBox, "information",

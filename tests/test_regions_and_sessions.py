@@ -6,8 +6,8 @@ import time
 
 import pytest
 
-from genomebrowser.backends import genome_tracks as gt
-from genomebrowser.backends import region_list as rl
+from editbrowser.backends import genome_tracks as gt
+from editbrowser.backends import region_list as rl
 
 
 def test_regions_from_bed_and_locus_lines(tmp_path):
@@ -56,8 +56,8 @@ def test_session_finds_its_files_after_the_folder_moves(tmp_path):
 
 def test_a_figure_per_region_and_the_view_goes_back(qapp, tmp_path):
     pytest.importorskip("PySide6")
-    from genomebrowser.app import WindowManager
-    from genomebrowser.widgets import analysis_tools as at
+    from editbrowser.app import WindowManager
+    from editbrowser.widgets import analysis_tools as at
 
     fa = tmp_path / "g.fa"
     fa.write_text(">chr1\n" + "ACGT" * 2500 + "\n>chr2\n" + "ACGT" * 1000 + "\n")

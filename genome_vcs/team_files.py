@@ -523,7 +523,7 @@ class TeamFolder:
         import hashlib
         import tempfile
 
-        d = Path(tempfile.gettempdir()) / "genomebrowser-photos"
+        d = Path(tempfile.gettempdir()) / "editbrowser-photos"
         p = d / (hashlib.sha1(body).hexdigest()[:20] + ".png")
         if not p.is_file():
             d.mkdir(parents=True, exist_ok=True)
@@ -925,7 +925,7 @@ class TeamFolder:
             return None
         got = _read(path)
         if got and _dead_here(got):
-            return None                  # left by a GenomeBrowser that crashed here
+            return None                  # left by a EditBrowser that crashed here
         return got or {"name": "someone", "host": "", "at": "", "token": ""}
 
     def try_lock(self, name: str, host: str = "") -> str:

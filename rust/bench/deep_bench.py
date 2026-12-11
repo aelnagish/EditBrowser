@@ -5,8 +5,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from PySide6.QtWidgets import QApplication
 app = QApplication([])
-from genomebrowser.backends import genome_tracks as gt
-from genomebrowser.widgets import contig_view as cv
+from editbrowser.backends import genome_tracks as gt
+from editbrowser.widgets import contig_view as cv
 d = Path(sys.argv[1]).resolve()
 print("rust:", getattr(gt, "_RS", None) is not None)
 paints = []

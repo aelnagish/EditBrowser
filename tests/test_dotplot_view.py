@@ -9,10 +9,10 @@ pytest.importorskip("PySide6")
 
 from PySide6.QtCore import QPointF  # noqa: E402
 
-from genomebrowser.backends import genome_tracks as gt  # noqa: E402
-from genomebrowser.widgets import analysis_tools as at  # noqa: E402
-from genomebrowser.widgets import contig_view as cv  # noqa: E402
-from genomebrowser.widgets import dotplot_view as dv  # noqa: E402
+from editbrowser.backends import genome_tracks as gt  # noqa: E402
+from editbrowser.widgets import analysis_tools as at  # noqa: E402
+from editbrowser.widgets import contig_view as cv  # noqa: E402
+from editbrowser.widgets import dotplot_view as dv  # noqa: E402
 
 _rng = random.Random(11)
 UNIT = "".join(_rng.choice("ACGT") for _ in range(100))
@@ -93,7 +93,7 @@ def test_a_region_too_long_or_missing_says_so(qapp):
 
 
 def test_tools_menu_opens_the_plot_of_the_view(qapp, tmp_path):
-    from genomebrowser.app import WindowManager
+    from editbrowser.app import WindowManager
 
     fa = tmp_path / "g.fa"
     fa.write_text(">chr1\n" + "\n".join(SEQ[i:i + 60] for i in range(0, len(SEQ), 60)) + "\n")

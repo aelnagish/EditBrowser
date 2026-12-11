@@ -1,13 +1,13 @@
 [package]
-name = "genomebrowser_rs"
+name = "editbrowser_rs"
 version = "0.1.0"
 edition = "2021"
-description = "Compiled hot paths for GenomeBrowser: BAM tile decoding, coverage scans, row packing, mismatches"
+description = "Compiled hot paths for EditBrowser: BAM tile decoding, coverage scans, row packing, mismatches"
 license = "MIT"
 publish = false
 
 [lib]
-name = "genomebrowser_rs"
+name = "editbrowser_rs"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
