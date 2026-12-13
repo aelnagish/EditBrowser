@@ -56,9 +56,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QComboBox,
-    QFormLayout,
     QFrame,
-    QGroupBox,
     QLineEdit,
     QPlainTextEdit,
     QScrollArea,
@@ -129,100 +127,6 @@ class TextDialog(QDialog):
             b = dialogs.footer_button(text, self)
             b.clicked.connect(slot)
             foot.addWidget(b)
-
-
-class InfoDialog(QDialog):
-    """The Information editor, as in Apollo: name, symbol and description of the gene;
-    name, status, comments, cross-references, GO terms and other attributes of the
-    transcript."""
-
-    def __init__(self, gene, transcript, parent=None) -> None:
-        super().__init__(parent)
-        from editbrowser.widgets import dialogs
-
-        self.setWindowTitle(f"Information: {transcript.id}")
-        self.resize(560, 660)
-        box, foot, _c = dialogs.frame(self, f"Information: {transcript.id}")
-        self.gene_fields = self._form(box, f"Gene {gene.id}", gene.attrs, with_lists=False)
-        self.tx_fields = self._form(box, f"Transcript {transcript.id}", transcript.attrs,
-                                    with_lists=True)
-        used = {k for k, _l in gm.INFO_FIELDS} | {k for k, _l in gm.LIST_FIELDS} \
-            | {gm.TAG_KEY}
-        rest = {k: v for k, v in transcript.attrs.items() if k not in used}
-        box.addWidget(QLabel("Other attributes of the transcript", self))
-        self.table = QTableWidget(len(rest) + 1, 2, self)
-        self.table.setHorizontalHeaderLabels(["Attribute", "Value"])
-        self.table.horizontalHeader().setStretchLastSection(True)
-        self.table.verticalHeader().setVisible(False)
-        for r, (k, v) in enumerate(rest.items()):
-            self.table.setItem(r, 0, QTableWidgetItem(k))
-            self.table.setItem(r, 1, QTableWidgetItem(gm.unescape(v)))
-        self.table.cellChanged.connect(self._keep_free_row)
-        box.addWidget(self.table, 1)
-        foot.addStretch(1)
-        for text, slot in (("Cancel", self.reject), ("OK", self.accept)):
-            b = dialogs.footer_button(text, self)
-            b.clicked.connect(slot)
-            foot.addWidget(b)
-
-    def _form(self, box, title: str, attrs: dict, *, with_lists: bool) -> dict:
-        group = QGroupBox(title, self)
-        form = QFormLayout(group)
-        fields: dict = {}
-        for key, label in gm.INFO_FIELDS:
-            w = QLineEdit(gm.unescape(attrs.get(key, "")), group)
-            form.addRow(label, w)
-            fields[key] = w
-        if with_lists:
-            status = QComboBox(group)
-            status.addItems(["", "Approved"])
-            status.setEditable(True)
-            status.setCurrentText(gm.unescape(attrs.get(gm.TAG_KEY, "")))
-            form.addRow("Status", status)
-            fields[gm.TAG_KEY] = status
-            for key, label in gm.LIST_FIELDS:
-                w = QPlainTextEdit(group)
-                w.setPlaceholderText("One per line")
-                w.setFixedHeight(64 if key == "Note" else 44)
-                w.setPlainText("\n".join(gm.unescape(x) for x in attrs.get(key, "").split(",")
-                                         if x))
-                form.addRow(label, w)
-                fields[key] = w
-            canned = QComboBox(group)
-            canned.addItem("Add a standard comment…")
-            canned.addItems(gm.CANNED_COMMENTS)
-            canned.activated.connect(lambda i: self._add_comment(canned, i))
-            form.addRow("", canned)
-        box.addWidget(group)
-        return fields
-
-    def _add_comment(self, combo: QComboBox, i: int) -> None:
-        if i > 0:
-            note = self.tx_fields["Note"]
-            text = note.toPlainText().rstrip()
-            note.setPlainText((text + "\n" if text else "") + combo.itemText(i))
-        combo.setCurrentIndex(0)
-
-    def _keep_free_row(self, row: int, _col: int) -> None:
-        if row == self.table.rowCount() - 1:
-            self.table.setRowCount(row + 2)
-
-    @staticmethod
-    def _value(w):
-        if isinstance(w, QComboBox):
-            return w.currentText().strip()
-        if isinstance(w, QPlainTextEdit):
-            return [x.strip() for x in w.toPlainText().splitlines() if x.strip()]
-        return w.text().strip()
-
-    def values(self) -> tuple[dict, dict]:
-        gene = {k: self._value(w) for k, w in self.gene_fields.items()}
-        tx = {k: self._value(w) for k, w in self.tx_fields.items()}
-        for r in range(self.table.rowCount()):
-            k, v = self.table.item(r, 0), self.table.item(r, 1)
-            if k is not None and k.text().strip():
-                tx[k.text().strip()] = v.text() if v is not None else ""
-        return gene, tx
 
 
 def _tag_color(tag: str) -> str:
@@ -1510,7 +1414,7 @@ class GeneList(QWidget):
         for label, kind in (("Genomic", "genomic"), ("cDNA (spliced)", "exon"),
                             ("CDS", "cds"), ("Protein", "protein")):
             copy.addAction(label, lambda k=kind: e.copy_sequence(k))
-        e._add(menu, "", "attrs", "rename")
+        e._add(menu, "", "rename")
         t = e.track()
         got = t.primary() if t is not None else None
         if got is not None:                   # in a team: Add comment… (qian)
@@ -4330,23 +4234,6 @@ class GeneEditor(QObject):
 
             self.run(change, t)
 
-    def edit_attributes(self) -> None:
-        """The Information editor (for a gene picked by its bar: with its first
-        transcript)."""
-        t = self.track()
-        if t is not None and t.genes_sel and t.genes_sel[0] in t.doc.genes:
-            g = t.doc.genes[t.genes_sel[0]]
-            tr = g.transcripts[0]
-        else:
-            got = self._selected()
-            if got is None:
-                return
-            t, g, tr = got
-        dialog = InfoDialog(g, tr, self.owner)
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            gene, tx = dialog.values()
-            self.run(lambda: t.doc.set_info(tr.id, gene, tx), t)
-
     def set_type(self, label: str) -> None:
         got = self._gene_target()
         if got is not None:
@@ -5606,7 +5493,6 @@ class GeneEditor(QObject):
         act("assemble", "Predict isoform from reads…", self.assemble_isoforms, "Alt+Shift+I")
         act("rename", "Rename transcript…", self.rename_transcript, "Alt+R")
         act("rename_gene", "Rename gene…", self.rename_gene)
-        act("attrs", "Information editor…", self.edit_attributes, "Alt+E")
         act("approve", "Approve", self.toggle_approve, "Alt+A")
         act("weak", "Problem…", self.toggle_weak, "Alt+U")
         act("confirm", "Confirm", self.confirm_selected)
@@ -5675,7 +5561,7 @@ class GeneEditor(QObject):
                     "cds_stop",
                     "cds_clear"):
             a[key].setEnabled(picked)
-        for key in ("new", "dup_gene", "rename_gene", "attrs", "delete_gene", "assemble"):
+        for key in ("new", "dup_gene", "rename_gene", "delete_gene", "assemble"):
             a[key].setEnabled(gene)
         a["merge_t"].setEnabled(two)
         n_tx = len(t.selected) if t else 0
@@ -5713,8 +5599,8 @@ class GeneEditor(QObject):
 
     def _fill_commands(self, menu: QMenu) -> None:
         """The edits (Duplicate transcript / gene, the status and Next / Previous gene
-        are once each in the Curation menu: qian 2026-11-29)."""
-        self._add(menu, "attrs")
+        are once each in the Curation menu: qian 2026-11-29; the Information editor
+        is gone: qian 2026-12-13)."""
         exon = menu.addMenu("Exon")
         self._add(exon, "add_exon", "del_exon", "split_e", "merge_e", "improve_i")
         cds = menu.addMenu("CDS")

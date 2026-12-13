@@ -17,7 +17,9 @@ drawing and are tested in ``tests/test_contig_view.py``.
 from __future__ import annotations
 
 import bisect
+import os
 import sys
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -58,7 +60,7 @@ from editbrowser.ui.palette import pick as _ink
 from editbrowser.backends import genome_tracks as gt
 from editbrowser.backends import rvmap as mr
 from editbrowser.widgets.genome_navigator import TRACK_HOVER_DELAY_MS
-from editbrowser.widgets.genome_tracks_view import GenomeTracksMixin
+from editbrowser.widgets.genome_tracks_view import PPB_PINS, GenomeTracksMixin
 
 LABEL_W = 150             # default width of the name column (draggable)
 LABEL_W_MIN = 80
@@ -695,6 +697,28 @@ def _no_raise(handler):
 _SEQ_FIND_JOBS: set = set()        # sequence searches still running (see _nav_find_sequence)
 
 
+
+def _zoom_log(canvas, what: str, x, **more) -> None:
+    """EDITBROWSER_ZOOM_LOG=1 (or a file path): one line per zoom event, to see
+    where a zoom is anchored (the pointer, a marked spot, the view middle)."""
+    dest = os.environ.get("EDITBROWSER_ZOOM_LOG")
+    if not dest:
+        return
+    try:
+        import time as _t
+
+        bp = None if x is None else round(canvas.bp_at(float(x)), 1)
+        line = (f"{_t.strftime('%H:%M:%S')} {what} x={x} bp_at_x={bp} "
+                + " ".join(f"{k}={v}" for k, v in more.items()))
+        if dest in ("1", "yes", "on"):
+            print(line, file=sys.stderr, flush=True)
+        else:
+            with open(dest, "a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+    except Exception:  # noqa: BLE001, S110 - a log line never stops a zoom
+        pass
+
+
 class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
     INFO_H = 48          # details of the selected sequence, foot of the name column
 
@@ -719,6 +743,10 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
     _zoom_snaps = None
 
     def _get_ppb(self) -> float:
+        if PPB_PINS:      # a tile worker draws at the zoom its tile was asked for
+            pin = PPB_PINS.get((threading.get_ident(), id(self)))
+            if pin is not None:
+                return pin
         return self._ppb
 
     def _set_ppb(self, value: float) -> None:
@@ -1498,6 +1526,13 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         self.viewport().update()
         self.viewChanged.emit()
 
+    PINCH_SCROLL_QUIET = 0.4   # s after a pinch in which trackpad scrolling is ignored
+
+    def view_middle_x(self) -> float:
+        """The middle of the tracks: where the − / + buttons and the slider zoom
+        (a marked spot in view still wins, see _zoom_anchor)."""
+        return self.label_w + self._data_w() / 2
+
     def _zoom_anchor(self, anchor_x: float | None) -> tuple[float, float]:
         """Where a zoom step stays fixed: ``(anchor_bp, anchor_x)``.
 
@@ -1538,7 +1573,10 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         if self.model is None:
             return
         self.remember_view()
+        asked = anchor_x
         bp, anchor_x = self._zoom_anchor(anchor_x)
+        _zoom_log(self, "zoom", asked, anchor_x=anchor_x, anchor_bp=round(bp, 1),
+                  factor=round(factor, 3), sel=getattr(self, "region_sel", None))
         if self.wrap_active():
             keep = bp
             fit = (self._data_w() - 12) / max(1, self.model.length)
@@ -1579,6 +1617,10 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             got = self._hpx()                      # pixels; a scroll-bar unit may be several
             if abs(got - want) < getattr(self, "_hunit", 1):   # not stopped by the end
                 self._zoom_keep = (self.model.ref_id, bp, anchor_x, got, self.ppb)
+        if os.environ.get("EDITBROWSER_ZOOM_LOG"):
+            err = (anchor_x - self.label_w + self._hpx()) - bp * self.ppb
+            _zoom_log(self, "after", anchor_x, bp_per_px=round(1 / self.ppb, 3),
+                      off_by_px=round(err, 2))
         # Crossing from coverage into reads: start the BAM workers now. Waiting
         # for the settled paint left the window frozen until every tile was in.
         kick = getattr(self, "_kick_bam_reads", None)
@@ -1683,9 +1725,30 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         offer Qt's gesture framework send a QPinchGesture instead."""
         et = event.type()
         if et == QEvent.Type.NativeGesture:
+            import time as _time
+
             kind = event.gestureType()
+            # while two fingers pinch, macOS also sends small two-finger scroll
+            # events (a pinch is never quite even): they slid the view sideways
+            # under the pointer. They are ignored from the pinch's start until
+            # shortly after it ends (wheelEvent, _pinch_until).
+            if kind == Qt.NativeGestureType.BeginNativeGesture:
+                self._pinch_until = float("inf")
+            elif kind == Qt.NativeGestureType.EndNativeGesture:
+                self._pinch_until = _time.monotonic() + self.PINCH_SCROLL_QUIET
+            elif kind == Qt.NativeGestureType.ZoomNativeGesture:
+                self._pinch_until = max(getattr(self, "_pinch_until", 0.0),
+                                        _time.monotonic() + self.PINCH_SCROLL_QUIET)
             if kind == Qt.NativeGestureType.ZoomNativeGesture:
-                x = self.viewport().mapFromGlobal(event.globalPosition().toPoint()).x()
+                # the pointer itself: a pinch's own position was not always where the
+                # mouse pointer is (the zoom did not stay under it on the Mac)
+                vp = self.viewport()
+                cur = vp.mapFromGlobal(QCursor.pos())
+                x = float(cur.x()) if (vp.rect().contains(cur)
+                                       and cur.x() >= self.label_w) else \
+                    vp.mapFromGlobal(event.globalPosition().toPoint()).x()
+                _zoom_log(self, "pinch", x, event_x=vp.mapFromGlobal(
+                    event.globalPosition().toPoint()).x(), cursor_x=cur.x())
                 self._zoom_at(1.0 + float(event.value()), x)
             elif kind == Qt.NativeGestureType.SmartZoomNativeGesture:
                 self.fit()
@@ -1716,6 +1779,17 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         d = event.angleDelta()
         step = d.y() or d.x()           # macOS turns Shift + wheel into a sideways delta
         trackpad = event.phase() != Qt.ScrollPhase.NoScrollPhase
+        if trackpad and time.monotonic() < getattr(self, "_pinch_until", 0.0):
+            # two-finger scroll that comes with a pinch (or its momentum after it):
+            # moving the view then slid the picture away from under the pointer
+            _zoom_log(self, "scroll-ignored", event.position().x(),
+                      dx=event.pixelDelta().x(), dy=event.pixelDelta().y(),
+                      phase=int(event.phase().value))
+            event.accept()
+            return
+        if trackpad:
+            _zoom_log(self, "scroll", event.position().x(), dx=event.pixelDelta().x(),
+                      dy=event.pixelDelta().y(), phase=int(event.phase().value))
         zoom_key = mods & (Qt.KeyboardModifier.ShiftModifier | Qt.KeyboardModifier.ControlModifier
                            | Qt.KeyboardModifier.MetaModifier)
         if zoom_key or (not trackpad and not mods and d.x() == 0):
@@ -1724,6 +1798,8 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             self._mark_view_interaction()
             delta = step or (event.pixelDelta().y() or event.pixelDelta().x()) * 2
             if delta:
+                _zoom_log(self, "wheel", event.position().x(),
+                          cursor_x=self.viewport().mapFromGlobal(QCursor.pos()).x())
                 self._zoom_at(1.25 ** (delta / 120.0), event.position().x())
             event.accept()
             return
@@ -3717,6 +3793,18 @@ class ContigLegend(QWidget):
         p.end()
 
 
+class _BandsReady(QObject):
+    """Carries "the chromosome bands came" from the fetching thread to the window."""
+
+    ready = Signal()
+
+    def emit_ready(self) -> None:
+        try:
+            self.ready.emit()
+        except RuntimeError:          # the overview is gone
+            pass
+
+
 class ContigOverview(QWidget):
     """Whole reference in one strip: coverage (amber where sequences differ) and a
     box for the part shown below. Click or drag to move the view."""
@@ -3731,6 +3819,12 @@ class ContigOverview(QWidget):
         self.setToolTip("Whole reference. Click or drag to move the view.")
         canvas.viewChanged.connect(self.update)
         canvas.regionSelectionChanged.connect(self.update)
+        # chromosome bands fetched in the background repaint the bar when they land
+        self._bands_ready = _BandsReady(self)
+        self._bands_ready.ready.connect(self.update)
+        from editbrowser.backends import cytobands
+
+        cytobands.on_fetched(self._bands_ready.emit_ready)
 
     def _x0(self) -> float:
         # where the view's data area starts (its label column ends)
@@ -3755,42 +3849,167 @@ class ContigOverview(QWidget):
                 else bool(getattr(self.canvas, "empty_text", "")))   # browser, no genome
         self.setFixedHeight(self.SLIM_HEIGHT if slim else self.HEIGHT)
 
+    def _bands(self, m):
+        """The chromosome bands of the sequence in view, or None (see cytobands)."""
+        from editbrowser.backends import cytobands
+
+        panel = self.parent()          # the panel holding the session (laid out inside)
+        while panel is not None and not isinstance(getattr(panel, "_session", None), dict):
+            panel = panel.parent()
+        sess = getattr(panel, "_session", None)
+        ref = sess.get("reference") if isinstance(sess, dict) else None
+        if not ref:
+            return None
+        try:
+            bands, aliases = cytobands.for_reference(ref)
+            return cytobands.bands_of(bands, aliases, m.ref_id)
+        except Exception:  # noqa: BLE001 - a plain bar instead
+            return None
+
+    # ideogram look (qian 2026-12-13): stain -> (light page, dark page)
+    BAND_INK = {
+        "gneg": ("#ffffff", "#3a3f46"), "gpos25": ("#c9cdd2", "#555b63"),
+        "gpos33": ("#b8bdc3", "#5f656d"), "gpos50": ("#9aa0a7", "#6f767e"),
+        "gpos66": ("#80878f", "#80878f"), "gpos75": ("#6a7179", "#959ca4"),
+        "gpos100": ("#4e555e", "#b3b9c0"), "gvar": ("#aeb3b9", "#62686f"),
+        "stalk": ("#e3e6e9", "#474c53"),
+    }
+
     def _paint_slim(self, p: QPainter, m) -> None:
-        """Genome browser: a thin bar for the whole sequence, a square box for the part
+        """Genome browser: the whole sequence as a rounded chromosome, with its bands
+        and a pinched centromere when the genome has band data, a box for the part
         in view and the ruler selection in a lighter shade."""
+        from PySide6.QtGui import QPainterPath
+
+        from editbrowser.backends import cytobands
+
         pal = self.palette()
         h = self.SLIM_HEIGHT
         f = QFont(p.font())
         f.setPointSize(8)
         p.setFont(f)
-        p.setPen(pal.color(pal.ColorRole.PlaceholderText))
         size = m.length
         text = f"{size / 1e6:,.2f} Mb" if size >= 1e6 else f"{size:,} bp"
+        bands = self._bands(m)
+        c = self.canvas
+        vis0, vis1 = (c.visible_span() or (0, m.length)) if c.ppb > 0 else (0, m.length)
+        blue = QColor(_ink("#1f6fd6", "#5ea2ff"))
         if not getattr(self.canvas, "labels_folded", False):    # folded: no clipped "ch"
-            p.drawText(QRectF(6, 0, self.canvas.label_w - 10, h),
-                       Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                       f"{m.ref_id}: {text}")
+            room = QRectF(6, 0, self.canvas.label_w - 10, h)
+            band = cytobands.band_at(bands, (vis0 + vis1) / 2) if bands else ""
+            if band:
+                # the band in view (blue, as the box) and the sequence's length
+                fm = QFontMetrics(f)
+                chrom = m.ref_id[3:] if m.ref_id.lower().startswith("chr") else m.ref_id
+                lead = f"{chrom}{band}"           # "20p12.2", as ideograms name a band
+                lead = fm.elidedText(lead, Qt.TextElideMode.ElideMiddle,
+                                     int(room.width() * 0.6))
+                p.setPen(blue)
+                p.drawText(room, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                           lead)
+                p.setPen(pal.color(pal.ColorRole.PlaceholderText))
+                p.drawText(room.adjusted(fm.horizontalAdvance(lead) + 6, 0, 0, 0),
+                           Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
+            else:
+                p.setPen(pal.color(pal.ColorRole.PlaceholderText))
+                p.drawText(room, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                           f"{m.ref_id}: {text}")
         x0, sc = self._x0(), self._scale()
         full = m.length * sc
-        p.fillRect(QRectF(x0, h / 2 - 4, full, 8), QColor(_ink("#c9d1da", "#4b5058")))
-        c = self.canvas
+        bar_h = 14.0 if bands else 10.0
+        bar = QRectF(x0 + 0.5, h / 2 - bar_h / 2, max(1.0, full - 1.0), bar_h)
+        radius = min(bar_h / 2, bar.width() / 2)
+        outline = QColor(_ink("#6b7179", "#8b9199"))
+        shape = QPainterPath()
+        shape.addRoundedRect(bar, radius, radius)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        if not bands:
+            p.setPen(QPen(outline, 1.0))
+            p.setBrush(QColor(_ink("#e3e7eb", "#41464e")))
+            p.drawPath(shape)
+        else:
+            self._paint_bands(p, bands, bar, shape, x0, sc, outline)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
         sel = getattr(c, "region_sel", None)
         if sel is not None:
             a, b = x0 + sel[0] * sc, x0 + sel[1] * sc
-            p.fillRect(QRectF(a, h / 2 - 6, max(2.0, b - a), 12), QColor(31, 95, 191, 60))
+            p.fillRect(QRectF(a, h / 2 - bar_h / 2 - 2, max(2.0, b - a), bar_h + 4),
+                       QColor(31, 95, 191, 60))
         if c.ppb > 0:
-            vis0, vis1 = c.visible_span() or (0, m.length)
             left = x0 + vis0 * sc
             right = max(left + 3.0, x0 + vis1 * sc)
             left, right = max(x0, min(left, x0 + full - 3.0)), min(x0 + full, right)
-            box = QRectF(left, h / 2 - 6, right - left, 12)   # just taller than the bar
-            p.setBrush(QColor(214, 69, 47, 40))
-            p.setPen(QPen(QColor("#d6452f"), 1.5))
+            # just taller than the bar, blue as in a genome ideogram
+            box = QRectF(left, h / 2 - bar_h / 2 - 3, right - left, bar_h + 6)
+            fill = QColor(blue)
+            fill.setAlpha(45)
+            p.setBrush(fill)
+            p.setPen(QPen(blue, 1.5))
             # antialiased, so the outline sits evenly on both sides of the box's edges
             # (without it Qt shifts the stroke down and right): centred on the bar
             p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            p.drawRect(box)
+            p.drawRoundedRect(box, 2, 2)
             p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+
+    def _paint_bands(self, p: QPainter, bands, bar: QRectF, shape, x0: float, sc: float,
+                     outline: QColor) -> None:
+        """The bands inside the rounded bar, their names where they fit, and the
+        centromere (the "acen" bands) as two red triangles meeting in a point."""
+        page = self.palette().color(self.palette().ColorRole.Window)
+        red = QColor(_ink("#c8372d", "#e0574c"))
+        f = QFont(p.font())
+        f.setPointSize(7)
+        fm = QFontMetrics(f)
+        p.save()
+        p.setClipPath(shape)
+        acen = []
+        for s, e, name, stain in bands:
+            a, b = x0 + s * sc, x0 + e * sc
+            r = QRectF(a, bar.top(), max(0.6, b - a), bar.height())
+            if stain == "acen":
+                acen.append((r, name))
+                continue
+            light, dark = self.BAND_INK.get(stain, self.BAND_INK["gneg"])
+            ink = QColor(_ink(light, dark))
+            if stain == "stalk":
+                p.fillRect(r, page)
+                p.fillRect(r.adjusted(0, bar.height() * 0.3, 0, -bar.height() * 0.3), ink)
+                continue
+            p.fillRect(r, ink)
+        p.restore()
+        # the outline, then the centromere over it (the bar is pinched there)
+        p.setPen(QPen(outline, 1.0))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(shape)
+        if acen:
+            lo = min(r.left() for r, _n in acen)
+            hi = max(r.right() for r, _n in acen)
+            p.fillRect(QRectF(lo, bar.top() - 1.5, hi - lo, bar.height() + 3), page)
+            for r, name in acen:
+                p_arm = name.lower().startswith("p")
+                tip_x = r.right() if p_arm else r.left()
+                base_x = r.left() if p_arm else r.right()
+                tri = QPolygonF([QPointF(base_x, bar.top()), QPointF(tip_x, bar.center().y()),
+                                 QPointF(base_x, bar.bottom())])
+                p.setBrush(red)
+                p.setPen(QPen(red.darker(130), 0.8))
+                p.drawPolygon(tri)
+        # band names where they fit, dark on light bands and light on dark ones
+        p.setFont(f)
+        last = -1e9
+        for s, e, name, stain in bands:
+            if not name or stain == "acen":
+                continue
+            a, b = x0 + s * sc, x0 + e * sc
+            tw = fm.horizontalAdvance(name)
+            if b - a < tw + 6 or a < last:
+                continue
+            light, dark = self.BAND_INK.get(stain, self.BAND_INK["gneg"])
+            ink = QColor(_ink(light, dark))
+            p.setPen(QColor("#ffffff") if ink.lightness() < 140 else QColor("#1d2025"))
+            p.drawText(QRectF(a, bar.top(), b - a, bar.height()),
+                       Qt.AlignmentFlag.AlignCenter, name)
+            last = b
 
     def paintEvent(self, event) -> None:  # noqa: N802
         import math
@@ -4213,13 +4432,13 @@ class ContigViewPanel(QWidget):
             return b
 
         alt = "Option" if sys.platform == "darwin" else "Alt"
-        zoom_tip = ("Zoom around the selected columns, or the pointer if none are "
-                    f"marked.\nMouse wheel, trackpad pinch and Shift + scroll zoom "
-                    f"the same way; {alt} + wheel moves along")
+        zoom_tip = ("Zoom around the marked columns, or the middle of the view if none "
+                    f"are marked.\nMouse wheel, trackpad pinch and Shift + scroll zoom "
+                    f"around the pointer; {alt} + wheel moves along")
         zoom_out = tool("−", f"Zoom out\n{zoom_tip}",
-                        lambda: self.canvas.zoom(0.66))
+                        lambda: self.canvas.zoom(0.66, self.canvas.view_middle_x()))
         zoom_in = tool("+", f"Zoom in\n{zoom_tip}",
-                       lambda: self.canvas.zoom(1.5))
+                       lambda: self.canvas.zoom(1.5, self.canvas.view_middle_x()))
         fit = tool("Fit", "Show the whole reference (or double-click empty space in the view)",
                    self.canvas.fit)
         bases = tool("Zoom to bases", "Zoom in until every base is written as a letter, "
@@ -4788,13 +5007,14 @@ class ContigViewPanel(QWidget):
         lay = QHBoxLayout(host)
         lay.setContentsMargins(6, 0, 0, 0)
         lay.setSpacing(6)
-        zoom_tip = ("Around the selected columns, or the pointer if none are marked")
+        zoom_tip = ("Around the marked columns, or the middle of the view if none are "
+                    "marked")
         out_ = make_overview_zoom_button("−", host)
         out_.setToolTip(f"Zoom out\n{zoom_tip}")
-        out_.clicked.connect(lambda: self.canvas.zoom(0.66))
+        out_.clicked.connect(lambda: self.canvas.zoom(0.66, self.canvas.view_middle_x()))
         in_ = make_overview_zoom_button("+", host)
         in_.setToolTip(f"Zoom in\n{zoom_tip}")
-        in_.clicked.connect(lambda: self.canvas.zoom(1.5))
+        in_.clicked.connect(lambda: self.canvas.zoom(1.5, self.canvas.view_middle_x()))
         sl = NoWheelSlider(Qt.Orientation.Horizontal, host)
         sl.setObjectName("annotationZoomSlider")
         sl.setRange(0, self.ZOOM_STEPS)
@@ -4898,7 +5118,7 @@ class ContigViewPanel(QWidget):
             return
         fit, top = r
         target = fit * (top / fit) ** (value / self.ZOOM_STEPS)
-        self.canvas.zoom(target / max(1e-12, self.canvas.ppb))
+        self.canvas.zoom(target / max(1e-12, self.canvas.ppb), self.canvas.view_middle_x())
 
     def position_text(self) -> str:
         """The region marked on the ruler, else the view, as chr:start-end (1-based)."""
@@ -6036,6 +6256,7 @@ class ContigViewPanel(QWidget):
         """Add track…, each track's menu, Remove all (the Tracks ▾ button, and the
         genome browser window's Tracks menu)."""
         menu.clear()
+        menu.setToolTipsVisible(True)             # hover explanations of the items
         self.canvas.track_menu_bp = None          # sorts from here use the view middle
         menu.addAction("Add track…", self._add_track_dialog)
         from editbrowser.widgets.web_open import add_tracks_menu_action
@@ -6053,9 +6274,8 @@ class ContigViewPanel(QWidget):
                 sub.aboutToHide.connect(lambda: self.canvas.set_menu_track(None))
             menu.addSeparator()
             menu.addAction("Remove all tracks", self._remove_all_tracks)
-        if self._data.get("contigs"):
-            menu.addSeparator()
-            menu.addAction("Save as genome browser session…", self._save_session_as)
+        # saving a session lives in File › Save Session… and the Sessions panel
+        # (qian 2026-12-13: not in the Tracks menu)
 
     def _fill_track_menu(self, menu: QMenu, i: int) -> None:
         from editbrowser.widgets.genome_tracks_view import (

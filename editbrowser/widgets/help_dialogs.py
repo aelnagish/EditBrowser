@@ -134,7 +134,6 @@ SHORTCUTS: list[tuple[str, str, list[tuple[str, tuple[str, ...]]]]] = [
         ("Duplicate transcript", ("Alt+C",)),
         ("Duplicate gene", ("Alt+Shift+C",)),
         ("Rename transcript…", ("Alt+R",)),
-        ("Information editor…", ("Alt+E",)),
         ("Delete transcript", ("Del",)),
         ("Add exon here", ("Alt+X",)),
         ("Delete exon", ("Alt+D",)),
@@ -1698,7 +1697,7 @@ MANUAL.append(("Open files from the web", "File › Open genome from the web… 
      "collections VGP, CCGP, HPRC, BRC and Global human references, Legacy (older "
      "NCBI assemblies), Ensembl, Favourites): click ☆ "
      "to keep a genome under Favourites, right-click to make it a Common genomes "
-     "card. Tracks › Available tracks… lists every track UCSC has for the UCSC or "
+     "card. Tracks › Available online tracks… lists every track UCSC has for the UCSC or "
      "GenArk genome in front, by group, with the shown ones ticked: tick to show, "
      "untick to hide. A track read from the web says \"Online\" under its name; "
      "right-click it and choose Download to this computer… to keep the whole file "

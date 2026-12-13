@@ -232,6 +232,20 @@ def adopt_old_settings(app: QApplication) -> None:
     new.sync()
 
 
+def set_app_icon(app: QApplication) -> None:
+    """The EditBrowser icon (assets/app_icon) for every window and, on macOS, the Dock."""
+    from PySide6.QtGui import QIcon
+
+    folder = Path(__file__).resolve().parent / "assets" / "app_icon"
+    icon = QIcon()
+    for px in (16, 32, 64, 128, 256, 512, 1024):
+        f = folder / f"editbrowser_{px}.png"
+        if f.exists():
+            icon.addFile(str(f))
+    if not icon.isNull():
+        app.setWindowIcon(icon)
+
+
 def run_app(file: Path | None = None) -> int:
     # files are read on worker threads while the window is up; Python lets a thread
     # hold the interpreter 5 ms at a time by default, so the window answers the mouse
@@ -245,6 +259,7 @@ def run_app(file: Path | None = None) -> int:
     install_macos_stderr_fd_filter()
     app.setApplicationName(APP_NAME)
     app.setApplicationDisplayName(APP_NAME)
+    set_app_icon(app)
     app.setOrganizationName("TEtrimmer")
     app.setOrganizationDomain("github.com/qjiangzhao/TEtrimmer")
     adopt_old_settings(app)

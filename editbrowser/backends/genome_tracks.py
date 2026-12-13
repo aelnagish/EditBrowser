@@ -852,7 +852,17 @@ class AnnotationTrack(Track):
 
     def _rows_of(self, ix: ChromIndex, ref_id: str) -> tuple[list[int], int]:
         """Gene + its transcripts as one block (editing track), else ordinary packing."""
-        if any("_gid" in it.info for it in ix.items):
+        # whether any item is a gene model part, remembered on the index (every
+        # fetch looked at all items of the sequence: 3 ms per draw on a 15k-TE GFF)
+        stamp = (id(ix.items), len(ix.items))
+        got = getattr(ix, "_gid_seen", None)
+        if got is None or got[0] != stamp:
+            got = (stamp, any("_gid" in it.info for it in ix.items))
+            try:
+                ix._gid_seen = got
+            except AttributeError:
+                pass
+        if got[1]:
             return pack_gene_model_rows(ix.items, self._gene_rows, self._gene_base,
                                         gap=self.GENE_GAP)
         return super()._rows_of(ix, ref_id)
