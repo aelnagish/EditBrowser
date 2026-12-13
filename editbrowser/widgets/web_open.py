@@ -1155,7 +1155,7 @@ def _shown_urls(panel) -> dict[str, int]:
 
 
 def available_tracks(parent: QWidget | None) -> None:
-    """Tracks › Available tracks…: every track UCSC has for the genome in front (a
+    """Tracks › Available online tracks…: every track UCSC has for the genome in front (a
     UCSC or GenArk genome), grouped; ticked ones are shown, unticking hides them."""
     from editbrowser.backends import genome_catalog as gc
 
@@ -1163,20 +1163,20 @@ def available_tracks(parent: QWidget | None) -> None:
     try:
         url = genome_web_url(win) or _linked_url(win)
         if gc.genome_source(url) is None:
-            QMessageBox.information(win or parent, "Available tracks",
-                                    "Available tracks lists UCSC's tracks for a UCSC or "
+            QMessageBox.information(win or parent, "Available online tracks",
+                                    "Available online tracks lists UCSC's tracks for a UCSC or "
                                     "GenArk genome. Link this genome file to its "
                                     "assembly first: Tracks › Link to an online "
                                     "genome….")
             return
-        got, err = run_and_wait(win or parent, "Available tracks", "Reading the list of "
+        got, err = run_and_wait(win or parent, "Available online tracks", "Reading the list of "
                                 "tracks", lambda p, c: gc.tracks_for(
                                     url, cancel=c,
                                     progress=_step(p, "Reading the list of tracks",
                                                    0.05, 0.95)))
         if err or not got:
             if err != "Cancelled.":
-                QMessageBox.warning(win or parent, "Available tracks",
+                QMessageBox.warning(win or parent, "Available online tracks",
                                     f"Could not read the list of tracks.\n\n{err}")
             return
         hub, g = got
@@ -1185,7 +1185,7 @@ def available_tracks(parent: QWidget | None) -> None:
         offered = {t.url for t in g.data_tracks()}
         ticked = {u for u in shown if u in offered}
         d = HubTracksDialog(win, hub, g, genome_open=True, mode=TRACKS, ticked=ticked,
-                            title="Available tracks", action="Show")
+                            title="Available online tracks", action="Show")
         if d.exec() != Dialog.DialogCode.Accepted:
             return
         want = {t.url: t for t in d.chosen()}
@@ -1196,7 +1196,7 @@ def available_tracks(parent: QWidget | None) -> None:
         if new:
             _add_tracks(win, new)
     except Exception as exc:  # noqa: BLE001 - a Qt slot must not raise
-        QMessageBox.warning(win or parent, "Available tracks",
+        QMessageBox.warning(win or parent, "Available online tracks",
                             f"Something went wrong.\n\n{exc}")
 
 
@@ -1568,10 +1568,10 @@ def add_file_menu_action(win, menu, shortcut: bool = True):
 
 
 def add_tracks_menu_action(panel, menu) -> None:
-    """Tracks › Add tracks from the web…, Available tracks… and Link to an online
+    """Tracks › Add tracks from the web…, Available online tracks… and Link to an online
     genome…"""
     menu.addAction("Add tracks from the web…", lambda: add_tracks_from_web(panel))
-    act = menu.addAction("Available tracks…", lambda: available_tracks(panel))
+    act = menu.addAction("Available online tracks…", lambda: available_tracks(panel))
     act.setToolTip("Every track UCSC has for this genome (a UCSC or GenArk genome, "
                    "or a genome file linked to one), by group: tick to show, untick "
                    "to hide")
@@ -1581,10 +1581,16 @@ def add_tracks_menu_action(panel, menu) -> None:
         win = _window_of(panel)
         web = genome_web_url(win)
         act.setEnabled(gc.genome_source(web or _linked_url(win)) is not None)
+        if not act.isEnabled():
+            act.setToolTip("Available for a UCSC or GenArk genome, or for a genome "
+                           "file linked to one with Link to an online genome")
         if not web and win is not None and not getattr(win, "blank", True):
             link = menu.addAction("Link to an online genome…", lambda: link_genome(panel))
-            link.setToolTip("Tell the app which UCSC or GenArk assembly this genome "
-                            "file is, so its online tracks can be shown on it")
+            link.setToolTip("Match this genome file to a UCSC or GenArk assembly of the "
+                            "same species. Its sequence names are paired with the "
+                            "assembly's, and the assembly's online tracks (genes, "
+                            "repeats, conservation and more) can then be shown on your "
+                            "genome from Available online tracks and the Online tab")
     except Exception:  # noqa: BLE001
         pass
 

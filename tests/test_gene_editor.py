@@ -335,7 +335,7 @@ def test_right_click_menu(qapp, browser):
     titles = [a.text() for a in menu.actions()]
     assert {"Exon", "CDS", "Status", "Copy sequence", "Track"} <= set(titles)
     assert titles[0] == "Details…"
-    assert not any(x.startswith("Information editor") for x in titles)   # in Genes menu
+    assert not any(x.startswith("Information editor") for x in titles)   # removed
 
 
 def test_saved_on_close_and_back_in_the_session(qapp, browser, tmp_path):
@@ -497,22 +497,6 @@ def test_paste_and_export(qapp, browser, tmp_path, monkeypatch):
     browser.genes.export_region()
     text = target.read_text()
     assert "ID=g1.2" in text and "ID=g2" not in text
-
-
-def test_information_editor(browser, monkeypatch):
-    t = _track(browser)
-    t.select("t1")
-
-    def fake_exec(self):
-        self.gene_fields["symbol"].setText("gA")
-        self.tx_fields["status"].setCurrentText("Approved")
-        self.tx_fields["Note"].setPlainText("checked")
-        return 1
-
-    monkeypatch.setattr(gene_editor.InfoDialog, "exec", fake_exec)
-    browser.genes.edit_attributes()
-    g, tr = t.doc.find("t1")
-    assert g.attrs["symbol"] == "gA" and tr.tag == "Approved" and tr.attrs["Note"] == "checked"
 
 
 def test_gene_list_and_approve_toggle(qapp, browser):

@@ -905,6 +905,14 @@ ZOOM_BAKE_APART = 0.18          # ln(1.2)
 ZOOM_BAKE_STALE = 0.3           # ln(1.35)
 
 
+def _name_drop(st: dict) -> int:
+    """How far below a model its name starts (px). Two more than the line under the
+    model, so a selected transcript's dashed frame (body + 2 px) never runs over
+    the tops of its name's letters (qian 2026-12-13); taken from the gap between
+    rows, never more than it holds."""
+    return 1 + min(2, max(0, int(st.get("gap", 3)) - 1))
+
+
 def _zoom_apart(a: float, b: float) -> float:
     """How far apart two zooms are: |ln(a / b)| (0 when the same)."""
     import math
@@ -4435,12 +4443,16 @@ class GenomeTracksMixin:
         placed: dict[int, list[tuple[float, float]]] = {}   # row -> names written there
         fwd, rev = QColor(st["forward"]), QColor(st["reverse"])
         base = self.palette().color(self.palette().ColorRole.Base)
-        # one junction scan for the whole view (not once per transcript name)
+        # one junction scan for all names (not once per transcript name), over the
+        # whole transcripts in view, not just the view: zoomed in on one exon, the
+        # reads splicing an intron farther along were left out and the name went red
+        # ("no read support") until zoomed out again (qian 2026-12-13)
         flag_support = {}
         if editable and labels:
-            flag_support[None] = self.read_introns(bp0, bp1)
-            flag_support["+"] = self.read_introns(bp0, bp1, strand="+")
-            flag_support["-"] = self.read_introns(bp0, bp1, strand="-")
+            s0, s1 = self._transcripts_span(t, bp0, bp1)
+            flag_support[None] = self.read_introns(s0, s1)
+            flag_support["+"] = self.read_introns(s0, s1, strand="+")
+            flag_support["-"] = self.read_introns(s0, s1, strand="-")
         # team: a confirmed gene's models say "Confirmed" (not "Approved"), and
         # approved / confirmed names stay green whatever the checks say (qian 2026-11-24)
         confirmed = frozenset()
@@ -4559,7 +4571,7 @@ class GenomeTracksMixin:
                 # integer pixels: fractional x/y anti-aliases into a faux-bold stroke, and
                 # wipe the model's edge first — dark strand colours bleed into the name
                 # row and make it look bold after the track is moved
-                rect = QRectF(round(cx - text_w / 2 - 2), round(y + body_h + 1),
+                rect = QRectF(round(cx - text_w / 2 - 2), round(y + body_h + _name_drop(st)),
                               text_w + 4, st["label_pt"] + 4)
                 # zoomed out, names would run into each other: a name that would touch
                 # one already written in its row is left out (zoom in to see it)
@@ -4652,6 +4664,18 @@ class GenomeTracksMixin:
                 cache.clear()
             got = cache[key] = gm.splice_sites(tr, fetch, allowed=want)
         return got
+
+    def _transcripts_span(self, t, bp0: int, bp1: int) -> tuple[int, int]:
+        """[bp0, bp1) widened to the whole transcripts of the editing track ``t`` that
+        reach into it (where their names' checks look for reads)."""
+        lo, hi = int(bp0), int(bp1)
+        m = self.model
+        if m is None:
+            return lo, hi
+        for it, _row in t.fetch(m.ref_id, bp0, bp1 + 1):
+            if it.info.get("_tid") is not None:
+                lo, hi = min(lo, int(it.start)), max(hi, int(it.end))
+        return lo, hi
 
     def _gene_flagged(self, t, it, support=...) -> bool:
         """Whether any check flags the transcript ``it`` stands for: non-canonical
@@ -4811,9 +4835,10 @@ class GenomeTracksMixin:
         want = _strand_want(strand)
         key = (m.ref_id, a, b, want, getattr(self, "_tiles_epoch", 0),
                getattr(self, "_reads_epoch", 0), tuple(id(x) for x in tracks))
-        got = self._gene_support
-        if got is not None and got[0] == key:
-            return got[1]
+        memo = self.__dict__.setdefault("_gene_supports", {})
+        got = memo.get(key)
+        if got is not None:
+            return got
         out: dict = {}
         for x in tracks:
             for row in x.junctions(m.ref_id, a, b):
@@ -4828,6 +4853,11 @@ class GenomeTracksMixin:
                 if n:
                     out[k] = out.get(k, 0) + n
         self._gene_support = (key, out)
+        # a few kept (all strands of a draw): one slot made the three strand scans
+        # of each draw push each other out, so every frame scanned all three again
+        memo[key] = out
+        while len(memo) > 12:
+            memo.pop(next(iter(memo)))
         return out
 
     def mean_depth(self, a: int, b: int, only=None) -> float:
@@ -5263,7 +5293,14 @@ class GenomeTracksMixin:
         if getattr(self, "_exporting", False):
             return
         shown = t.fetch(self.model.ref_id, bp0, bp1 + 1)
-        pen = QPen(GENE_SELECTED, 1.5, Qt.PenStyle.DashLine)
+        # dark page: the white frames were brighter than the model and pulled the eye
+        # off it (qian 2026-12-13); dimmed and thinner there, light page unchanged
+        frame_ink = QColor(GENE_SELECTED)
+        frame_ink.setAlphaF(_pal.pick(1.0, 0.45))
+        exon_ink = QColor(GENE_SELECTED)
+        exon_ink.setAlphaF(_pal.pick(1.0, 0.6))
+        exon_w = _pal.pick(2.0, 1.25)
+        pen = QPen(frame_ink, _pal.pick(1.5, 1.0), Qt.PenStyle.DashLine)
         chosen = set(t.selected)
         for it, row in shown:
             gid = it.info.get("_gid")
@@ -5285,8 +5322,8 @@ class GenomeTracksMixin:
             if t.selected[0] == tid and t.exon is not None and t.exon < len(it.blocks) \
                     and len(it.blocks) > 1:
                 s, e, _q = it.blocks[t.exon]
-                p.setPen(QPen(GENE_SELECTED, 2))
-                p.drawRect(QRectF(self.x_of(s), y + 1, self.x_of(e) - self.x_of(s), body_h))
+                p.setPen(QPen(exon_ink, exon_w))
+                p.drawPath(self._exon_outline(it, s, e, y, body_h))
             if t.selected[0] == tid and bp1 - bp0 <= MATCH_SPAN:
                 # drawn after the selected exon's frame, so the frame never hides them
                 for x, ok in self.edge_verdicts(bp0, bp1).items():
@@ -5296,6 +5333,26 @@ class GenomeTracksMixin:
         drag = self._gene_drag
         if drag is not None and drag["track"] is t:
             self._paint_gene_drag(p, t, drag, top, rh, max_rows, body_h, shown)
+
+    def _exon_outline(self, it, s: int, e: int, y: float, body_h: float):
+        """The selected exon's frame, following its shape: full height over its CDS,
+        the thin UTR height elsewhere (as _draw_feature draws them). A box at full
+        height made a selected exon's UTR look like CDS, so the ORF's start and end
+        were lost (qian 2026-12-13, dark mode)."""
+        from PySide6.QtGui import QPainterPath
+
+        thin = max(2.0, body_h * 0.55)
+        mid_y = y + 1 + body_h / 2
+        path = QPainterPath()
+        path.addRect(QRectF(self.x_of(s), mid_y - thin / 2,
+                            self.x_of(e) - self.x_of(s), thin))
+        for a, b in it.thick or ():
+            a, b = max(a, s), min(b, e)
+            if b > a:
+                part = QPainterPath()
+                part.addRect(QRectF(self.x_of(a), y + 1, self.x_of(b) - self.x_of(a), body_h))
+                path = path.united(part)
+        return path.simplified()
 
     def _gene_drag_kind(self, drag) -> str:
         """``reads`` / ``step`` (green), ``evidence`` (amber: annotation / isoform),
@@ -5743,7 +5800,7 @@ class GenomeTracksMixin:
             if below:
                 cx = max(vis0 + text_w / 2, min((vis0 + vis1) / 2, vis1 - text_w / 2)) \
                     if vis1 - vis0 > text_w else (vis0 + vis1) / 2
-                rect = QRectF(round(cx - text_w / 2 - 2), round(y + body_h + 1),
+                rect = QRectF(round(cx - text_w / 2 - 2), round(y + body_h + _name_drop(st)),
                               text_w + 4, st["label_pt"] + 4)
                 a, b = rect.left() - 4, rect.right() + 4
                 if any(u < b and a < v for u, v in placed.get(row, ())):

@@ -3793,6 +3793,18 @@ class ContigLegend(QWidget):
         p.end()
 
 
+class _BandsReady(QObject):
+    """Carries "the chromosome bands came" from the fetching thread to the window."""
+
+    ready = Signal()
+
+    def emit_ready(self) -> None:
+        try:
+            self.ready.emit()
+        except RuntimeError:          # the overview is gone
+            pass
+
+
 class ContigOverview(QWidget):
     """Whole reference in one strip: coverage (amber where sequences differ) and a
     box for the part shown below. Click or drag to move the view."""
@@ -3807,6 +3819,12 @@ class ContigOverview(QWidget):
         self.setToolTip("Whole reference. Click or drag to move the view.")
         canvas.viewChanged.connect(self.update)
         canvas.regionSelectionChanged.connect(self.update)
+        # chromosome bands fetched in the background repaint the bar when they land
+        self._bands_ready = _BandsReady(self)
+        self._bands_ready.ready.connect(self.update)
+        from editbrowser.backends import cytobands
+
+        cytobands.on_fetched(self._bands_ready.emit_ready)
 
     def _x0(self) -> float:
         # where the view's data area starts (its label column ends)
@@ -3831,42 +3849,167 @@ class ContigOverview(QWidget):
                 else bool(getattr(self.canvas, "empty_text", "")))   # browser, no genome
         self.setFixedHeight(self.SLIM_HEIGHT if slim else self.HEIGHT)
 
+    def _bands(self, m):
+        """The chromosome bands of the sequence in view, or None (see cytobands)."""
+        from editbrowser.backends import cytobands
+
+        panel = self.parent()          # the panel holding the session (laid out inside)
+        while panel is not None and not isinstance(getattr(panel, "_session", None), dict):
+            panel = panel.parent()
+        sess = getattr(panel, "_session", None)
+        ref = sess.get("reference") if isinstance(sess, dict) else None
+        if not ref:
+            return None
+        try:
+            bands, aliases = cytobands.for_reference(ref)
+            return cytobands.bands_of(bands, aliases, m.ref_id)
+        except Exception:  # noqa: BLE001 - a plain bar instead
+            return None
+
+    # ideogram look (qian 2026-12-13): stain -> (light page, dark page)
+    BAND_INK = {
+        "gneg": ("#ffffff", "#3a3f46"), "gpos25": ("#c9cdd2", "#555b63"),
+        "gpos33": ("#b8bdc3", "#5f656d"), "gpos50": ("#9aa0a7", "#6f767e"),
+        "gpos66": ("#80878f", "#80878f"), "gpos75": ("#6a7179", "#959ca4"),
+        "gpos100": ("#4e555e", "#b3b9c0"), "gvar": ("#aeb3b9", "#62686f"),
+        "stalk": ("#e3e6e9", "#474c53"),
+    }
+
     def _paint_slim(self, p: QPainter, m) -> None:
-        """Genome browser: a thin bar for the whole sequence, a square box for the part
+        """Genome browser: the whole sequence as a rounded chromosome, with its bands
+        and a pinched centromere when the genome has band data, a box for the part
         in view and the ruler selection in a lighter shade."""
+        from PySide6.QtGui import QPainterPath
+
+        from editbrowser.backends import cytobands
+
         pal = self.palette()
         h = self.SLIM_HEIGHT
         f = QFont(p.font())
         f.setPointSize(8)
         p.setFont(f)
-        p.setPen(pal.color(pal.ColorRole.PlaceholderText))
         size = m.length
         text = f"{size / 1e6:,.2f} Mb" if size >= 1e6 else f"{size:,} bp"
+        bands = self._bands(m)
+        c = self.canvas
+        vis0, vis1 = (c.visible_span() or (0, m.length)) if c.ppb > 0 else (0, m.length)
+        blue = QColor(_ink("#1f6fd6", "#5ea2ff"))
         if not getattr(self.canvas, "labels_folded", False):    # folded: no clipped "ch"
-            p.drawText(QRectF(6, 0, self.canvas.label_w - 10, h),
-                       Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                       f"{m.ref_id}: {text}")
+            room = QRectF(6, 0, self.canvas.label_w - 10, h)
+            band = cytobands.band_at(bands, (vis0 + vis1) / 2) if bands else ""
+            if band:
+                # the band in view (blue, as the box) and the sequence's length
+                fm = QFontMetrics(f)
+                chrom = m.ref_id[3:] if m.ref_id.lower().startswith("chr") else m.ref_id
+                lead = f"{chrom}{band}"           # "20p12.2", as ideograms name a band
+                lead = fm.elidedText(lead, Qt.TextElideMode.ElideMiddle,
+                                     int(room.width() * 0.6))
+                p.setPen(blue)
+                p.drawText(room, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                           lead)
+                p.setPen(pal.color(pal.ColorRole.PlaceholderText))
+                p.drawText(room.adjusted(fm.horizontalAdvance(lead) + 6, 0, 0, 0),
+                           Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
+            else:
+                p.setPen(pal.color(pal.ColorRole.PlaceholderText))
+                p.drawText(room, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                           f"{m.ref_id}: {text}")
         x0, sc = self._x0(), self._scale()
         full = m.length * sc
-        p.fillRect(QRectF(x0, h / 2 - 4, full, 8), QColor(_ink("#c9d1da", "#4b5058")))
-        c = self.canvas
+        bar_h = 14.0 if bands else 10.0
+        bar = QRectF(x0 + 0.5, h / 2 - bar_h / 2, max(1.0, full - 1.0), bar_h)
+        radius = min(bar_h / 2, bar.width() / 2)
+        outline = QColor(_ink("#6b7179", "#8b9199"))
+        shape = QPainterPath()
+        shape.addRoundedRect(bar, radius, radius)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        if not bands:
+            p.setPen(QPen(outline, 1.0))
+            p.setBrush(QColor(_ink("#e3e7eb", "#41464e")))
+            p.drawPath(shape)
+        else:
+            self._paint_bands(p, bands, bar, shape, x0, sc, outline)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
         sel = getattr(c, "region_sel", None)
         if sel is not None:
             a, b = x0 + sel[0] * sc, x0 + sel[1] * sc
-            p.fillRect(QRectF(a, h / 2 - 6, max(2.0, b - a), 12), QColor(31, 95, 191, 60))
+            p.fillRect(QRectF(a, h / 2 - bar_h / 2 - 2, max(2.0, b - a), bar_h + 4),
+                       QColor(31, 95, 191, 60))
         if c.ppb > 0:
-            vis0, vis1 = c.visible_span() or (0, m.length)
             left = x0 + vis0 * sc
             right = max(left + 3.0, x0 + vis1 * sc)
             left, right = max(x0, min(left, x0 + full - 3.0)), min(x0 + full, right)
-            box = QRectF(left, h / 2 - 6, right - left, 12)   # just taller than the bar
-            p.setBrush(QColor(214, 69, 47, 40))
-            p.setPen(QPen(QColor("#d6452f"), 1.5))
+            # just taller than the bar, blue as in a genome ideogram
+            box = QRectF(left, h / 2 - bar_h / 2 - 3, right - left, bar_h + 6)
+            fill = QColor(blue)
+            fill.setAlpha(45)
+            p.setBrush(fill)
+            p.setPen(QPen(blue, 1.5))
             # antialiased, so the outline sits evenly on both sides of the box's edges
             # (without it Qt shifts the stroke down and right): centred on the bar
             p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            p.drawRect(box)
+            p.drawRoundedRect(box, 2, 2)
             p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+
+    def _paint_bands(self, p: QPainter, bands, bar: QRectF, shape, x0: float, sc: float,
+                     outline: QColor) -> None:
+        """The bands inside the rounded bar, their names where they fit, and the
+        centromere (the "acen" bands) as two red triangles meeting in a point."""
+        page = self.palette().color(self.palette().ColorRole.Window)
+        red = QColor(_ink("#c8372d", "#e0574c"))
+        f = QFont(p.font())
+        f.setPointSize(7)
+        fm = QFontMetrics(f)
+        p.save()
+        p.setClipPath(shape)
+        acen = []
+        for s, e, name, stain in bands:
+            a, b = x0 + s * sc, x0 + e * sc
+            r = QRectF(a, bar.top(), max(0.6, b - a), bar.height())
+            if stain == "acen":
+                acen.append((r, name))
+                continue
+            light, dark = self.BAND_INK.get(stain, self.BAND_INK["gneg"])
+            ink = QColor(_ink(light, dark))
+            if stain == "stalk":
+                p.fillRect(r, page)
+                p.fillRect(r.adjusted(0, bar.height() * 0.3, 0, -bar.height() * 0.3), ink)
+                continue
+            p.fillRect(r, ink)
+        p.restore()
+        # the outline, then the centromere over it (the bar is pinched there)
+        p.setPen(QPen(outline, 1.0))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(shape)
+        if acen:
+            lo = min(r.left() for r, _n in acen)
+            hi = max(r.right() for r, _n in acen)
+            p.fillRect(QRectF(lo, bar.top() - 1.5, hi - lo, bar.height() + 3), page)
+            for r, name in acen:
+                p_arm = name.lower().startswith("p")
+                tip_x = r.right() if p_arm else r.left()
+                base_x = r.left() if p_arm else r.right()
+                tri = QPolygonF([QPointF(base_x, bar.top()), QPointF(tip_x, bar.center().y()),
+                                 QPointF(base_x, bar.bottom())])
+                p.setBrush(red)
+                p.setPen(QPen(red.darker(130), 0.8))
+                p.drawPolygon(tri)
+        # band names where they fit, dark on light bands and light on dark ones
+        p.setFont(f)
+        last = -1e9
+        for s, e, name, stain in bands:
+            if not name or stain == "acen":
+                continue
+            a, b = x0 + s * sc, x0 + e * sc
+            tw = fm.horizontalAdvance(name)
+            if b - a < tw + 6 or a < last:
+                continue
+            light, dark = self.BAND_INK.get(stain, self.BAND_INK["gneg"])
+            ink = QColor(_ink(light, dark))
+            p.setPen(QColor("#ffffff") if ink.lightness() < 140 else QColor("#1d2025"))
+            p.drawText(QRectF(a, bar.top(), b - a, bar.height()),
+                       Qt.AlignmentFlag.AlignCenter, name)
+            last = b
 
     def paintEvent(self, event) -> None:  # noqa: N802
         import math
@@ -6113,6 +6256,7 @@ class ContigViewPanel(QWidget):
         """Add track…, each track's menu, Remove all (the Tracks ▾ button, and the
         genome browser window's Tracks menu)."""
         menu.clear()
+        menu.setToolTipsVisible(True)             # hover explanations of the items
         self.canvas.track_menu_bp = None          # sorts from here use the view middle
         menu.addAction("Add track…", self._add_track_dialog)
         from editbrowser.widgets.web_open import add_tracks_menu_action
@@ -6130,9 +6274,8 @@ class ContigViewPanel(QWidget):
                 sub.aboutToHide.connect(lambda: self.canvas.set_menu_track(None))
             menu.addSeparator()
             menu.addAction("Remove all tracks", self._remove_all_tracks)
-        if self._data.get("contigs"):
-            menu.addSeparator()
-            menu.addAction("Save as genome browser session…", self._save_session_as)
+        # saving a session lives in File › Save Session… and the Sessions panel
+        # (qian 2026-12-13: not in the Tracks menu)
 
     def _fill_track_menu(self, menu: QMenu, i: int) -> None:
         from editbrowser.widgets.genome_tracks_view import (

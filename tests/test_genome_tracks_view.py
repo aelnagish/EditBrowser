@@ -1721,15 +1721,16 @@ def test_view_box_is_centred_on_the_overview_bar(qapp, genome):
     qapp.processEvents()
     ov = panel.overview
     img = ov.grab().toImage()
-    red = QColor("#d6452f")
+    # the view box is blue now (ideogram look, qian 2026-12-13)
+    blue = QColor("#1f6fd6")
 
-    def is_red(col):
-        return col.red() > 150 and col.green() < 140 and col.blue() < 120
+    def is_blue(col):
+        return col.blue() > 150 and col.red() < 110 and col.green() < 150
 
     x = int(ov._x0() + 4200 * ov._scale())
     ys = [y for y in range(img.height()) for dx in (-3, -2, -1, 0, 1, 2, 3)
-          if is_red(img.pixelColor(x + dx, y))]
-    assert ys and red.isValid()
+          if is_blue(img.pixelColor(x + dx, y))]
+    assert ys and blue.isValid()
     mid = ov.SLIM_HEIGHT / 2
     above, below = mid - min(ys), max(ys) + 1 - mid
     assert abs(above - below) <= 1
@@ -5303,3 +5304,126 @@ def test_zooming_in_never_stretches_the_reads_far(qapp, genome, tmp_path):
                               pm.devicePixelRatio(), 1.0, vp.font(), None)
     fmt = QImage.Format.Format_RGBA8888
     assert pm.toImage().convertToFormat(fmt) == ref.toImage().convertToFormat(fmt)
+
+
+def test_a_transcript_name_is_not_red_only_because_the_view_is_small(qapp, tmp_path,
+                                                                      monkeypatch):
+    """The name's checks used the reads of the view's own stretch: zoomed in on one
+    exon, the reads splicing the intron farther away were not counted and the name
+    went red with an ✕ ("no read support"), then white again zoomed out (qian
+    2026-12-13). The name now judges the whole transcript, as the Curate card does."""
+    from PySide6.QtGui import QPainter
+
+    from tests.test_gene_editor import _add_reads, _track
+    from tests.test_gene_editor import browser as _browser_fixture
+
+    panel = _browser_fixture.__wrapped__(qapp, tmp_path)
+    browser = next(panel)
+    c = browser.canvas
+    t = _track(browser)
+    browser.genes.run(lambda: t.doc.predict_cds("t1", c._reference_bases()), t)
+    sam = tmp_path / "r.sam"
+    rows = ["@SQ\tSN:chr1\tLN:6000"]
+    rows += [f"r{k}\t0\tchr1\t1151\t60\t50M200N50M\t*\t0\t0\t{'C' * 100}\t*"
+             for k in range(6)]
+    sam.write_text("\n".join(rows) + "\n")
+    _add_reads(qapp, c, sam)
+    c.set_ann_style({"label": "below"})
+    pens = []
+    orig = QPainter.drawText
+
+    def spy(self, *a):
+        if len(a) >= 3 and isinstance(a[-1], str) and a[-1].endswith("t1"):
+            pens.append(self.pen().color().name())
+        return orig(self, *a)
+
+    monkeypatch.setattr(QPainter, "drawText", spy)
+    for s, e in ((900, 1700), (1550, 1600)):
+        c.show_range(s, e)
+        for _ in range(5):
+            qapp.processEvents()
+        assert c.read_introns(*c.visible_span()) is not None
+        pens.clear()
+        c.viewport().repaint()
+        assert pens and "#d7191c" not in pens, (s, e, pens)
+    c.set_ann_style({})
+    try:
+        next(panel)
+    except StopIteration:
+        pass
+
+
+def test_a_selected_transcripts_frame_stays_off_its_name(qapp, tmp_path, monkeypatch):
+    """The dashed frame round a selected transcript (2 px below the model) ran over
+    the tops of the letters of its name; the name now starts below it."""
+    from PySide6.QtCore import QRectF, Qt
+    from PySide6.QtGui import QPainter
+
+    from tests.test_gene_editor import _track
+    from tests.test_gene_editor import browser as _browser_fixture
+
+    gen = _browser_fixture.__wrapped__(qapp, tmp_path)
+    browser = next(gen)
+    c = browser.canvas
+    t = _track(browser)
+    c.set_ann_style({"label": "below"})
+    c.show_range(900, 1700)
+    t.selected = ["t1"]
+    frames, names = [], []
+    orig_rect, orig_text = QPainter.drawRect, QPainter.drawText
+
+    def spy_rect(self, *a):
+        if self.pen().style() == Qt.PenStyle.DashLine and a and isinstance(a[0], QRectF):
+            frames.append(a[0])
+        return orig_rect(self, *a)
+
+    def spy_text(self, *a):
+        if len(a) >= 3 and isinstance(a[0], QRectF) and str(a[-1]).endswith("t1"):
+            names.append(a[0])
+        return orig_text(self, *a)
+
+    monkeypatch.setattr(QPainter, "drawRect", spy_rect)
+    monkeypatch.setattr(QPainter, "drawText", spy_text)
+    c.viewport().repaint()
+    assert frames and names
+    frame = max(frames, key=lambda r: r.width())
+    name = min((r for r in names if frame.left() <= r.center().x() <= frame.right()
+                and r.top() > frame.top()), key=lambda r: r.top())
+    # the frame's pen is 1.5 px wide, centred on its edge
+    assert name.top() >= frame.bottom() + 0.75
+    c.set_ann_style({})
+    try:
+        next(gen)
+    except StopIteration:
+        pass
+
+
+def test_a_selected_exons_frame_follows_its_utr_and_cds(qapp, tmp_path):
+    """The selected exon's frame was a full-height box, so its UTR looked like CDS
+    and the ORF's start and end were hard to see (dark mode, qian 2026-12-13); it
+    now steps down to the thin UTR height."""
+    from PySide6.QtCore import QPointF
+
+    from tests.test_gene_editor import _track
+    from tests.test_gene_editor import browser as _browser_fixture
+
+    gen = _browser_fixture.__wrapped__(qapp, tmp_path)
+    browser = next(gen)
+    c = browser.canvas
+    t = _track(browser)
+    browser.genes.run(lambda: t.doc.predict_cds("t1", c._reference_bases()), t)
+    c.show_range(950, 1650)
+    it = next(it for it, _r in t.fetch("chr1", 950, 1650) if it.info.get("_tid") == "t1")
+    s, e, _q = it.blocks[0]
+    cds0 = min(a for a, _b in it.thick)
+    assert s < cds0 < e                               # the exon has a 5' UTR
+    body_h = c.ann_style()["model_h"]
+    path = c._exon_outline(it, s, e, 0.0, body_h)
+    near_top = 1.5
+    assert not path.contains(QPointF(c.x_of((s + cds0) / 2), near_top))   # UTR: thin
+    assert path.contains(QPointF(c.x_of((cds0 + e) / 2), near_top))       # CDS: full
+    assert path.contains(QPointF(c.x_of((s + cds0) / 2), 1 + body_h / 2))
+    try:
+        next(gen)
+    except StopIteration:
+        pass
