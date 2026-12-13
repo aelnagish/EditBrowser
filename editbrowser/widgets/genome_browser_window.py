@@ -88,6 +88,90 @@ def _set_recent(keep: list[str]) -> None:
     recent_sessions_hub().changed.emit()
 
 
+
+# File menu genome lists: this many lines each, the rest in a "More" submenu (qian
+# 2026-12-11: nine open and twelve recent genomes made the menu run off the screen)
+MENU_LIST_MAX = 5
+
+
+def _genome_key(ref: Path):
+    """One key per genome: its web address for a downloaded genome (the same genome
+    can sit in two cache folders), else the resolved file path."""
+    try:
+        from editbrowser.backends import web_files as _wf
+
+        url = _wf.url_of(ref) if _wf.is_web_path(ref) else None
+    except Exception:  # noqa: BLE001 - a menu must still open
+        url = None
+    if url:
+        return url
+    try:
+        return Path(ref).resolve()
+    except OSError:
+        return Path(ref)
+
+
+def _genome_labels(refs: list[Path], sessions: list[Path] | None = None) -> list[str]:
+    """Menu text per genome: the file name, plus a short note in brackets where two
+    lines share a name, so they can be told apart: "online" or the folder for two
+    different files, the session name for one genome open twice, else a number."""
+    names = [Path(r).name for r in refs]
+    out = list(names)
+    for i, r in enumerate(refs):
+        if names.count(names[i]) < 2:
+            continue
+        same_file = sum(1 for q in refs if q == r) > 1
+        if same_file:
+            sess = sessions[i] if sessions else None
+            note = sess.stem if sess is not None and not is_working_session(sess) else ""
+        else:
+            try:
+                from editbrowser.backends import web_files as _wf
+
+                web = _wf.is_web_path(r)
+            except Exception:  # noqa: BLE001 - a menu must still open
+                web = False
+            note = "online" if web else Path(r).parent.name
+        out[i] = f"{names[i]} ({note})" if note else names[i]
+    count: dict[str, int] = {}
+    for i, label in enumerate(list(out)):
+        if out.count(label) > 1:
+            count[label] = count.get(label, 0) + 1
+            n = count[label]
+            if n > 1:
+                out[i] = f"{label[:-1]}, {n})" if label.endswith(")") else f"{label} ({n})"
+    return out
+
+
+def _add_short_list(menu: QMenu, items: list, more_text: str) -> None:
+    """Add genome lines to ``menu``: the first MENU_LIST_MAX, the rest in a submenu
+    "<more_text> (N)". items: (label, slot, tooltip, checked or None, keep_shown);
+    a keep_shown line (the genome in front) is always among the lines shown."""
+    keep = list(range(len(items)))
+    if len(items) > MENU_LIST_MAX:
+        keep = keep[:MENU_LIST_MAX]
+        top = next((i for i, it in enumerate(items) if it[4]), None)
+        if top is not None and top not in keep:
+            keep = sorted(keep[:MENU_LIST_MAX - 1] + [top])
+
+    def put(target: QMenu, it) -> None:
+        label, slot, tip, checked, _keep = it
+        a = target.addAction(menu_name(target, label), slot)
+        a.setToolTip(tip)
+        if checked is not None:
+            a.setCheckable(True)
+            a.setChecked(bool(checked))
+
+    for i in keep:
+        put(menu, items[i])
+    extra = [it for i, it in enumerate(items) if i not in keep]
+    if extra:
+        sub = menu.addMenu(f"{more_text} ({len(extra)})")
+        sub.setToolTipsVisible(True)
+        for it in extra:
+            put(sub, it)
+
+
 def recent_sessions() -> list[Path]:
     """Genome browser sessions opened before, last used first (existing ones only)."""
     raw = _settings().value(RECENT_KEY) or []
@@ -1741,34 +1825,39 @@ class GenomeBrowserWindow(QMainWindow):
             menu.addSeparator()
             head = menu.addAction("Open in this window")
             head.setEnabled(False)
-            for t in tabs:
-                a = menu.addAction(menu_name(menu, t.reference.name),
-                                   lambda t_=t: self.activate(t_))
-                a.setToolTip(str(t.session))
+            current = self._tab()
+            names = _genome_labels([t.reference for t in tabs], [t.session for t in tabs])
+            items = [(names[i], (lambda t_=t: self.activate(t_)), str(t.session), None,
+                      t is current) for i, t in enumerate(tabs)]
+            _add_short_list(menu, items, "More open genomes")
         open_sessions = {t.session for t in tabs}
         open_refs = {t.reference for t in tabs}
         # one line per genome (several sessions of one genome: the latest), and only
-        # genomes (a coverage cache once opened as a "genome" is left out)
+        # genomes (a coverage cache once opened as a "genome" is left out). A genome
+        # from the web counts once whatever cache folder holds it (its address).
         recent: list[tuple[Path, Path]] = []
-        seen: set[Path] = set()
+        seen: set = set()
         for p in recent_sessions():
             ref = session_reference(p)
-            if ref is None or ref in seen or ref.name.lower().endswith(_NOT_GENOMES):
+            if ref is None or ref.name.lower().endswith(_NOT_GENOMES):
                 continue
-            seen.add(ref)
+            key = _genome_key(ref)
+            if key in seen:
+                continue
+            seen.add(key)
             recent.append((p, ref))
         if recent:
             menu.addSeparator()
             head = menu.addAction("Recent genomes")
             head.setEnabled(False)
-            for sess, ref in recent:
+            names = _genome_labels([ref for _s, ref in recent])
+            items = []
+            for i, (sess, ref) in enumerate(recent):
                 # a genome opened on its own opens on its own again (no old tracks)
                 target = ref if is_working_session(sess) else sess
-                a = menu.addAction(menu_name(menu, ref.name),
-                                   lambda s_=target: self.genomeRequested.emit(s_))
-                a.setToolTip(str(ref))
-                a.setCheckable(True)
-                a.setChecked(sess in open_sessions or ref in open_refs)
+                items.append((names[i], (lambda s_=target: self.genomeRequested.emit(s_)),
+                              str(ref), sess in open_sessions or ref in open_refs, False))
+            _add_short_list(menu, items, "More recent genomes")
 
     def open_session(self) -> None:
         """Show the window, then load (the first fit uses the real window width)."""

@@ -19,6 +19,7 @@ from __future__ import annotations
 import bisect
 import os
 import sys
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -59,7 +60,7 @@ from editbrowser.ui.palette import pick as _ink
 from editbrowser.backends import genome_tracks as gt
 from editbrowser.backends import rvmap as mr
 from editbrowser.widgets.genome_navigator import TRACK_HOVER_DELAY_MS
-from editbrowser.widgets.genome_tracks_view import GenomeTracksMixin
+from editbrowser.widgets.genome_tracks_view import PPB_PINS, GenomeTracksMixin
 
 LABEL_W = 150             # default width of the name column (draggable)
 LABEL_W_MIN = 80
@@ -742,6 +743,10 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
     _zoom_snaps = None
 
     def _get_ppb(self) -> float:
+        if PPB_PINS:      # a tile worker draws at the zoom its tile was asked for
+            pin = PPB_PINS.get((threading.get_ident(), id(self)))
+            if pin is not None:
+                return pin
         return self._ppb
 
     def _set_ppb(self, value: float) -> None:

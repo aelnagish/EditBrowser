@@ -5204,3 +5204,102 @@ def test_zoom_stays_at_the_mouse_unless_a_marked_spot_is_in_view(qapp, genome):
     QCursor.setPos(c.viewport().mapToGlobal(QPoint(-500, -500)))   # now on a button
     mid = c.label_w + c._data_w() / 2
     assert c._zoom_anchor(None)[1] == mid                   # a button: the middle
+
+
+def test_gene_names_follow_the_view_on_a_plain_gff(qapp, genome):
+    """A plain GFF names a gene in the middle of the part of it in view, like the
+    editing track, so a long gene keeps its name while scrolling (qian 2026-12-13)."""
+    from PySide6.QtGui import QColor
+
+    gff = genome.parent / "long.gff3"
+    gff.write_text("chr1\t.\tgene\t101\t9900\t.\t+\t.\tID=g1;Name=LongGeneName\n")
+    session = gt.session_path_for(genome)
+    gt.write_session(session, genome, [{"path": str(gff)}])
+    panel = cv.ContigViewPanel(session)
+    panel.resize(1000, 400)
+    panel.show()
+    _wait_tracks(qapp, panel, 1)
+    c = panel.canvas
+    t = c.tracks[0]
+    top, h = c._extra_spans[0]
+    base = c.palette().color(c.palette().ColorRole.Base)
+    st = c.ann_style()
+    y0 = int(top + st["model_h"] + 2)
+    y1 = int(top + st["model_h"] + st["label_pt"] + 5)
+
+    def name_columns():
+        img = c.viewport().grab().toImage()
+        dpr = img.devicePixelRatio()
+        cols = []
+        for x in range(c.label_w + 1, c.viewport().width() - 1):
+            for y in range(y0, y1):
+                if QColor(img.pixel(int(x * dpr), int(y * dpr))).lightness() \
+                        < base.lightness() - 80:
+                    cols.append(x)
+                    break
+        return cols
+
+    for start in (300, 2500, 6000):
+        c.show_range(start, start + 1500)
+        for _ in range(20):
+            qapp.processEvents()
+        assert c._names_live(t, *c.visible_span())
+        cols = name_columns()
+        assert cols, f"no name in view at {start}"
+        mid = (c.label_w + c.viewport().width()) / 2
+        assert abs((cols[0] + cols[-1]) / 2 - mid) < 40
+    # a view with very many features keeps the names in the tiles
+    c.LIVE_NAMES_MAX = -1
+    c._names_live_memo = {}
+    assert not c._names_live(t, *c.visible_span())
+
+
+def test_zooming_in_never_stretches_the_reads_far(qapp, genome, tmp_path):
+    """While zooming, the reads shown are the last tiles stretched. A long zoom in
+    stretched them many times over (read arrows grew long, then went back once the
+    zoom stopped, qian 2026-12-13); now tiles at the new zoom are made mid-zoom, by
+    workers drawing at their tile's zoom, the same as the window would."""
+    import math
+
+    from PySide6.QtGui import QImage
+
+    from editbrowser.widgets import genome_tracks_view as gtv
+
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    c = panel.canvas
+    t = c.tracks[0]
+    c.show_range(0, 1500)
+    _wait_reads(qapp, c)
+    vp = c.viewport()
+    mid = (c.label_w + vp.width()) / 2
+    worst = 1.0
+    made = {}
+    for _ in range(12):
+        c.zoom(1.15, mid)
+        vp.repaint()
+        assert c._zoom_live
+        end = time.time() + 0.05
+        while time.time() < end:
+            qapp.processEvents()
+        levels = {k[2] for k in c._tile_cache if k[0] == id(t)}
+        near = min(levels, key=lambda v: abs(math.log(v / c.ppb)))
+        worst = max(worst, c.ppb / near)
+        made[c.ppb] = c._hpx()
+    assert worst < 1.4
+    assert not gtv.PPB_PINS
+    # a tile made mid-zoom is the tile the window draws at that zoom
+    key = next(k for k in c._tile_cache if k[0] == id(t) and k[2] in made
+               and k[2] != c.ppb)
+    c._end_zoom_preview()
+    pm = c._tile_cache[key]
+    c.ppb = key[2]
+    c.horizontalScrollBar().setValue(int(made[key[2]] / getattr(c, "_hunit", 1)))
+    tw = c.TILE_PX
+    k = key[-1]
+    x = c.label_w + k * tw - c._hpx()
+    ref = c._bake_tile_pixmap(t, max(0, int(k * tw / c.ppb) - 1),
+                              int((k + 1) * tw / c.ppb) + 2, x, 0,
+                              int(pm.height() / pm.devicePixelRatio()), tw,
+                              pm.devicePixelRatio(), 1.0, vp.font(), None)
+    fmt = QImage.Format.Format_RGBA8888
+    assert pm.toImage().convertToFormat(fmt) == ref.toImage().convertToFormat(fmt)

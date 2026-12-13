@@ -2453,3 +2453,56 @@ def test_a_copied_track_address_can_be_added_again(qapp):
     bb = "https://hgdownload.soe.ucsc.edu/gbdb/danRer11/ncbiRefSeq/ncbiRefSeq.bb"
     plan = wo.resolve([f"{bb}  NCBI RefSeq"], "danRer11", lambda *a: None, lambda: False)
     assert plan.tracks == [(bb, {"label": "NCBI RefSeq"})]
+
+
+def test_file_menu_genome_lists_are_short(qapp, tmp_path):
+    """qian 2026-12-11: the File menu ran off the screen with many genomes; each list
+    shows a few lines and the rest sit in a "More … (N)" submenu. A genome with one
+    name in two folders gets a note in brackets."""
+    from editbrowser.widgets import genome_browser_window as gbw
+
+    refs = []
+    for i in range(gbw.MENU_LIST_MAX + 3):
+        f = tmp_path / f"g{i}.fa"
+        f.write_text(">c\nACGT\n")
+        refs.append(f)
+    other = tmp_path / "other"
+    other.mkdir()
+    twin = other / "g0.fa"
+    twin.write_text(">c\nACGT\n")
+    for ref in refs + [twin]:
+        s = tmp_path / f"{ref.parent.name}_{ref.stem}.rvgb"
+        gt.write_session(s, ref, [])
+        gbw.remember_session(s)
+    win = gbw.GenomeBrowserWindow(None, None)
+    try:
+        win._fill_genome_menu(win.file_menu)                 # noqa: SLF001
+        acts = win.file_menu.actions()
+        head = [a.text() for a in acts].index("Recent genomes")
+        items = []
+        for a in acts[head + 1:]:
+            if a.isSeparator():
+                break
+            items.append(a)
+        assert len(items) == gbw.MENU_LIST_MAX + 1
+        more = items[-1].menu()
+        assert more is not None
+        n = len(refs) + 1 - gbw.MENU_LIST_MAX
+        assert items[-1].text() == f"More recent genomes ({n})"
+        assert len(more.actions()) == n
+        # newest first: the twin in "other" came last, so it is first and has a note
+        assert items[0].text() == "g0.fa (other)"
+        assert more.actions()[-1].text().startswith("g0.fa (")
+        assert more.actions()[-1].toolTip() == str(refs[0])
+    finally:
+        win.close()
+
+
+def test_genome_labels_tell_twins_apart(tmp_path):
+    from editbrowser.widgets import genome_browser_window as gbw
+
+    a, b = tmp_path / "x" / "d.2bit", tmp_path / "y" / "d.2bit"
+    assert gbw._genome_labels([a, b]) == ["d.2bit (x)", "d.2bit (y)"]
+    s1, s2 = tmp_path / "d.2bit_browser.rvgb", tmp_path / "zebrafish.rvgb"
+    assert gbw._genome_labels([a, a], [s1, s2]) == ["d.2bit", "d.2bit (zebrafish)"]
+    assert gbw._genome_labels([a, a], [s1, s1]) == ["d.2bit", "d.2bit (2)"]

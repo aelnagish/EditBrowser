@@ -897,6 +897,33 @@ def _edit_modifier(mods) -> bool:
                         | Qt.KeyboardModifier.ControlModifier))
 
 
+# while zooming, tiles at the new zoom are made once the nearest tiles in the cache
+# are this far off (factor 1.2) or more: the picture shown meanwhile is the
+# nearest tiles stretched, and a big stretch made the read arrows long and then
+# short again (qian 2026-12-13). Queued tiles a zoom has left 1.35x behind are skipped.
+ZOOM_BAKE_APART = 0.18          # ln(1.2)
+ZOOM_BAKE_STALE = 0.3           # ln(1.35)
+
+
+def _zoom_apart(a: float, b: float) -> float:
+    """How far apart two zooms are: |ln(a / b)| (0 when the same)."""
+    import math
+
+    return abs(math.log(max(float(a), 1e-12) / max(float(b), 1e-12)))
+
+
+_NAMES_LIVE = "names-live"     # tile key mark: a plain GFF tile baked without names
+
+
+def _names_in_tile(t, key) -> bool:
+    """Whether a tile of track ``t`` has the gene names baked in (plain GFF), or
+    they are drawn over the tiles as the view moves (editing track, or a plain GFF
+    tile made under the _NAMES_LIVE key)."""
+    if t.kind != gt.KIND_ANNOTATION or _is_gene_edit(t):
+        return False
+    return not (key is not None and len(key) > 1 and key[-2] == _NAMES_LIVE)
+
+
 def _is_custom(t) -> bool:
     """Tracks drawn by their own code (no read rows, no embedded coverage band)."""
     return getattr(t, "kind", None) in (gt.KIND_SIGNAL, gt.KIND_VARIANT,
@@ -986,6 +1013,11 @@ def _wrap(text: str) -> list[str]:
     return rows
 
 _DRAW_STATE = threading.local()
+
+# (thread id, id(view)) -> the zoom a tile worker draws at. Tiles are also made
+# while a zoom is going on (so the picture shown is never stretched far), and the
+# zoom moves on while one is drawn; the view's ppb reads this first. Usually empty.
+PPB_PINS: dict = {}
 
 
 _UNSET = object()
@@ -3195,6 +3227,9 @@ class GenomeTracksMixin:
                 rna = self._rna_support_ready()
                 edit_key = (getattr(t, "revision", 0),
                             getattr(self, "_reads_epoch", 0) if rna else "loading")
+        live_names = self._names_live(t, bp0, bp1)
+        if live_names and not _is_gene_edit(t):
+            edit_key = _NAMES_LIVE          # tiles without names; names drawn on top
         tile_h = self._content_tile_h(t, height)
         epoch = getattr(self, "_tiles_epoch", 0)
         peak = getattr(self, "_tile_peak", 1.0)
@@ -3242,7 +3277,7 @@ class GenomeTracksMixin:
                     self._cx1 = float(self.label_w + (ks[-1] + 1) * tw - hval)
                     self._paint_tile_lod(p, t, top, a, b)
                 self._cx0, self._cx1 = float(self.label_w), float(w)
-                if _is_gene_edit(t):
+                if live_names:
                     pal = self.palette()
                     self._paint_annotation_track(
                         p, t, top, bp0, bp1, pal.color(pal.ColorRole.Text), shapes=False)
@@ -3266,6 +3301,9 @@ class GenomeTracksMixin:
                     self._enqueue_tile_range(
                         t, base_key, top, tile_h, tw, dpr, hval, k0, k1, peak, epoch,
                         p.font())
+                elif mapping and getattr(self, "_zoom_live", False):
+                    self._zoom_bake(t, cache, base_key, top, tile_h, tw, dpr, hval,
+                                    vis_k0, vis_k1, peak, epoch, p.font())
                 self._cx0, self._cx1 = float(self.label_w), float(w)
                 if stretched:
                     for k in range(vis_k0, vis_k1 + 1):
@@ -3387,13 +3425,15 @@ class GenomeTracksMixin:
                 t, base_key, top, tile_h, tw, dpr, hval, k0, k1, peak, epoch, p.font())
         self._cx0, self._cx1 = float(self.label_w), float(w)
         # Editing: names / flags change live, so they are drawn over the tiles.
-        # Plain GFF: names are baked into the tiles (like the editor's look without
-        # the per-frame walk that made a dense GFF hitch on every pan).
-        if t.kind == gt.KIND_ANNOTATION and _is_gene_edit(t):
+        # Plain GFF: names are drawn over the tiles too, centred on the part of the
+        # gene in view, while the view holds few enough genes (_names_live); a
+        # dense view keeps them baked into the tiles (the per-frame walk over
+        # thousands of genes made a dense GFF hitch on every pan).
+        if live_names:
             pal = self.palette()
             self._paint_annotation_track(p, t, top, bp0, bp1, pal.color(pal.ColorRole.Text),
                                          shapes=False)
-        elif drew_tiles and not self._view_busy() and not extra \
+        if not (t.kind == gt.KIND_ANNOTATION and _is_gene_edit(t)) and drew_tiles and not self._view_busy() and not extra \
                 and not any((*base_key, k) not in cache for k in range(vis_k0, vis_k1 + 1)):
             self._store_zoom_snapshot(t, cache, base_key, top, height, hval, vis_k0, vis_k1)
 
@@ -3437,6 +3477,39 @@ class GenomeTracksMixin:
                 _blit(p, x, top, cache[key])
                 return True
         return False
+
+    # a plain GFF draws its names over the tiles (each one centred on the part of
+    # its gene in view, as on the editing track) while the view holds at most this
+    # many features; more, and the names stay baked into the tiles
+    LIVE_NAMES_MAX = 300
+
+    def _names_live(self, t, bp0: int, bp1: int) -> bool:
+        """Whether this annotation track's names are drawn over its tiles. The
+        choice is made once per track, sequence, scale and look, so scrolling at
+        one zoom never switches it (that would bake every tile again)."""
+        if t.kind != gt.KIND_ANNOTATION:
+            return False
+        if _is_gene_edit(t):
+            return True
+        if self.model is None or self.ann_style().get("label") == "off":
+            return False
+        memo = self.__dict__.setdefault("_names_live_memo", {})
+        key = (id(t), self.model.ref_id, self.ppb, self._mode(t),
+               getattr(t, "revision", 0))
+        got = memo.get(key)
+        if got is None:
+            span = max(1, bp1 - bp0)
+            try:
+                # the view and half a view either side: what a scroll brings in
+                n = t.count_in(self.model.ref_id, max(0, bp0 - span // 2),
+                               bp1 + span // 2 + 1)
+            except Exception:  # noqa: BLE001 - names stay in the tiles
+                n = self.LIVE_NAMES_MAX + 1
+            got = n // 2 <= self.LIVE_NAMES_MAX       # about one view's worth
+            if len(memo) > 256:
+                memo.clear()
+            memo[key] = got
+        return got
 
     def _paint_tile_lod(self, p, t, top: int, a: int, b: int) -> None:
         """Motion / over-budget fallback while full tiles catch up: coverage (or
@@ -3547,9 +3620,9 @@ class GenomeTracksMixin:
         tp.translate(-x, -top)
         self._cx0, self._cx1 = float(x), float(x + tw)
         sink = self._label_sink = _new_label_sink(top)
-        # Plain GFF: bake names into the tile (pan only blits). Editing keeps
-        # labels live over the tiles for selection / splice flags.
-        ann_labels = t.kind == gt.KIND_ANNOTATION and not _is_gene_edit(t)
+        # Plain GFF: bake names into the tile (pan only blits) unless they are drawn
+        # live over it (editing, or a view with few genes: see _names_live).
+        ann_labels = _names_in_tile(t, key)
         try:
             self._draw_body(tp, t, top, a, b, labels=ann_labels)
         finally:
@@ -3626,13 +3699,16 @@ class GenomeTracksMixin:
             if epoch != getattr(self, "_tiles_epoch", 0):
                 return
             self._tile_peak = peak
+            if self._zoom_live and _zoom_apart(key[2], self._ppb) > ZOOM_BAKE_STALE:
+                return                  # a zoom far past this tile: not worth making
+            PPB_PINS[(threading.get_ident(), id(self))] = float(key[2])
             self._hval_pin = float(self.label_w + key[-1] * tw - x)
             self._cx0, self._cx1 = float(x), float(x + tw)
             tp = QPainter(img)
             tp.setFont(font)
             tp.translate(-x, -top)
             sink = self._label_sink = _new_label_sink(top)
-            ann_labels = t.kind == gt.KIND_ANNOTATION and not _is_gene_edit(t)
+            ann_labels = _names_in_tile(t, key)
             try:
                 self._draw_body(tp, t, top, a, b, labels=ann_labels)
             finally:
@@ -3643,6 +3719,7 @@ class GenomeTracksMixin:
         except Exception:
             pass
         finally:
+            PPB_PINS.pop((threading.get_ident(), id(self)), None)
             self._hval_pin = None
             self._label_sink = None
             if not delivered:
@@ -3947,6 +4024,41 @@ class GenomeTracksMixin:
 
         QTimer.singleShot(0, go)
 
+    def _zoom_bake(self, t, cache, base_key, top, tile_h, tw, dpr, hval, k0, k1,
+                   peak, epoch, font) -> None:
+        """Mid-zoom: have workers make this read track's tiles at the current zoom
+        when the nearest ones in the cache are 1.2x off or more, so the stretched
+        picture shown meanwhile never stretches far (read arrows kept their size)."""
+        tid, ref = id(t), base_key[1]
+        last = self.__dict__.setdefault("_zoom_bake_at", {})
+        got = last.get(tid)
+        if got is not None and got[0] == ref and _zoom_apart(got[1], self.ppb) < ZOOM_BAKE_APART:
+            return
+        levels = [key[2] for key in cache if key[0] == tid and key[1] == ref]
+        if levels:
+            near = min(levels, key=lambda v: _zoom_apart(v, self.ppb))
+            # zooming out only shrinks the old picture a little while the reads of
+            # the wider view load, and its tiles hold many more reads: left as it was
+            if near >= self.ppb or _zoom_apart(near, self.ppb) < ZOOM_BAKE_APART:
+                return
+        last[tid] = (ref, self.ppb)
+        from PySide6.QtCore import QTimer
+
+        # after this frame: tile workers starting mid-frame took the window's turn
+        # at Python (each Qt call gives it up), and that frame took 3x as long
+        ppb = self.ppb
+
+        def go():
+            try:
+                if self.ppb == ppb and self.model is not None \
+                        and self.model.ref_id == ref and t in self.tracks:
+                    self._enqueue_tile_range(t, base_key, top, tile_h, tw, dpr, hval,
+                                             k0, k1, peak, epoch, font)
+            except Exception:  # noqa: BLE001, S110 - only the in-between tiles are lost
+                pass
+
+        QTimer.singleShot(0, go)
+
     def _paint_zoom_preview(self, p, cache, base_key, top, height, hval, k0, k1) -> bool:
         """Draw the cached tiles of another zoom level of this track, stretched to the
         current one. False when there are none to show.
@@ -3966,23 +4078,30 @@ class GenomeTracksMixin:
                 by_ppb.setdefault(key[2], []).append((key[-1], pm))
         if not by_ppb:
             return False
-        # the zoom level nearest to this one
-        old = min(by_ppb, key=lambda v: abs(np.log(max(v, 1e-12) / max(self.ppb, 1e-12))))
-        scale = self.ppb / old
+        # the zoom levels nearest to this one, the nearest drawn last (on top): tiles
+        # made mid-zoom (_zoom_bake) may cover only part of the view, the rest shows
+        # the next nearest level stretched
+        levels = sorted(by_ppb, key=lambda v: _zoom_apart(v, self.ppb))[:4]
         p.save()
         strip = QRectF(self.label_w, top, self._data_w(), height)
         p.setClipRect(strip, Qt.ClipOperation.IntersectClip)
         # Opaque wipe: WA_OpaquePaintEvent leaves prior-frame pixels otherwise.
-        p.fillRect(strip, self.palette().color(self.palette().ColorRole.Base))
+        bg = self.palette().color(self.palette().ColorRole.Base)
+        p.fillRect(strip, bg)
         drew = False
-        for k, pm in by_ppb[old]:
-            bp0 = k * tw / old
-            x = self.label_w + bp0 * self.ppb - hval
+        right = self.label_w + self._data_w()
+        for n, old in enumerate(reversed(levels)):
+            scale = self.ppb / old
             wpx = tw * scale
-            if x + wpx < self.label_w or x > self.label_w + self._data_w():
-                continue
-            p.drawPixmap(QRectF(x, top, wpx, height), pm, QRectF(0, 0, pm.width(), pm.height()))
-            drew = True
+            for k, pm in by_ppb[old]:
+                x = self.label_w + (k * tw / old) * self.ppb - hval
+                if x + wpx < self.label_w or x > right:
+                    continue
+                dest = QRectF(x, top, wpx, height)
+                if n:
+                    p.fillRect(dest, bg)       # a nearer level hides the one below
+                p.drawPixmap(dest, pm, QRectF(0, 0, pm.width(), pm.height()))
+                drew = True
         p.restore()
         return drew
 
