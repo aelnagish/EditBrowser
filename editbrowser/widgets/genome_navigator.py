@@ -119,6 +119,7 @@ class Bookmark:
     end: int                    # end exclusive; start + 1 for a single position
     note: str = ""
     color: str = BOOKMARK_COLORS[0]
+    group: str = ""             # the group it belongs to ("" = no group)
 
     def position(self) -> str:
         """1-based place only (no chromosome), for tip / list lines."""
@@ -130,7 +131,10 @@ class Bookmark:
         return f"{self.chrom}:{self.position()}"
 
     def to_json(self) -> dict:
-        return asdict(self)
+        d = asdict(self)
+        if not d.get("group"):
+            d.pop("group", None)        # sessions without groups stay as they were
+        return d
 
     @classmethod
     def from_json(cls, d: dict) -> Bookmark | None:
@@ -138,7 +142,8 @@ class Bookmark:
             return cls(name=str(d.get("name", "")), chrom=str(d["chrom"]),
                        start=int(d["start"]), end=int(d.get("end", int(d["start"]) + 1)),
                        note=str(d.get("note", "")),
-                       color=str(d.get("color", BOOKMARK_COLORS[0])))
+                       color=str(d.get("color", BOOKMARK_COLORS[0])),
+                       group=" ".join(str(d.get("group") or "").split()))
         except (KeyError, TypeError, ValueError):
             return None
 
@@ -183,7 +188,8 @@ _BED_COLUMN_OK = (
 
 
 def bookmarks_from_bed(text: str, chroms: dict[str, int] | None = None,
-                       first_color: int = 0) -> tuple[list[Bookmark], list[str]]:
+                       first_color: int = 0, group: str = ""
+                       ) -> tuple[list[Bookmark], list[str]]:
     """Bookmarks from BED text: chrom, start (0-based), end (exclusive), then optional
     name, score, strand, thickStart, thickEnd, itemRgb (the bookmark colour) and
     blocks. Anything after the standard columns, or a column that is not what BED
@@ -230,21 +236,23 @@ def bookmarks_from_bed(text: str, chroms: dict[str, int] | None = None,
         note = " ".join(c.strip() for c in cols[note_from:] if c.strip())
         bm = Bookmark(name=name, chrom=chrom, start=start, end=end, note=note,
                       color=color or BOOKMARK_COLORS[(first_color + len(out))
-                                                    % len(BOOKMARK_COLORS)])
+                                                    % len(BOOKMARK_COLORS)],
+                      group=group)
         if not bm.name:
             bm.name = bm.locus()
         out.append(bm)
     return out, skipped
 
 
-def bookmarks_to_bed(bookmarks: list[Bookmark]) -> str:
+def bookmarks_to_bed(bookmarks: list[Bookmark], track_name: str = "Bookmarks") -> str:
     """BED9 (+ the note as a 10th column when any bookmark has one): it reads back
     with ``bookmarks_from_bed`` and loads in IGV / UCSC as a coloured track."""
     def clean(v: str) -> str:
         return " ".join(str(v).split())
 
     any_note = any(b.note.strip() for b in bookmarks)
-    rows = ['track name="Bookmarks" itemRgb="On"']
+    title = clean(track_name).replace('"', "'") or "Bookmarks"
+    rows = [f'track name="{title}" itemRgb="On"']
     for b in bookmarks:
         c = QColor(b.color)
         rgb = f"{c.red()},{c.green()},{c.blue()}" if c.isValid() else "0"
@@ -254,6 +262,81 @@ def bookmarks_to_bed(bookmarks: list[Bookmark]) -> str:
             cols.append(clean(b.note) or ".")
         rows.append("\t".join(cols))
     return "\n".join(rows) + "\n"
+
+
+# ---------------------------------------------------------------- bookmark groups
+# A bookmark has one group or none (""). The Bookmarks tab shows all of them (None),
+# one group (its name) or those without a group ("").
+
+def bookmark_group_names(bookmarks: list[Bookmark], groups=()) -> list[str]:
+    """The groups in order: those given (empty ones too), then any other group a
+    bookmark names, each once."""
+    out: list[str] = []
+    for g in list(groups or ()) + [b.group for b in bookmarks]:
+        g = " ".join(str(g or "").split())
+        if g and g not in out:
+            out.append(g)
+    return out
+
+
+def same_bookmark_key(b: Bookmark) -> tuple:
+    """Two bookmarks with this the same are one: group, place and name."""
+    return (b.group or "", b.chrom, b.start, b.end, " ".join((b.name or "").split()))
+
+
+def dedupe_bookmarks(bookmarks: list[Bookmark]) -> list[Bookmark]:
+    """Each bookmark once per group: a later one with the same name and place as an
+    earlier one is dropped (the first keeps its colour and note, qian 2026-12-14)."""
+    seen: set = set()
+    out: list[Bookmark] = []
+    for b in bookmarks:
+        k = same_bookmark_key(b)
+        if k not in seen:
+            seen.add(k)
+            out.append(b)
+    return out
+
+
+def bookmarks_in_group(bookmarks: list[Bookmark], shown: str | None) -> list[Bookmark]:
+    """The bookmarks of the group shown (None: all, "": those without a group)."""
+    if shown is None:
+        return list(bookmarks)
+    return [b for b in bookmarks if (b.group or "") == shown]
+
+
+def group_name_from_path(path) -> str:
+    """A BED file's group: its name without .gz and the BED ending."""
+    from pathlib import Path
+
+    name = Path(str(path)).name
+    if name.lower().endswith(".gz"):
+        name = name[:-3]
+    for ext in (".bed12", ".bed6", ".bed3", ".bed", ".txt", ".tsv"):
+        if name.lower().endswith(ext) and len(name) > len(ext):
+            name = name[: -len(ext)]
+            break
+    return " ".join(name.split()) or "Imported"
+
+
+def free_group_name(name: str, groups) -> str:
+    """``name``, or "name 2", "name 3"... when a group of that name is there."""
+    have = set(groups or ())
+    if name not in have:
+        return name
+    k = 2
+    while f"{name} {k}" in have:
+        k += 1
+    return f"{name} {k}"
+
+
+def group_label(shown: str | None) -> str:
+    """The name of what the Bookmarks tab shows, for the Group button and menus."""
+    if shown is None:
+        return "All"
+    return shown or "No group"
+
+
+_KEEP = object()
 
 
 @dataclass
@@ -634,8 +717,11 @@ class _ListRow(QFrame):
         self.hoverLeft.emit(self)
         super().leaveEvent(event)
 
+    last_modifiers = Qt.KeyboardModifier.NoModifier
+
     def mousePressEvent(self, event) -> None:
         self.hoverLeft.emit(self)
+        self.last_modifiers = event.modifiers()
         if event.button() == Qt.MouseButton.LeftButton:
             self.clicked.emit()
         elif event.button() == Qt.MouseButton.RightButton:
@@ -1259,6 +1345,13 @@ class NavigatorRail(QWidget):
     deleteBookmarkRequested = Signal(int)
     importBookmarksRequested = Signal()
     exportBookmarksRequested = Signal()
+    deleteBookmarksRequested = Signal(list)        # several bookmark indices
+    moveBookmarksRequested = Signal(list, str)     # indices, group ("" = no group)
+    bookmarkGroupShown = Signal(object)            # None (all), "" (no group) or a name
+    newBookmarkGroupRequested = Signal(list)       # indices to put in the new group
+    renameBookmarkGroupRequested = Signal(str)
+    deleteBookmarkGroupRequested = Signal(str)
+    manageBookmarksRequested = Signal()
     densityTrackChanged = Signal(str)              # a track path, "" for none
     sortChanged = Signal(str)                      # how the sequence list is ordered
     findRequested = Signal(str, str)               # track path ("" = all), text
@@ -1288,6 +1381,10 @@ class NavigatorRail(QWidget):
 
         self.setObjectName("navigatorRail")
         self.bookmarks: list[Bookmark] = []
+        self.bm_groups: list[str] = []
+        self.bm_shown: str | None = None        # the group shown; None: all
+        self._bm_selected: set[int] = set()     # Cmd / Shift-clicked bookmarks
+        self._bm_anchor: int | None = None
         self.recent: list[Place] = []
         self._track_tip = None
         self._track_tip_for = None
@@ -1488,6 +1585,15 @@ class NavigatorRail(QWidget):
                 act.setChecked(True)
         self._bm_sort_group.triggered.connect(self._bm_sort_picked)
         self.bm_sort.setMenu(bm_menu)
+        # which group is shown: the same small grey button as Sort
+        self.bm_group = QToolButton(body)
+        self.bm_group.setObjectName("bmGroupBtn")
+        self.bm_group.setText("Group: All ▾")
+        _flat_sort_style(self.bm_group, muted, bsf)
+        self._hints.bind(self.bm_group, "Show one group of bookmarks, or all of them")
+        self._bm_group_menu = QMenu(self.bm_group)
+        self._bm_group_menu.aboutToShow.connect(self._fill_bm_group_menu)
+        self.bm_group.setMenu(self._bm_group_menu)
         self.bm_filter = QLineEdit(body)
         self.bm_filter.setPlaceholderText("Filter bookmarks…")
         self.bm_filter.setFixedHeight(RAIL_FIELD_H)
@@ -1501,8 +1607,22 @@ class NavigatorRail(QWidget):
         bm_tools = QHBoxLayout()
         bm_tools.setContentsMargins(0, 0, 0, 0)
         bm_tools.setSpacing(4)
+        # Manage: the window with every group (new, rename, delete, move bookmarks)
+        self.manage_btn = QToolButton(body)
+        self.manage_btn.setObjectName("bmManageBtn")
+        self.manage_btn.setText("Manage")
+        self.manage_btn.setFont(sf)
+        self.manage_btn.setFixedHeight(RAIL_FIELD_H)
+        self.manage_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.manage_btn.setStyleSheet(rail_button_qss("bmManageBtn"))
+        self.manage_btn.clicked.connect(self.manageBookmarksRequested)
+        self._hints.bind(self.manage_btn,
+                         "Manage bookmarks: groups, and moving bookmarks between them")
+        # the filter gives way first, so the button row never widens the panel
+        self.bm_filter.setMinimumWidth(26)
         bm_tools.addWidget(self.bm_filter, 1)
         bm_tools.addWidget(self.add_btn)
+        bm_tools.addWidget(self.manage_btn)
         # no ⋯ button (qian 2026-12-13): Import / Export are in the Bookmarks menu and
         # on a bookmark's right-click; the button stays hidden for older callers
         self.bm_more.hide()
@@ -1510,14 +1630,21 @@ class NavigatorRail(QWidget):
         self.bm_count = QLabel("", body)
         self.bm_count.setFont(bsf)
         self.bm_count.setStyleSheet(f"color: {muted};")
-        count_row = QHBoxLayout()
-        count_row.setContentsMargins(0, 0, 0, 0)
-        count_row.addWidget(self.bm_count)
-        count_row.addStretch(1)
-        count_row.addWidget(self.bm_sort)
-        self.bm_section.content.addLayout(count_row)
+        # count on the left, Group and Sort on the right; Group and Sort go to a
+        # line of their own when the panel is narrow (the row never sets its width)
+        bm_pick = QWidget(body)
+        pick_lay = QHBoxLayout(bm_pick)
+        pick_lay.setContentsMargins(0, 0, 0, 0)
+        pick_lay.setSpacing(10)
+        pick_lay.addWidget(self.bm_group)
+        pick_lay.addWidget(self.bm_sort)
+        self.bm_count_row = _WrapRow(body)
+        self.bm_count_row.add(self.bm_count)
+        self.bm_count_row.add(bm_pick, right=True)
+        self.bm_section.content.addWidget(self.bm_count_row)
         self.bm_count.hide()
         self.bm_sort.hide()
+        self.bm_group.hide()
         bm_body = QWidget(body)
         self.bm_box = QVBoxLayout(bm_body)
         self.bm_box.setContentsMargins(0, 0, 0, 0)
@@ -1620,6 +1747,8 @@ class NavigatorRail(QWidget):
         self.find_section.content.addWidget(self.find_opts)
         self.find_section.content.addSpacing(2)
         self.find_section.content.addWidget(self.find_count)
+        # an empty count line would leave a gap under the drop-down (qian 2026-12-14)
+        self.find_count.setVisible(False)
         find_body = QWidget(body)
         self.find_results = QVBoxLayout(find_body)
         self.find_results.setContentsMargins(0, 0, 0, 0)
@@ -2025,6 +2154,7 @@ class NavigatorRail(QWidget):
                 self._find_last = ("", "")
                 self.set_find_results([], 0)
             self.find_count.setText("")
+            self.find_count.setVisible(False)
             self.find_note.setVisible(False)
             return
         key = text
@@ -2065,6 +2195,7 @@ class NavigatorRail(QWidget):
             self.find_count.setText(f"first {len(hits):,} of {total:,}")
         else:
             self.find_count.setText(f"{total:,} found" if total else "")
+        self.find_count.setVisible(bool(self.find_count.text()))  # no empty gap line
         if not self.find_box.isEnabled():
             pass                                  # "Add a GFF, GTF or BED track…" stays
         elif text and not hits:
@@ -2261,16 +2392,68 @@ class NavigatorRail(QWidget):
             if w is not None:
                 w.deleteLater()
 
-    def set_bookmarks(self, bookmarks: list[Bookmark]) -> None:
+    def set_bookmarks(self, bookmarks: list[Bookmark], groups: list[str] | None = None,
+                      shown=_KEEP) -> None:
+        """The bookmarks, the groups (empty ones too) and the group shown (None: all,
+        "": those without a group)."""
         self.bookmarks = list(bookmarks)
+        self._bm_selected.clear()
+        self._bm_anchor = None
+        if groups is not None:
+            self.bm_groups = list(groups)
+        self.bm_groups = bookmark_group_names(self.bookmarks, self.bm_groups)
+        if shown is not _KEEP:
+            self.bm_shown = shown
+        if self.bm_shown is not None and (
+                (self.bm_shown and self.bm_shown not in self.bm_groups)
+                or (not self.bm_shown and not self.bm_groups)):
+            self.bm_shown = None
         self.export_action.setEnabled(bool(self.bookmarks))
         has = bool(self.bookmarks)
         self.bm_sort.setVisible(has)
         self.bm_count.setVisible(has)
+        self.bm_group.setVisible(has or bool(self.bm_groups))
         self.bm_filter.setEnabled(has)
-        self.map.marks = [(b.chrom, (b.start + b.end) // 2, b.color) for b in self.bookmarks]
+        self._apply_bm_shown()
+
+    def shown_bookmarks(self) -> list[Bookmark]:
+        """The bookmarks of the group shown (all when no group is picked)."""
+        return bookmarks_in_group(self.bookmarks, self.bm_shown)
+
+    def _apply_bm_shown(self) -> None:
+        """Group button text, overview dots and the list for the group shown."""
+        name = group_label(self.bm_shown)
+        if len(name) > 18:
+            name = name[:8] + "…" + name[-8:]
+        self.bm_group.setText(f"Group: {name} ▾")
+        self.map.marks = [(b.chrom, (b.start + b.end) // 2, b.color)
+                          for b in self.shown_bookmarks()]
         self.map.update()
         self._rebuild_bookmarks()
+        row = getattr(self, "bm_count_row", None)
+        if row is not None:
+            row.updateGeometry()
+            row._place()
+
+    def show_bookmark_group(self, group: str | None) -> None:
+        """Show one group (None: all) and tell the window."""
+        if group == self.bm_shown:
+            return
+        self.bm_shown = group
+        self._bm_selected.clear()
+        self._bm_anchor = None
+        self._apply_bm_shown()
+        self.bookmarkGroupShown.emit(group)
+
+    def _fill_bm_group_menu(self) -> None:
+        from editbrowser.widgets.common import menu_name
+
+        m = self._bm_group_menu
+        m.clear()
+        fill_bookmark_group_menu(m, self.bookmarks, self.bm_groups, self.bm_shown,
+                                 self.show_bookmark_group, menu_name)
+        m.addSeparator()
+        m.addAction("Manage bookmarks…", self.manageBookmarksRequested.emit)
 
     def _bm_sort_picked(self, action) -> None:
         key = str(action.data() or BM_SORT_ADDED)
@@ -2298,7 +2481,10 @@ class NavigatorRail(QWidget):
         """(original index, bookmark) after filter + sort — indices stay valid for Edit/Delete."""
         q = self.bm_filter.text().strip().lower()
         rows: list[tuple[int, Bookmark]] = []
+        group = self.bm_shown
         for i, bm in enumerate(self.bookmarks):
+            if group is not None and (bm.group or "") != group:
+                continue
             if q:
                 hay = " ".join((bm.name, bm.locus(), bm.note, bm.chrom)).lower()
                 if q not in hay:
@@ -2318,25 +2504,100 @@ class NavigatorRail(QWidget):
                         natural_key(p[1].name or p[1].locus()))
 
             rows.sort(key=_color_key)
+        if group is None and self.bm_groups:
+            # all groups shown: one block per group (in the groups' order), those
+            # without a group last; the sort above holds inside each block
+            order = {g: k for k, g in enumerate(self.bm_groups)}
+            rows.sort(key=lambda p: order.get(p[1].group or "", len(order)))
         return rows
 
     _bm_current = None      # (index, key) of the bookmark clicked last: row highlighted
 
     def _bookmark_clicked(self, bm: Bookmark, row: "_ListRow", i: int) -> None:
+        mods = getattr(row, "last_modifiers", Qt.KeyboardModifier.NoModifier)
+        cmd = bool(mods & (Qt.KeyboardModifier.ControlModifier
+                           | Qt.KeyboardModifier.MetaModifier))
+        shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+        if shift and self._bm_anchor is not None:
+            # Shift-click: every bookmark from the last one clicked to this one
+            order = [k for k, _b in self._bookmark_rows()]
+            if self._bm_anchor in order and i in order:
+                a, b = sorted((order.index(self._bm_anchor), order.index(i)))
+                self._bm_selected = set(order[a:b + 1])
+                self._paint_bm_selection()
+                return
+        if cmd or shift:
+            # Cmd-click: add or take away one bookmark; the view stays
+            if not self._bm_selected and self._bm_current is not None:
+                self._bm_selected = {self._bm_current[0]}
+            self._bm_selected ^= {i}
+            self._bm_anchor = i
+            self._paint_bm_selection()
+            return
+        self._bm_selected = {i}
+        self._bm_anchor = i
+        self._bm_current = (i, _bm_key(bm))
+        self._paint_bm_selection()
+        self.goRequested.emit(bm.chrom, bm.start, bm.end, bm.name or bm.locus())
+
+    def _paint_bm_selection(self) -> None:
         from shiboken6 import isValid
 
-        self._bm_current = (i, _bm_key(bm))
         for k in range(self.bm_box.count()):
             w = self.bm_box.itemAt(k).widget()
             if isinstance(w, _ListRow) and isValid(w):
-                w.set_current(w is row)
-        self.goRequested.emit(bm.chrom, bm.start, bm.end, bm.name or bm.locus())
+                w.set_current(getattr(w, "bm_index", -1) in self._bm_selected)
+
+    def select_bookmark(self, i: int) -> None:
+        """Pick bookmark ``i`` in the list (light blue) and scroll it into view."""
+        from shiboken6 import isValid
+
+        if not 0 <= i < len(self.bookmarks):
+            return
+        self._bm_selected = {i}
+        self._bm_anchor = i
+        self._bm_current = (i, _bm_key(self.bookmarks[i]))
+        self._paint_bm_selection()
+        for k in range(self.bm_box.count()):
+            w = self.bm_box.itemAt(k).widget()
+            if isinstance(w, _ListRow) and isValid(w) and getattr(w, "bm_index", -1) == i:
+                self.bm_scroll.ensureWidgetVisible(w)
+                break
+
+    def selected_bookmarks(self) -> list[int]:
+        """Indices of the bookmarks picked in the list (the one clicked last when
+        none were Cmd / Shift-clicked)."""
+        if self._bm_selected:
+            return sorted(self._bm_selected)
+        return [self._bm_current[0]] if self._bm_current is not None else []
 
     def _rebuild_bookmarks(self) -> None:
         self._hide_track_tip()
         self._clear(self.bm_box)
         shown = self._bookmark_rows() if self.bookmarks else []
+        # all groups shown: a small grey heading over each group's bookmarks
+        headed = self.bm_shown is None and bool(self.bm_groups)
+        n_heads = 0
+        last = None
         for i, bm in shown:
+            g = bm.group or ""
+            if headed and g != last:
+                last = g
+                n = sum(1 for _k, b in shown if (b.group or "") == g)
+                head = QLabel(f"{group_label(g)} ({n:,})", self.bm_scroll.widget())
+                head.setObjectName("bmGroupHead")
+                hf = _small_font(self.font())
+                hf.setBold(True)
+                head.setFont(hf)
+                # the grey of the count above
+                head.setStyleSheet(self.bm_count.styleSheet().rstrip(" ;")
+                                   + "; padding: 4px 2px 0px 2px;")
+                head.setMinimumWidth(0)
+                head.setSizePolicy(QSizePolicy.Policy.Ignored,
+                                   QSizePolicy.Policy.Fixed)
+                head.setToolTip("")
+                self.bm_box.addWidget(head)
+                n_heads += 1
             title = bm.name or bm.locus()
             # Tip: name, then chromosome, then position (each on its own line).
             tip = [title, bm.chrom, bm.position()]
@@ -2345,21 +2606,26 @@ class NavigatorRail(QWidget):
                            parent=self.bm_scroll.widget(),
                            tip_lines=tip, name_first=True, show_note=False,
                            tip_delay_ms=0)
+            row.bm_index = i
             row.clicked.connect(lambda b=bm, r=row, k=i: self._bookmark_clicked(b, r, k))
-            row.set_current(self._bm_current == (i, _bm_key(bm)))
+            row.set_current(i in self._bm_selected
+                            or self._bm_current == (i, _bm_key(bm)))
             row.menuRequested.connect(lambda pos, k=i: self._bookmark_menu(k, pos))
             row.hoverText.connect(self._arm_track_tip)
             row.hoverLeft.connect(self._hide_track_tip)
             self.bm_box.addWidget(row)
-        _fill_list_scroll(self.bm_scroll, len(shown), self._bm_fill,
+        _fill_list_scroll(self.bm_scroll, len(shown) + n_heads, self._bm_fill,
                           self.bm_section.content)
-        n = len(self.bookmarks)
+        n = len(self.shown_bookmarks())
         word = "bookmark" if n == 1 else "bookmarks"
         self.bm_count.setText(f"{len(shown):,} of {n:,} {word}" if len(shown) != n
                               else f"{n:,} {word}")
         if not self.bookmarks:
             self.bm_empty.setText(
                 "Press B to bookmark the place in view, with a note, or import a BED file from the Bookmarks menu.")
+            self.bm_empty.setVisible(True)
+        elif not n:
+            self.bm_empty.setText("No bookmarks in this group yet.")
             self.bm_empty.setVisible(True)
         elif not shown:
             self.bm_empty.setText("No bookmarks match the filter.")
@@ -2368,12 +2634,39 @@ class NavigatorRail(QWidget):
             self.bm_empty.setVisible(False)
 
     def _bookmark_menu(self, k: int, pos) -> None:
+        from editbrowser.widgets.common import menu_name
+
+        if k in self._bm_selected and len(self._bm_selected) > 1:
+            targets = sorted(self._bm_selected)     # right-click on a picked one: all
+        else:
+            targets = [k]
+            self._bm_selected = {k}
+            self._bm_anchor = k
+            self._paint_bm_selection()
         menu = QMenu(self)
         bm = self.bookmarks[k]
-        menu.addAction("Go there", lambda: self.goRequested.emit(
-            bm.chrom, bm.start, bm.end, bm.name or bm.locus()))
-        menu.addAction("Edit…", lambda: self.editBookmarkRequested.emit(k))
-        menu.addAction("Delete", lambda: self.deleteBookmarkRequested.emit(k))
+        many = len(targets) > 1
+        if not many:
+            menu.addAction("Go there", lambda: self.goRequested.emit(
+                bm.chrom, bm.start, bm.end, bm.name or bm.locus()))
+            menu.addAction("Edit…", lambda: self.editBookmarkRequested.emit(k))
+        move = menu.addMenu(f"Move {len(targets)} to group" if many else "Move to group")
+        have = {self.bookmarks[i].group or "" for i in targets if 0 <= i < len(self.bookmarks)}
+        for g in self.bm_groups:
+            act = move.addAction(menu_name(move, g),
+                                 lambda g_=g: self.moveBookmarksRequested.emit(targets, g_))
+            act.setEnabled(have != {g})
+        if self.bm_groups:
+            act = move.addAction("No group",
+                                 lambda: self.moveBookmarksRequested.emit(targets, ""))
+            act.setEnabled(have != {""})
+            move.addSeparator()
+        move.addAction("New group…", lambda: self.newBookmarkGroupRequested.emit(targets))
+        if many:
+            menu.addAction(f"Delete {len(targets)} bookmarks",
+                           lambda: self.deleteBookmarksRequested.emit(targets))
+        else:
+            menu.addAction("Delete", lambda: self.deleteBookmarkRequested.emit(k))
         menu.addSeparator()
         menu.addAction(self.import_action)
         menu.addAction(self.export_action)
@@ -2385,6 +2678,24 @@ class NavigatorRail(QWidget):
 
     def refresh_recent(self) -> None:
         pass
+
+
+def fill_bookmark_group_menu(menu, bookmarks, groups, shown, pick, menu_name) -> None:
+    """"All groups", each group and "No group", with their counts; the one shown is
+    ticked. ``pick(group)`` is called with None, a name or ""."""
+    def add(text: str, group, n: int) -> None:
+        act = menu.addAction(f"{text} ({n:,})", lambda g=group: pick(g))
+        act.setCheckable(True)
+        act.setChecked(shown == group)
+
+    add("All groups", None, len(bookmarks))
+    if groups:
+        menu.addSeparator()
+        for g in groups:
+            add(menu_name(menu, g), g, sum(1 for b in bookmarks if b.group == g))
+        loose = sum(1 for b in bookmarks if not b.group)
+        if loose:
+            add("No group", "", loose)
 
 
 class ChromPicker(QFrame):
@@ -2777,8 +3088,8 @@ def _dialog_base():
 class BookmarkDialog(_dialog_base()):
     """Add / edit a bookmark, in the app's dialog look (widgets/dialogs.py)."""
 
-    def __init__(self, bm: Bookmark, parent: QWidget | None = None, title: str = "Bookmark"
-                 ) -> None:
+    def __init__(self, bm: Bookmark, parent: QWidget | None = None, title: str = "Bookmark",
+                 groups: list[str] | None = None) -> None:
         super().__init__(parent, title, width=440)
         self.setObjectName("bookmarkDialog")
         self.setModal(True)
@@ -2827,11 +3138,45 @@ class BookmarkDialog(_dialog_base()):
         self._swatch_row.addWidget(self._add_color_btn)
         self._swatch_row.addStretch(1)
         form.addRow(self._label("Colour"), self._swatch_row)
+        self.group_box = None
+        if groups is not None:
+            # the group: none, one of the groups, or a new one
+            self.group_box = rs.combo(self)
+            self.group_box.addItem("No group", "")
+            for g in bookmark_group_names([bm], groups):
+                self.group_box.addItem(g, g)
+            self.group_box.addItem("New group…", self._NEW_GROUP)
+            i = self.group_box.findData(bm.group or "")
+            self.group_box.setCurrentIndex(max(0, i))
+            self._group_last = self.group_box.currentIndex()
+            self.group_box.activated.connect(self._group_picked)
+            form.addRow(self._label("Group"), self.group_box)
         root.addLayout(form)
         self.place_hint = self.hint("Position as chromosome:start-end, e.g. "
                                     "scaffold_9:1,000-2,000.")
         self.ok_cancel("Save" if title.startswith("Edit") else "Add")
         self._bm = bm
+
+    _NEW_GROUP = "\x00new"
+
+    def _group_picked(self, i: int) -> None:
+        box = self.group_box
+        if box.itemData(i) != self._NEW_GROUP:
+            self._group_last = i
+            return
+        from editbrowser.widgets import dialogs
+
+        name, ok = dialogs.ask_text(self, "New bookmark group", "Name of the group")
+        name = " ".join(name.split())
+        if not ok or not name:
+            box.setCurrentIndex(self._group_last)
+            return
+        j = box.findData(name)
+        if j < 0:
+            j = box.count() - 1
+            box.insertItem(j, name, name)
+        box.setCurrentIndex(j)
+        self._group_last = j
 
     def _label(self, text: str) -> QLabel:
         lab = QLabel(text, self)
@@ -2908,6 +3253,146 @@ class BookmarkDialog(_dialog_base()):
         chrom, start, end = self._parsed if self._parsed is not None else (
             bm.chrom, bm.start, bm.end)
         name = self.name.text().strip()
+        group = bm.group
+        if self.group_box is not None:
+            g = self.group_box.currentData()
+            group = g if isinstance(g, str) and g != self._NEW_GROUP else ""
         return Bookmark(name=name or f"{chrom}:{start + 1:,}", chrom=chrom,
                         start=start, end=end,
-                        note=self.note.text().strip(), color=self.color)
+                        note=self.note.text().strip(), color=self.color, group=group)
+
+
+def _field_grid(dlg, rows: list[tuple[str, QWidget]]) -> list[QLabel]:
+    """Label + control rows of the import / export windows, in a grid with fixed
+    row heights (a QFormLayout came out too short on macOS and its rows overlapped,
+    qian 2026-12-14). Returns the labels."""
+    from PySide6.QtWidgets import QGridLayout
+
+    grid = QGridLayout()
+    grid.setContentsMargins(0, 0, 0, 0)
+    grid.setHorizontalSpacing(12)
+    grid.setVerticalSpacing(8)
+    grid.setColumnStretch(1, 1)
+    labels = []
+    for r, (text, w) in enumerate(rows):
+        lab = QLabel(text, dlg)
+        lab.setObjectName("bmFieldLabel")
+        lab.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        w.setFixedHeight(RAIL_FIELD_H)
+        w.setMinimumWidth(0)
+        from editbrowser.widgets import rail_style as rs
+
+        w.setFont(rs.small_font(dlg, 0))     # the body text size, as the buttons
+        grid.addWidget(lab, r, 0)
+        grid.addWidget(w, r, 1)
+        labels.append(lab)
+    dlg.body.addLayout(grid)
+    return labels
+
+
+class BookmarkExportDialog(_dialog_base()):
+    """Export bookmarks to BED: all groups, one group or those without a group; the
+    group shown on the Bookmarks tab is picked first."""
+
+    ALL = "\x00all"
+
+    def __init__(self, parent: QWidget | None, bookmarks: list[Bookmark],
+                 groups: list[str], shown: str | None) -> None:
+        super().__init__(parent, "Export bookmarks", width=420)
+        self.setObjectName("bookmarkDialog")
+        self.setModal(True)
+        from editbrowser.widgets import rail_style as rs
+
+        self.setStyleSheet(rs.RAIL_QSS + _BM_DIALOG_QSS)
+        self.group_box = rs.combo(self)
+        self.group_box.addItem(f"All groups ({len(bookmarks):,})", self.ALL)
+        for g in groups:
+            n = sum(1 for b in bookmarks if b.group == g)
+            self.group_box.addItem(f"{g} ({n:,})", g)
+            if not n:
+                self._disable(self.group_box.count() - 1)
+        loose = sum(1 for b in bookmarks if not b.group)
+        if loose and groups:
+            self.group_box.addItem(f"No group ({loose:,})", "")
+        i = self.group_box.findData(self.ALL if shown is None else shown)
+        if i < 0 or not self._enabled(i):
+            i = 0
+        self.group_box.setCurrentIndex(i)
+        _field_grid(self, [("Group", self.group_box)])
+        self.ok_cancel("Export")
+
+    def _disable(self, i: int) -> None:
+        item = self.group_box.model().item(i)
+        if item is not None:
+            item.setEnabled(False)          # an empty group: nothing to save
+
+    def _enabled(self, i: int) -> bool:
+        item = self.group_box.model().item(i)
+        return item is None or item.isEnabled()
+
+    def group(self) -> str | None:
+        """None: all bookmarks; "": those without a group; else the group's name."""
+        g = self.group_box.currentData()
+        return None if g == self.ALL else (g if isinstance(g, str) else None)
+
+
+class BookmarkImportDialog(_dialog_base()):
+    """Import bookmarks from a BED file: which group they go into, a new group
+    (named after the file, the name can be changed), one of the groups there are,
+    or no group."""
+
+    NEW = "\x00new"
+
+    def __init__(self, parent: QWidget | None, file_name: str, count: int,
+                 groups: list[str], skipped: int = 0) -> None:
+        super().__init__(parent, "Import bookmarks", width=420)
+        self.setObjectName("bookmarkDialog")
+        self.setModal(True)
+        from editbrowser.widgets import rail_style as rs
+
+        self.setStyleSheet(rs.RAIL_QSS + _BM_DIALOG_QSS)
+        word = "bookmark" if count == 1 else "bookmarks"
+        line = f"{count:,} {word} in {file_name}"
+        if skipped:
+            line += f" ({skipped:,} line{'s' if skipped != 1 else ''} skipped)"
+        self.text(line)
+        stem = group_name_from_path(file_name)
+        self.group_box = rs.combo(self)
+        self.group_box.addItem("New group", self.NEW)
+        for g in groups:
+            self.group_box.addItem(g, g)
+        self.group_box.addItem("No group", "")
+        # always a new group first, with a name that is free (the same file again:
+        # "name 2"); the groups there are stay in the list (qian 2026-12-14)
+        self.group_box.setCurrentIndex(0)
+        self.name = QLineEdit(free_group_name(stem, groups), self)
+        self.name.setObjectName("bmField")
+        self.name.selectAll()
+        _lab, self.name_label = _field_grid(self, [("Group", self.group_box),
+                                                   ("Name", self.name)])
+        self.group_box.currentIndexChanged.connect(self._picked)
+        self.ok_cancel("Import")
+        self._picked()
+
+    def _picked(self, *_a) -> None:
+        new = self.group_box.currentData() == self.NEW
+        self.name.setVisible(new)
+        self.name_label.setVisible(new)
+        if new:
+            self.name.setFocus()
+        if getattr(self, "_fitted", False):
+            self.fit()                  # the Name row came or went: height again
+
+    def accept(self) -> None:
+        if self.group_box.currentData() == self.NEW and not " ".join(
+                self.name.text().split()):
+            self.name.setFocus()
+            return
+        super().accept()
+
+    def group(self) -> str:
+        """The group chosen: a name, or "" for no group."""
+        g = self.group_box.currentData()
+        if g == self.NEW:
+            return " ".join(self.name.text().split())
+        return g if isinstance(g, str) else ""

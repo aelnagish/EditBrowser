@@ -1508,9 +1508,8 @@ class GenomeBrowserWindow(QMainWindow):
         act = menu.addAction("Shortcuts", self.show_shortcuts)
         act.setShortcut(QKeySequence("Ctrl+/"))
         act.setMenuRole(QAction.MenuRole.NoRole)    # stays in Help on macOS
-        act = menu.addAction("Colour and symbol scheme", self.show_colour_scheme)
-        act.setMenuRole(QAction.MenuRole.NoRole)
-        act = menu.addAction("Gene checks", self.show_gene_checks)
+        # one window for colours, symbols and gene checks (qian 2026-12-14)
+        act = menu.addAction("Colours, symbols and checks", self.show_colour_scheme)
         act.setMenuRole(QAction.MenuRole.NoRole)
 
     def show_settings(self):
@@ -1529,9 +1528,10 @@ class GenomeBrowserWindow(QMainWindow):
         return show_manual(self)
 
     def show_gene_checks(self):
-        from editbrowser.widgets.help_dialogs import show_gene_checks
-
-        return show_gene_checks(self)
+        """Colours, symbols and checks, at the gene checks."""
+        w = self.show_colour_scheme()
+        w.show_section("Intron checks")
+        return w
 
     def show_colour_scheme(self):
         from editbrowser.widgets.help_dialogs import show_colour_scheme
@@ -1840,6 +1840,8 @@ class GenomeBrowserWindow(QMainWindow):
             out = out.with_name(out.name + gt.SESSION_SUFFIX)
         panel = self.panel
         extras = {"bookmarks": [b.to_json() for b in panel._bookmarks],
+                  "bookmark_groups": list(getattr(panel, "_bm_groups", [])),
+                  "bookmark_shown": getattr(panel, "_bm_shown", None),
                   "recent": [p_.to_json() for p_ in panel._recent]}
         try:
             gt.write_session(out, self.reference, [t.to_json() for t in panel.canvas.tracks],
@@ -1865,20 +1867,35 @@ class GenomeBrowserWindow(QMainWindow):
         act.setEnabled(not self.blank)
         act = menu.addAction("Show bookmarks", lambda: self._show_rail_page("bookmarks"))
         act.setEnabled(self._front_rail() is not None)
+        act = menu.addAction("Manage bookmarks…", lambda: panel._manage_bookmarks())
+        act.setEnabled(not self.blank)
+        # groups: which one the Bookmarks tab shows, new / rename / delete
+        from editbrowser.widgets.common import menu_name
+        from editbrowser.widgets.genome_navigator import fill_bookmark_group_menu
+
+        menu.addSeparator()
+        shown = getattr(panel, "_bm_shown", None)
+        groups = list(getattr(panel, "_bm_groups", []))
+        sub = menu.addMenu("Show group")
+        fill_bookmark_group_menu(sub, panel._bookmarks, groups, shown,
+                                 lambda g: panel.show_bookmark_group(g), menu_name)
+        sub.setEnabled(bool(groups))
         menu.addSeparator()
         menu.addAction("Import from BED…", lambda: panel._import_bookmarks())
+        # one Export item: a window asks which group (the group shown first)
         act = menu.addAction("Export to BED…", lambda: panel._export_bookmarks())
         act.setEnabled(bool(panel._bookmarks))
         from editbrowser.widgets.batch_snapshots import snapshot_bookmarks
 
-        act = menu.addAction("Pictures of all bookmarks…", lambda: snapshot_bookmarks(self))
+        act = menu.addAction("Export bookmarks to pictures…", lambda: snapshot_bookmarks(self))
         act.setEnabled(bool(panel._bookmarks))
         act.setToolTip("Batch snapshots with every bookmark in the list")
-        if panel._bookmarks:
+        listed = panel.shown_bookmarks()      # the group shown on the Bookmarks tab
+        if listed:
             menu.addSeparator()
             items = [(f"{bm.name or bm.locus()}",
                       (lambda b=bm: panel._nav_go(b.chrom, b.start, b.end, b.name)),
-                      bm.locus(), None, False) for bm in panel._bookmarks]
+                      bm.locus(), None, False) for bm in listed]
             _add_short_list(menu, items, "More bookmarks")
 
     def _show_rail_page(self, key: str) -> None:

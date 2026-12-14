@@ -6,8 +6,9 @@ The regions come from a list the user can edit: typed or pasted positions
 the bookmarks or the genes selected in the Curate list. For each region the view goes
 there, waits until every shown track has what it needs for that place (deep BAMs take
 a while), then saves the view as File › Export image… does (PNG, PDF or SVG, every
-track at full height, light also in dark mode). Optionally a page (index.html) shows
-all the pictures one under the other, to flip through or send to colleagues.
+track at full height, light also in dark mode). A page (index.html) beside them steps
+through the pictures (Previous / Next, arrow keys, a list of the regions), to flip
+through or send to colleagues. Pictures go only into an empty folder.
 
 The window drives the browser panel of the tab in front when Start is clicked; the
 view goes back to where it was at the end.
@@ -23,7 +24,6 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QSettings, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
-    QCheckBox,
     QFileDialog,
     QGridLayout,
     QHBoxLayout,
@@ -45,6 +45,7 @@ PADDING = (("None", ("bp", 0)), ("10%", ("pct", 10)), ("25%", ("pct", 25)),
            ("50%", ("pct", 50)), ("100%", ("pct", 100)), ("500 bp", ("bp", 500)),
            ("1 kb", ("bp", 1000)), ("5 kb", ("bp", 5000)), ("20 kb", ("bp", 20000)))
 DEFAULT_PAD = "10%"
+MIN_VIEW = 101         # a share of a short region (one position) still shows this many bases
 WAIT_S = 120.0         # the longest wait for one region's reads before saving anyway
 SETTLE_S = 0.3         # the view rests this long after a jump before it may be saved
 POLL_MS = 100
@@ -61,6 +62,8 @@ class Region:
     end: int            # exclusive
 
     def locus(self) -> str:
+        if self.end - self.start <= 1:                 # one position (a bookmark)
+            return f"{self.chrom}:{self.start + 1}"
         return f"{self.chrom}:{self.start + 1}-{self.end}"
 
     def line(self) -> str:
@@ -162,7 +165,9 @@ def padded(r: Region, pad: tuple[str, int], length: int = 0) -> tuple[int, int]:
     side (at least 20 bp), ``("bp", n)`` = n bases on each side."""
     kind, amount = pad
     if kind == "pct":
-        extra = max(20, int((r.end - r.start) * amount / 100)) if amount else 0
+        n = r.end - r.start
+        # at least MIN_VIEW bases in all: one position shows its neighbourhood
+        extra = max(int(n * amount / 100), (MIN_VIEW - n + 1) // 2) if amount else 0
     else:
         extra = int(amount)
     a, b = r.start - extra, r.end + extra
@@ -183,40 +188,153 @@ def file_stems(regions: list[Region]) -> list[str]:
     width = max(3, len(str(len(regions))))
     out = []
     for i, r in enumerate(regions, 1):
-        label = r.name or f"{r.chrom}_{r.start + 1}-{r.end}"
+        label = r.name or r.locus().replace(":", "_")
         out.append(f"{i:0{width}d}_{_safe(label)}")
     return out
 
 
-def write_index(folder: Path, shots: list[tuple[str, Region, str]], title: str = "") -> Path:
-    """index.html: every picture with its name and place, one under the other.
-    ``shots``: (file name, region, note)."""
-    rows = []
-    for fname, r, note in shots:
-        cap = html.escape(r.name + "  " if r.name else "") + html.escape(r.locus())
-        if note:
-            cap += f' <span class="note">({html.escape(note)})</span>'
-        src = html.escape(fname)
-        if fname.lower().endswith(".pdf"):
-            pic = f'<a href="{src}">{src}</a>'
-        else:
-            pic = f'<a href="{src}"><img src="{src}" alt="{cap}" loading="lazy"></a>'
-        rows.append(f'<section><h2>{cap}</h2>{pic}</section>')
-    page = f"""<!DOCTYPE html>
+_PAGE = """<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
-<title>{html.escape(title or 'Snapshots')}</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>@TITLE@</title>
 <style>
-body {{ font: 14px -apple-system, "Segoe UI", Helvetica, Arial, sans-serif;
-       margin: 24px auto; max-width: 1400px; padding: 0 16px; color: #222; background: #fff; }}
-h1 {{ font-size: 20px; }}
-h2 {{ font-size: 14px; font-weight: 600; margin: 28px 0 6px; }}
-.note {{ color: #c0392b; font-weight: normal; }}
-img {{ max-width: 100%; border: 1px solid #ddd; border-radius: 6px; }}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { font: 14px -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; color: #222;
+       background: #fff; display: flex; flex-direction: column; }
+header { display: flex; align-items: center; gap: 10px; padding: 10px 16px;
+         border-bottom: 1px solid #e3e3e3; background: #f7f7f8; }
+header h1 { font-size: 16px; margin: 0 12px 0 0; font-weight: 600; white-space: nowrap;
+            overflow: hidden; text-overflow: ellipsis; }
+button { font: inherit; padding: 4px 12px; border: 1px solid #c9c9cc; border-radius: 6px;
+         background: #f2f2f3; color: #222; cursor: pointer; }
+button:hover { border-color: #3d7be0; }
+button:disabled { color: #aaa; border-color: #ddd; cursor: default; }
+#count { color: #555; min-width: 70px; text-align: center; }
+.spacer { flex: 1; }
+.keys { color: #888; font-size: 12px; }
+main { flex: 1; display: flex; min-height: 0; }
+nav { width: 280px; border-right: 1px solid #e3e3e3; display: flex; flex-direction: column;
+      min-height: 0; }
+nav input { margin: 10px; padding: 5px 9px; border: 1px solid #c9c9cc; border-radius: 6px;
+            font: inherit; }
+nav ol { list-style: none; margin: 0; padding: 0 0 10px; overflow-y: auto; flex: 1; }
+nav li { padding: 6px 12px; cursor: pointer; border-left: 3px solid transparent; }
+nav li:hover { background: #f2f5fb; }
+nav li.on { background: #e8f0fd; border-left-color: #3d7be0; }
+nav .n { color: #999; display: inline-block; min-width: 28px; }
+nav .name { font-weight: 600; }
+nav .where { color: #777; font-size: 12px; margin-left: 28px; }
+.note { color: #d6452f; font-size: 12px; }
+#view { flex: 1; overflow: auto; padding: 16px 20px; }
+#view h2 { font-size: 15px; margin: 0 0 4px; }
+#view .where { color: #666; margin-bottom: 10px; }
+#view img { max-width: 100%; border: 1px solid #ddd; border-radius: 6px; display: block; }
+#view object { width: 100%; height: 80vh; border: 1px solid #ddd; border-radius: 6px; }
+#view section { margin-bottom: 28px; }
+#view section h2 { cursor: pointer; }
+#view section h2:hover { color: #3d7be0; }
+a { color: #3d7be0; }
 </style></head><body>
-<h1>{html.escape(title or 'Snapshots')} ({len(shots)} region{'s' if len(shots) != 1 else ''})</h1>
-{''.join(rows)}
+<header>
+  <h1>@TITLE@</h1>
+  <button id="prev" title="Previous region (left arrow)">&#8249; Previous</button>
+  <span id="count"></span>
+  <button id="next" title="Next region (right arrow)">Next &#8250;</button>
+  <button id="all" title="Every picture one under the other (A)">Show all</button>
+  <span class="spacer"></span>
+  <span class="keys">Keys: &#8592; &#8594; to step, A for all</span>
+</header>
+<main>
+  <nav><input id="find" type="search" placeholder="Find a region">
+  <ol id="list"></ol></nav>
+  <div id="view"></div>
+</main>
+<script>
+const SHOTS = @DATA@;
+let cur = 0, all = false;
+const $ = (id) => document.getElementById(id);
+const esc = (t) => String(t).replace(/[&<>"]/g,
+  (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+function picture(s) {
+  const f = encodeURI(s.file);
+  if (/\\.pdf$/i.test(s.file))
+    return `<object data="${f}" type="application/pdf"><a href="${f}">${esc(s.file)}</a></object>`;
+  return `<a href="${f}" target="_blank"><img src="${f}" alt="${esc(s.name || s.where)}"></a>`;
+}
+function head(s, i) {
+  const note = s.note ? ` <span class="note">(${esc(s.note)})</span>` : "";
+  return `<h2 data-i="${i}">${i + 1}. ${esc(s.name || s.where)}${note}</h2>` +
+         `<div class="where">${esc(s.where)}, <a href="${encodeURI(s.file)}">${esc(s.file)}</a></div>`;
+}
+function buildList() {
+  $("list").innerHTML = SHOTS.map((s, i) =>
+    `<li data-i="${i}"><span class="n">${i + 1}</span><span class="name">${esc(s.name || s.where)}</span>` +
+    (s.name ? `<div class="where">${esc(s.where)}</div>` : "") +
+    (s.note ? `<div class="where note">${esc(s.note)}</div>` : "") + `</li>`).join("");
+  for (const li of $("list").children) li.onclick = () => show(+li.dataset.i, false);
+}
+function show(i, keepAll) {
+  if (!SHOTS.length) { $("view").innerHTML = "<p>No pictures.</p>"; return; }
+  cur = Math.max(0, Math.min(SHOTS.length - 1, i));
+  if (!keepAll) all = false;
+  $("count").textContent = all ? `${SHOTS.length} pictures` : `${cur + 1} of ${SHOTS.length}`;
+  $("prev").disabled = all || cur === 0;
+  $("next").disabled = all || cur === SHOTS.length - 1;
+  $("all").textContent = all ? "One at a time" : "Show all";
+  for (const li of $("list").children) li.classList.toggle("on", !all && +li.dataset.i === cur);
+  const on = $("list").children[cur];
+  if (on && !all) on.scrollIntoView({block: "nearest"});
+  if (all) {
+    $("view").innerHTML = SHOTS.map((s, k) => `<section id="s${k}">${head(s, k)}${picture(s)}</section>`).join("");
+    for (const h of $("view").querySelectorAll("h2")) h.onclick = () => show(+h.dataset.i, false);
+    const target = document.getElementById("s" + cur);
+    if (target) target.scrollIntoView();
+  } else {
+    $("view").innerHTML = head(SHOTS[cur], cur) + picture(SHOTS[cur]);
+    $("view").scrollTop = 0;
+  }
+  history.replaceState(null, "", all ? "#all" : "#" + (cur + 1));
+}
+$("prev").onclick = () => show(cur - 1);
+$("next").onclick = () => show(cur + 1);
+$("all").onclick = () => { all = !all; show(cur, true); };
+$("find").oninput = () => {
+  const t = $("find").value.trim().toLowerCase();
+  for (const li of $("list").children) {
+    const s = SHOTS[+li.dataset.i];
+    li.style.display = !t || (s.name + " " + s.where).toLowerCase().includes(t) ? "" : "none";
+  }
+};
+document.addEventListener("keydown", (e) => {
+  if (e.target === $("find") || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (e.key === "ArrowRight" || e.key === "ArrowDown" || e.key === "j") { show(cur + 1); e.preventDefault(); }
+  else if (e.key === "ArrowLeft" || e.key === "ArrowUp" || e.key === "k") { show(cur - 1); e.preventDefault(); }
+  else if (e.key === "Home") show(0);
+  else if (e.key === "End") show(SHOTS.length - 1);
+  else if (e.key === "a" || e.key === "A") { all = !all; show(cur, true); }
+});
+buildList();
+const h = location.hash.slice(1);
+if (h === "all") { all = true; show(0, true); } else show((parseInt(h, 10) || 1) - 1);
+</script>
 </body></html>
 """
+
+
+def write_index(folder: Path, shots: list[tuple[str, Region, str]], title: str = "") -> Path:
+    """index.html: the pictures to step through one at a time (Previous / Next,
+    arrow keys, "3 of 6"), a list of the regions on the left to jump to (with a find
+    box), and Show all (every picture one under the other). The place in the list is
+    in the address (#3), so a link opens that picture. ``shots``: (file name,
+    region, note)."""
+    import json
+
+    data = [{"file": fname, "name": r.name, "where": r.locus(), "note": note}
+            for fname, r, note in shots]
+    blob = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
+    title = title or "Snapshots"
+    page = _PAGE.replace("@TITLE@", html.escape(title)).replace("@DATA@", blob)
     out = Path(folder) / "index.html"
     out.write_text(page, encoding="utf-8")
     return out
@@ -411,9 +529,98 @@ def _text_box_qss(c: dict) -> str:
             f"QPlainTextEdit:focus {{ border-color: {rs.ACCENT}; }}")
 
 
+def folder_problem(folder) -> str:
+    """Why pictures may not go into ``folder`` ("" when they may): it must be empty
+    or not made yet (qian 2026-12-14), so a run never mixes with or replaces other
+    files. Hidden files (.DS_Store) do not count."""
+    p = Path(folder)
+    if not p.exists():
+        return ""
+    if not p.is_dir():
+        return "This is a file, not a folder. Choose a folder."
+    try:
+        busy = any(not x.name.startswith(".") for x in p.iterdir())
+    except OSError as exc:
+        return f"Cannot open this folder ({exc})."
+    if busy:
+        return ("This folder is not empty. Pictures are saved only into an empty "
+                "folder: click New folder, or choose another.")
+    return ""
+
+
+def fresh_folder(last: str = "") -> Path:
+    """The folder offered when the window opens: the last one if it is still empty,
+    else a new dated folder beside it (made at Start), so every run gets its own."""
+    stamp = "snapshots_" + time.strftime("%Y-%m-%d_%H%M")
+    if last:
+        p = Path(str(last))
+        if not folder_problem(p):
+            return p
+        base = p.parent
+    else:
+        base = Path(str(QSettings().value("genome_browser/image_dir", "")
+                        or Path.home()))
+    out, k = base / stamp, 2
+    while out.exists():
+        out, k = base / f"{stamp}_{k}", k + 1
+    return out
+
+
+_SHOWN = object()
+
+
+def _bookmark_groups(p) -> list[str]:
+    """The bookmark groups of the panel (empty ones too), or [] (none, or an older
+    panel without groups)."""
+    try:
+        from editbrowser.widgets.genome_navigator import bookmark_group_names
+    except ImportError:
+        return []
+    marks = list(getattr(p, "_bookmarks", []) or [])
+    return bookmark_group_names(marks, getattr(p, "_bm_groups", ()) or ())
+
+
+def _bookmarks_of(p) -> list:
+    """The bookmarks of the group shown on the Bookmarks tab (all when none is picked)."""
+    try:
+        if hasattr(p, "shown_bookmarks"):
+            return list(p.shown_bookmarks() or [])
+    except Exception:  # noqa: BLE001
+        pass
+    return list(getattr(p, "_bookmarks", []) or [])
+
+
 def _short(p) -> str:
     s, home = str(p), str(Path.home())
     return "~" + s[len(home):] if s == home or s.startswith(home + "/") else s
+
+
+class _PathLabel(QLabel):
+    """A folder path on one line, shortened in the middle with … when the row is
+    narrow (its buttons keep their room); the full path is in the tooltip."""
+
+    def __init__(self, parent) -> None:
+        super().__init__(parent)
+        self._full = ""
+        from PySide6.QtWidgets import QSizePolicy
+
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setMinimumWidth(40)
+
+    def setText(self, text: str) -> None:  # noqa: N802
+        self._full = text
+        self._elide()
+
+    def full_text(self) -> str:
+        return self._full
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._elide()
+
+    def _elide(self) -> None:
+        QLabel.setText(self, self.fontMetrics().elidedText(
+            self._full, Qt.TextElideMode.ElideMiddle, max(10, self.width())))
 
 
 class BatchSnapshotsWindow(dialogs.Dialog):
@@ -441,7 +648,7 @@ class BatchSnapshotsWindow(dialogs.Dialog):
         self.bed_btn.clicked.connect(self.add_bed)
         self.bm_btn = dialogs.footer_button("Bookmarks", self, self.c)
         self.bm_btn.setToolTip("Add every bookmark of the genome in front")
-        self.bm_btn.clicked.connect(self.add_bookmarks)
+        self.bm_btn.clicked.connect(self.bookmarks_clicked)
         self.gene_btn = dialogs.footer_button("Selected genes", self, self.c)
         self.gene_btn.setToolTip("Add the genes selected in the Curate list "
                                  "(Shift or Cmd-click to select several)")
@@ -468,17 +675,18 @@ class BatchSnapshotsWindow(dialogs.Dialog):
             self.fmt.addItem(label, suffix)
         i = self.fmt.findData(str(s.value(KEY + "format", ".png")))
         self.fmt.setCurrentIndex(max(0, i))
-        folder = s.value(KEY + "folder", "") or s.value("genome_browser/image_dir", "") \
-            or str(Path.home())
-        self.folder = Path(str(folder))
-        self.folder_lbl = QLabel("", self)
-        self.folder_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.folder = fresh_folder(s.value(KEY + "folder", "") or "")
+        self.folder_lbl = _PathLabel(self)
         change = dialogs.footer_button("Change", self, self.c)
         change.clicked.connect(self.pick_folder)
         frow = QHBoxLayout()
         frow.setSpacing(8)
         frow.addWidget(self.folder_lbl, 1)
         frow.addWidget(change)
+        make = dialogs.footer_button("New folder", self, self.c)
+        make.setToolTip("Make a new empty folder inside the folder shown and save there")
+        make.clicked.connect(self.new_folder)
+        frow.addWidget(make)
         grid = QGridLayout()
         grid.setHorizontalSpacing(12)
         grid.setVerticalSpacing(8)
@@ -490,16 +698,13 @@ class BatchSnapshotsWindow(dialogs.Dialog):
             grid.addWidget(w, r, 1)
         grid.addWidget(QLabel("Folder", self), 2, 0)
         grid.addLayout(frow, 2, 1, 1, 2)
+        self.folder_note = QLabel("", self)
+        self.folder_note.setWordWrap(True)
+        self.folder_note.setStyleSheet(f"color: {rs.RED}; font-size: 12px;")
+        self.folder_note.hide()
+        grid.addWidget(self.folder_note, 3, 1, 1, 2)
         self.body.addLayout(grid)
-        self.index_box = QCheckBox("Also make a page with all pictures (index.html)", self)
-        self.index_box.setChecked(str(s.value(KEY + "index", "true")).lower() == "true")
-        self.index_box.setToolTip("One page that shows every picture with its name and "
-                                  "place: open it in a web browser to flip through them, "
-                                  "or send the folder to a colleague")
-        self.body.addWidget(self.index_box)
-        self.hint("Each picture is the view as on screen (its width and tracks), every "
-                  "track at full height. Reads finish loading before each picture is "
-                  "saved.")
+        self.hint("Each picture shows the view as on screen, every track at full height.")
 
         self.status = QLabel("", self)
         self.status.setWordWrap(True)
@@ -575,11 +780,16 @@ class BatchSnapshotsWindow(dialogs.Dialog):
 
     def update_count(self) -> None:
         if not self.box.toPlainText().strip():
+            self._left_out = {}
             self.count.setText("No regions yet.")
             self.count.setStyleSheet(f"color: {self.c['muted'].name()}; font-size: 12px;")
             return
         regions, skipped = self.parsed()
         text = f"{len(regions):,} region{'s' if len(regions) != 1 else ''}"
+        gone = [f"{n:,} {what if n != 1 else what[:-1]} at the same place"
+                for what, n in self._left_out.items() if n]
+        if gone:
+            text += f" ({', '.join(gone)} left out)"
         if skipped:
             text += (f"; {len(skipped):,} line{'s' if len(skipped) != 1 else ''} not "
                      f"understood: " + "; ".join(skipped[:3])
@@ -591,16 +801,32 @@ class BatchSnapshotsWindow(dialogs.Dialog):
     def refresh_sources(self) -> None:
         p = self.panel()
         n_bm = len(getattr(p, "_bookmarks", []) or []) if p is not None else 0
-        self.bm_btn.setText(f"Bookmarks ({n_bm})" if n_bm else "Bookmarks")
+        grouped = bool(_bookmark_groups(p)) if p is not None else False
+        self.bm_btn.setText((f"Bookmarks ({n_bm})" + (" ▾" if grouped else ""))
+                            if n_bm else "Bookmarks")
+        self.bm_btn.setToolTip("Add the bookmarks of one group, or all of them"
+                               if grouped else "Add every bookmark of the genome in front")
         self.bm_btn.setEnabled(bool(n_bm))
         n_g = len(self._selected_genes(p)) if p is not None else 0
         self.gene_btn.setText(f"Selected genes ({n_g})" if n_g else "Selected genes")
+        if hasattr(self, "close_btn"):
+            self._keep_button_widths()
         self.gene_btn.setEnabled(bool(n_g))
         self.bed_btn.setEnabled(p is not None)
-        self.start_btn.setEnabled(p is not None and self.run is None)
+        self.start_btn.setEnabled(p is not None and self.run is None
+                                  and not folder_problem(self.folder))
+
+    def _keep_button_widths(self) -> None:
+        """Buttons never narrower than their text (qian 2026-12-14: Change and New
+        folder were cut); the folder path gives way instead."""
+        from PySide6.QtWidgets import QPushButton
+
+        for b in self.findChildren(QPushButton):
+            b.setMinimumWidth(max(72, b.sizeHint().width()))
 
     def showEvent(self, event) -> None:  # noqa: N802
         self.refresh_sources()
+        self._keep_button_widths()
         super().showEvent(event)
 
     def changeEvent(self, event) -> None:  # noqa: N802
@@ -611,12 +837,28 @@ class BatchSnapshotsWindow(dialogs.Dialog):
         super().changeEvent(event)
 
     # --------------------------------------------------------------- sources
-    def _append(self, regions: list[Region]) -> None:
-        if not regions:
-            return
+    _left_out: dict = {}
+
+    def _append(self, regions: list[Region], what: str = "regions") -> None:
+        """Add the regions as lines, each once: one already in the list (or added
+        twice, e.g. bookmarks at the same place) is left out and counted, so the
+        count line can say why fewer lines came than bookmarks (qian 2026-12-14)."""
         text = self.box.toPlainText().rstrip("\n")
-        lines = "\n".join(r.line() for r in regions)
-        self.box.setPlainText((text + "\n" + lines) if text else lines)
+        if not text:
+            self._left_out = {}
+        have = {ln.strip() for ln in text.splitlines()}
+        new = []
+        for r in regions:                   # each region once, also within what is added
+            if r.line() not in have:
+                have.add(r.line())
+                new.append(r.line())
+        dups = len(regions) - len(new)
+        if dups:
+            self._left_out = dict(self._left_out)
+            self._left_out[what] = self._left_out.get(what, 0) + dups
+        if new:
+            lines = "\n".join(new)
+            self.box.setPlainText((text + "\n" + lines) if text else lines)
         self.update_count()
 
     def add_bed(self, path: str | None = None) -> None:
@@ -654,12 +896,45 @@ class BatchSnapshotsWindow(dialogs.Dialog):
             return
         self._append(regions)
 
-    def add_bookmarks(self) -> None:
+    def add_bookmarks(self, group=_SHOWN) -> None:
+        """Add the bookmarks of ``group`` (None: all, "": those without a group; by
+        default the group shown on the Bookmarks tab)."""
         p = self.panel()
         if p is None:
             return
-        self._append([Region(b.name, b.chrom, int(b.start), int(b.end))
-                      for b in getattr(p, "_bookmarks", []) or []])
+        if group is _SHOWN:
+            marks = _bookmarks_of(p)
+        else:
+            from editbrowser.widgets.genome_navigator import bookmarks_in_group
+
+            marks = bookmarks_in_group(list(getattr(p, "_bookmarks", []) or []), group)
+        self._append([Region(b.name, b.chrom, int(b.start), int(b.end)) for b in marks],
+                     "bookmarks")
+
+    def bookmarks_clicked(self) -> None:
+        """Bookmarks: with groups, a menu to pick which (qian 2026-12-14), else all."""
+        p = self.panel()
+        if p is None:
+            return
+        if not _bookmark_groups(p):
+            self.add_bookmarks(None)
+            return
+        self.group_menu(p).popup(self.bm_btn.mapToGlobal(self.bm_btn.rect().bottomLeft()))
+
+    def group_menu(self, p):
+        """All groups, each group and No group, with their counts; the group shown on
+        the Bookmarks tab is ticked. A pick adds those bookmarks to the list."""
+        from PySide6.QtWidgets import QMenu
+
+        from editbrowser.widgets.common import menu_name
+        from editbrowser.widgets.genome_navigator import fill_bookmark_group_menu
+
+        menu = QMenu(self)
+        fill_bookmark_group_menu(menu, list(getattr(p, "_bookmarks", []) or []),
+                                 _bookmark_groups(p), getattr(p, "_bm_shown", None),
+                                 self.add_bookmarks, menu_name)
+        self._group_menu = menu          # kept until the next one (popup is not modal)
+        return menu
 
     @staticmethod
     def _selected_genes(p) -> list[Region]:
@@ -696,6 +971,38 @@ class BatchSnapshotsWindow(dialogs.Dialog):
     def _show_folder(self) -> None:
         self.folder_lbl.setText(_short(self.folder))
         self.folder_lbl.setToolTip(str(self.folder))
+        why = folder_problem(self.folder)
+        self.folder_note.setText(why)
+        self.folder_note.setVisible(bool(why))
+        if hasattr(self, "start_btn"):
+            self.refresh_sources()
+
+    def new_folder(self) -> None:
+        """A new empty folder inside the one shown (its name asked, a dated one offered)."""
+        base = self.folder if self.folder.is_dir() else self.folder.parent
+        name = "snapshots_" + time.strftime("%Y-%m-%d_%H%M")
+        k = 2
+        while (base / name).exists():
+            name = "snapshots_" + time.strftime("%Y-%m-%d_%H%M") + f"_{k}"
+            k += 1
+        text, ok = dialogs.ask_text(self, "New folder", f"Name of the new folder in "
+                                    f"{_short(base)}", name)
+        text = text.strip().strip("/\\")
+        if not ok or not text:
+            return
+        target = base / text
+        if target.exists() and folder_problem(target):
+            QMessageBox.warning(self, TITLE, f"{text} is already there and not empty."
+                                "\n\nPick another name.")
+            return
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            QMessageBox.warning(self, TITLE, f"Could not make the folder.\n\n{exc}")
+            return
+        self.folder = target
+        QSettings().setValue(KEY + "folder", str(self.folder))
+        self._show_folder()
 
     def pick_folder(self) -> None:
         got = QFileDialog.getExistingDirectory(self, "Folder for the pictures",
@@ -708,8 +1015,9 @@ class BatchSnapshotsWindow(dialogs.Dialog):
     def reveal(self) -> None:
         from editbrowser.widgets.busco_run import reveal
 
-        target = self.folder / "index.html"
-        reveal(target if target.exists() else self.folder)
+        done = getattr(self, "_saved_in", None) or self.folder
+        target = done / "index.html"
+        reveal(target if target.exists() else done)
 
     # ------------------------------------------------------------------ run
     def start(self) -> None:
@@ -729,6 +1037,11 @@ class BatchSnapshotsWindow(dialogs.Dialog):
                 f"{'s' if len(regions) != 1 else ''}?")
             if ok != QMessageBox.StandardButton.Yes:
                 return
+        why = folder_problem(self.folder)
+        if why:                         # only into an empty folder (qian 2026-12-14)
+            self._show_folder()
+            QMessageBox.warning(self, TITLE, why)
+            return
         suffix = str(self.fmt.currentData())
         stems = file_stems(regions)
         try:
@@ -736,19 +1049,10 @@ class BatchSnapshotsWindow(dialogs.Dialog):
         except OSError as exc:
             QMessageBox.warning(self, TITLE, f"Cannot use that folder.\n\n{exc}")
             return
-        there = [s for s in stems if (self.folder / (s + suffix)).exists()]
-        if there:
-            ok = QMessageBox.question(
-                self, TITLE, f"{len(there):,} picture{'s' if len(there) != 1 else ''} "
-                f"with the same name {'are' if len(there) != 1 else 'is'} already in "
-                f"this folder.\n\nReplace {'them' if len(there) != 1 else 'it'}?")
-            if ok != QMessageBox.StandardButton.Yes:
-                return
         s = QSettings()
         s.setValue(KEY + "pad", self.pad.currentText())
         s.setValue(KEY + "format", suffix)
         s.setValue(KEY + "folder", str(self.folder))
-        s.setValue(KEY + "index", "true" if self.index_box.isChecked() else "false")
         ref = (getattr(p, "_data", None) or {}).get("browser_reference") or ""
         self._title = f"Snapshots of {Path(str(ref)).name}" if ref else TITLE
         self.run = SnapshotRun(p, regions, stems, self.folder, suffix,
@@ -778,7 +1082,7 @@ class BatchSnapshotsWindow(dialogs.Dialog):
         if run is not None:
             run.deleteLater()
         self.bar.setValue(self.bar.maximum() if not stopped else len(shots))
-        if saved and self.index_box.isChecked():
+        if saved:
             try:
                 write_index(self.folder, saved, self._title)
             except OSError:
@@ -794,6 +1098,14 @@ class BatchSnapshotsWindow(dialogs.Dialog):
         self.status.setText(text)
         self.status.setStyleSheet(f"color: {rs.RED};" if failed or late else "")
         self.show_btn.setVisible(bool(saved))
+        # The folder holds this run's pictures now. No red "not empty" note for it
+        # (qian 2026-12-14: it read as an error next to "Saved N pictures"): the
+        # next run is offered a new dated folder beside it; Show in folder opens
+        # the one just filled.
+        self._saved_in = self.folder
+        if saved:
+            self.folder = fresh_folder(str(self.folder))
+        self._show_folder()
         self.close_btn.setText("Close")
         self.box.setReadOnly(False)
         self.refresh_sources()
@@ -835,15 +1147,13 @@ def open_batch_snapshots(win) -> BatchSnapshotsWindow:
 
 
 def snapshot_bookmarks(win) -> BatchSnapshotsWindow:
-    """Bookmarks › Pictures of all bookmarks…: the window with the bookmarks listed
-    (added to what the list holds, unless they are in it already)."""
+    """Bookmarks › Export bookmarks to pictures…: the window, with the bookmarks
+    of the group shown on the Bookmarks tab (all when none is picked) added to its
+    list, each place once. The Bookmarks button picks another group (qian
+    2026-12-14: no menu dropping open by itself)."""
     w = open_batch_snapshots(win)
     if w.run is None:
-        p = w.panel()
-        have = set(w.box.toPlainText().splitlines())
-        new = [Region(b.name, b.chrom, int(b.start), int(b.end))
-               for b in (getattr(p, "_bookmarks", []) or [] if p is not None else [])]
-        w._append([r for r in new if r.line() not in have])
+        w.add_bookmarks()       # the group shown on the Bookmarks tab (all: none picked)
     return w
 
 

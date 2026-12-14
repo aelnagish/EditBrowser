@@ -293,6 +293,27 @@ def _in_clip_pieces(p: QPainter, rect: QRectF, draw) -> None:
         p.restore()
 
 
+def _wrap_note(note: str, width_of, fm, most: int) -> list[str]:
+    """A track note on lines no wider than ``width_of(line number)``, broken after
+    "; " or ", " (a word longer than a line stays whole, and is shortened when
+    drawn), at most ``most`` lines: what is left joins the last one."""
+    import re
+
+    parts = re.split(r"(?<=[;,]) ", note)
+    lines: list[str] = []
+    cur = ""
+    for part in parts:
+        cand = f"{cur} {part}" if cur else part
+        if cur and fm.horizontalAdvance(cand) > width_of(len(lines)) \
+                and len(lines) + 1 < most:
+            lines.append(cur)
+            cur = part
+        else:
+            cur = cand
+    lines.append(cur)
+    return lines
+
+
 def _bars_as_image(p: QPainter, x0: float, zero_y: float, ys, has, color) -> bool:
     """A signal track's bars (column i from ``zero_y`` to ``ys[i]`` where ``has``),
     made with NumPy as one image and drawn in one call: pixel for pixel what the
@@ -6995,6 +7016,8 @@ class GenomeTracksMixin:
         elif _is_signal(t):
             note = {"bigwig": "bigWig", "methylation": "% methylated"}.get(
                 t.format, "bedGraph")
+            if gt.is_bam_coverage_bigwig(t):
+                note = "coverage"              # a BAM's own coverage (shorter, clearer)
             if t.format == "methylation" and t.sampled(*self.visible_span()):
                 note += " (sampled)"       # a wide view of an indexed file
             how = []
@@ -7080,14 +7103,18 @@ class GenomeTracksMixin:
                        Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, line)
         below = (len(name_lines) - 1) * NAME_LINE_H     # the note and legend move down
         noted = bool(note) and h > 28 + below
+        note_lines = 1
         if noted:
             p.setFont(small)
             p.setPen(mid)
             y_ = top + 14 + below
-            lines = [note]
-            if fm_small.horizontalAdvance(note) > room(y_ + 1, y_ + 11) \
-                    and "; " in note and h > 40 + below:
-                lines = note.split("; ", 1)
+            # as many lines as the track's height gives (qian 2026-12-14: a taller
+            # track shows the whole note), broken after "; " and ", "; only the last
+            # line that fits is shortened with …
+            fit_lines = max(1, int((h - 14 - below - 6) // 11))
+            lines = _wrap_note(note, lambda j: room(y_ + 11 * j + 1, y_ + 11 * j + 11),
+                               fm_small, fit_lines)
+            note_lines = len(lines)
             for j, text in enumerate(lines):
                 yy = y_ + 11 * j
                 x0 = 6.0
@@ -7115,7 +7142,7 @@ class GenomeTracksMixin:
                            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, text)
         if legend:
             # the key sits just under the name, or under the note when there is one
-            key_y = top + (28 if noted else 18) + below
+            key_y = top + (14 + 11 * note_lines + 3 if noted else 18) + below
             self._paint_legend_rows(p, legend, key_y, top + h - 4, small, mid)
         if rule_below:
             p.setPen(QPen(rule, 1))
