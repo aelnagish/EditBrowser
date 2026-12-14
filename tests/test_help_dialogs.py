@@ -82,9 +82,10 @@ def test_help_menu_after_view(qapp, tmp_path):
     win = GenomeBrowserWindow(None, None)
     try:
         titles = [a.text() for a in win.menuBar().actions()]
-        assert titles.index("&Help") == titles.index("&View") + 1
+        # macOS order: File, Edit, View, the app's own menus, Help last (qian 2026-12-13)
+        assert titles[-1] == "&Help"
         items = [a.text() for a in win.help_menu.actions()]
-        assert items == ["Shortcuts", "Colour and symbol scheme", "Gene checks", "Manual"]
+        assert items == ["Manual", "Shortcuts", "Colour and symbol scheme", "Gene checks"]
         sc = win.show_shortcuts()
         assert sc.isVisible() and len(sc.sections) >= 6
         assert win.show_shortcuts() is sc            # brought forward, not a second one
@@ -119,7 +120,10 @@ def test_help_menu_after_view(qapp, tmp_path):
                                                   "Open files from the web",
                                                   "Genome and annotation files",
                                                   "The top bar",
-                                                  "Dark mode and background"]
+                                                  "Menus and side panel",
+                                                  "Dark mode and background",
+                                                  "Sessions and IGV",
+                                                  "Pictures of many regions"]
         mw.search.setText("pre-mRNA")
         assert [s.title for s in mw.sections if not s.isHidden()] == [
             "How isoforms are predicted"]

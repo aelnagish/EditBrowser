@@ -11,7 +11,7 @@ import threading
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QLineF, QPointF, QRectF, Qt
+from PySide6.QtCore import QLineF, QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import (
     QColor,
     QCursor,
@@ -2181,6 +2181,10 @@ class GenomeTracksMixin:
         ys = bot_y - (v - flo) / (fhi - flo) * (bot_y - top_y)
         has = np.isfinite(vals) & (vals != 0)
         color = _pal.visible(t.settings.get("color", SIGNAL_COLOR))
+        if t.settings.get("shares") and gt.is_bam_coverage_bigwig(t):
+            # coloured by mismatches / methylation: plain grey bars, so the base and
+            # methylation colours stand out (as IGV's coverage)
+            color = QColor(_pal.pick("#d3d6da", "#34383e"))
         if getattr(t, "zero_is_data", False):
             # methylation: a measured 0 % is not "no data". Every measured column
             # gets a mark on the zero line, so an unmethylated stretch shows as a
@@ -2206,11 +2210,130 @@ class GenomeTracksMixin:
             pts.append(QPointF(x0 + r1, zero_y))
             p.drawPolygon(QPolygonF(pts))
         p.setBrush(Qt.BrushStyle.NoBrush)
+        if t.settings.get("shares") and gt.is_bam_coverage_bigwig(t):
+            self._paint_read_shares(p, t, top, h, x0, a, b, n, ys, zero_y, has)
         # a control (input) track as a line over the bars, on the same axis
         _sx.paint_overlay(self, p, t, x0, a, b, n, lambda u: bot_y - (
             self._signal_fold(np.clip(u, lo, hi), scale) - flo) / (fhi - flo) * (bot_y - top_y))
         # the numbers again, over the bars (as the coverage strip draws them)
         self._paint_signal_ticks(p, x0, top, h, lo, hi, flo, fhi, scale)
+
+    def _read_shares_of(self, t, build: bool = True):
+        """(bam, shares or None, status) for a BAM coverage track (read_shares)."""
+        from editbrowser.backends import read_shares as rsh
+
+        m = self.model
+        bam = getattr(t, "_shares_bam", False)
+        if bam is False:
+            bam = t._shares_bam = rsh.bam_for_coverage(t.path)
+        if bam is None or m is None:
+            return None, None, "none"
+        sh = rsh.get(bam, m.ref_id, m.reference if build else None, build=build)
+        return bam, sh, rsh.status(bam, m.ref_id)[0]
+
+    def _read_shares_hover(self, t, a: int, b: int) -> list[str]:
+        """Hover lines of the shares on a BAM coverage track (none when off)."""
+        from editbrowser.backends import read_shares as rsh
+
+        kind = str(t.settings.get("shares") or "")
+        if not kind:
+            return []
+        _bam, sh, _state = self._read_shares_of(t, build=False)
+        if sh is None:
+            return []
+        got = sh.at(kind, a, max(a + 1, b))
+        if kind == rsh.MISMATCH:
+            if not got:
+                return ["Mismatches: under 5%"]
+            names = list(rsh.BASES) + ["deleted"]
+            parts = ", ".join(f"{nm} {v:.0%}" for nm, v in zip(names, got["parts"])
+                              if v > 0)
+            where = "" if b - a <= 1 else f" (at {got['pos'] + 1:,}, the highest here)"
+            return [f"Mismatches: {got['share']:.0%}{where}",
+                    f"Reads show {parts}; genome {got['ref']}"]
+        if not got:
+            return ["Methylated C: no 5mC calls here"]
+        return [f"Methylated C: {got['share']:.0%} of {got['calls']:,} calls",
+                f"C bases with calls: {got['sites']:,}"]
+
+    def _paint_read_shares(self, p, t, top, h, x0, a, b, n, ys, zero_y, has) -> None:
+        """Over a BAM's coverage bars: the share of reads differing from the genome
+        (by base, from the bottom of the bar) or of 5mC calls methylated (red part,
+        blue for the rest), qian 2026-12-14. Counted on workers the first time."""
+        from editbrowser.backends import modbases as mb
+        from editbrowser.backends import read_shares as rsh
+
+        kind = str(t.settings.get("shares"))
+        bam, sh, state = self._read_shares_of(t)
+        if sh is None:
+            if bam is None:
+                return
+            if state == "building":
+                frac = rsh.status(bam, self.model.ref_id)[1]
+                what = "mismatches" if kind == rsh.MISMATCH else "methylated C"
+                text = f"Counting {what} in the reads of this sequence, {frac:.0%}"
+                QTimer.singleShot(400, self.viewport().update)
+            elif state.startswith("failed"):
+                text = "Could not count: " + state[len("failed: "):]
+            else:
+                QTimer.singleShot(400, self.viewport().update)
+                return
+            p.save()
+            p.setPen(QColor(_pal.pick("#5b6068", "#b8bec6")))
+            f = p.font()
+            f.setPointSizeF(max(7.0, f.pointSizeF() - 1))
+            p.setFont(f)
+            p.drawText(QRectF(x0 + 6, top + 2, 600, 14),
+                       Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, text)
+            p.restore()
+            return
+        hgt = np.where(has, np.maximum(0.0, zero_y - np.asarray(ys, dtype=np.float64)),
+                       0.0)
+        if self.ppb > 0 and self._wrap_origin is None:
+            # the exact bases under the columns (a, b are whole bases): zoomed in, a
+            # base's colour then sits on the base
+            a = (x0 - self.label_w + self._hval()) / self.ppb
+            b = a + n / self.ppb
+        if kind == rsh.MISMATCH:
+            share, parts = sh.mismatch_columns(a, b, n)
+            bases = _pal.get("bases")
+            inks = [QColor(bases[x]) for x in rsh.BASES] + [
+                QColor(_pal.pick("#222222", "#e6e6e6"))]
+            frac = parts                                     # n x 5, from the bottom
+        elif kind == rsh.METHYL:
+            share, calls = sh.methyl_columns(a, b, n)
+            got = calls > 0
+            frac = np.zeros((n, 2), dtype=np.float32)
+            frac[got, 0] = share[got]
+            frac[got, 1] = 1.0 - share[got]
+            inks = [QColor(mb.MOD_COLORS["m"]), QColor(mb.UNMODIFIED_COLOR)]
+        else:
+            return
+        if not frac.any():
+            return
+        y_top = float(top + 1)
+        rows = int(np.ceil(zero_y - y_top)) + 1
+        if rows <= 0:
+            return
+        centre = zero_y - (np.arange(rows, dtype=np.float64) + 0.5)    # bottom up
+        lift = centre[::-1][:, None]                     # image row 0 = top
+        buf = np.zeros((rows, n), dtype=np.uint32)
+        lo = np.full(n, float(zero_y))
+        for k, ink in enumerate(inks):
+            seg = frac[:, k] * hgt
+            hi = lo - seg
+            on = (lift <= lo[None, :]) & (lift > hi[None, :]) & (seg[None, :] > 0)
+            px = np.uint32(0xFF000000 | (ink.red() << 16) | (ink.green() << 8) | ink.blue())
+            buf[on] = px
+            lo = hi
+        from PySide6.QtGui import QImage
+
+        buf = np.ascontiguousarray(buf)
+        img = QImage(buf.data, n, rows, n * 4, QImage.Format.Format_ARGB32_Premultiplied)
+        p.save()
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
+        p.drawImage(QRectF(x0, zero_y - rows, n, rows), img)
+        p.restore()
 
     def _paint_signal_ticks(self, p, x0, top, h, lo, hi, flo, fhi, scale) -> None:
         """Top, middle and bottom values of a bigWig / bedGraph track, in the same
@@ -6874,17 +6997,26 @@ class GenomeTracksMixin:
                 t.format, "bedGraph")
             if t.format == "methylation" and t.sampled(*self.visible_span()):
                 note += " (sampled)"       # a wide view of an indexed file
+            how = []
             if t.settings.get("range_max") is None:
-                note += "; autoscale"
-                if t.settings.get("scale_group"):
-                    note += " (shared)"
-            if t.settings.get("coverage_scale") == "log":
-                note += "; log"
+                how.append("autoscale (shared)" if t.settings.get("scale_group")
+                           else "autoscale")
+            if t.format != "methylation":
+                # qian 2026-12-14: always say which scale the bars use
+                how.append("log" if t.settings.get("coverage_scale") == "log"
+                           else "linear")
+            shares = t.settings.get("shares")
+            if shares and gt.is_bam_coverage_bigwig(t):
+                how.append({"mismatch": "mismatches", "methyl": "methylated C"}.get(
+                    str(shares), str(shares)))
+            if how:
+                note += "; " + ", ".join(how)
         elif _is_coverage(t):
             peak = getattr(self, "_cov_raw", {}).get(id(t))
             if not peak:
                 peak = getattr(self, "_cov_max", {}).get(id(t))
             note = f"depth max {peak:,.0f}" if peak else "coverage"
+            note += "; " + ("log" if self._coverage_scale_of(t) == "log" else "linear")
         elif t.kind != gt.KIND_ANNOTATION:
             peak = getattr(self, "_cov_raw", {}).get(id(t))
             if not peak:
@@ -7027,7 +7159,9 @@ class GenomeTracksMixin:
                 # a BAM's coverage bigWig: Depth / Position, as the coverage track
                 depth = float(got[0]) if got is not None and len(got) and \
                     np.isfinite(got[0]) else 0.0
-                return i, [], [f"Depth: {depth:,.0f}", f"Position: {bp + 1:,}"]
+                lines = [f"Depth: {depth:,.0f}", f"Position: {bp + 1:,}"]
+                lines += self._read_shares_hover(t, a, b)
+                return i, [], lines
             if got is None or not len(got) or not np.isfinite(got[0]):
                 return i, [], f"Position {bp + 1:,}: no value"
             where = f"{a + 1:,}" if b - a <= 1 else f"{a + 1:,}–{b:,}"

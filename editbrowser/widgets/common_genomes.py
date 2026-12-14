@@ -756,7 +756,7 @@ def icon_guess(text: str) -> str:
 
 
 def pick_from_list(parent, g: CommonGenome | None = None) -> CommonGenome | None:
-    """A card filled in from a genome picked in Available online genomes (``g``
+    """A card filled in from a genome picked in Browse online genomes (``g``
     changed when given), or None."""
     from editbrowser.widgets.genome_finder import AvailableGenomesDialog, card_for
 

@@ -3732,7 +3732,7 @@ class GeneEditor(QObject):
         try:
             result = change()
         except gm.EditError as exc:
-            QMessageBox.information(self.owner, "Gene editor", str(exc))
+            QMessageBox.information(self.owner, "Curate", str(exc))
             self.refresh()
             return None
         track.sync()
@@ -3793,7 +3793,7 @@ class GeneEditor(QObject):
                 settings.append({"editable": True})
             self.owner._load_tracks(paths, settings, remember=True)
         except Exception as exc:  # noqa: BLE001 - a Qt slot must not raise
-            QMessageBox.warning(self.owner, "Gene editor",
+            QMessageBox.warning(self.owner, "Curate",
                                 f"Could not open the download for editing.\n\n{exc}")
 
     def add_files(self, paths: list[Path]) -> None:
@@ -3841,7 +3841,7 @@ class GeneEditor(QObject):
         try:
             gm.start_curation(path, Path(target))
         except (gt.TrackError, OSError) as exc:
-            QMessageBox.warning(self.owner, "Gene editor", str(exc))
+            QMessageBox.warning(self.owner, "Curate", str(exc))
             return [(path, {})]
         return [(path, {}), (Path(target), {"editable": True})]
 
@@ -3887,10 +3887,10 @@ class GeneEditor(QObject):
                 target = Path(name)
                 gm.start_curation(source, target)
         except (gt.TrackError, OSError) as exc:
-            QMessageBox.warning(self.owner, "Gene editor", str(exc))
+            QMessageBox.warning(self.owner, "Curate", str(exc))
             return None
         except Exception as exc:  # noqa: BLE001 - e.g. a damaged or partly read file
-            QMessageBox.warning(self.owner, "Gene editor",
+            QMessageBox.warning(self.owner, "Curate",
                                 f"Could not read {Path(source).name} to make the copy "
                                 f"to edit. The file may be damaged or incomplete.\n\n{exc}")
             return None
@@ -3903,7 +3903,7 @@ class GeneEditor(QObject):
             t.doc.save()
             self.owner.fileWritten.emit(t.path)
         except OSError as exc:
-            QMessageBox.warning(self.owner, "Gene editor",
+            QMessageBox.warning(self.owner, "Curate",
                                 f"Could not save {t.path.name}.\n\n{exc}\n\nYour edits "
                                 f"are kept in {t.path.name}{gm.JOURNAL_SUFFIX}.")
 
@@ -3923,7 +3923,7 @@ class GeneEditor(QObject):
             try:
                 t.doc.save(Path(name))
             except OSError as exc:
-                QMessageBox.warning(self.owner, "Gene editor", str(exc))
+                QMessageBox.warning(self.owner, "Curate", str(exc))
 
     def undo(self) -> None:
         t = self._track_with(lambda d: d.can_undo())
@@ -3948,7 +3948,7 @@ class GeneEditor(QObject):
         t = self.track()
         got = t.primary() if t is not None else None
         if got is None:
-            QMessageBox.information(self.owner, "Gene editor",
+            QMessageBox.information(self.owner, "Curate",
                                     "Click a transcript on the editing track first.")
             return None
         return t, got[0], got[1]
@@ -4026,7 +4026,7 @@ class GeneEditor(QObject):
                 return t, g
         got = t.primary() if t is not None else None
         if got is None:
-            QMessageBox.information(self.owner, "Gene editor",
+            QMessageBox.information(self.owner, "Curate",
                                     "Click a gene or a transcript on the editing track first.")
             return None
         return t, got[0]
@@ -4613,7 +4613,7 @@ class GeneEditor(QObject):
         try:
             Path(name).write_text("\n".join(lines) + "\n", encoding="utf-8")
         except OSError as exc:
-            QMessageBox.warning(self.owner, "Gene editor", str(exc))
+            QMessageBox.warning(self.owner, "Curate", str(exc))
 
     def go_to_transcript(self, tid: str) -> None:
         t = self.track()
@@ -4720,7 +4720,7 @@ class GeneEditor(QObject):
             if bp is None:
                 return
             if any(s <= bp < e for s, e in tr.exons):
-                QMessageBox.information(self.owner, "Gene editor",
+                QMessageBox.information(self.owner, "Curate",
                                         "There is already an exon here.\n\nRight-click "
                                         "in an intron or outside the transcript.")
                 return
@@ -4732,7 +4732,7 @@ class GeneEditor(QObject):
                      + [c.model.length if c.model is not None else bp + half])
             span = (max(lo, bp - half), min(hi, bp + half))
             if span[1] <= span[0]:
-                QMessageBox.information(self.owner, "Gene editor",
+                QMessageBox.information(self.owner, "Curate",
                                         "No room for an exon here.")
                 return
         fetch = self._fetch()
@@ -4748,7 +4748,7 @@ class GeneEditor(QObject):
         t, _g, tr = got
         k = self._exon_index(t, tr)
         if k is None:
-            QMessageBox.information(self.owner, "Gene editor", "Click an exon first.")
+            QMessageBox.information(self.owner, "Curate", "Click an exon first.")
             return
         fetch = self._fetch()
         self.run(lambda: t.doc.delete_exon(tr.id, k, fetch=fetch), t)
@@ -4798,7 +4798,7 @@ class GeneEditor(QObject):
         t, _g, tr = got
         k = self._exon_index(t, tr)
         if k is None:
-            QMessageBox.information(self.owner, "Gene editor", "Click an exon first.")
+            QMessageBox.information(self.owner, "Curate", "Click an exon first.")
             return
         fetch = self._fetch()
         self.run(lambda: t.doc.merge_exons(tr.id, k, fetch=fetch), t)
@@ -4830,12 +4830,12 @@ class GeneEditor(QObject):
         t, _g, tr = got
         k = self._intron_index(t, tr)
         if k is None:
-            QMessageBox.information(self.owner, "Gene editor",
+            QMessageBox.information(self.owner, "Curate",
                                     "Click an intron or an exon next to one first.")
             return
         fetch = self._fetch()
         if fetch is None:
-            QMessageBox.information(self.owner, "Gene editor",
+            QMessageBox.information(self.owner, "Curate",
                                     "The reference sequence is not available.")
             return
         a, b = tr.introns()[k]
@@ -4850,7 +4850,7 @@ class GeneEditor(QObject):
         if got is None:
             return
         if fetch is None:
-            QMessageBox.information(self.owner, "Gene editor",
+            QMessageBox.information(self.owner, "Curate",
                                     "The reference sequence is not available.")
             return
         t, _g, tr = got
@@ -5345,7 +5345,7 @@ class GeneEditor(QObject):
                 Path(name).write_text(t.doc.region_text(t.seqid_for(m.ref_id), *span),
                                       encoding="utf-8")
             except OSError as exc:
-                QMessageBox.warning(self.owner, "Gene editor", str(exc))
+                QMessageBox.warning(self.owner, "Curate", str(exc))
 
     def add_evidence(self, item, as_isoform: bool) -> None:
         """A read or feature of another track as a transcript of the curated track."""
@@ -5532,8 +5532,11 @@ class GeneEditor(QObject):
         a = self.actions
         undo = doc.done[-1].label if doc and doc.done else ""
         redo = doc.undone[-1].label if doc and doc.undone else ""
-        a["undo"].setText(f"Undo {undo}" if undo else "Undo")
-        a["redo"].setText(f"Redo {redo}" if redo else "Redo")
+        # just Undo / Redo in the menus (qian 2026-12-14); the step is in the hover card
+        a["undo"].setText("Undo")
+        a["redo"].setText("Redo")
+        a["undo"].setToolTip(f"Undo {undo}" if undo else "Nothing to undo")
+        a["redo"].setToolTip(f"Redo {redo}" if redo else "Nothing to redo")
         a["undo"].setEnabled(bool(undo))
         a["redo"].setEnabled(bool(redo))
         a["save"].setEnabled(bool(doc and doc.unsaved))
@@ -5704,7 +5707,10 @@ class GeneEditor(QObject):
                 in_team = team.state()["repo"] is not None
             except Exception:  # noqa: BLE001 - only the export entries depend on it
                 in_team = False
-        self._add(menu, "undo", "redo", "")
+        # the way in: which annotation track to curate (Undo / Redo are in Edit,
+        # the team in its own Team menu: qian 2026-12-13, plan "Menus and side panel")
+        self._edit_models_menu(menu.addMenu("Edit gene models"))
+        menu.addSeparator()
         if team is not None:
             team.fill_curation(menu, part="status")
         else:
@@ -5714,6 +5720,7 @@ class GeneEditor(QObject):
         self._add(go, "edge_prev", "edge_next", "", "tx_prev", "tx_next")
         menu.addSeparator()
         self._fill_commands(menu)       # in the menu itself, not under Edit (qian 11-30)
+        self._selection_entries(menu)   # Details…, Restore to original (were right-click only)
         menu.addSeparator()
         # the gene's comment and history in the menu itself (qian 2026-11-30: no
         # This gene submenu, no Exons and history)
@@ -5731,12 +5738,63 @@ class GeneEditor(QObject):
         self._add(out, "export")
         out.addSeparator()
         self.panel.fill_export_entries(out)
-        if team is not None:
-            menu.addSeparator()
-            if in_team:
-                team.fill_curation(menu.addMenu("Team"), part="team")
-            else:
-                team.fill_curation(menu, part="team")   # Start / Join / Make a team
+
+    def _edit_models_menu(self, menu: QMenu) -> None:
+        """Curate › Edit gene models: the annotation tracks that can be curated (the
+        one being edited ticked), as each track's own menu offers."""
+        menu.setToolTipsVisible(True)
+        from editbrowser.widgets.common import menu_name
+
+        n = 0
+        for i, t in enumerate(self.canvas.tracks):
+            # long names shortened in the middle, full name on hover (qian 2026-12-14)
+            if _is_editable(t):
+                act = menu.addAction(menu_name(menu, t.name))
+                act.setToolTip(t.name)
+                act.setCheckable(True)
+                act.setChecked(True)
+                act.setEnabled(False)
+                n += 1
+            elif t.kind == gt.KIND_ANNOTATION and gm.can_edit(t.path) and _web_ok(t):
+                menu.addAction(menu_name(menu, t.name),
+                               lambda i=i: self.start_editing(i)).setToolTip(t.name)
+                n += 1
+        if not n:
+            menu.addAction("No annotation track (add a GFF3 or GTF)").setEnabled(False)
+
+    def _selected_item(self):
+        """(track index, the drawn item) of the selected transcript, or None."""
+        t = self.track()
+        got = t.primary() if t is not None else None
+        if got is None or t not in self.canvas.tracks:
+            return None
+        g, tx = got
+        m = self.canvas.model
+        if m is None:
+            return None
+        try:
+            for it, _row in t.fetch(m.ref_id, max(0, g.start - 1), g.end + 1):
+                if it.info.get("_tid") == tx.id:
+                    return self.canvas.tracks.index(t), it
+        except Exception:  # noqa: BLE001 - no item: no Details
+            return None
+        return None
+
+    def _selection_entries(self, menu: QMenu) -> None:
+        """Details… and Restore to original of the selected gene, as on its right-click."""
+        t = self.track()
+        got = self._selected_item()
+        menu.addSeparator()
+        act = menu.addAction("Details…", lambda: self._details(*got) if got else None)
+        act.setEnabled(got is not None)
+        gid = None
+        if t is not None:
+            gid = t.genes_sel[0] if t.genes_sel else (
+                t.primary()[0].id if t.primary() else None)
+        act = menu.addAction("Restore to original",
+                             lambda g=gid: self.restore_original(g) if g else None)
+        act.setEnabled(bool(gid and t.doc.gene_history(gid)))
+        act.setToolTip("The gene and its transcripts as the annotation had them")
 
     def _history_models_entry(self, menu: QMenu, team) -> None:
         """Show / Hide history models of the selected gene (qian 2026-11-30: in the

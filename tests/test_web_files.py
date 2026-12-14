@@ -189,7 +189,7 @@ def test_whole_file_track_and_session(server, tmp_path):
     fa.write_text(">chr1\n" + "A" * 1000 + "\n")
     sess = tmp_path / "s.rvgb"
     gt.write_session(sess, fa, [t])
-    data = json.loads(sess.read_text())
+    data = gt.load_session_data(sess)      # an IGV session file with our part inside
     assert data["tracks"][0]["url"] == url
     # on another computer (cache gone) the session opens it from the address
     data["tracks"][0]["path"] = str(tmp_path / "elsewhere" / "genes.gff3")
@@ -1719,8 +1719,8 @@ def test_available_tracks_show_and_hide(qapp, monkeypatch):
 
 
 def test_online_tab_follows_the_genome(qapp, monkeypatch):
-    """qian: an Online tab under Team lists the genome's UCSC tracks, only for a
-    genome opened from the web; tick opens a track, untick removes it."""
+    """qian: the Online tracks section of Browse (an Online tab until 2026-12-13)
+    lists the genome's UCSC tracks; tick opens a track, untick removes it."""
     from editbrowser.backends import genome_catalog as gc
     from PySide6.QtCore import Qt
 
@@ -1762,16 +1762,16 @@ def test_online_tab_follows_the_genome(qapp, monkeypatch):
     p = Panel()
     rail = p._rail
     ot.sync(p)
-    # a local genome (qian 22:10): the tab stays, to link the file to a genome online
-    assert not rail.page_hidden("online")
+    # a local genome (qian 22:10): the section stays, to link the file to a genome online
     pg = p._online_page
+    assert not pg.section.holder.isHidden()
     assert not pg.link_btn.isHidden() and pg.tree.isHidden()
     assert "Link it to the same genome online" in pg.link_text.text()
     p._session = {"reference": "/c/hg38.2bit", "reference_url":
                   "https://hgdownload.soe.ucsc.edu/goldenPath/hg38/bigZips/hg38.2bit"}
     ot.sync(p)
-    assert not rail.page_hidden("online")
-    rail.show_page("online")
+    assert not pg.section.holder.isHidden()
+    rail.show_section(pg.section)           # Browse in front, the section opened
     for _ in range(200):                                  # the list is read in a thread
         qapp.processEvents()
         if p._online_page.tree._leaf:
@@ -1800,9 +1800,9 @@ def test_online_tab_follows_the_genome(qapp, monkeypatch):
     p._session = {"reference": "/x/genome.fa"}            # a local genome again
     ot.sync(p)
     assert not page.link_btn.isHidden() and page.tree.isHidden()
-    p._data = {}                                          # no genome: no tab
+    p._data = {}                                          # no genome: no section
     ot.sync(p)
-    assert rail.page_hidden("online")
+    assert page.section.holder.isHidden()
 
 
 def test_vgp_group_in_the_catalogue():
@@ -2295,7 +2295,7 @@ def _ensembl_site(root, monkeypatch, base):
 
 
 def test_ensembl_genomes(qapp, server, monkeypatch):
-    """qian 2026-12-10: the new Ensembl's genomes in Available online genomes; the
+    """qian 2026-12-10: the new Ensembl's genomes in Browse online genomes; the
     genome and gene set are read in pieces (.bgz with .fai/.gzi and .csi)."""
     from editbrowser.backends import genome_catalog as gc
     from editbrowser.backends import gff_features as gf
@@ -2506,3 +2506,50 @@ def test_genome_labels_tell_twins_apart(tmp_path):
     s1, s2 = tmp_path / "d.2bit_browser.rvgb", tmp_path / "zebrafish.rvgb"
     assert gbw._genome_labels([a, a], [s1, s2]) == ["d.2bit", "d.2bit (zebrafish)"]
     assert gbw._genome_labels([a, a], [s1, s1]) == ["d.2bit", "d.2bit (2)"]
+
+
+def test_downloading_a_genome_fetches_only_the_parts_not_stored_yet(server, tmp_path,
+                                                                    monkeypatch):
+    """qian 2026-12-13: a web genome read in pieces is copied from what is stored;
+    only the parts never looked at are fetched."""
+    import types
+
+    from editbrowser.widgets import online_tracks as ot
+    from editbrowser.widgets import web_open as wo
+
+    root, base = server
+    data = np.random.default_rng(1).integers(0, 256, 60 * wf.BLOCK + 123,
+                                             dtype=np.uint8).tobytes()
+    (root / "g.2bit").write_bytes(data)
+    url = f"{base}/g.2bit"
+    m = wf.open_mirror(url, "genome")
+    m.ensure([(0, 20 * wf.BLOCK)], wait=True)
+    m.flush()
+    _Handler.requests = []
+    dest = tmp_path / "out" / "g.2bit"
+    dest.parent.mkdir()
+    monkeypatch.setattr(ot, "web_genome_url", lambda _p: url)
+    monkeypatch.setattr(wo, "run_and_wait", lambda *a: ({"size": len(data)}, ""))
+    monkeypatch.setattr(wo, "ask_download_place", lambda *a, **k: dest)
+
+    def run_now(_parent, _title, _heading, fn, on_done):
+        try:
+            got, err = fn(lambda *_a: None, lambda: False), ""
+        except Exception as exc:  # noqa: BLE001
+            got, err = None, str(exc)
+        on_done(got, err)
+
+    monkeypatch.setattr(wo, "run_with_progress", run_now)
+    panel = types.SimpleNamespace(canvas=types.SimpleNamespace(tracks=[]),
+                                  _current_locus=lambda: "", window=lambda: None)
+    wo.download_genome(panel)
+    assert dest.read_bytes() == data
+    asked = [r for p, r in _Handler.requests if p.endswith("/g.2bit") and r]
+    assert asked and all(int(r.split("=")[1].split("-")[0]) >= 20 * wf.BLOCK
+                         for r in asked)
+    # all of it stored now: a second download fetches nothing
+    _Handler.requests = []
+    dest.unlink()
+    wo.download_genome(panel)
+    assert dest.read_bytes() == data
+    assert not [p for p, _r in _Handler.requests if p.endswith("/g.2bit")]

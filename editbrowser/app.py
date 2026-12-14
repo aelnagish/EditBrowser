@@ -92,7 +92,7 @@ class WindowManager(QObject):
                 f"Can't open {path.name}.\n\nIt is a mapping result. Open a genome (FASTA) or "
                 "a browser session instead.")
             return False
-        if suffix == gt.SESSION_SUFFIX:
+        if gt.is_session_path(path):     # .rvgb, or a session IGV saved (.xml)
             reference = session_reference(path)
             if reference is None:
                 QMessageBox.warning(None, APP_NAME,
@@ -194,7 +194,7 @@ class WindowManager(QObject):
 
     def _open_file(self, path) -> None:
         path = Path(path)
-        if path.suffix.lower() == gt.SESSION_SUFFIX:
+        if gt.is_session_path(path):
             self.open_path(path)
         else:
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
@@ -255,6 +255,9 @@ def run_app(file: Path | None = None) -> int:
 
     quiet_gc()
     argv = [APP_NAME, *sys.argv[1:]]
+    from editbrowser.ui.platform import hide_system_edit_items
+
+    hide_system_edit_items()        # no Start Dictation / Emoji & Symbols in Edit (macOS)
     app = QApplication(argv)
     install_macos_stderr_fd_filter()
     app.setApplicationName(APP_NAME)

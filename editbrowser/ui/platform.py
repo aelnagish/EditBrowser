@@ -113,3 +113,113 @@ def set_title_text_hidden(widget, hidden: bool) -> bool:
         ("objc_msgSend", objc))
     set_long(window, sel(b"setTitleVisibility:"), 1 if hidden else 0)   # NSWindowTitleHidden
     return True
+
+
+# the items macOS puts into any menu called Edit on its own (qian 2026-12-14: not
+# wanted). Dictation and Emoji & Symbols have switches in the user defaults; AutoFill
+# has none, so tidy_edit_menu takes out whatever in Edit EditBrowser did not add.
+_SYSTEM_EDIT_KEYS = (b"NSDisabledDictationMenuItem", b"NSDisabledCharacterPaletteMenuItem",
+                     b"NSDisabledAutoFillMenuItem")
+
+
+def hide_system_edit_items() -> None:
+    """macOS: ask AppKit not to add Start Dictation and Emoji & Symbols (and AutoFill,
+    where that switch is read) to the Edit menu. Call before the menus are built;
+    elsewhere it does nothing."""
+    try:
+        got = _cocoa()
+        if got is None:
+            return
+        import ctypes
+
+        objc, _app = got
+        sel = objc.sel_registerName
+        send0 = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(
+            ("objc_msgSend", objc))
+        make_str = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                                    ctypes.c_char_p)(("objc_msgSend", objc))
+        set_bool = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_bool,
+                                    ctypes.c_void_p)(("objc_msgSend", objc))
+        defaults = send0(objc.objc_getClass(b"NSUserDefaults"), sel(b"standardUserDefaults"))
+        ns_string = objc.objc_getClass(b"NSString")
+        if not defaults or not ns_string:
+            return
+        for key in _SYSTEM_EDIT_KEYS:
+            name = make_str(ns_string, sel(b"stringWithUTF8String:"), key)
+            if name:
+                set_bool(defaults, sel(b"setBool:forKey:"), True, name)
+    except Exception:       # never stop the app over a menu nicety
+        pass
+
+
+def tidy_edit_menu(title: str = "Edit") -> int:
+    """macOS: take out of the menu bar's Edit menu the items AppKit added there
+    (AutoFill, Start Dictation, Emoji & Symbols) and the separators left over. Qt's
+    own items are kept. Returns how many items were taken out; elsewhere 0."""
+    from PySide6.QtGui import QGuiApplication
+
+    if QGuiApplication.platformName() != "cocoa":
+        return 0
+    try:
+        got = _cocoa()
+        if got is None:
+            return 0
+        import ctypes
+
+        objc, app = got
+        sel = objc.sel_registerName
+        vp, lp = ctypes.c_void_p, ctypes.c_long
+        send0 = ctypes.CFUNCTYPE(vp, vp, vp)(("objc_msgSend", objc))
+        count = ctypes.CFUNCTYPE(lp, vp, vp)(("objc_msgSend", objc))
+        at = ctypes.CFUNCTYPE(vp, vp, vp, lp)(("objc_msgSend", objc))
+        remove = ctypes.CFUNCTYPE(None, vp, vp, lp)(("objc_msgSend", objc))
+        is_sep = ctypes.CFUNCTYPE(ctypes.c_bool, vp, vp)(("objc_msgSend", objc))
+        utf8 = ctypes.CFUNCTYPE(ctypes.c_char_p, vp, vp)(("objc_msgSend", objc))
+        objc.object_getClassName.restype = ctypes.c_char_p
+        objc.object_getClassName.argtypes = [vp]
+
+        def text(obj) -> str:
+            s = send0(obj, sel(b"title")) if obj else None
+            raw = utf8(s, sel(b"UTF8String")) if s else None
+            return raw.decode("utf-8", "replace") if raw else ""
+
+        main = send0(app, sel(b"mainMenu"))
+        if not main:
+            return 0
+        menu = None
+        want = title.replace("&", "").strip()
+        for i in range(count(main, sel(b"numberOfItems"))):
+            item = at(main, sel(b"itemAtIndex:"), i)
+            if item and text(item).replace("&", "").strip() == want:
+                menu = send0(item, sel(b"submenu"))
+                break
+        if not menu:
+            return 0
+        removed = 0
+        # items Qt made are its own classes (QCocoaNSMenuItem…); AppKit's are not
+        for i in reversed(range(count(menu, sel(b"numberOfItems")))):
+            item = at(menu, sel(b"itemAtIndex:"), i)
+            if not item or is_sep(item, sel(b"isSeparatorItem")):
+                continue
+            cls = (objc.object_getClassName(item) or b"").decode("ascii", "replace")
+            if not cls.startswith("Q"):
+                remove(menu, sel(b"removeItemAtIndex:"), i)
+                removed += 1
+        if removed:
+            # separators left at the top, at the end or two in a row
+            prev_sep = True
+            i = 0
+            while i < count(menu, sel(b"numberOfItems")):
+                sep = bool(is_sep(at(menu, sel(b"itemAtIndex:"), i), sel(b"isSeparatorItem")))
+                if sep and prev_sep:
+                    remove(menu, sel(b"removeItemAtIndex:"), i)
+                    continue
+                prev_sep = sep
+                i += 1
+            n = count(menu, sel(b"numberOfItems"))
+            while n and is_sep(at(menu, sel(b"itemAtIndex:"), n - 1), sel(b"isSeparatorItem")):
+                remove(menu, sel(b"removeItemAtIndex:"), n - 1)
+                n -= 1
+        return removed
+    except Exception:       # never stop the app over a menu nicety
+        return 0

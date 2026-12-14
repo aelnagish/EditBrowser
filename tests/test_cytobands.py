@@ -2,6 +2,7 @@
 
 import gzip
 import time
+from pathlib import Path
 
 import pytest
 
@@ -75,3 +76,36 @@ def test_overview_draws_bands_only_where_there_are_some(qapp, tmp_path):
     assert p.canvas.model.ref_id == "scaf2" and ov._bands(p.canvas.model) is None
     ov.grab()                               # plain rounded bar
     p.close()
+
+
+def test_a_downloaded_genome_gets_its_bands_beside_it(tmp_path, monkeypatch):
+    from editbrowser.backends import web_files as wf
+
+    monkeypatch.setenv("EDITBROWSER_WEB_CACHE", str(tmp_path / "cache"))
+    asked = []
+
+    def fake_download(url, dest, **_kw):
+        asked.append(url)
+        if "/hg38/" not in url:
+            raise wf.WebError("HTTP 404")
+        Path(dest).parent.mkdir(parents=True, exist_ok=True)
+        Path(dest).write_bytes(gzip.compress(BANDS.encode()))
+
+    monkeypatch.setattr(wf, "download", fake_download)
+    genome = tmp_path / "dl" / "hg38.2bit"
+    genome.parent.mkdir()
+    genome.write_bytes(b"x")
+    out = cytobands.save_beside(
+        "https://hgdownload.soe.ucsc.edu/goldenPath/hg38/bigZips/hg38.2bit", genome)
+    assert out == genome.with_name("hg38.2bit.cytoBand.txt") and out.read_text() == BANDS
+    assert asked[0].endswith("/goldenPath/hg38/database/cytoBandIdeo.txt.gz")
+    bands, _aliases = cytobands.for_reference(str(genome), fetch=False)   # offline
+    assert cytobands.bands_of(bands, None, "chr20")[0][2] == "p13"
+    # a genome without bands: nothing written, no error
+    other = tmp_path / "dl" / "sacCer3.2bit"
+    other.write_bytes(b"x")
+    assert cytobands.save_beside(
+        "https://hgdownload.soe.ucsc.edu/goldenPath/sacCer3/bigZips/sacCer3.2bit",
+        other) is None
+    assert not other.with_name("sacCer3.2bit.cytoBand.txt").exists()
+    assert cytobands.save_beside("https://example.org/x.fa", other) is None

@@ -25,7 +25,8 @@ from PySide6.QtWidgets import (
 from editbrowser.backends import web_files as wf
 
 log = logging.getLogger(__name__)
-PAGE = "online"
+PAGE = "browse"            # the Online tracks section sits on the Browse tab
+SECTION = "Online tracks"  # (was a tab of its own until qian 2026-12-13)
 PENDING_S = 120          # a ticked track that is still opening counts as ticked
 
 # genome address -> (hub, genome) once read; the readers outlive any page
@@ -225,18 +226,22 @@ def sync(panel) -> None:
         page = getattr(panel, "_online_page", None)
         local = local_reference(panel)
         if not url and not local:
-            rail.set_page_hidden(PAGE, True)
             if page is not None:
+                page.section.holder.hide()
                 page.set_genome("")
             return
         if page is None:
+            sec = rail.add_section(SECTION)
+            sec.set_open(False)            # the list is read from UCSC when opened
             page = OnlineTracksPage(panel, rail)
-            rail.page_layout(PAGE).addWidget(page, 1)
+            page.section = sec
+            sec.content.addWidget(page)
+            sec.toggled.connect(page._section_toggled)
             panel._online_page = page  # noqa: SLF001
-        # a genome file on this computer: the tab stays, to link it by hand (qian)
+        # a genome file on this computer: the section stays, to link it by hand (qian)
+        page.section.holder.show()
         page.set_local(local)
         page.set_genome(url)
-        rail.set_page_hidden(PAGE, False)
         page.refresh_ticks()
     except Exception:  # noqa: BLE001 - a side panel must not stop the view
         log.exception("Online tab")
@@ -322,7 +327,7 @@ class OnlineTracksPage(QWidget):
         self.sort_btn = sort_button(self, self.tree, self._muted, small,
                                     after=self._apply_filter)
         row.addWidget(self.sort_btn, 0, Qt.AlignmentFlag.AlignTop)
-        self.tree.setMinimumHeight(120)
+        self.tree.setMinimumHeight(320)    # a section of Browse: a list of fixed room
         self.tree.confirm_many = self._confirm_many
         self.tree.toggled.connect(self._toggled)
         lay.addWidget(self.tree, 1)
@@ -453,14 +458,27 @@ class OnlineTracksPage(QWidget):
             return
         self.url = url
         self._pending.clear()
-        if url and self.rail.current_page() == PAGE:
+        if url and self._shown():
             self._load()
         else:
             self._show_state()
 
+    def _shown(self) -> bool:
+        """The Browse tab in front with the Online tracks section open."""
+        sec = getattr(self, "section", None)
+        return self.rail.current_page() == PAGE and (
+            sec is None or sec.head.isChecked())
+
     def _page_changed(self, key: str) -> None:
         try:
-            if key == PAGE and self.url:
+            if key == PAGE and self.url and self._shown():
+                self._load()
+        except Exception:  # noqa: BLE001 - a Qt slot must not raise
+            log.exception("Online tab")
+
+    def _section_toggled(self, on: bool) -> None:
+        try:
+            if on and self.url and self._shown():
                 self._load()
         except Exception:  # noqa: BLE001 - a Qt slot must not raise
             log.exception("Online tab")
@@ -531,7 +549,7 @@ class OnlineTracksPage(QWidget):
             self.status.setText(f"Reading the list of tracks from {gc.list_source(url)}…")
             set_progress(self.bar, _progress.get(url, -1.0))
         else:
-            self.status.setText("The list of tracks is read when this tab is shown.")
+            self.status.setText("The list of tracks is read when this section is opened.")
         self.status.show()
 
     def _clear(self) -> None:

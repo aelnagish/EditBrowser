@@ -216,7 +216,7 @@ def export_plain_features(window) -> None:
         QMessageBox.information(
             window, "Export repeats as plain features",
             "No repeat or feature annotation is open for editing.\n\nOpen one with "
-            "Curate > Edit, then export it from Curation › Export. Gene models are saved as they "
+            "Curate › Edit gene models, then export it from Curate › Export. Gene models are saved as they "
             "are and need no export.")
         return
     t = tracks[0]

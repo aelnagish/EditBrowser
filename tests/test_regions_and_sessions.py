@@ -35,7 +35,7 @@ def test_session_finds_its_files_after_the_folder_moves(tmp_path):
     elsewhere.write_text("chr1\t.\tgene\t1\t8\t.\t+\t.\tID=h\n")
     session = old / "g.rvgb"
     gt.write_session(session, fa, [{"path": str(gff)}, {"path": str(elsewhere)}])
-    assert json.loads(session.read_text())["written_in"] == str(old.resolve())
+    assert gt.load_session_data(session)["written_in"] == str(old.resolve())
     same = gt.read_session(session)
     assert same["reference"] == str(fa) and same["tracks"][0]["path"] == str(gff)
     new = tmp_path / "sent to a colleague"
@@ -48,7 +48,7 @@ def test_session_finds_its_files_after_the_folder_moves(tmp_path):
     elsewhere.unlink()
     assert gt.read_session(new / "g.rvgb")["tracks"][1]["path"] == str(elsewhere)
     # an older session without the note: a file beside the session is still found
-    data = json.loads((new / "g.rvgb").read_text())
+    data = gt.load_session_data(new / "g.rvgb")
     del data["written_in"]
     (new / "g.rvgb").write_text(json.dumps(data))
     assert gt.read_session(new / "g.rvgb")["reference"] == str(new / "g.fa")

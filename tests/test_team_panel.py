@@ -801,14 +801,35 @@ def test_the_curation_menu_lists_curate_and_team_commands(qapp, tmp_path, monkey
         assert gone not in top, (gone, top)
     subs = {a.text(): [x.text() for x in a.menu().actions() if x.text()]
             for a in m.actions() if a.menu() is not None}
-    # no submenus: Switch member, Export GFF3 and Join a team in the menu itself
+    # no submenus: Switch member, Export and Join a team in the menu itself
     assert subs == {}
-    for want in ("Switch member…", "Export GFF3…", "Join a team…"):
+    for want in ("Switch member…", "Export curated annotation…", "Join a team…"):
         assert want in top, (want, top)
     for gone in ("Take next block", "Switch branch…", "Share my work only",
                  "Get one teammate's work…", "Bring in my earlier work…",
                  "Merging and evidence…", "Make it a team…", "Change shared database…"):
         assert gone not in top, (gone, top)
+
+
+def test_the_team_menu_is_the_twin_of_the_team_tab(qapp, tmp_path, monkeypatch):
+    """qian 2026-12-13 (plan "Menus and side panel"): Team is a menu of its own, Sync
+    first, then the team's windows, you and your files, settings and the export."""
+    from PySide6.QtWidgets import QMenu
+
+    bob, _alice, _said, _shared = _two(qapp, tmp_path, monkeypatch)
+    m = QMenu()
+    bob.genes.team.fill_team_menu(m)
+    top = [a.text() for a in m.actions() if a.text()]
+    assert top[:2] == ["Sync with team", "Undo last Sync"]
+    for want in ("History…", "Curation report…", "Progress…", "Manager confirm…",
+                 "Members…", "Switch member…", "My photo…", "Team settings…",
+                 "Export curated annotation…", "Join a team…"):
+        assert want in top, (want, top)
+    assert any(x.startswith("Show my local folder in ") for x in top)
+    assert any(x.startswith("Show the shared file in ") for x in top)
+    assert m.actions()[0].isEnabled()
+    # the gene's own commands stay in Curate
+    assert not {"Approve", "Comment on this gene…", "Next gene"} & set(top)
 
 
 def test_a_long_name_on_the_card_is_shortened_in_the_middle(qapp):

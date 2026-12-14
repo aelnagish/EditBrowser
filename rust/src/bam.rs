@@ -166,6 +166,11 @@ impl<'a> Rec<'a> {
             }
         }
     }
+    /// The packed 4-bit sequence (two bases a byte).
+    pub fn seq_packed(&self) -> &'a [u8] {
+        let n = (self.l_seq() + 1) / 2;
+        &self.0[self.seq_off()..self.seq_off() + n]
+    }
     pub fn seq_bytes(&self) -> Vec<u8> {
         const T: &[u8; 16] = b"=ACMGRSVTWYHKDBN";
         let n = self.l_seq();
@@ -359,7 +364,7 @@ impl Reader {
 
     /// Call `f` for every record of `tid` overlapping [beg, end) in file order.
     /// `f` returns false to stop.
-    fn scan<F: FnMut(Rec) -> bool>(&mut self, tid: usize, beg: i64, end: i64, f: F)
+    pub(crate) fn scan<F: FnMut(Rec) -> bool>(&mut self, tid: usize, beg: i64, end: i64, f: F)
                                    -> io::Result<()> {
         let done = self.scan_chunks(tid, beg, end, f);
         self.st.release();
