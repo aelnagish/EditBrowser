@@ -77,14 +77,14 @@ the BAM and annotation files with your usual tools, then open them here.
 ### Download the app (recommended)
 
 Ready-made packages are on the
-[Releases page](https://github.com/qjiangzhao/genomebrowser/releases). Nothing else
+[Releases page](https://github.com/qjiangzhao/EditBrowser/releases/latest). Nothing else
 needs to be installed.
 
 | System | File | How to start |
 | --- | --- | --- |
-| macOS, Apple silicon | `EditBrowser-<version>-macOS-arm64.dmg` | Open the dmg and drag EditBrowser to Applications. The app is not signed, so the first time right-click it and choose Open. |
-| Windows, 64-bit | `EditBrowser-<version>-Windows-x64.zip` | Unzip it and run `EditBrowser.exe` in the `EditBrowser` folder. If Windows warns about an unknown publisher, choose More info, then Run anyway. |
-| Linux, x86_64 | `EditBrowser-<version>-x86_64.AppImage` | `chmod +x EditBrowser-*.AppImage`, then run it. Needs Rocky or RHEL 9, Ubuntu 22.04 or a newer system. Where FUSE is missing, run it with `--appimage-extract-and-run`. |
+| macOS, Apple silicon | [EditBrowser-1.0.0-macOS-arm64.dmg](https://github.com/qjiangzhao/EditBrowser/releases/download/v1.0.0/EditBrowser-1.0.0-macOS-arm64.dmg) | Open the dmg and drag EditBrowser to Applications. The app is not signed, so the first time right-click it and choose Open. |
+| Windows, 64-bit | [EditBrowser-1.0.0-Windows-x64.zip](https://github.com/qjiangzhao/EditBrowser/releases/download/v1.0.0/EditBrowser-1.0.0-Windows-x64.zip) | Unzip it and run `EditBrowser.exe` in the `EditBrowser` folder. If Windows warns about an unknown publisher, choose More info, then Run anyway. |
+| Linux, x86_64 | [EditBrowser-1.0.0-x86_64.AppImage](https://github.com/qjiangzhao/EditBrowser/releases/download/v1.0.0/EditBrowser-1.0.0-x86_64.AppImage) | `chmod +x EditBrowser-*.AppImage`, then run it. Needs Rocky or RHEL 9, Ubuntu 22.04 or a newer system. Where FUSE is missing, run it with `--appimage-extract-and-run`. |
 
 On an Intel Mac, install from source.
 
@@ -101,7 +101,7 @@ You need:
 Then get the code and start the app:
 
 ```bash
-git clone https://github.com/qjiangzhao/genomebrowser.git EditBrowser
+git clone https://github.com/qjiangzhao/EditBrowser.git
 cd EditBrowser
 ./EditBrowser.py
 ```
