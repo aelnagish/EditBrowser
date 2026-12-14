@@ -202,7 +202,7 @@ def test_drag_on_ruler_zooms_to_region(qapp, genome):
     crumbs = panel._crumbs
     assert crumbs.chrom.text() == "chr1" and crumbs.range.isVisible()
     assert "chr1" not in crumbs.range.text() and "bp" not in crumbs.range.text()
-    assert crumbs.range.height() == crumbs.chrom.sizeHint().height()
+    assert crumbs.range.height() == crumbs.chrom.height() == crumbs.CHIP_H + 2
     assert not any(sep.isVisible() for sep in crumbs.seps)
     assert not crumbs.gene.isVisible()          # never a gene name after the position
     assert not panel._legend_btn.isVisible() and panel._nav_zoom.isVisible()
@@ -3324,7 +3324,8 @@ def test_narrow_side_folds_the_top_bar_from_the_right(qapp, genome):
     assert wide == [True, True, True]
     # the icon buttons go first, from the right (narrow icons: Fit can stay)
     assert not panel._image_btn.isVisible() and not panel._copy_pos_btn.isVisible()
-    assert not panel._mark_btn.isVisible()
+    shown = [w.isVisible() for w in reversed(panel._nav_fold._items())]   # left to right
+    assert shown == sorted(shown, reverse=True)      # what is hidden is on the right
     assert panel.minimumSizeHint().width() < 460
     bar = panel._nav_bar
     assert bar.layout().minimumSize().width() <= bar.width()

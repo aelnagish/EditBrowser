@@ -124,10 +124,90 @@ def test_new_tab_plus_lines_up_with_the_tab_row(qapp, manager, genomes):
     assert plus is not None and not plus.isHidden()
     bar._place_plus()
     qapp.processEvents()
-    tab_cy = bar.tabRect(0).center().y()
+    tab_cy = _body_cy(bar, 0)
     plus_cy = plus.geometry().center().y()
     assert abs(tab_cy - plus_cy) <= 1
     assert plus.geometry().right() <= bar.width()
+
+
+def _body_cy(bar, i: int) -> int:
+    """Centre of a tab's body: below the strip showing above the tab in front."""
+    r = bar.tabRect(i)
+    return r.top() + bar.TOP_GAP + (r.height() - bar.TOP_GAP) // 2
+
+
+def test_tab_in_front_joins_the_bar_below_like_chrome(qapp, manager, genomes):
+    """qian 2026-12-14: the tab in front is a rounded shape of the bar's colour that
+    joins the bar below (Chrome); the others sit flat on a tinted strip."""
+    from PySide6.QtWidgets import QTabBar
+
+    a, b, c = genomes
+    manager.open_path(a)
+    win = manager.windows[0]
+    for f in (b, c):
+        win.genomeRequested.emit(f)
+    win.resize(1100, 500)
+    win.show()
+    pane = win.tab_widget
+    pane.setCurrentIndex(1)
+    qapp.processEvents()
+    bar = pane.tabBar()
+    strip, front = bar.colours()
+    assert strip != front
+    img = bar.grab().toImage()
+    dpr = img.devicePixelRatio()
+
+    def at(x, y):
+        return img.pixelColor(int(x * dpr), int(y * dpr)).name()
+
+    sel, other = bar.tabRect(1), bar.tabRect(0)
+    bottom = bar.height() - 1
+    # the tab in front: its colour from the bottom edge (joins the bar) to near its top
+    assert at(sel.center().x(), bottom) == front.name()
+    assert at(sel.center().x(), sel.top() + bar.TOP_GAP + 2) == front.name()
+    # strip above it and behind the other tabs
+    assert at(sel.center().x(), 1) == strip.name()
+    base = bar._base_y()
+    assert at(other.left() + bar.FOOT_R + 4, base - 1) == strip.name()
+    # the strip ends on one line across the side (also left of the bar, under the
+    # macOS window buttons): no step where the page reaches up under the bar
+    bar.set_lead(40)
+    qapp.processEvents()
+    whole = pane.grab().toImage()
+    d2 = whole.devicePixelRatio()
+    y0 = bar.geometry().top() + bar._base_y()
+
+    def last_strip_row(x):
+        y = y0 + 2
+        while y > 0 and whole.pixelColor(int(x * d2), int(y * d2)).name() != strip.name():
+            y -= 1
+        return y
+
+    assert last_strip_row(10) == last_strip_row(bar.x() + other.left() + bar.FOOT_R + 4)
+    bar.set_lead(0)
+    # every × sits inside its tab's body, the + on the same line
+    for i in range(bar.count()):
+        g = bar.tabButton(i, QTabBar.ButtonPosition.RightSide).geometry()
+        x = g.adjusted(0, bar.TOP_GAP, 0, 0)                # the × inside its margin
+        assert bar.tabRect(i).contains(x) and x.top() >= bar.TOP_GAP
+        assert x.right() < bar.tabRect(i).right() - bar.FOOT_R + 1
+        assert abs(x.center().y() - _body_cy(bar, i)) <= 1
+    assert bar.height() <= bar.TAB_H + 2
+    # a small gap from the name to the × (qian 2026-12-14: it was too wide)
+    from PySide6.QtGui import QFontMetrics
+
+    f = bar.font()
+    f.setWeight(f.Weight.DemiBold)
+    r = bar.tabRect(1)
+    name_end = r.left() + bar.FOOT_R + bar.TEXT_PAD + QFontMetrics(f).horizontalAdvance(
+        bar.tabText(1))
+    close = bar.tabButton(1, QTabBar.ButtonPosition.RightSide).geometry()
+    assert 0 <= close.left() - name_end <= bar.CLOSE_GAP + 2
+    # split: only the active side's tab in front is bold
+    assert win.move_to_other_side() and win.split
+    qapp.processEvents()
+    actives = [p.tabBar().active for p in win._panes]
+    assert sorted(actives) == [False, True]
 
 
 def test_many_tabs_keep_the_plus_after_the_last_tab(qapp, manager, genomes, tmp_path):
@@ -150,7 +230,7 @@ def test_many_tabs_keep_the_plus_after_the_last_tab(qapp, manager, genomes, tmp_
     last = bar.tabRect(bar.count() - 1)
     assert last.right() < plus.geometry().left()
     assert plus.geometry().right() <= bar.width()
-    assert abs(last.center().y() - plus.geometry().center().y()) <= 1
+    assert abs(_body_cy(bar, bar.count() - 1) - plus.geometry().center().y()) <= 1
     # a wider window gives the names their room back
     win.resize(2600, 600)
     qapp.processEvents()

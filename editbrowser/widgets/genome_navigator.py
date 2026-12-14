@@ -2784,17 +2784,19 @@ class ChromPicker(QFrame):
 
 
 _CHIP_CSS = """
-QToolButton#navChip {{ border: 1px solid {line}; border-radius: 7px; padding: 3px 10px;
-                       background: palette(base); }}
+QToolButton#navChip {{ border: 1px solid {line}; border-radius: 6px; padding: 0px 10px;
+                       min-height: {h}px; max-height: {h}px; background: palette(base); }}
 QToolButton#navChip:hover {{ border-color: #9aa3ad; }}
 QToolButton#navChip[current="true"] {{ border: 1px solid #3d7be0; color: #2a62c9;
                                         background: {sel}; font-weight: 600; }}
-QToolButton#navRound {{ border: 1px solid {line}; border-radius: 13px; min-width: 24px;
-                        min-height: 24px; max-width: 24px; max-height: 24px;
+QToolButton#navRound {{ border: 1px solid {line}; border-radius: {rr}px;
+                        min-width: {rd}px; min-height: {rd}px; max-width: {rd}px;
+                        max-height: {rd}px;
                         background: palette(base); }}
 QToolButton#navRound:disabled {{ color: #b5bcc4; }}
 QLabel#navSep {{ color: #9aa3ad; }}
-QLineEdit#navPos {{ border: 1px solid {line}; border-radius: 7px; padding: 0px 8px;
+QLineEdit#navPos {{ border: 1px solid {line}; border-radius: 6px; padding: 0px 8px;
+                   min-height: {h}px; max-height: {h}px;
                    background: palette(base); }}
 QLineEdit#navPos:focus {{ border-color: #3d7be0; }}
 """
@@ -2860,6 +2862,8 @@ class BreadcrumbBar(QWidget):
 
     GENOME_W = 170
     CHROM_W = 110
+    CHIP_H = 18                         # genome, sequence and position boxes (+ border)
+    ROUND_D = 20                        # the round ‹ › buttons
     POS_W = 190                         # until the font is known (then POS_SAMPLE fits)
     POS_SAMPLE = "1,000,000,000-1,000,000,000"      # a region on a 1 Gbp chromosome
 
@@ -2926,7 +2930,10 @@ class BreadcrumbBar(QWidget):
         self._chroms: list[tuple[str, int]] = []
         line = "#3a3f47" if self.palette().color(
             self.palette().ColorRole.Base).lightness() < 128 else "#d5d9e0"
-        self.setStyleSheet(_CHIP_CSS.format(line=line, sel="rgba(61,123,224,0.10)"))
+        # boxes inside the border CHIP_H tall (qian 2026-12-14: lower than before)
+        self.setStyleSheet(_CHIP_CSS.format(line=line, sel="rgba(61,123,224,0.10)",
+                                            h=self.CHIP_H, rd=self.ROUND_D,
+                                            rr=self.ROUND_D // 2 + 1))
         self.set_where("", 0, 0, "")
         self.set_history(False, False)
 
@@ -3021,7 +3028,9 @@ class BreadcrumbBar(QWidget):
         has_range = bool(chrom) and b > a
         self._where = f"{a + 1:,}-{b:,}" if has_range else ""
         self._match_chip_font()
-        self.range.setFixedHeight(self.chrom.sizeHint().height())   # as tall as the chips
+        # as tall as the chips: their style sheet height plus the border (a chip's
+        # sizeHint ignores max-height, so on macOS the box came out taller, qian)
+        self.range.setFixedHeight(self.CHIP_H + 2)
         self._show_where()
         self.range.setVisible(has_range)
         for sep in self.seps:

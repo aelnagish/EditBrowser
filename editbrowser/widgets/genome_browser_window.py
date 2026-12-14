@@ -426,11 +426,19 @@ class _GenomeTabBar(QTabBar):
     PLUS_W, PLUS_H = 22, 20
     MIN_TAB_W = 64          # narrowest a tab gets before the bar scrolls
     MAX_TAB_W = 260         # widest a tab gets: a longer name is shortened in the middle
+    TAB_H = 28              # tab row height (Chrome-like, qian 2026-12-14; was 32, too tall)
+    TOP_GAP = 5             # strip showing above the selected tab
+    TOP_R = 8               # selected tab: radius of its top corners
+    FOOT_R = 7              # and of the outward curves where it meets the bar below
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.lead = 0               # room kept before the first tab (window buttons)
         self._shifting = False
+        self.active = True          # this side's tab in front is the one menus act on
+        self._hover = -1            # tab under the mouse (a light rounded fill)
+        self.setMouseTracking(True)
+        self.setDrawBase(False)
         self.plus = QToolButton(self)
         self.plus.setObjectName("GenomeTabPlus")
         self.plus.setText("+")
@@ -449,14 +457,19 @@ class _GenomeTabBar(QTabBar):
         """Many tabs share the width (names shortened in the middle) so the + always
         fits after the last one; before, the tabs ran under the + and the scroll arrows."""
         hint = super().tabSizeHint(index)
+        # Chrome-like tabs (qian 2026-12-14): room above for the selected tab's
+        # rounded top and at the sides for its curved foot; the width is the name
+        # (bold, as in front) + a small gap + the × (the style's own width left a
+        # wide gap before the ×)
+        hint.setHeight(self.TAB_H)
+        hint.setWidth(self._own_width(index))
         # a long file name no longer makes a very wide tab (… in the middle, the full
         # name on the hover card)
         hint.setWidth(min(hint.width(), self.MAX_TAB_W))
         n = self.count()
         if n < 2:
             return hint
-        natural = [min(super(_GenomeTabBar, self).tabSizeHint(i).width(), self.MAX_TAB_W)
-                   for i in range(n)]
+        natural = [min(self._own_width(i), self.MAX_TAB_W) for i in range(n)]
         room = self._room()
         if sum(natural) <= room:
             return hint
@@ -469,9 +482,36 @@ class _GenomeTabBar(QTabBar):
         hint.setWidth(max(self.MIN_TAB_W, min(hint.width(), cap)))
         return hint
 
+    TEXT_PAD = 12           # tab body edge to the name
+    CLOSE_GAP = 6           # name to the ×
+    CLOSE_PAD = 6           # × to the tab body edge
+
+    def _own_width(self, index: int) -> int:
+        from PySide6.QtGui import QFontMetrics
+
+        f = self.font()
+        f.setWeight(f.Weight.DemiBold)
+        w = QFontMetrics(f).horizontalAdvance(self.tabText(index))
+        return 2 * self.FOOT_R + self.TEXT_PAD + w + self.CLOSE_GAP + 16 + self.CLOSE_PAD
+
+    def _close_x(self, index: int) -> int:
+        r = self.tabRect(index)
+        return r.right() + 1 - self.FOOT_R - self.CLOSE_PAD - 16
+
     def eventFilter(self, obj, event):  # noqa: N802
         from PySide6.QtCore import QEvent
 
+        if isinstance(obj, QToolButton) and obj.objectName() == "GenomeTabClose":
+            if event.type() == QEvent.Type.Move:
+                # Qt puts the × where the style wants it on every layout: keep it a
+                # small gap after the name instead (qian 2026-12-14)
+                for i in range(self.count()):
+                    if self.tabButton(i, QTabBar.ButtonPosition.RightSide) is obj:
+                        x = self._close_x(i)
+                        if obj.x() != x:
+                            obj.move(x, obj.y())
+                        break
+            return False
         if obj is self.parentWidget() and event.type() == QEvent.Type.Resize:
             self.setIconSize(self.iconSize())    # lay the tabs out again for the width
         return super().eventFilter(obj, event)
@@ -499,7 +539,12 @@ class _GenomeTabBar(QTabBar):
         btn = QToolButton(self)
         btn.setObjectName("GenomeTabClose")
         btn.setText("×")
-        btn.setFixedSize(16, 16)
+        # Qt centres the button on the whole tab and moves it back there on every
+        # layout, so the margins (top: the strip gap, right: the curved foot) put the
+        # 16 px × on the tab body's centre line without moving it by hand (a moved ×
+        # jumped back up when the window first showed, qian 2026-12-14)
+        btn.setFixedSize(16, 16 + self.TOP_GAP)
+        btn.installEventFilter(self)
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
         btn.setToolTip("Close this genome")
         btn.setStyleSheet(self._close_qss())
@@ -567,6 +612,165 @@ class _GenomeTabBar(QTabBar):
         if event.type() in (QEvent.Type.PaletteChange, QEvent.Type.ApplicationPaletteChange):
             self._restyle()
 
+    # ---------------------------------------------------------------- painting
+
+    @staticmethod
+    def colours() -> tuple[QColor, QColor]:
+        """(strip, tab in front): the tab in front has the colour of the bar under it
+        (the window colour); the strip has the colour of the normal macOS title bar,
+        so one genome (system title bar) and several (tabs in it) look the same
+        (qian 2026-12-14; was a blue-grey tint)."""
+        pal = QApplication.palette()
+        win = pal.color(pal.ColorRole.Window)
+        dark = win.lightness() < 128
+        strip = QColor("#2c2c2c" if dark else "#f6f6f5")
+        if strip == win:                       # keep the tab in front visible
+            strip = win.darker(106) if not dark else win.lighter(125)
+        return strip, QColor(win)
+
+    def _base_y(self) -> int:
+        """Where the page under the tabs starts, in the bar's own coordinates. On
+        macOS (document mode) the page reaches a pixel or two up under the bar, so the
+        strip stops there, level with the strip the side paints left of the bar."""
+        try:
+            pane = self.parentWidget()
+            page = pane.currentWidget() if isinstance(pane, QTabWidget) else None
+            if page is not None and page.isVisible():
+                y = page.mapTo(self.window(), page.rect().topLeft()).y() - \
+                    self.mapTo(self.window(), self.rect().topLeft()).y()
+                if 0 < y < self.height():
+                    return int(y)
+        except RuntimeError:
+            pass
+        return self.height()
+
+    def _tab_shape(self, r):
+        """The tab in front: rounded top corners, and at its foot two small curves
+        that turn outwards into the bar below (Chrome's tab)."""
+        from PySide6.QtCore import QRectF
+        from PySide6.QtGui import QPainterPath
+
+        R, F = float(self.TOP_R), float(self.FOOT_R)
+        left, right = r.left() + F, r.right() + 1 - F
+        top, bot = float(r.top() + self.TOP_GAP), float(self._base_y())
+        path = QPainterPath()
+        path.moveTo(left - F, bot)
+        path.arcTo(QRectF(left - 2 * F, bot - 2 * F, 2 * F, 2 * F), 270, 90)
+        path.lineTo(left, top + R)
+        path.arcTo(QRectF(left, top, 2 * R, 2 * R), 180, -90)
+        path.lineTo(right - R, top)
+        path.arcTo(QRectF(right - 2 * R, top, 2 * R, 2 * R), 90, -90)
+        path.lineTo(right, bot - F)
+        path.arcTo(QRectF(right, bot - 2 * F, 2 * F, 2 * F), 180, 90)
+        path.closeSubpath()
+        return path
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        """Drawn by hand: a tinted strip, the tab in front as a rounded shape of the
+        bar's colour joined to the bar below, the others flat on the strip with a thin
+        line between them, a light rounded fill on the one under the mouse."""
+        from PySide6.QtCore import QRectF
+        from PySide6.QtGui import QPainter
+        from PySide6.QtWidgets import QStyle, QStyleOptionTab
+
+        try:
+            strip, front = self.colours()
+            dark = front.lightness() < 128
+            p = QPainter(self)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            base = self._base_y()
+            p.fillRect(0, 0, self.width(), base, strip)
+            if base < self.height():          # the page below reaches up under the bar
+                p.fillRect(0, base, self.width(), self.height() - base, front)
+            cur = self.currentIndex()
+            n = self.count()
+            sep = QColor(front)
+            sep.setAlphaF(0.0)
+            line = QColor("#ffffff" if dark else "#000000")
+            line.setAlphaF(0.16 if dark else 0.14)
+            for i in range(n):
+                r = self.tabRect(i)
+                if not r.isValid() or r.right() < 0 or r.left() > self.width():
+                    continue
+                if i == cur:
+                    shape = self._tab_shape(r)
+                    p.fillPath(shape, front)
+                    # a faint edge: the strip is close to the tab's colour
+                    from PySide6.QtGui import QPen
+
+                    edge = QColor("#ffffff" if dark else "#000000")
+                    edge.setAlphaF(0.12 if dark else 0.10)
+                    p.strokePath(shape, QPen(edge, 1))
+                    p.fillRect(QRectF(r.left(), self._base_y() - 0.5, r.width(), 2), front)
+                elif i == self._hover:
+                    hov = QColor(front)
+                    hov.setAlphaF(0.55)
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.setBrush(hov)
+                    p.drawRoundedRect(QRectF(r.left() + self.FOOT_R, r.top() + self.TOP_GAP
+                                             + 2, r.width() - 2 * self.FOOT_R,
+                                             r.height() - self.TOP_GAP - 6), 7, 7)
+                # a thin line after a tab, unless the one in front or under the mouse
+                # is on either side of it
+                if i < n - 1 and cur not in (i, i + 1) and self._hover not in (i, i + 1):
+                    x = r.right() + 0.5
+                    mid = r.top() + self.TOP_GAP + (r.height() - self.TOP_GAP) / 2
+                    p.setPen(line)
+                    p.drawLine(QRectF(x, mid - 8, 0, 16).topLeft(),
+                               QRectF(x, mid - 8, 0, 16).bottomLeft())
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+            for i in range(n):
+                r = self.tabRect(i)
+                if not r.isValid():
+                    continue
+                opt = QStyleOptionTab()
+                self.initStyleOption(opt, i)
+                opt.rect = r.adjusted(self.FOOT_R, self.TOP_GAP, -self.FOOT_R, 0)
+                f = self.font()
+                f.setWeight(f.Weight.DemiBold if (i == cur and self.active)
+                            else f.Weight.Normal)
+                p.setFont(f)
+                fm = p.fontMetrics()
+                tr = self.style().subElementRect(QStyle.SubElement.SE_TabBarTabText,
+                                                 opt, self)
+                b = self.tabButton(i, QTabBar.ButtonPosition.RightSide)
+                left = opt.rect.left() + self.TEXT_PAD
+                right = (self._close_x(i) - self.CLOSE_GAP + 2) \
+                    if b is not None and b.isVisible() else opt.rect.right() - 8
+                text = fm.elidedText(self.tabText(i), Qt.TextElideMode.ElideMiddle,
+                                     max(0, right - left))
+                ink = self.palette().color(self.palette().ColorRole.WindowText)
+                if i != cur:
+                    ink.setAlphaF(0.78)
+                p.setPen(ink)
+                p.drawText(QRectF(left, opt.rect.top(), max(0, right - left),
+                                  opt.rect.height()),
+                           int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
+                           text)
+            p.end()
+        except Exception:      # a paint handler must never raise (PySide 6 aborts)
+            import traceback
+
+            traceback.print_exc()
+
+    def set_active(self, on: bool) -> None:
+        if on != self.active:
+            self.active = on
+            self.update()
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        super().mouseMoveEvent(event)
+        i = self.tabAt(event.position().toPoint())
+        if i != self._hover:
+            self._hover = i
+            self.update()
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        super().leaveEvent(event)
+        if self._hover != -1:
+            self._hover = -1
+            self.update()
+
     def _close_clicked(self, btn) -> None:
         for i in range(self.count()):
             if self.tabButton(i, QTabBar.ButtonPosition.RightSide) is btn:
@@ -578,7 +782,7 @@ class _GenomeTabBar(QTabBar):
         h = self.PLUS_H
         if self.count():
             r = self.tabRect(self.count() - 1)
-            x, cy = r.right() + 6, r.center().y()
+            x, cy = r.right() + 6, r.center().y() + self.TOP_GAP // 2
             if x + self.PLUS_W > self.width():
                 # still more tabs than fit (the bar scrolls): the + stays at the right
                 # end of the row rather than past it
@@ -597,6 +801,7 @@ class _GenomeTabBar(QTabBar):
         grey = "#9aa0a6" if dark else "#8a9099"
         hover_bg = win.lighter(150).name() if dark else win.darker(112).name()
         return (f"QToolButton#GenomeTabClose {{ border: none; border-radius: 8px;"
+                f" margin: {_GenomeTabBar.TOP_GAP}px 0px 0px 0px;"
                 f" background: transparent; color: {grey}; font-size: 13px;"
                 f" padding: 0px 0px 1px 0px; }}"
                 f"QToolButton#GenomeTabClose:hover {{ background: {hover_bg};"
@@ -631,6 +836,24 @@ class _GenomeTabsPane(QTabWidget):
         super().__init__(parent)
         self.setTabBar(_GenomeTabBar(self))
         self._on_count_changed = on_count_changed
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        """The tab strip's tint runs the full width of the side, also left of the
+        bar (under the window buttons when the tabs are in the title bar)."""
+        super().paintEvent(event)
+        bar = self.tabBar()
+        if bar.isVisible() and hasattr(bar, "colours"):
+            from PySide6.QtGui import QPainter
+
+            p = QPainter(self)
+            page = self.currentWidget()
+            bottom = bar.geometry().bottom() + 1
+            if page is not None and page.isVisible():
+                # stop where the page starts (it can reach up under the bar on macOS),
+                # the same line as the bar's own strip
+                bottom = min(bottom, page.mapTo(self, page.rect().topLeft()).y())
+            p.fillRect(0, 0, self.width(), bottom, bar.colours()[0])
+            p.end()
 
     def tabInserted(self, index: int) -> None:  # noqa: N802
         super().tabInserted(index)
@@ -941,12 +1164,11 @@ class GenomeBrowserWindow(QMainWindow):
         """With two sides, only the side the menus act on keeps the accent line under
         its tab in front; the other side's tabs are plain."""
         for k, pane in enumerate(self._panes):
-            if self.split and k != self._active:
-                pane.tabBar().setStyleSheet(
-                    "QTabBar::tab:selected { border-bottom: 2px solid transparent;"
-                    " font-weight: 400; }")
+            bar = pane.tabBar()
+            if hasattr(bar, "set_active"):     # the tab bar draws itself (Chrome-like)
+                bar.set_active(not (self.split and k != self._active))
             else:
-                pane.tabBar().setStyleSheet("")
+                bar.setStyleSheet("")
 
     @property
     def active_pane(self) -> QTabWidget:
