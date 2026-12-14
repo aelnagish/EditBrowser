@@ -69,6 +69,10 @@ a = Analysis(
     excludes=excludes,
     noarchive=False,
 )
+if sys.platform.startswith("linux"):
+    # every Linux has its own libgcc_s; the build machine's copy can need a newer glibc
+    # than old cluster systems have (Ubuntu 22.04's needs 2.35, Rocky 9 has 2.34)
+    a.binaries = [b for b in a.binaries if not Path(b[0]).name.startswith("libgcc_s.so")]
 pyz = PYZ(a.pure)
 exe = EXE(
     pyz, a.scripts, [],

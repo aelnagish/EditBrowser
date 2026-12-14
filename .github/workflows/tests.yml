@@ -28,7 +28,7 @@ jobs:
                 && '["ubuntu-latest", "windows-latest", "macos-latest"]'
                 || '["ubuntu-latest", "windows-latest"]') }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 30
     env:
       QT_QPA_PLATFORM: offscreen
       PYTHONUTF8: "1"
@@ -55,7 +55,7 @@ jobs:
       - name: Install EditBrowser
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e ".[dev]" pytest-xdist pyhmmer
+          python -m pip install -e ".[dev]" pytest-xdist pytest-timeout pyhmmer
           python -m pip install --no-deps ./rust
 
       - name: pyBigWig (not on Windows, where the app writes bigWigs itself)
@@ -63,4 +63,6 @@ jobs:
         run: python -m pip install pyBigWig
 
       - name: Tests
-        run: python -m pytest tests -q -n auto --dist loadfile --durations=15
+        # --timeout: a test that hangs (a window waiting for a click) fails after 3 minutes
+        # and is named in the log, instead of the whole run stopping at the time limit
+        run: python -m pytest tests -q -n auto --dist loadfile --durations=15 --timeout=180 -rf

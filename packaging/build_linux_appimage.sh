@@ -41,5 +41,9 @@ if [ ! -x "$tool" ]; then
 fi
 out="dist/EditBrowser-$ver-x86_64.AppImage"
 ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "$tool" "$app" "$out"
+# the newest glibc any packed library asks for: 2.34 or older runs on Rocky / RHEL 9
+need=$(find "$app" -name "*.so*" -type f -exec objdump -T {} + 2>/dev/null \
+       | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
+echo "Newest glibc needed: $need"
 du -sh "$out"
 echo "Done: $out"
