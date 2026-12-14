@@ -150,6 +150,38 @@ def ucsc_bands(db: str, *, fetch: bool = True) -> dict | None:
     return None
 
 
+def save_beside(url: str, genome: Path) -> Path | None:
+    """Download this computer a copy of a web genome's bands (qian 2026-12-13): the
+    UCSC band file is saved beside the downloaded ``genome`` as
+    ``<genome name>.cytoBand.txt``, so the chromosome bands still show offline.
+    The file written, or None when the genome has no bands (no error)."""
+    from editbrowser.backends import web_files as wf
+
+    db = _ucsc_db(url)
+    if not db:
+        return None
+    cache = _cache_file(db)
+    if not cache.is_file():
+        try:
+            wf.download(ucsc_url(db), cache)
+        except Exception:  # noqa: BLE001 - this genome has no bands (or no network)
+            return None
+        with _lock:
+            _parsed.pop(str(cache), None)
+            _failed.discard(db)
+    if not _read(cache):
+        return None
+    try:
+        data = cache.read_bytes()
+        if data[:2] == b"\x1f\x8b":
+            data = gzip.decompress(data)
+        out = Path(genome).with_name(Path(genome).name + ".cytoBand.txt")
+        out.write_bytes(data)
+    except (OSError, EOFError, ValueError):
+        return None
+    return out
+
+
 def _ucsc_db(url: str) -> str:
     from editbrowser.backends import genome_catalog as gc
 

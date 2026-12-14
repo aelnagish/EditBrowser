@@ -3019,7 +3019,7 @@ class TeamMenu(TeamMore):
                 ("gene", "History of this gene…", "gene_history"),
                 ("member", "Switch member…", "switch_member"),
                 ("branch", "Switch branch…", "switch_branch"),
-                ("export", "Export GFF3…", "export_current"),
+                ("export", "Export curated annotation…", "export_current"),
                 ("stats", "Contributions…", "contributions"),
                 ("review", "Manager confirm…", "approval_dialog"),
                 ("confirm_gene", "Confirm this gene", "confirm_gene"),
@@ -5742,6 +5742,72 @@ class TeamMenu(TeamMore):
         add(menu, "join")
         menu.addSeparator()
         add(menu, "settings")
+
+    def fill_team_menu(self, menu: QMenu) -> None:
+        """The window's Team menu, twin of the Team tab (qian 2026-12-13, plan "Menus
+        and side panel"): Sync first, the team's windows, you and your files, Team
+        settings, the export; without a team only Start and Join."""
+        import platform as _platform
+
+        from editbrowser.ui.platform import reveal_in_file_manager
+
+        menu.clear()
+        e = self.editor
+        e._update_actions()
+        state = self.state()
+        repo = state["repo"]
+        en = state["enabled"]
+        cmd = {k: (text, slot) for k, text, slot in self.COMMANDS}
+
+        def run(fn):
+            def go() -> None:
+                try:
+                    fn()
+                    panel = getattr(e, "team_panel", None)
+                    if panel is not None and panel.isVisible():
+                        panel.refresh()
+                except Exception:  # noqa: BLE001 - a Qt slot must not raise
+                    pass
+            return go
+
+        def add(key: str, text: str = "") -> None:
+            label, slot = cmd[key]
+            if key == "resolve" and state["conflicts"]:
+                label = f"Resolve conflicts ({state['conflicts']})…"
+            menu.addAction(text or label, run(getattr(self, slot))).setEnabled(en[key])
+
+        if repo is None:
+            add("setup")
+            add("join")
+            return
+        shared = bool(repo.remote)
+        add("sync")
+        add("undo_sync")
+        menu.addSeparator()
+        add("history")
+        add("report")
+        add("progress")
+        add("review")
+        menu.addSeparator()
+        add("names", "Members…")
+        add("member")
+        if shared:
+            add("photo")
+        system = _platform.system()
+        finder = ("Finder" if system == "Darwin" else "Explorer" if system == "Windows"
+                  else "the file manager")
+        if shared:
+            path = Path(repo.remote)
+            menu.addAction(f"Show the shared file in {finder}",
+                           run(lambda: reveal_in_file_manager(path))).setEnabled(path.exists())
+        mine = Path(repo.path)
+        menu.addAction(f"Show my local folder in {finder}",
+                       run(lambda: reveal_in_file_manager(mine))).setEnabled(mine.exists())
+        add("settings")
+        menu.addSeparator()
+        add("export")
+        menu.addSeparator()
+        add("join")
 
 
 # the Team page of the rail lives in its own module (it imports this one lazily)

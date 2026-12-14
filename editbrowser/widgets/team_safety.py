@@ -358,11 +358,11 @@ class TeamSafety:
         self._say(f"The team's shared database has a problem: {bad}\n\nNothing of yours "
                   "is lost: your own copy holds your work and everyone's work as you last "
                   "synced it. " + (
-                      "Team ⋯ > Change shared database… > Make a new one rebuilds it from "
-                      "your copy, with the team's names, blocks and comments (they are "
+                      "Team › Team settings…, Shared team database, Change…, Make a new "
+                      "one from my copy rebuilds it from your copy, with the team's names, blocks and comments (they are "
                       "inside your copy too)." if boss else
-                      "Ask a manager to rebuild it from their copy (Team ⋯ > Change "
-                      "shared database…)."), True)
+                      "Ask a manager to rebuild it from their copy (Team › Team "
+                      "settings…, Shared team database, Change…)."), True)
 
     # ------------------------------------------------------------------ Sync
 
@@ -733,7 +733,7 @@ class TeamSafety:
         self._hold_auto = True               # no merging by itself until a Sync by hand
         self._overview_key = None
         self._say("The last Sync is undone. Teammates' work comes in again at your next "
-                  "Sync (Team ⋯ > Preview Sync… shows it first).")
+                  "Sync.")
         return bool(ok)
 
     # ------------------------------------------------------------------ restore points
@@ -835,8 +835,8 @@ class TeamSafety:
             self._say(err, True)
             return False
         self._overview_key = None
-        self._say(f"Named the team's version {name}. It is in Team ⋯ > Restore points…, "
-                  "where anyone can export it and a manager can restore it.")
+        self._say(f"Named the team's version {name}. It is a team restore point in "
+                  "Team › History…, where a manager can restore it.")
         return True
 
     def restore_points_dialog(self) -> None:

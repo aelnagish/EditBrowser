@@ -492,9 +492,11 @@ def test_rail_folds_hides_and_picks_the_density_track(qapp, genome):
     assert not r.genome.body.isVisible() and r.tracks_section.body.isVisible()
     r.genome.set_open(True)
     assert panel._side_btn.isHidden() and r.isVisible() and not panel._side.isVisible()
-    assert r.side_tabs.names == ["Browse", "Bookmarks", "Display", "Find", "Curate", "Team",
-                                 "Online"]
-    assert not r.page_hidden("online")     # a local genome: Online tab offers a link
+    assert r.side_tabs.names == ["Browse", "Bookmarks", "Curate", "Team", "Find", "Display",
+                                "Sessions"]
+    # a local genome: the Online tracks section of Browse offers a link (it was a tab
+    # of its own until qian 2026-12-13)
+    assert not panel._online_page.section.holder.isHidden()
     r.show_page("browse")
     r.side_tabs.currentClicked.emit()
     assert r.folded and not r._stack.isVisible() and r.side_tabs.isVisible()
@@ -591,28 +593,34 @@ def test_ruler_right_click_steps_back_through_view_history(qapp, genome):
 
 
 def test_back_forward_keyboard_shortcuts(qapp, genome):
-    """⌘[ / ⌘] (Meta on macOS; Ctrl elsewhere) drive Back / Forward — not only the buttons."""
-    import sys
-
+    """⌘[ / ⌘] drive Back / Forward, not only the buttons. The window's View › Back
+    and Forward own the keys (qian 2026-12-13): the view keeps no copy, two
+    shortcuts on one key would cancel each other out."""
     from PySide6.QtGui import QKeySequence, QShortcut
 
-    _session, panel = _browser(qapp, genome)
+    from editbrowser.widgets.genome_browser_window import GenomeBrowserWindow
+
+    session = gt.session_path_for(genome)
+    gt.write_session(session, genome, [{"path": str(genome.parent / "a.gff3")}])
+    win = GenomeBrowserWindow(session, genome)
+    win.open_session()
+    _wait_tracks(qapp, win.panel, 1)
+    panel = win.panel
     c = panel.canvas
+    keys = {sc.key().toString() for sc in panel.findChildren(QShortcut)}
+    assert not keys & {"Ctrl+[", "Ctrl+]", "Meta+[", "Meta+]"}
+    back, fwd = win.menu_actions["back"], win.menu_actions["forward"]
+    assert QKeySequence("Ctrl+[") in back.shortcuts()
+    assert QKeySequence("Ctrl+]") in fwd.shortcuts()
     panel._nav_go("chr1", 1000, 2000, "first")
     panel._nav_go("chr1", 5000, 6000, "second")
-    # macOS: tooltip is ⌘[ but QShortcut needs Meta+[ (Ctrl+[ is the Control key)
-    want_back = "Meta+[" if sys.platform == "darwin" else "Ctrl+["
-    want_fwd = "Meta+]" if sys.platform == "darwin" else "Ctrl+]"
-    seqs = {sc.key().toString(QKeySequence.SequenceFormat.PortableText): sc
-            for sc in panel.findChildren(QShortcut)}
-    assert want_back in seqs and want_fwd in seqs
-    seqs[want_back].activated.emit()
+    back.trigger()
     qapp.processEvents()
     assert abs(c.visible_span()[0] - 1000) < 100
-    seqs[want_fwd].activated.emit()
+    fwd.trigger()
     qapp.processEvents()
     assert abs(c.visible_span()[0] - 5000) < 100
-    panel.close()
+    win.close()
 
 
 def test_bookmarks_are_flagged_and_saved(qapp, genome, monkeypatch):
@@ -1399,15 +1407,15 @@ def test_browser_window_menu_bar_has_file_and_tracks(qapp, genome):
     win.open_session()
     _wait_tracks(qapp, win.panel, 1)
     titles = [a.text() for a in win.menuBar().actions()]
-    # Genes and Team became one Curation menu (Nov 2026)
-    assert titles == ["&File", "&Tools", "&Tracks", "&Curation", "&Bookmarks",
-                      "&View", "&Help"]
+    # the macOS order, each side panel tab with its menu (qian 2026-12-13)
+    assert titles == ["&File", "&Edit", "&View", "&Tracks", "&Bookmarks", "C&urate",
+                      "Tea&m", "&Tools", "&Help"]
     win._fill_file_menu()
     texts = [a.text() for a in win.file_menu.actions()]
-    assert texts[0] == "Open genome…" and "Close window" in texts
+    assert texts[:2] == ["New tab", "Open genome…"] and "Close window" in texts
     win.panel.fill_tracks_menu(win.tracks_menu)
     texts = [a.text() for a in win.tracks_menu.actions()]
-    assert texts[0] == "Add track…" and "a.gff3" in texts
+    assert texts[0] == "Add tracks…" and "a.gff3" in texts
     # a thin line under the top bar separates it from the overview below
     assert not win.panel._nav_rule.isHidden()
     assert win.panel._nav_rule.height() == 1
@@ -1935,7 +1943,7 @@ def test_mapping_track_has_a_fixed_height_and_marks_hidden_rows(
     assert c._blit_rects == [(top, h - gtv.TRACK_GAP - gtv.GenomeTracksMixin.MORE_H - 2)]
 
 def test_rail_sessions_under_gene_editor(qapp, genome, tmp_path, monkeypatch):
-    """Sessions on the Browse page: Save / Load / recent list."""
+    """Sessions on its own tab: Save / Open / recent list."""
     from pathlib import Path
 
     from editbrowser.widgets import genome_browser_window as gbw
@@ -1944,10 +1952,10 @@ def test_rail_sessions_under_gene_editor(qapp, genome, tmp_path, monkeypatch):
     gbw.remember_session(session)
     sp = panel.sessions_panel
     assert sp.store.text() == "Save"
-    assert sp.load.text() == "Load…"
-    # Sessions on the Browse page (below Bookmarks); Gene editor and Team on their own tabs
+    assert sp.load.text() == "Open…"
+    # Sessions on its own tab under Team (qian 2026-12-14); Gene editor and Team too
     rail = panel._rail
-    assert rail._pages["browse"]["body"].isAncestorOf(sp)
+    assert rail._pages["sessions"]["body"].isAncestorOf(sp)
     gene_h = panel.genes.section.holder
     team_h = panel.genes.team_section.holder
     assert rail._pages["curate"]["extra"].indexOf(gene_h) > -1     # the Curate tab
@@ -2004,7 +2012,7 @@ def test_sessions_list_current_on_top_filter_rename_remove(qapp, genome, tmp_pat
     sp = SessionsPanel()
     sp.resize(300, 600)
     sp.show()
-    assert [b.text() for b in (sp.new, sp.store, sp.load)] == ["New", "Save", "Load…"]
+    assert [b.text() for b in (sp.new, sp.store, sp.load)] == ["New", "Save", "Open…"]
     news = []
     sp.newRequested.connect(lambda: news.append(1))
     sp.new.click()
@@ -2105,14 +2113,14 @@ def test_browser_saves_and_opens_sessions_and_has_a_bookmarks_menu(
     _wait_tracks(qapp, win.panel, 1)
     win._fill_file_menu()
     texts = [a.text() for a in win.file_menu.actions()]
-    assert "Open Session…" in texts and "Save Session…" in texts
+    assert "Open session…" in texts and "Save session as…" in texts
     # Bookmarks menu: add the view, import / export, then the bookmarks
     win._fill_bookmarks_menu()
     acts = {a.text(): a for a in win.bookmarks_menu.actions()}
     assert {"Import from BED…", "Export to BED…"} <= set(acts)
     assert not acts["Export to BED…"].isEnabled()
     win.panel.canvas.show_range(2000, 3000)
-    acts["Add bookmark for the view (B)"].trigger()
+    acts["Add bookmark\tB"].trigger()
     assert len(win.panel._bookmarks) == 1
     win._fill_bookmarks_menu()
     assert win.bookmarks_menu.actions()[-1].text() == win.panel._bookmarks[0].name
@@ -2496,6 +2504,11 @@ def test_bigwig_and_bedgraph_tracks_draw_bars_with_a_range(qapp, genome, tmp_pat
     c.show_range(0, 1000)
     c.viewport().grab()
     assert c._signal_range[id(t)] == (-1.0, 3.0)   # autoscaled to nice numbers, with zero
+    # the name cell says how the bars are scaled (qian 2026-12-14)
+    assert c._label_note(t) == "bedGraph; autoscale, linear"
+    t.settings["coverage_scale"] = "log"
+    assert c._label_note(t) == "bedGraph; autoscale, log"
+    del t.settings["coverage_scale"]
     assert c._extra_track_h(t) == 60 + 6
     top, h = c._extra_spans[1]
     x = c.x_of(250)
@@ -2799,7 +2812,8 @@ def test_side_panel_is_narrow_and_long_names_give_way(qapp):
     assert box.full_text() == long and "…" in box.text()
     assert box.text().startswith("X204") and box.text().endswith(".bam")
     assert r.track_boxes[0].text() == "bgh_dh14_v4.gff"
-    for b in (r.add_btn, r.bm_more):
+    assert r.bm_more.isHidden()          # no ⋯ (qian 2026-12-13)
+    for b in (r.add_btn,):
         right = b.mapTo(body, b.rect().topRight()).x()
         assert 0 < right <= body.width()
     r.close()
@@ -2907,7 +2921,8 @@ def test_rail_bookmark_order_and_filter(qapp):
 
 
 def test_rail_control_hints_use_hover_card(qapp, monkeypatch):
-    """Bookmarks ⋯ / + Add use HoverCard hints, not the system QToolTip."""
+    """Bookmarks + Add uses a HoverCard hint, not the system QToolTip (the ⋯ button
+    is gone, qian 2026-12-13)."""
     from PySide6.QtCore import QEvent
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication, QLabel
@@ -2920,13 +2935,13 @@ def test_rail_control_hints_use_hover_card(qapp, monkeypatch):
     r.show_page("bookmarks")             # Bookmarks has a tab of its own
     assert r.bm_more.toolTip() == ""
     assert r.add_btn.toolTip() == ""
-    monkeypatch.setattr(QApplication, "widgetAt", staticmethod(lambda _p: r.bm_more))
-    QApplication.sendEvent(r.bm_more, QEvent(QEvent.Type.Enter))
+    monkeypatch.setattr(QApplication, "widgetAt", staticmethod(lambda _p: r.add_btn))
+    QApplication.sendEvent(r.add_btn, QEvent(QEvent.Type.Enter))
     QTest.qWait(HOVER_HINT_DELAY_MS + 80)
     tip = r._hints._tip
     assert tip is not None and tip.objectName() == "trackHoverCard"
-    plains = [p.text().replace("\u200b", "") for p in tip.findChildren(QLabel, "plain")]
-    assert plains == ["Import from BED…", "Export to BED…"]
+    texts = " ".join(w.text() for w in tip.findChildren(QLabel))
+    assert "Bookmark the selected region" in texts.replace("\u200b", "")
     r._hints.hide()
     r.close()
 
@@ -4296,8 +4311,10 @@ def test_display_read_limits_apply_to_every_bam(qapp, genome, tmp_path):
         for form in lp.findChildren(QFormLayout):      # the Genes / Reads / Hover groups
             for r in range(form.rowCount()):
                 item = form.itemAt(r, QFormLayout.ItemRole.LabelRole)
-                if item is not None and isinstance(item.widget(), QLabel):
+                if item is not None and isinstance(item.widget(), QLabel) \
+                        and form.isRowVisible(r):
                     labels.append(item.widget().text())
+        # Reads up to and Max reads are on the Display tab (back there qian 2026-12-14)
         assert "Max reads" in labels and "Most reads" not in labels
         shown = []
         import unittest.mock as um

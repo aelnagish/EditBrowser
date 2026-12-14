@@ -45,37 +45,30 @@ DISPLAY_HELP = (
     "the same (reads have fixed colours in both, as IGV). In both, "
     "a gene's curation state is a shape: ○ approved, ✕ a check fails, ⊗ approved "
     "although one fails, □ needs review, △ reads suggest another isoform."
+    "<br><b>Theme</b>: light or dark, or the same as the system. The same choice as "
+    "in Settings (\u2318,), where the background tone is set, and View › Appearance."
     "<br><b>Label</b>: where gene and feature names go: on the gene, below it, or hidden."
     "<br><b>Label size</b>: the size of those names."
     "<br><b>Gene height</b>: how tall a gene or feature bar is."
     "<br><b>Row spacing</b>: the gap between rows of an annotation track."
     "<br><b>Strand + / −</b>: the colours of genes on the + and − strand in the "
     "editing track. Click one to change it."
-    "<br><b>Scroll wait</b>: scrolling sideways at read zoom waits until this share "
-    "of the read columns in view has its read tiles. 100 %: never a column without "
-    "its reads (scrolling slows to the bake speed); 0 %: never waits. This does not "
-    "thin which reads are packed — only how far you may scroll ahead of drawn tiles."
     "<br><b>Reads up to</b>: the widest view that shows reads and splice junctions "
-    "from reads. Wider views show the coverage only."
-    "<br><b>Max reads</b>: the most reads one view may hold, in thousands, counting "
-    "every read in view (also those in rows below the track's height). Deep places "
-    "reach it sooner and say \u201cToo many reads at this width\u201d: zoom in there."
-    "<br><b>Mismatches</b>: how wide a view may be and still mark mismatches on the "
-    "reads (one pixel, coloured by base). Close: only from 2 bp per pixel on expanded "
-    "reads. Turn marks on or off from the BAM track's right-click menu."
-    "<br><b>Insertions</b>: only insertions longer than this size are marked (orange). "
-    "On/off is on the track menu."
-    "<br><b>Gaps</b>: deletions and splice junctions longer than this size are "
-    "highlighted (a dark line with the length). Shorter ones stay open. On/off is on the "
-    "track menu."
-    "<br><b>Coverage</b>: Log or Linear for the coverage tracks (the bigWig Show "
-    "coverage adds) and BAM coverage. Log keeps low depth visible next to high "
-    "peaks; the numbers are always real depth. Each track can also be set from its "
-    "own menu (Scale)."
+    "from reads; wider views show the coverage only."
+    "<br><b>Max reads</b>: the most reads one view may hold, in thousands; where there "
+    "are more, zoom in to see them."
+    "<br><b>Mismatches</b>: mismatches are marked on reads in views up to this wide "
+    "(Not show: never)."
+    "<br><b>Insertions</b>: only insertions longer than this are marked."
+    "<br><b>Gaps</b>: deletions and splice junctions longer than this are marked with "
+    "their length. Marks are turned on or off per track from the BAM track's menu."
     "<br><b>Strand arrows</b>: chevrons along features showing their strand."
     "<br><b>Show details on hover</b>: a card with a feature's or read's details "
     "when the pointer rests on it."
-    "<br><b>Restore</b>: every Display setting back to its default.")
+    "<br><b>Restore defaults</b>: every Display setting back to its default."
+    "<br>The read settings are also in Settings (\u2318,), with Scroll wait; the "
+    "coverage scale (Log or Linear) is "
+    "on each coverage track's menu (Scale).")
 
 # Same rounded field look as Find / Density (figure 2).
 _FIELD_QSS = """
@@ -138,11 +131,10 @@ class LayoutPanel(QWidget):
         box.setSpacing(4)
         muted = _palette_colors(self)[2].name()
         self._muted = muted
-        # top: Restore defaults and ? on the right (like Sort on Bookmarks); then the
-        # settings in small groups: Genes, Reads, Hover
+        # the settings in small groups: Colours, Genes, Reads, Hover; under the last
+        # one Restore defaults and ? on the right (qian 2026-12-14: at the bottom)
         self._top_row = QHBoxLayout()
         self._top_row.setContentsMargins(0, 0, 0, 0)
-        box.addLayout(self._top_row)
         from editbrowser.ui import palette
 
         _colours, form_c = self._group(box, "Colours")
@@ -157,6 +149,18 @@ class LayoutPanel(QWidget):
             lambda _i: None if self._filling else self.colorSchemeChanged.emit(
                 str(self.color_scheme.currentData())))
         form_c.addRow("Scheme", self.color_scheme)
+        # light or dark (qian 2026-12-14); the same choice as Settings and View ›
+        # Appearance, kept in step with them
+        from editbrowser.ui import theme_mode as _tm
+
+        self.theme = _ChevronCombo(self)
+        self.theme.setObjectName("displayCombo")
+        self.theme.setFixedHeight(RAIL_FIELD_H)
+        for text, key in _tm.THEME_LABELS:
+            self.theme.addItem(text, key)
+        self._sync_theme()
+        self.theme.currentIndexChanged.connect(self._theme_picked)
+        form_c.addRow("Theme", self.theme)
         genes, form_g = self._group(box, "Genes")
         reads, form_r = self._group(box, "Reads")
         form = form_g
@@ -167,6 +171,7 @@ class LayoutPanel(QWidget):
         sf.setPointSizeF(max(8.0, sf.pointSizeF() - 1.5))
         self.label.setFont(sf)
         self.color_scheme.setFont(sf)
+        self.theme.setFont(sf)
         for text, key in LABELS:
             self.label.addItem(text, key)
         form.addRow("Label", self.label)
@@ -260,8 +265,9 @@ class LayoutPanel(QWidget):
             "are high; Linear matches real depth. The numbers on the track are always "
             "real depth. Each track can also be set from its own menu (Scale).")
         form.addRow("Coverage", self.coverage_scale)
-        # marks on the reads: thresholds only (on/off is the BAM track's right-click)
-        _marks, form_m = self._group(box, "Marks on reads")
+        # marks on the reads, right under Reads up to and Max reads (qian 2026-12-14):
+        # thresholds only (on/off is the BAM track's right-click)
+        form_m = form_r
 
         def threshold_row(label: str, spin, hint: str) -> None:
             spin.setFixedHeight(RAIL_FIELD_H)
@@ -301,10 +307,21 @@ class LayoutPanel(QWidget):
             "Deletions and splice junctions longer than this are highlighted as a "
             "dark line with their length. "
             "On/off is on the track menu.")
+        # Scroll wait is set in Settings (Reads); the field stays, hidden, so Settings
+        # changes every open view through it. Coverage is set per track (its Scale
+        # menu) and in View › Display, not here (qian 2026-12-14)
+        form_r.setRowVisible(self.scroll_reads, False)
+        form_r.setRowVisible(self.coverage_scale, False)
+        # Settings › Reads shows the same five: an open Settings window follows
+        for spin in (self.read_window, self.max_reads, self.mismatch_window,
+                     self.ins_over, self.gap_over, self.scroll_reads):
+            spin.valueChanged.connect(self._settings_follow)
         _hover, form_h = self._group(box, "Hover")
         self.hover_info = QCheckBox("Show details on hover", self)
         self.hover_info.toggled.connect(lambda _on: self._emit())
         form_h.addRow(self.hover_info)
+        box.addSpacing(10)
+        box.addLayout(self._top_row)
         del genes, reads
         reset_row = self._top_row
         # a small grey text button, as Sort on Bookmarks and Genome
@@ -318,23 +335,16 @@ class LayoutPanel(QWidget):
             f"QPushButton#displayRestore {{ color: {muted}; border: none; padding: 0px;"
             " background: transparent; }"
             "QPushButton#displayRestore:hover { color: #3d7be0; }")
-        reset.clicked.connect(lambda: (
-            self.set_style(ANN_STYLE_DEFAULT), self._emit(),
-            self.scroll_reads.setValue(SCROLL_READS_DEFAULT),
-            self.set_read_limits(READ_WINDOW_KB_DEFAULT, MAX_READS_K_DEFAULT),
-            self.readLimitsChanged.emit(READ_WINDOW_KB_DEFAULT, MAX_READS_K_DEFAULT),
-            self.set_marks(READ_MARKS_DEFAULT),
-            self.marksChanged.emit(dict(READ_MARKS_DEFAULT)),
-            self.set_coverage_scale(DEFAULT_COVERAGE_SCALE),
-            self.coverageScaleChanged.emit(DEFAULT_COVERAGE_SCALE)))
+        # Scroll wait (Settings) and the coverage scale (per track) are not reset here
+        reset.clicked.connect(self._restore_defaults)
         from editbrowser.widgets import help_button
 
         self.help = help_button.make_help_popup_button(
             self, "Display", "What each Display setting does",
             lambda: help_button.show_help_message(self.window(), "Display", DISPLAY_HELP))
-        reset_row.addStretch(1)
+        # Restore defaults on the left, ? on the right (qian 2026-12-14)
         reset_row.addWidget(reset, 0, Qt.AlignmentFlag.AlignVCenter)
-        reset_row.addSpacing(6)
+        reset_row.addStretch(1)
         reset_row.addWidget(self.help, 0, Qt.AlignmentFlag.AlignVCenter)
         self.label.currentIndexChanged.connect(lambda _i: self._emit())
         # Prefer shrinking the fields, not the labels (Ignored clipped "Mismatches"
@@ -375,6 +385,68 @@ class LayoutPanel(QWidget):
         box.addLayout(form)
         self._forms = getattr(self, "_forms", []) + [form]
         return head, form
+
+    def _sync_theme(self) -> None:
+        """Show the theme in effect (it may have been changed in Settings or View)."""
+        from editbrowser.ui import theme_mode as tm
+
+        i = self.theme.findData(tm.load_theme_mode())
+        if i >= 0 and i != self.theme.currentIndex():
+            self.theme.blockSignals(True)
+            self.theme.setCurrentIndex(i)
+            self.theme.blockSignals(False)
+
+    def _theme_picked(self, _i: int) -> None:
+        try:
+            key = str(self.theme.currentData())
+            from editbrowser.ui import theme_mode as tm
+
+            if key == tm.load_theme_mode():
+                return
+            from editbrowser.widgets import menu_bar
+
+            menu_bar._set_theme(key)                    # noqa: SLF001 (syncs Settings)
+        except Exception:       # a Qt slot must never raise
+            pass
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        self._sync_theme()
+        super().showEvent(event)
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        from PySide6.QtCore import QEvent
+
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.PaletteChange, QEvent.Type.ApplicationPaletteChange):
+            try:
+                self._sync_theme()
+            except RuntimeError:
+                pass
+
+    def _settings_follow(self, _v: int = 0) -> None:
+        """A read value changed here: an open Settings window shows it too."""
+        if self._filling:
+            return
+        try:
+            from editbrowser.widgets import settings_window as sw
+
+            for w in list(sw._OPEN):                        # noqa: SLF001
+                w._read_values(self)                        # noqa: SLF001 (this one)
+        except Exception:       # a Qt slot must never raise
+            pass
+
+    def _restore_defaults(self) -> None:
+        """Every setting on the Display tab back to its default."""
+        try:
+            self.set_style(ANN_STYLE_DEFAULT)
+            self._emit()
+            self.read_window.setValue(READ_WINDOW_KB_DEFAULT)
+            self.max_reads.setValue(MAX_READS_K_DEFAULT)
+            self.mismatch_window.setValue(MISMATCH_KB_DEFAULT)
+            self.ins_over.setValue(INDEL_OVER_DEFAULT)
+            self.gap_over.setValue(INDEL_OVER_DEFAULT)
+        except Exception:       # a Qt slot must never raise
+            pass
 
     def set_scroll_reads(self, pct: int) -> None:
         self._filling = True

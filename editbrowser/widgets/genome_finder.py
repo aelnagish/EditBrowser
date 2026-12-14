@@ -395,7 +395,7 @@ class AvailableGenomesDialog(Dialog):
     def __init__(self, parent: QWidget | None = None, *, pick: str = "") -> None:
         """``pick``: the main button's text when a genome is chosen for something
         else than opening it (a Common genomes card, a link); no Add button then."""
-        super().__init__(parent, "Available online genomes",
+        super().__init__(parent, "Browse online genomes",
                          subtitle="UCSC browser genomes, UCSC GenArk assemblies and "
                                   "Ensembl genomes", width=0)
         self._pick = pick

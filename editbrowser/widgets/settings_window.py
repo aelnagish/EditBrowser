@@ -1,5 +1,7 @@
 """Settings (EditBrowser > Settings… on macOS, Tools > Settings… elsewhere; Ctrl/Cmd+,):
-the look of the app, as RepeatViewer's Settings > Appearance (qian 2026-12-11).
+what is set once for every genome (qian 2026-12-11, 2026-12-13): Appearance as
+RepeatViewer's Settings > Appearance, Reads (Scroll wait, and Reads up to, Max reads and
+the mark sizes, which the Display tab shows too, kept in step, qian 2026-12-14) and Memory (unloading hidden tabs, from View).
 
 Theme: Same as system / Light / Dark. Background: the colour of the side panel, top
 bar, name column and every window, from the tones of the theme in effect (light tones
@@ -9,9 +11,9 @@ exported images stay light."""
 
 from __future__ import annotations
 
-from PySide6.QtCore import QRectF, Qt
+from PySide6.QtCore import QRectF, QSettings, Qt
 from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
-from PySide6.QtWidgets import QGridLayout, QLabel, QWidget
+from PySide6.QtWidgets import QApplication, QCheckBox, QGridLayout, QLabel, QWidget
 
 from editbrowser.ui import theme_mode as tm
 from editbrowser.widgets import rail_style as rs
@@ -56,10 +58,172 @@ class SettingsWindow(Dialog):
             grid.addWidget(lab, r, 0, Qt.AlignmentFlag.AlignVCenter)
             grid.addWidget(w, r, 1)
         self.hint("Exported images stay light.")
+        self._build_reads()
+        self._build_memory()
         self.button("Close", self.accept, default=True)
         self.sync()
         self.theme.currentIndexChanged.connect(self._theme_picked)
         self.tone.currentIndexChanged.connect(self._tone_picked)
+
+    # Reads and Memory (moved here from Display and View, qian 2026-12-13, plan
+    # "Menus and side panel"): set once, for every genome. Reads up to, Max reads and
+    # the mark sizes are on Display too, kept in step (qian 2026-12-14) ---------------
+    _READS = (
+        # key, label, (lo, hi, step), prefix, suffix, special, hint
+        ("scroll", "Scroll wait", (0, 100, 10), "", " %", "",
+         "Scrolling sideways at read zoom waits until this share of the read columns "
+         "in view is drawn. 100 %: never a blank read column; 0 %: never waits."),
+        ("window", "Reads up to", (10, 1000, 50), "", " kb", "",
+         "The widest view that shows reads and splice junctions from reads. Wider "
+         "views show the coverage only."),
+        ("max", "Max reads", (100, 10_000, 250), "", " k", "",
+         "The most reads one view may hold, in thousands. Where there are more, zoom "
+         "in to see them."),
+        ("mismatch", "Mismatches", (0, 1000, 50), "up to ", " kb", "Not show",
+         "Mismatches are marked on the reads in views up to this wide. Turn marks on "
+         "or off per track from the BAM track's right-click menu."),
+        ("ins", "Insertions", (0, 10_000, 1), "> ", " bp", "",
+         "Only insertions longer than this are marked."),
+        ("gap", "Gaps", (0, 100_000, 1), "> ", " bp", "",
+         "Deletions and splice junctions longer than this are marked with their length."),
+    )
+
+    def _build_reads(self) -> None:
+        from editbrowser.widgets.spin_boxes import NoWheelSpinBox
+
+        self.heading("Reads")
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(12)
+        grid.setVerticalSpacing(8)
+        grid.setColumnStretch(1, 1)
+        self.body.addLayout(grid)
+        self.reads: dict[str, NoWheelSpinBox] = {}
+        qss = ("QSpinBox { border: 1px solid palette(midlight); border-radius: 6px;"
+               " padding: 0px 6px; background: palette(base); min-height: 24px; }")
+        for r, (key, label, (lo, hi, step), pre, suf, special, tip) in enumerate(self._READS):
+            spin = NoWheelSpinBox(self)
+            spin.setRange(lo, hi)
+            spin.setSingleStep(step)
+            spin.setPrefix(pre)
+            spin.setSuffix(suf)
+            if special:
+                spin.setSpecialValueText(special)
+            spin.setToolTip(tip)
+            spin.setStyleSheet(qss)
+            lab = QLabel(label, self)
+            lab.setToolTip(tip)
+            grid.addWidget(lab, r, 0, Qt.AlignmentFlag.AlignVCenter)
+            grid.addWidget(spin, r, 1)
+            self.reads[key] = spin
+        self._read_values()
+        for key, spin in self.reads.items():
+            spin.valueChanged.connect(lambda _v, k=key: self._read_changed(k))
+
+    def _build_memory(self) -> None:
+        self.heading("Memory")
+        self.unload = QCheckBox("Unload tabs hidden for 10 minutes", self)
+        self.unload.setToolTip("Frees the memory of genomes not in view; they load again "
+                               "from their session when shown")
+        self.unload.setChecked(_unload_on())
+        self.unload.toggled.connect(self._unload_toggled)
+        self.body.addWidget(self.unload)
+
+    @staticmethod
+    def _panels() -> list:
+        """The Display panels of every open view (each holds the read fields, hidden)."""
+        from editbrowser.widgets.layout_panel import LayoutPanel
+
+        out = []
+        for w in QApplication.allWidgets():
+            try:
+                if isinstance(w, LayoutPanel):
+                    out.append(w)
+            except RuntimeError:
+                pass
+        return out
+
+    @classmethod
+    def _front_panel(cls):
+        """The Display panel of the active window, else of any window shown."""
+        shown = []
+        for p in cls._panels():
+            try:
+                win = p.window()
+                if win is not None and win.isVisible():
+                    if win.isActiveWindow():
+                        return p
+                    shown.append(p)
+            except RuntimeError:
+                pass
+        return shown[0] if shown else None
+
+    def _read_values(self, panel=None) -> None:
+        """The values in effect: from ``panel`` (the Display tab just changed), else
+        from the view in front, else from any shown view, else as saved. A panel of a
+        window already closed but not yet deleted is never read."""
+        from editbrowser.widgets import contig_view as cv
+        from editbrowser.widgets import layout_panel as lp
+
+        p = panel if panel is not None else self._front_panel()
+        if p is not None:
+            vals = {"scroll": p.scroll_reads.value(), "window": p.read_window.value(),
+                    "max": p.max_reads.value(), "mismatch": p.mismatch_window.value(),
+                    "ins": p.ins_over.value(), "gap": p.gap_over.value()}
+        else:
+            def num(key: str, default: int) -> int:
+                try:
+                    return int(cv._read_text(key, str(default)))  # noqa: SLF001
+                except (TypeError, ValueError):
+                    return default
+            m = {**lp.READ_MARKS_DEFAULT, **(cv._read_json("read_marks", {}) or {})}  # noqa: SLF001
+            vals = {"scroll": num("scroll_reads_pct", lp.SCROLL_READS_DEFAULT),
+                    "window": num("read_window_kb", lp.READ_WINDOW_KB_DEFAULT),
+                    "max": num("max_reads_k", lp.MAX_READS_K_DEFAULT),
+                    "mismatch": int(m["window_kb"]), "ins": int(m["ins_over"]),
+                    "gap": int(m["gap_over"])}
+        for key, spin in self.reads.items():
+            spin.blockSignals(True)
+            spin.setValue(int(vals[key]))
+            spin.blockSignals(False)
+
+    def _read_changed(self, key: str) -> None:
+        """Every open view takes the new value (through its hidden Display field,
+        which applies and saves it); with no view open it is only saved."""
+        try:
+            from editbrowser.widgets import contig_view as cv
+
+            v = int(self.reads[key].value())
+            fields = {"scroll": "scroll_reads", "window": "read_window", "max": "max_reads",
+                      "mismatch": "mismatch_window", "ins": "ins_over", "gap": "gap_over"}
+            panels = self._panels()
+            for p in panels:
+                getattr(p, fields[key]).setValue(v)
+            if panels:
+                return
+            if key == "scroll":
+                cv._write("scroll_reads_pct", str(v))  # noqa: SLF001
+            elif key in ("window", "max"):
+                cv._write("read_window_kb" if key == "window" else "max_reads_k", str(v))  # noqa: SLF001
+            else:
+                from editbrowser.widgets import layout_panel as lp
+
+                m = {**lp.READ_MARKS_DEFAULT, **(cv._read_json("read_marks", {}) or {})}  # noqa: SLF001
+                m[{"mismatch": "window_kb", "ins": "ins_over", "gap": "gap_over"}[key]] = v
+                cv._write_json("read_marks", m)  # noqa: SLF001
+        except Exception:  # noqa: BLE001 - a Qt slot must not raise
+            pass
+
+    def _unload_toggled(self, on: bool) -> None:
+        try:
+            from editbrowser.widgets import genome_browser_window as gbw
+
+            QSettings().setValue(gbw._UNLOAD_KEY, bool(on))  # noqa: SLF001
+            for w in QApplication.topLevelWidgets():
+                act = getattr(w, "unload_action", None)
+                if act is not None:
+                    act.setChecked(bool(on))
+        except Exception:  # noqa: BLE001 - a Qt slot must not raise
+            pass
 
     def _dark(self) -> bool:
         """Dark mode in effect now (Same as system: what the system shows)."""
@@ -84,6 +248,11 @@ class SettingsWindow(Dialog):
         self.theme.setCurrentIndex(max(0, self.theme.findData(tm.load_theme_mode())))
         self.theme.blockSignals(False)
         self._fill_tones()
+        if hasattr(self, "reads"):
+            self._read_values()
+            self.unload.blockSignals(True)
+            self.unload.setChecked(_unload_on())
+            self.unload.blockSignals(False)
 
     # Qt slots: never raise (PySide 6.12 aborts on an exception in a handler)
     def _theme_picked(self, _i: int) -> None:
@@ -116,6 +285,12 @@ class SettingsWindow(Dialog):
         for fr in self.findChildren(QFrame):
             if fr.height() == 1 and "background" in fr.styleSheet():
                 fr.setStyleSheet(f"background: {line};")
+
+
+def _unload_on() -> bool:
+    from editbrowser.widgets import genome_browser_window as gbw
+
+    return bool(QSettings().value(gbw._UNLOAD_KEY, True, type=bool))  # noqa: SLF001
 
 
 def show_settings(owner: QWidget | None) -> SettingsWindow:

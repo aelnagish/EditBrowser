@@ -8,6 +8,7 @@ mod marks;
 mod index;
 mod pack;
 mod paint;
+mod shares;
 
 use std::sync::{Arc, Mutex};
 
@@ -431,6 +432,25 @@ impl BamFile {
         off_gil(py, &self.inner, |r| r.probe(tid, s, e, stop))
     }
 
+    /// Per-base shares of [start, end) (see shares.rs): (mismatch rows (pos, depth,
+    /// A, C, G, T, deleted), 5mC rows (pos, calls, methylated), reads with MM tags).
+    #[pyo3(signature = (name, start, end, reference, skip_flags, min_share = 0.05, min_alt = 2))]
+    fn share_scan<'py>(&self, py: Python<'py>, name: &str, start: i64, end: i64,
+                       reference: &[u8], skip_flags: u16, min_share: f64, min_alt: u32)
+                       -> PyResult<(Bound<'py, PyArray2<i64>>, Bound<'py, PyArray2<i64>>, u64)> {
+        let tid = self.tid(name)?;
+        let refb = reference.to_vec();
+        let got = off_gil(py, &self.inner, |r| {
+            r.share_scan(tid, start, end, &refb, skip_flags, min_share, min_alt)
+        })?;
+        let nm = got.mismatch.len();
+        let mm: Vec<i64> = got.mismatch.into_iter().flatten().collect();
+        let nt = got.methyl.len();
+        let me: Vec<i64> = got.methyl.into_iter().flatten().collect();
+        Ok((mm.into_pyarray(py).reshape([nm, 7])?, me.into_pyarray(py).reshape([nt, 3])?,
+            got.mod_reads))
+    }
+
     /// (depth sums per bin, junction rows (start, end, +, -, ?)) of [start, end).
     fn coverage_scan<'py>(&self, py: Python<'py>, name: &str, length: i64, start: i64,
                           end: i64, bin_size: i64, skip_flags: u16)
@@ -628,7 +648,7 @@ fn collapse_ins<'py>(py: Python<'py>, x: PyReadonlyArray1<f64>, y: PyReadonlyArr
 #[pymodule]
 fn editbrowser_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
-    m.add("API", 4)?;
+    m.add("API", 5)?;
     m.add_class::<BamFile>()?;
     m.add_class::<Record>()?;
     m.add_class::<TileReads>()?;

@@ -259,7 +259,8 @@ def test_commands_from_the_menu_actions(browser, monkeypatch):
     g.actions["predict"].trigger()
     tr = t.doc.find("t1")[1]
     assert tr.cds == [(1100, 1200), (1400, 1504)]
-    assert g.actions["undo"].text() == "Undo Predict CDS"
+    assert g.actions["undo"].text() == "Undo"              # just Undo (qian 2026-12-14)
+    assert g.actions["undo"].toolTip() == "Undo Predict CDS"
     g.actions["copy"].trigger()
     assert t.selected == ["g1.2"]
     g.actions["delete"].trigger()
@@ -397,15 +398,23 @@ def test_window_has_one_curation_menu(qapp, browser, tmp_path):
     win = GenomeBrowserWindow(tmp_path / "g.fa_browser.rvgb", tmp_path / "g.fa")
     # Genes and Curation in one menu (qian 2026-11-29), where Genes was
     bar = [a.text() for a in win.menuBar().actions()]
-    assert "&Genes" not in bar and "T&eam" not in bar
-    assert bar.index("&Curation") == bar.index("&Tracks") + 1
+    assert "&Genes" not in bar and "&Curation" not in bar
+    # Curate after Bookmarks, then Team, its own menu (qian 2026-12-13)
+    assert bar.index("C&urate") == bar.index("&Bookmarks") + 1
+    assert bar.index("Tea&m") == bar.index("C&urate") + 1
     win.panel.genes.fill_menu(win.curation_menu)
     titles = [a.text() for a in win.curation_menu.actions()]
     for want in ("Approve", "Problem…", "Confirm", "Return to the curator…",
                  "Next gene", "Previous gene", "Go to", "Exon", "CDS", "Transcript",
                  "Gene", "Copy sequence", "Show domains from InterProScan…",
-                 "Export", "Join a team…"):
+                 "Export", "Edit gene models", "Details…", "Restore to original"):
         assert want in titles, (want, titles)
+    # Undo / Redo are in Edit, the team in Team (qian 2026-12-13)
+    assert not {"Undo", "Redo", "Join a team…", "Team"} & set(titles), titles
+    win.team_menu.aboutToShow.emit()
+    assert "Join a team…" in [a.text() for a in win.team_menu.actions()]
+    win.edit_menu.aboutToShow.emit()
+    assert [a.text() for a in win.edit_menu.actions()][:2] == ["Undo", "Redo"]
     # in groups (qian 2026-11-29): short enough not to scroll
     assert len([x for x in titles if x]) <= 24, titles
     assert "Edit" not in titles          # its entries are in the menu (qian 2026-11-30)
@@ -851,7 +860,7 @@ def test_the_editor_sits_in_the_rail_below_find(browser):
     rail = browser._rail
     holder = browser.genes.section.holder
     assert holder.parent() is rail._extra_body
-    assert browser.genes.section._title == "Gene editor"
+    assert browser.genes.section._title == "Genes"
     t = _track(browser)
     t.select(None)
     browser.genes.refresh()

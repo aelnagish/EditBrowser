@@ -215,7 +215,7 @@ def session_reference(session: Path) -> Path | None:
 
 # files that are never a genome, though an older version let one be opened as one
 _NOT_GENOMES = (".npz", ".bam", ".bai", ".bw", ".bigwig", ".bb", ".bigbed", ".vcf",
-                ".vcf.gz", ".gff", ".gff3", ".gtf", ".bed", ".rvgb", ".rvmap")
+                ".vcf.gz", ".gff", ".gff3", ".gtf", ".bed", ".rvgb", ".rvmap", ".xml")
 
 
 def is_working_session(path: Path) -> bool:
@@ -245,7 +245,7 @@ def session_for(path: Path, parent: QWidget | None = None,
     from editbrowser.backends import genome_tracks as gt
 
     path = Path(path).expanduser()
-    if path.suffix.lower() == gt.SESSION_SUFFIX:
+    if gt.is_session_path(path):        # .rvgb, or a session IGV saved (.xml)
         ref = session_reference(path)
         if ref is None:
             # an online session: its genome is opened from the web again (web_sessions)
@@ -680,33 +680,45 @@ class GenomeBrowserWindow(QMainWindow):
             self.add_genome(session, reference, activate=True)
         self.setAcceptDrops(True)      # drop a FASTA or a session to open it
 
-        # the menu bar: File (genomes, the files), Tools, Tracks; the toolbar has neither
+        # the menu bar is the complete index of the commands, in the macOS order
+        # (File, Edit, View, the app's own menus, Help); each side panel tab has a
+        # menu of the same name: Browse (File, Tracks), Bookmarks, Display (View ›
+        # Display), Find (Edit), Curate, Team (qian 2026-12-13, plan "Menus and side
+        # panel"; no Window menu)
+        from editbrowser.widgets import menu_bar
+
+        self._make_view_actions()
+        self.menu_actions = menu_bar.make_actions(self)
         self.file_menu = self.menuBar().addMenu("&File")
         self.file_menu.aboutToShow.connect(self._fill_file_menu)
         self._fill_file_menu()
-        self.tools_menu = self.menuBar().addMenu("&Tools")
-        self._fill_tools_menu()
-        self.tracks_menu = self.menuBar().addMenu("&Tracks")
-        self.tracks_menu.aboutToShow.connect(
-            lambda: self.panel.fill_tracks_menu(self.tracks_menu))
-        self.panel.fill_tracks_menu(self.tracks_menu)
-        # Curation: the Genes and Curation menus in one (qian 2026-11-29): the gene's
-        # status and stepping, the edits, the checks, saving, then the team
-        self.curation_menu = self.menuBar().addMenu("&Curation")
-        self.curation_menu.aboutToShow.connect(
-            lambda: self.panel.genes.fill_menu(self.curation_menu))
-        self.panel.genes.fill_menu(self.curation_menu)
-        self.genes_menu = self.team_menu = self.curation_menu
-        # Bookmarks: add the view, import / export BED, then the bookmarks to go to
-        self.bookmarks_menu = self.menuBar().addMenu("&Bookmarks")
-        self.bookmarks_menu.aboutToShow.connect(self._fill_bookmarks_menu)
-        self._fill_bookmarks_menu()
-        # View: the tabs and the two sides, and freeing the memory of hidden tabs
-        self._make_view_actions()
+        self.edit_menu = self.menuBar().addMenu("&Edit")
+        self.edit_menu.aboutToShow.connect(self._fill_edit_menu)
+        menu_bar.fill_edit_menu(self, self.edit_menu)
+        # View: the side panel, zoom, Display, Appearance and the two sides
         self.view_menu = self.menuBar().addMenu("&View")
         self.view_menu.aboutToShow.connect(self._fill_view_menu)
         self._fill_view_menu()
-        # Help: every shortcut, and what each colour and symbol means (qian)
+        self.tracks_menu = self.menuBar().addMenu("&Tracks")
+        self.tracks_menu.aboutToShow.connect(self._fill_tracks_menu)
+        self._fill_tracks_menu()
+        # Bookmarks: add one, import / export BED, then the bookmarks to go to
+        self.bookmarks_menu = self.menuBar().addMenu("&Bookmarks")
+        self.bookmarks_menu.aboutToShow.connect(self._fill_bookmarks_menu)
+        self._fill_bookmarks_menu()
+        # Curate: the gene's status and stepping, the edits, saving (the Curate tab)
+        self.curation_menu = self.menuBar().addMenu("C&urate")
+        self.curation_menu.aboutToShow.connect(
+            lambda: self.panel.genes.fill_menu(self.curation_menu))
+        self.panel.genes.fill_menu(self.curation_menu)
+        self.genes_menu = self.curation_menu
+        # Team: the twin of the Team tab, Sync first
+        self.team_menu = self.menuBar().addMenu("Tea&m")
+        self.team_menu.aboutToShow.connect(lambda: menu_bar.fill_team_menu(self, self.team_menu))
+        menu_bar.fill_team_menu(self, self.team_menu)
+        self.tools_menu = self.menuBar().addMenu("&Tools")
+        self._fill_tools_menu()
+        # Help: the manual, every shortcut, what each colour and symbol means (qian)
         self.help_menu = self.menuBar().addMenu("&Help")
         self._fill_help_menu()
 
@@ -852,6 +864,25 @@ class GenomeBrowserWindow(QMainWindow):
         if self._panes:
             self._update_tab_bars()
         super().showEvent(event)
+        self._tidy_edit_menu_soon()
+
+    def _fill_edit_menu(self) -> None:
+        from editbrowser.widgets import menu_bar
+
+        menu_bar.fill_edit_menu(self, self.edit_menu)
+        self._tidy_edit_menu_soon()
+
+    def _tidy_edit_menu_soon(self) -> None:
+        """macOS adds AutoFill, Start Dictation and Emoji & Symbols to any Edit menu;
+        qian does not want them (2026-12-14). Taken out now and once more after
+        AppKit has finished launching and has put in its own items."""
+        from editbrowser.ui import platform as _plat
+
+        if QGuiApplication.platformName() != "cocoa":
+            return
+        _plat.tidy_edit_menu("Edit")
+        for ms in (0, 400, 1500):
+            QTimer.singleShot(ms, lambda: _plat.tidy_edit_menu("Edit"))
 
     @staticmethod
     def _new_tab_button(pane: QTabWidget) -> QToolButton | None:
@@ -1298,7 +1329,11 @@ class GenomeBrowserWindow(QMainWindow):
         that is open already comes forward instead (moved to the other side for
         ``side``)."""
         from editbrowser.backends import genome_tracks as gt
+        from editbrowser.widgets import web_open as _wo
 
+        if not gt.is_session_path(Path(path)) and _wo.is_ucsc_session_file(path):
+            _wo.open_ucsc_session_file(self, Path(path))   # dropped UCSC session file
+            return None
         try:
             session, reference = session_for(
                 Path(path), self, is_open=lambda s: self._tab_of_session(s) is not None)
@@ -1384,7 +1419,7 @@ class GenomeBrowserWindow(QMainWindow):
         self.link_action.setToolTip("Zooming or scrolling one side takes the other to the "
                                     "same place (same sequence name)")
         self.link_action.toggled.connect(self._set_link)
-        # the side panel's tabs: ⌘1 … ⌘6 (the key of the tab in front folds the panel)
+        # the side panel's tabs: ⌘1 … ⌘7 (the key of the tab in front folds the panel)
         from editbrowser.widgets.genome_navigator import RAIL_PAGE_KEYS, RAIL_PAGES
 
         self.rail_actions: list[QAction] = []
@@ -1405,34 +1440,52 @@ class GenomeBrowserWindow(QMainWindow):
             lambda on: QSettings().setValue(_UNLOAD_KEY, bool(on)))
 
     def _fill_view_menu(self) -> None:
+        """View: the side panel and its tabs, zoom and Back / Forward, Display and
+        Appearance, then the two sides and the tabs (no Window menu, qian 2026-12-13;
+        unloading hidden tabs on its own is in Settings)."""
+        from editbrowser.widgets import menu_bar
+
         menu = self.view_menu
         menu.clear()
+        menu_bar.fill_view_navigation(self, menu)
+        menu.addSeparator()
+        menu_bar.fill_display_menu(self, menu.addMenu("Display"))
+        menu_bar.fill_appearance_menu(self, menu.addMenu("Appearance"))
+        menu.addSeparator()
         self.split_action.setChecked(self.split)
         menu.addAction(self.split_action)
-        act = menu.addAction("Move tab to the other side", lambda: self.move_to_other_side())
-        act.setEnabled(self.split)
         menu.addAction(self.link_action)
         self.link_action.setEnabled(self.split)
         from editbrowser.widgets.synteny_view import fill_view_menu
 
         fill_view_menu(self, menu)
         menu.addSeparator()
-        side = menu.addMenu("Side panel")
-        side.setToolTipsVisible(True)
-        rail = self._front_rail()
-        for act in self.rail_actions:
-            hidden = rail is not None and rail.page_hidden(str(act.data()))
-            act.setEnabled(rail is not None and not hidden)
-            if hidden:
-                act.setToolTip("Shown for a genome opened from the web")
-            side.addAction(act)
-        menu.addSeparator()
-        menu.addAction(self.unload_action)
+        act = menu.addAction("Move tab to the other side", lambda: self.move_to_other_side())
+        act.setEnabled(self.split)
+        act = menu.addAction("Back to one side", self.unsplit)
+        act.setEnabled(self.split)
         n = sum(1 for t in self.genome_tabs()
                 if t.panel is not None and t not in self._visible_tabs())
         act = menu.addAction(f"Unload hidden tabs now ({n})",
                              lambda: self.unload_idle_tabs(force=True))
         act.setEnabled(n > 0)
+
+    def _fill_tracks_menu(self) -> None:
+        """Tracks: the view's own list (add, each track, remove), with the overview's
+        density choice (the Browse tab's "Density of") under the add group."""
+        from editbrowser.widgets import menu_bar
+
+        menu = self.tracks_menu
+        self.panel.fill_tracks_menu(menu)
+        sep = next((a for a in menu.actions() if a.isSeparator()), None)
+        sub = QMenu(menu)
+        menu_bar.add_density_menu(self, sub)
+        dens = sub.actions()[0] if sub.actions() else None
+        if dens is not None and dens.menu() is not None:
+            if sep is not None:
+                menu.insertMenu(sep, dens.menu())
+            else:
+                menu.addMenu(dens.menu())
 
     def _front_rail(self):
         """The side panel (navigator rail) of the genome in front, if it is loaded."""
@@ -1441,7 +1494,7 @@ class GenomeBrowserWindow(QMainWindow):
         return getattr(panel, "_rail", None) if panel is not None else None
 
     def press_rail_page(self, key: str) -> None:
-        """⌘1 … ⌘6: that tab of the side panel to the front (its own key folds the
+        """⌘1 … ⌘7: that tab of the side panel to the front (its own key folds the
         panel to its tabs and opens it again)."""
         rail = self._front_rail()
         if rail is not None:
@@ -1450,14 +1503,14 @@ class GenomeBrowserWindow(QMainWindow):
     def _fill_help_menu(self) -> None:
         menu = self.help_menu
         menu.clear()
+        act = menu.addAction("Manual", self.show_manual)
+        act.setMenuRole(QAction.MenuRole.NoRole)
         act = menu.addAction("Shortcuts", self.show_shortcuts)
         act.setShortcut(QKeySequence("Ctrl+/"))
         act.setMenuRole(QAction.MenuRole.NoRole)    # stays in Help on macOS
         act = menu.addAction("Colour and symbol scheme", self.show_colour_scheme)
         act.setMenuRole(QAction.MenuRole.NoRole)
         act = menu.addAction("Gene checks", self.show_gene_checks)
-        act.setMenuRole(QAction.MenuRole.NoRole)
-        act = menu.addAction("Manual", self.show_manual)
         act.setMenuRole(QAction.MenuRole.NoRole)
 
     def show_settings(self):
@@ -1615,20 +1668,25 @@ class GenomeBrowserWindow(QMainWindow):
         """File: open a genome (also from the web), the recent ones, sessions, export."""
         menu = self.file_menu
         self._fill_genome_menu(menu)
+        menu.insertAction(menu.actions()[0], self.menu_actions["new_tab"])
         menu.addSeparator()
-        menu.addAction("Open Session…", lambda: self.open_session_file())
-        act = menu.addAction("Save Session…", lambda: self.save_session_as())
+        menu.addAction("Open session…", lambda: self.open_session_file())
+        act = menu.addAction("Save session as…", lambda: self.save_session_as())
         act.setShortcut(QKeySequence.StandardKey.SaveAs)
         menu.addSeparator()
-        act = menu.addAction("Export Image…", lambda: self.panel.save_image())
+        act = menu.addAction("Export image…", lambda: self.panel.save_image())
         act.setShortcut(QKeySequence("Ctrl+Shift+E"))
         act.setToolTip("The view as PNG, PDF or SVG (both vector), every track at full height")
+        from editbrowser.widgets.batch_snapshots import add_menu_action
+
+        add_menu_action(self, menu)                  # a picture of each region in a list
         # no Files submenu here (qian 2026-12-08)
         menu.addSeparator()
+        # ⌘W closes the tab (the last one closes the window), ⇧⌘W the window, as in
+        # Safari and Finder (qian 2026-12-13)
         act = menu.addAction("Close tab", lambda: self.close_tab(self.active_pane.currentIndex()))
-        act.setShortcut(QKeySequence("Ctrl+Shift+W"))
-        act.setEnabled(len(self._tabs) > 1)
-        menu.addAction("Close window", self.close, QKeySequence.StandardKey.Close)
+        act.setShortcut(QKeySequence.StandardKey.Close)
+        menu.addAction("Close window", self.close, QKeySequence("Ctrl+Shift+W"))
 
     def _fill_tools_menu(self) -> None:
         """Tools > samtools: index, sort, convert to BAM (pysam / bundled Windows binary)."""
@@ -1717,7 +1775,10 @@ class GenomeBrowserWindow(QMainWindow):
 
     # ---------------------------------------------------------------- sessions
 
-    _SESSION_FILTER = "Genome browser session (*.rvgb);;All files (*)"
+    _SESSION_FILTER = "Session (*.rvgb *.xml *.txt);;All files (*)"
+    # local sessions are written in IGV's format whatever the name; .xml is what IGV
+    # itself names them (an online session, genome from the web, stays .rvgb)
+    _SAVE_FILTER = "IGV session (*.xml);;EditBrowser session (*.rvgb)"
 
     def open_session_file(self, path: str | None = None) -> None:
         """File > Open Session…: a saved .rvgb (genome, tracks, view, bookmarks), in a
@@ -1727,7 +1788,15 @@ class GenomeBrowserWindow(QMainWindow):
                 self, "Open Session", str(self.session.parent), self._SESSION_FILTER)
         if not path:
             return
-        if session_reference(Path(path)) is None:
+        from editbrowser.widgets import web_open as _wo
+
+        if _wo.is_ucsc_session_file(path):     # a UCSC session saved to a file
+            _wo.open_ucsc_session_file(self, Path(path))
+            return
+        from editbrowser.backends import web_sessions as _wsx3
+
+        # (an IGV session naming a genome such as hg38 opens it from UCSC)
+        if session_reference(Path(path)) is None and not _wsx3.genome_url_of(Path(path)):
             QMessageBox.warning(self, "Open Session",
                                 f"{Path(path).name} is not a genome browser session, or "
                                 "its genome file has moved.")
@@ -1745,7 +1814,8 @@ class GenomeBrowserWindow(QMainWindow):
         if self.blank:                 # no genome open: nothing to save
             return None
         if path is None:
-            start = self.session.parent / f"{self.reference.name}_session.rvgb"
+            # saved as IGV sessions, so named like IGV names them (qian 2026-12-13)
+            start = self.session.parent / f"{self.reference.name}_session.xml"
             from editbrowser.backends import web_files as _wf
             from editbrowser.backends import web_sessions as _wsx
 
@@ -1756,12 +1826,17 @@ class GenomeBrowserWindow(QMainWindow):
                     if self.session.parent == _wsx.online_dir() else ""
                 start = _wsx.unique_path(_wsx.online_session_path(
                     name or f"{self.reference.name}_session"))
-            path, _ = QFileDialog.getSaveFileName(self, "Save Session", str(start),
-                                                  self._SESSION_FILTER)
+            web = _wf.is_web_path(self.reference)
+            path, chosen = QFileDialog.getSaveFileName(
+                self, "Save Session", str(start),
+                "EditBrowser session (*.rvgb)" if web else self._SAVE_FILTER)
+            if path and not web and chosen.startswith("IGV") and not path.lower().endswith(
+                    (gt.IGV_SESSION_SUFFIX, gt.SESSION_SUFFIX)):
+                path += gt.IGV_SESSION_SUFFIX
         if not path:
             return None
         out = Path(path)
-        if out.suffix.lower() != gt.SESSION_SUFFIX:
+        if out.suffix.lower() not in (gt.SESSION_SUFFIX, gt.IGV_SESSION_SUFFIX):
             out = out.with_name(out.name + gt.SESSION_SUFFIX)
         panel = self.panel
         extras = {"bookmarks": [b.to_json() for b in panel._bookmarks],
@@ -1785,17 +1860,32 @@ class GenomeBrowserWindow(QMainWindow):
         menu = self.bookmarks_menu
         menu.clear()
         panel = self.panel
-        menu.addAction("Add bookmark for the view (B)",
-                       lambda: panel._add_bookmark(whole_view=True))
+        # B over the tracks does the same: the marked region, else the middle of the view
+        act = menu.addAction("Add bookmark\tB", lambda: panel._add_bookmark())
+        act.setEnabled(not self.blank)
+        act = menu.addAction("Show bookmarks", lambda: self._show_rail_page("bookmarks"))
+        act.setEnabled(self._front_rail() is not None)
         menu.addSeparator()
         menu.addAction("Import from BED…", lambda: panel._import_bookmarks())
         act = menu.addAction("Export to BED…", lambda: panel._export_bookmarks())
         act.setEnabled(bool(panel._bookmarks))
+        from editbrowser.widgets.batch_snapshots import snapshot_bookmarks
+
+        act = menu.addAction("Pictures of all bookmarks…", lambda: snapshot_bookmarks(self))
+        act.setEnabled(bool(panel._bookmarks))
+        act.setToolTip("Batch snapshots with every bookmark in the list")
         if panel._bookmarks:
             menu.addSeparator()
-            for bm in panel._bookmarks[:30]:
-                menu.addAction(f"{bm.name or bm.locus()}",
-                               lambda b=bm: panel._nav_go(b.chrom, b.start, b.end, b.name))
+            items = [(f"{bm.name or bm.locus()}",
+                      (lambda b=bm: panel._nav_go(b.chrom, b.start, b.end, b.name)),
+                      bm.locus(), None, False) for bm in panel._bookmarks]
+            _add_short_list(menu, items, "More bookmarks")
+
+    def _show_rail_page(self, key: str) -> None:
+        rail = self._front_rail()
+        if rail is not None:
+            rail.show_page(key)
+            rail.set_folded(False)
 
     def _add_local_tracks(self) -> None:
         try:

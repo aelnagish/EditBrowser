@@ -135,7 +135,7 @@ def test_tools_menu_has_samtools(qapp, tmp_path):
     win = GenomeBrowserWindow(tmp_path / "ref.fa_browser.rvgb", fasta)
     try:
         titles = [a.text().replace("&", "") for a in win.menuBar().actions()]
-        assert titles.index("Tools") == titles.index("File") + 1
+        assert titles.index("Tools") == titles.index("Help") - 1   # last before Help
         assert win.samtools_menu is not None
         assert [a.text() for a in win.samtools_menu.actions()] == [
             "Index…", "Sort…", "Convert to BAM…"]

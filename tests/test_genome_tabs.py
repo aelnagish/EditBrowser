@@ -361,7 +361,7 @@ def test_hidden_tabs_unload_and_load_again(qapp, manager, genomes, monkeypatch):
     monkeypatch.setattr(gbw, "UNLOAD_AFTER_S", 0)
     assert win.unload_idle_tabs() == 1
     assert first.asleep and not first.loaded
-    data = json.loads(first.session.read_text())
+    data = gt.load_session_data(first.session)
     assert data["locus"].startswith("chr1:")
     # shown again: a fresh view, loaded from its session
     win.activate(first)
@@ -513,7 +513,7 @@ def test_plus_opens_a_blank_tab_like_the_start_window(qapp, manager, genomes):
 
 
 def test_side_panel_tabs_switch_with_ctrl_digit_keys(qapp, manager, genomes):
-    """⌘1 … ⌘6 bring the side panel's tabs to the front; the key of the tab in front
+    """⌘1 … ⌘7 bring the side panel's tabs to the front; the key of the tab in front
     folds the panel to its tabs and opens it again; the wheel over the tabs steps;
     the keys are in View › Side panel, the tab hints and Help › Shortcuts."""
     from PySide6.QtCore import QPointF
@@ -533,7 +533,7 @@ def test_side_panel_tabs_switch_with_ctrl_digit_keys(qapp, manager, genomes):
     assert [a.text() for a in win.rail_actions] == [t for _k, t in RAIL_PAGES]
     win.press_rail_page("find")
     assert rail.current_page() == "find" and not rail.folded
-    win.rail_actions[4].trigger()                       # Curate
+    win.rail_actions[2].trigger()                       # Curate (third, qian 2026-12-14)
     assert rail.current_page() == "curate"
     win.press_rail_page("curate")                       # its own key: fold
     assert rail.folded and rail.current_page() == "curate"
@@ -556,14 +556,14 @@ def test_side_panel_tabs_switch_with_ctrl_digit_keys(qapp, manager, genomes):
         tabs.wheelEvent(ev)
 
     wheel(-120)
-    assert rail.current_page() == "find"
+    assert rail.current_page() == "sessions"            # the tab after Display
     wheel(60)
-    assert rail.current_page() == "find"                # half a notch: not yet
+    assert rail.current_page() == "sessions"            # half a notch: not yet
     wheel(60)
     assert rail.current_page() == "display"
 
     win._fill_view_menu()
-    side = [m for m in win.view_menu.actions() if m.text() == "Side panel"]
+    side = [m for m in win.view_menu.actions() if m.text() == "Side panel tabs"]
     assert side and [x.text() for x in side[0].menu().actions()] == [
         t for _k, t in RAIL_PAGES]
     listed = {k for _s, _w, rows in SHORTCUTS for _t, ks in rows for k in ks}

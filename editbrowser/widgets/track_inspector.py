@@ -138,7 +138,7 @@ class TrackInspector(QWidget):
         for k, box in enumerate(self.hide.values()):
             grid.addWidget(box, k // 2, k % 2)
         col.addLayout(grid)
-        self.empty = QLabel("No tracks yet: Tracks ▾ > Add track…", self)
+        self.empty = QLabel("No tracks yet: Tracks › Add tracks…", self)
         self.empty.setEnabled(False)
         self.empty.setWordWrap(True)
         col.addWidget(self.empty)

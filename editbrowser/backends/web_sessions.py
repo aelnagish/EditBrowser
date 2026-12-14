@@ -57,7 +57,9 @@ def genome_url_of(path: Path) -> str:
         return hit[1]
     url = ""
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        from .genome_tracks import load_session_data
+
+        data = load_session_data(path)
         if isinstance(data, dict):
             url = str(data.get("reference_url") or "")
             ref = str(data.get("reference") or "")
@@ -122,9 +124,11 @@ def move_out_of_cache(path: Path) -> Path | None:
     target = unique_path(online_dir() / path.name)
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        data = json.loads(path.read_text(encoding="utf-8"))
+        from .genome_tracks import load_session_data, save_session_data
+
+        data = load_session_data(path)
         data["written_in"] = str(target.parent.resolve())
-        target.write_text(json.dumps(data, indent=1), encoding="utf-8")
+        save_session_data(target, data)
         try:
             path.unlink()
         except OSError:
@@ -137,9 +141,11 @@ def move_out_of_cache(path: Path) -> Path | None:
 
 def set_reference(path: Path, reference: Path) -> None:
     """Point a session at its genome's new place (opened again from the web)."""
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    from .genome_tracks import load_session_data, save_session_data
+
+    data = load_session_data(Path(path))
     data["reference"] = str(reference)
-    Path(path).write_text(json.dumps(data, indent=1), encoding="utf-8")
+    save_session_data(Path(path), data)
     _cache.pop(str(path), None)
 
 

@@ -1011,26 +1011,29 @@ class _ChevronCombo(QComboBox):
 
 
 # the rail's pages, picked from the tabs on its right edge (as in RepeatViewer)
-RAIL_PAGES = (("browse", "Browse"), ("bookmarks", "Bookmarks"), ("display", "Display"),
-              ("find", "Find"), ("curate", "Curate"), ("team", "Team"),
-              ("online", "Online"))
-# pages whose tab shows only now and then (Online: only for a genome opened from the web)
-RAIL_OPTIONAL_PAGES = ("online",)
+# each tab has a menu of the same name (qian 2026-12-13, plan "Menus and side
+# panel"); the Online tab became the Online tracks section of Browse
+# order (qian 2026-12-14): Curate and Team, then Find, above Display; Sessions last
+RAIL_PAGES = (("browse", "Browse"), ("bookmarks", "Bookmarks"), ("curate", "Curate"),
+              ("team", "Team"), ("find", "Find"), ("display", "Display"),
+              ("sessions", "Sessions"))
+# pages whose tab shows only now and then (none since Online joined Browse)
+RAIL_OPTIONAL_PAGES: tuple[str, ...] = ()
 RAIL_PAGE_HINTS = {
-    "browse": "Genome, tracks and sessions",
+    "browse": "Genome, tracks and online tracks",
     "bookmarks": "Places you marked (B), with their notes",
     "display": "How the tracks are drawn",
     "find": "Find a gene, ID or note in an annotation track",
-    "curate": "Gene editor: the genes to fix, one by one",
+    "curate": "Curate genes: the genes to fix, one by one",
     "team": "Curate with others: share, sync, approve",
-    "online": "Every track UCSC has for this online genome: tick to show",
+    "sessions": "Saved views: open, save or start a session",
 }
-# a key per tab, in tab order (⌘1 … ⌘6 on macOS); the key of the tab in front folds
+# a key per tab, in tab order (⌘1 … ⌘7 on macOS); the key of the tab in front folds
 # the rail to its tabs and back, as a click on that tab does (qian 2026-11-26)
 RAIL_PAGE_KEYS = ("Ctrl+1", "Ctrl+2", "Ctrl+3", "Ctrl+4", "Ctrl+5", "Ctrl+6", "Ctrl+7")
 # the page each section added later goes on
-SECTION_PAGE = {"Display": "display", "Sessions": "browse", "Gene editor": "curate",
-                "Team": "team"}
+SECTION_PAGE = {"Display": "display", "Sessions": "sessions", "Genes": "curate",
+                "Gene editor": "curate", "Team": "team", "Online tracks": "browse"}
 RAIL_PAGE_KEY = "genome_browser/rail_page"
 RAIL_FOLDED_KEY = "genome_browser/rail_folded"
 SIDE_TAB_W = 22          # the tabs' width; their height follows the name
@@ -1500,7 +1503,9 @@ class NavigatorRail(QWidget):
         bm_tools.setSpacing(4)
         bm_tools.addWidget(self.bm_filter, 1)
         bm_tools.addWidget(self.add_btn)
-        bm_tools.addWidget(self.bm_more)
+        # no ⋯ button (qian 2026-12-13): Import / Export are in the Bookmarks menu and
+        # on a bookmark's right-click; the button stays hidden for older callers
+        self.bm_more.hide()
         self.bm_section.content.addLayout(bm_tools)
         self.bm_count = QLabel("", body)
         self.bm_count.setFont(bsf)
@@ -1525,7 +1530,7 @@ class NavigatorRail(QWidget):
         self.bm_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.bm_section.content.addWidget(self.bm_scroll)
         _fill_list_scroll(self.bm_scroll, 0)
-        self.bm_empty = QLabel("Press B to bookmark the place in view, with a note, or import a BED file from ⋯.", body)
+        self.bm_empty = QLabel("Press B to bookmark the place in view, with a note, or import a BED file from the Bookmarks menu.", body)
         self.bm_empty.setWordWrap(True)
         self.bm_empty.setStyleSheet(f"color: {muted};")
         self.bm_section.content.addWidget(self.bm_empty)
@@ -1639,7 +1644,7 @@ class NavigatorRail(QWidget):
         find_page = self._pages["find"]
         find_page["lay"].addWidget(self.find_section, 1)   # the results fill the page
         self.find_section.pin_open()
-        for key in ("bookmarks", "find", "display", "curate", "team"):
+        for key in ("bookmarks", "find", "display", "curate", "team", "sessions"):
             pg = self._pages[key]
             pg["lay"].addLayout(pg["extra"])
             if key not in ("bookmarks", "find"):      # those lists take the height
@@ -1689,7 +1694,7 @@ class NavigatorRail(QWidget):
         page["extra"].addWidget(holder)
         sec.holder = holder
         sec.page = key
-        if key in ("display", "curate", "team"):     # alone on its page
+        if key in ("display", "curate", "team", "sessions"):     # alone on its page
             sec.pin_open()
             rule.hide()
         holder.hide()
@@ -1762,7 +1767,7 @@ class NavigatorRail(QWidget):
             self.side_tabs.set_current(self.page_keys().index(key))
 
     def press_page(self, key: str) -> None:
-        """A page's key (⌘1 … ⌘6): that page to the front; the key of the page already
+        """A page's key (⌘1 … ⌘7): that page to the front; the key of the page already
         in front folds the rail to its tabs, or opens it again (as a click does)."""
         if key not in self._pages or self.page_hidden(key):
             return
@@ -2354,7 +2359,7 @@ class NavigatorRail(QWidget):
                               else f"{n:,} {word}")
         if not self.bookmarks:
             self.bm_empty.setText(
-                "Press B to bookmark the place in view, with a note, or import a BED file from ⋯.")
+                "Press B to bookmark the place in view, with a note, or import a BED file from the Bookmarks menu.")
             self.bm_empty.setVisible(True)
         elif not shown:
             self.bm_empty.setText("No bookmarks match the filter.")
@@ -2369,6 +2374,9 @@ class NavigatorRail(QWidget):
             bm.chrom, bm.start, bm.end, bm.name or bm.locus()))
         menu.addAction("Edit…", lambda: self.editBookmarkRequested.emit(k))
         menu.addAction("Delete", lambda: self.deleteBookmarkRequested.emit(k))
+        menu.addSeparator()
+        menu.addAction(self.import_action)
+        menu.addAction(self.export_action)
         menu.exec(pos)
 
     # recent places are kept (for the session) but not shown

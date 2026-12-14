@@ -104,12 +104,14 @@ class SessionsPanel(QWidget):
         self.new.clicked.connect(self.newRequested)
         self.store = QPushButton("Save", self)
         self._hints.bind(self.store, "Save the session",
-                         "The genome, tracks, view and bookmarks, as a .rvgb file",
+                         "The genome, tracks, view and bookmarks, as a session file "
+                         "that IGV can open too",
                          compact=False)
         self.store.clicked.connect(lambda: self.storeRequested.emit(None))
-        self.load = QPushButton("Load…", self)
-        self._hints.bind(self.load, "Load a session",
-                         "Open a saved genome browser session (.rvgb)", compact=False)
+        self.load = QPushButton("Open…", self)
+        self._hints.bind(self.load, "Open a session",
+                         "Open a saved session (.rvgb, or an IGV session .xml)",
+                         compact=False)
         self.load.clicked.connect(lambda: self.loadRequested.emit(None))
         # the same buttons as the rest of the side panel: all alike, none in colour
         for b, name in ((self.new, "sessNew"), (self.store, "sessSave"),
@@ -179,8 +181,8 @@ class SessionsPanel(QWidget):
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.scroll.viewport().setAutoFillBackground(False)
         box.addWidget(self.scroll)
-        self.empty = QLabel("No stored sessions yet. Save the current view, or Load… "
-                            "a .rvgb file.", self)
+        self.empty = QLabel("No stored sessions yet. Save the current view, or open "
+                            "a session file.", self)
         self.empty.setWordWrap(True)
         self.empty.setStyleSheet(f"color: {muted};")
         box.addWidget(self.empty)
@@ -334,8 +336,8 @@ class SessionsPanel(QWidget):
         else:
             self.count.setText(f"{n:,} sessions")
         self.empty.setText("Nothing matches." if q and not rows else
-                           "No stored sessions yet. Save the current view, or Load… "
-                           "a .rvgb file.")
+                           "No stored sessions yet. Save the current view, or open "
+                           "a session file.")
         self.empty.setVisible(not rows)
 
     def _row_clicked(self, path: Path) -> None:
@@ -471,8 +473,10 @@ class SessionsPanel(QWidget):
         name = (name or "").strip()
         if not name or "/" in name or "\\" in name:
             return None
-        if not name.endswith(gt.SESSION_SUFFIX):
-            name += gt.SESSION_SUFFIX
+        keep = path.suffix if path.suffix.lower() == gt.IGV_SESSION_SUFFIX \
+            else gt.SESSION_SUFFIX
+        if not name.lower().endswith(keep.lower()):
+            name += keep
         target = path.with_name(name)
         if target == path:
             return None

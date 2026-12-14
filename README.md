@@ -1,372 +1,255 @@
 # EditBrowser
 
-EditBrowser is a desktop genome browser and gene-model editor for very large data: a
-reference genome, its annotation, and many deep BAM files at once. It opens a reference
-FASTA, adds annotation, alignment, coverage, variant and repeat tracks, lets you move
-around quickly even through BAM files with thousands of reads over every base, and lets
-one curator or a whole team fix gene models by hand.
+EditBrowser is a fast desktop genome browser in which you can edit gene models
+directly. It scrolls and zooms smoothly through genomes, annotations and very deep
+short-read and long-read alignments, and lets you correct genes in the same view by
+dragging exon edges and adding, splitting or merging transcripts, with the read and
+protein evidence shown beside them.
 
-EditBrowser is written in Python with Qt (PySide6). Everything that touches the reads of a
-BAM file runs in compiled Rust, so it stays fast on very deep data.
+It grew out of rvmap, the Map to Reference module of
+[RepeatViewer](https://github.com/qjiangzhao/RepeatViewer). rvmap was written by
+[Abdullah El-nagish](https://github.com/aelnagish).
 
-- [Where EditBrowser comes from](#where-editbrowser-comes-from)
+- [What it does](#what-it-does)
 - [Install](#install)
-- [Run](#run)
-- [What you can open](#what-you-can-open)
-- [Moving around](#moving-around)
-- [Tabs and split view](#tabs-and-split-view)
-- [Deep BAM files and the Rust helpers](#deep-bam-files-and-the-rust-helpers)
+- [Start the app](#start-the-app)
+- [Open a genome and tracks](#open-a-genome-and-tracks)
+- [Move around](#move-around)
 - [Edit gene models](#edit-gene-models)
+- [Check genes](#check-genes)
 - [Curate as a team](#curate-as-a-team)
-- [Files EditBrowser writes](#files-editbrowser-writes)
-- [Settings and environment variables](#settings-and-environment-variables)
-- [Coming from GenomeBrowser or GenomeFlow](#coming-from-genomebrowser-or-genomeflow)
-- [Project layout](#project-layout)
-- [Test](#test)
-- [Credits](#credits)
+- [Sessions](#sessions)
+- [Help inside the app](#help-inside-the-app)
+- [Files the app writes](#files-the-app-writes)
+- [For developers](#for-developers)
 
-## Where EditBrowser comes from
+## What it does
 
-EditBrowser is derived from the **rvmap module of
-[RepeatViewer](https://github.com/qjiangzhao/RepeatViewer)**, a desktop toolkit for
-repeat and transposable element (TE) analysis. 
+**Browse**
 
-**rvmap module** was developed by [Abdullah EI-nagish](https://github.com/aelnagish)
+- Genomes as FASTA (plain or bgzip), UCSC `.2bit` or GenBank.
+- Annotations as GFF3, GTF, BED, bigBed and bigGenePred, also bgzip-compressed and
+  indexed with tabix.
+- Short-read and long-read alignments (BAM; SAM and CRAM are converted to BAM).
+  Reading, laying out and drawing the reads is done in compiled Rust, so BAM files with
+  more than 10,000 reads over each base still scroll smoothly. Mismatches, insertions,
+  deletions and splices show at any zoom.
+- Coverage (bigWig, bedGraph), variants (VCF), ChIP-seq peaks (narrowPeak, broadPeak,
+  gappedPeak), methylation (bedMethyl, and base modifications in BAM files), repeats
+  (RepeatMasker `.out`, coloured by TE class), PAF and BLAST tabular alignments, and
+  MAF genome alignments.
+- Genomes, tracks and track hubs from the web, by address or from the UCSC and GenArk
+  genome lists.
+- Several genomes as tabs of one window, and two genomes side by side with linked
+  navigation.
+- Images of the view as PNG, PDF or SVG.
 
-### The rvmap module in RepeatViewer
+**Edit**
 
-RepeatViewer's *Map to Reference* tool (**Tools → Mapping**) places reads, contigs or
-repeat copies on a reference with minimap2 or HISAT2 and shows where they differ, It is built from three parts:
+- Edit gene models from any GFF3, GTF, GenBank, bigGenePred or BED12 file. Edits go to
+  a copy; the original file is never changed.
+- Drag exon edges (they snap to read and annotation evidence), add, delete, split and
+  merge exons, add transcripts and genes, set or predict the CDS.
+- Suggested fixes from RNA-seq reads, isoforms predicted from the reads, and models
+  from other annotation tracks, each applied with a double-click.
+- Checks on every transcript: splice sites, CDS frame, start and stop codons, read
+  support, protein matches (miniprot), protein domains (InterProScan) and BUSCO genes.
+- Undo, redo and a full edit history per gene, kept across restarts and crashes.
+- Team curation through a shared folder (for example Dropbox or a network drive), with
+  no server and no accounts.
 
-| RepeatViewer part | What it does |
-| --- | --- |
-| `repeatviewer/backends/map_reference.py` | Runs the mapper, parses PAF and SAM in pure Python, builds the consensus, the variants and the lift-over of every reference feature (intact, changed, partial, lost, not covered) |
-| the `.rvmap` file (`repeatviewer-map` format) | A JSON snapshot of one mapping run: reference, placed sequences, coverage, consensus, variants and feature states |
-| `repeatviewer/widgets/contig_view.py` | The **contig view** that draws an `.rvmap`: the reference with its annotations on top, then the consensus, coverage and reference bases, then every placed sequence with its differences marked, and four tables (Sequences, Features, Variants, Not used) |
-
-Around the contig view RepeatViewer also has a read-only genome browser for SAM, BAM,
-CRAM, GFF, GTF and BED, with indexed BAM files read window by window in background
-threads.
-
-### How the rvmap viewer became EditBrowser
-
-The contig view turned out to be a good genome browser in its own right, and it was
-growing faster than the rest of RepeatViewer. On 6 November 2026 it was split out of
-RepeatViewer into its own program.
-
-### What EditBrowser added
-
-Everything after the split was written for EditBrowser:
-
-- a whole-genome browser with a navigator rail (Browse, Bookmarks, Display, Find, Curate),
-  tabs, split view and linked navigation;
-- a BAM reader, read layout, coverage scan and read painting in Rust, tuned on BAM files
-  of about 13,700x depth with six or more tracks on screen;
-- coverage as bigWig files and RNA-seq splice junctions as BED, built once and kept
-  beside the BAM;
-- mismatches, insertions, deletions and splices drawn on reads at any zoom;
-- RepeatMasker `.out` tracks coloured by TE class;
-- a full gene-model editor with checks, evidence from reads, suggested fixes, undo,
-  history and a crash journal;
-- team curation on `genome_vcs`, with names, blocks of genes, two versions of a gene
-  when curators disagree, and manager approval.
-
-What EditBrowser does **not** do is map reads. Use RepeatViewer's Mapping tool (or any
-mapper) to make the BAM, then open it here.
+EditBrowser does not map reads, assemble genomes or predict genes from scratch. Make
+the BAM and annotation files with your usual tools, then open them here.
 
 ## Install
 
-EditBrowser needs Python 3.10 or newer, PySide6 6.6 or newer, numpy, pysam, and its compiled
-Rust helpers (`editbrowser_rs`, built from `rust/` with Rust from https://rustup.rs).
+EditBrowser runs from its source folder. It has been used mainly on macOS (Apple
+silicon and Intel) and on Linux.
 
-### The simple way
+You need:
+
+- Python 3.10 or newer, available as `python3`.
+- Git, to get the code.
+- Rust, to build the compiled helpers the app cannot run without. Install it from
+  [rustup.rs](https://rustup.rs):
+
+  ```bash
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+  ```
+
+Then get the code and start the app:
 
 ```bash
-git clone https://github.com/qjiangzhao/editbrowser.git
-cd editbrowser
+git clone https://github.com/qjiangzhao/genomebrowser.git EditBrowser
+cd EditBrowser
 ./EditBrowser.py
 ```
 
-On the first run `EditBrowser.py` makes a `.venv` in this folder, installs the libraries
-into it and builds the Rust helpers there (a few minutes, once). After that it starts in
-a second or two. Install Rust first if you do not have it:
+The first start takes a few minutes. The launcher makes a Python environment in
+`.venv` inside the folder, installs PySide6, numpy and pysam into it, and builds the
+Rust helpers (`editbrowser_rs`) there. Later starts take a second or two. After an
+update that changes the Rust code, the launcher builds the helpers again by itself.
+
+If the Rust build fails, the app stops and says so. Install Rust, then run
 
 ```bash
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+rust/build.sh
 ```
 
-### With conda
+and start the app again.
 
-Use an environment of its own, not conda `base`:
+Notes:
+
+- On an Apple silicon Mac, start the app with a native (arm64) Python. An Intel
+  Python running under Rosetta is much slower.
+- Windows is not supported yet: the launcher cannot build the Rust helpers there.
+
+## Start the app
+
+From the EditBrowser folder:
 
 ```bash
-conda create -y -n editbrowser python=3.12
-conda activate editbrowser
-pip install -e ".[dev]"
-rust/build.sh "$(which python)"
-python EditBrowser.py
+./EditBrowser.py                  # reopens the last tabs, or an empty window
+./EditBrowser.py genome.fa        # a genome FASTA
+./EditBrowser.py genome.rvgb      # a saved session
 ```
 
-> **Apple silicon Macs.** Build the Rust helpers for a native (arm64) Python. An Intel
-> conda Python running under Rosetta works but is much slower; `EditBrowser.py` then hands
-> over to the native `.venv` by itself.
->
-> **macOS: conda `base` crash.** Started from a conda `base` with Python 3.14 and
-> PySide6 6.11, the app quit at once with `zsh: trace trap` and no other message (it
-> mutes Qt's own messages). The Python 3.12 environment above runs normally. To see Qt's
-> messages when a start-up goes wrong:
->
-> ```bash
-> EDITBROWSER_PLAIN=1 EDITBROWSER_QUIET_QT=0 python -X faulthandler EditBrowser.py
-> ```
+On macOS you can also double-click `EditBrowser.command` in Finder.
 
-## Run
+## Open a genome and tracks
 
-From this folder, in any terminal (if the current Python lacks the libraries or the Rust
-helpers, EditBrowser starts with the `.venv` here instead):
+- **A genome**: File › Open genome… (⌘O / Ctrl+O), or drop the FASTA on the window. A
+  `.fai` index is made beside it the first time.
+- **Tracks**: File › Add tracks… or Tracks › Add track…, or drop files on the window.
+  BAM files need a `.bai` or `.csi` index; Tools › samtools can sort and index them.
+- **From the web**: File › Open genome from the web… (⇧⌘O) takes a web address of a
+  FASTA, `.2bit`, assembly hub or UCSC link, or lets you pick a genome from the Common
+  genomes cards or search all UCSC and GenArk genomes. File › Add tracks from the web…
+  (⌥⌘O) adds track files and track hubs. Only the parts you look at are downloaded.
 
-```bash
-./EditBrowser.py                  # the genome used last, or asks for a FASTA
-./EditBrowser.py genome.fa        # a reference FASTA (.fa, .fasta, .fna, gzipped too)
-./EditBrowser.py genome.rvgb      # a saved browser session
-```
+For a BAM file, right-click the track for coverage, splice junctions and read
+options. Coverage is built once and kept beside the BAM as a bigWig file.
 
-Or double-click `EditBrowser.command` in Finder. On macOS EditBrowser starts through a small
-app bundle it keeps in `.app/EditBrowser.app`, so it comes to the front at once and pinch
-zoom and menus work without a first click.
+## Move around
 
-A session (`<reference>_browser.rvgb`) sits next to the FASTA and keeps the tracks, the
-place in view and the bookmarks. Sessions made by RepeatViewer or by GenomeFlow open
-unchanged.
-
-## What you can open
-
-| Kind | Files | Notes |
-| --- | --- | --- |
-| Reference | FASTA (`.fa`, `.fasta`, `.fna`, `.gz`) | Indexed once (`.fai`) |
-| Annotation | GFF3, GTF, BED | Big files are parsed once and cached |
-| Gene models to edit | GFF3, GTF | Edited in a working copy, see below |
-| Alignments | BAM (sorted, `.bai` or `.csi`) | Read in Rust. SAM and CRAM are converted once to `<name>.sorted.bam` (EditBrowser asks first) |
-| Coverage | bigWig (`.bw`, `.bigwig`), bedGraph | Linear or log scale |
-| Variants | VCF | One row per sample |
-| Repeats | RepeatMasker `.out` / `.out.gz` | Coloured by TE class, as in RepeatViewer |
-| Other alignments | PAF, BLAST tabular | Contigs or proteins against the genome |
-
-## Moving around
-
-- Drag or scroll to move, pinch or Ctrl/Cmd + scroll to zoom, type a place
-  (`chr1:1,000-2,000`) or a gene name into the navigation bar.
-- The rail on the right has **Browse** (genome, tracks, sessions), **Bookmarks**,
-  **Display** (read layout, colours, marks on reads, how many reads to show), **Find**
-  and **Curate** (gene editor, team). Click the tab in front to fold the rail.
-- Hover anything for details; right-click a track or a read for its options.
-- **Export image** saves the view as PNG (at twice screen resolution), PDF or SVG.
-
-## Tabs and split view
-
-Every genome opens as a tab of the same window (`Csat_v2 | Ccart_v1`), each with its own
-session: tracks, place and bookmarks. The tabs, and how they were split, come back next
-time.
-
-- **Sessions** (Browse rail): click a recent session to open it in place of the genome in
-  front; middle-click opens it in a new tab; right-click offers *Open*, *Open in new
-  tab* and *Open to split window*.
-- **Split view**: View > Split into two sides (Ctrl+\\), or right-click a tab > Move to a
-  new side. The × on a tab of either side closes it and joins the two sides again.
-  View > Link navigation of the two sides makes zooming or scrolling one side take the
-  other to the same place, e.g. two assemblies side by side.
-- **Memory**: a tab hidden for 10 minutes is unloaded (its title turns grey) and loads
-  again from its session when shown. View > Unload hidden tabs frees them at once.
-
-## Deep BAM files and the Rust helpers
-
-Reading BAM files is done in Rust (`rust/`, Python module `editbrowser_rs`): reading and
-sampling the reads (BGZF inflated in parallel), laying them out in rows, finding
-mismatches, building the coverage bigWig and painting the read bars. So even BAM files
-of more than 10,000x depth scroll smoothly. EditBrowser does not start without the helpers;
-there is no slower Python copy.
-
-What to expect:
-
-- **Coverage first.** "Show coverage" builds `<bam stem>_rv.bw` beside the BAM once (and
-  `<bam stem>_rv.junctions.bed` for RNA-seq), so coverage shows at every zoom.
-- **Reads where they fit.** Reads are drawn up to a width and a read count you set in
-  Display (*Reads up to*, *Max reads*); wider than that, the track says so and shows
-  coverage only.
-- **Marks on reads.** Mismatches, insertions and gaps (deletions and splices) show at any
-  zoom, with sizes set in Display > Marks on reads.
-
-Build or rebuild the helpers by hand:
-
-```bash
-rust/build.sh                    # into this folder's .venv (needs https://rustup.rs)
-rust/build.sh /path/to/python    # into another Python
-```
-
-Run it again after changing `rust/src`; `EditBrowser.py` also rebuilds them when the Python
-side needs a newer version. More in [rust/README.md](rust/README.md).
+- Scroll or pinch to zoom at the mouse. Swipe sideways, or hold Alt (⌥) and scroll, to
+  move along the sequence. Double-click to zoom in.
+- Type a position (`chr1:10,000-20,000`) or a gene name in the position box at the top.
+- Drag on the ruler to mark a region; press S to zoom to it, B to bookmark it.
+- The side panel on the right has tabs for Browse (genome, tracks, sessions),
+  Bookmarks, Display (read layout, colours, marks on reads), Find (names and sequence),
+  Curate and Team. ⌘1 to ⌘6 switch between them.
+- Hover anything for details. Right-click a track, read or feature for its options.
 
 ## Edit gene models
 
-Adding a GFF3 or GTF asks whether to also open it for editing (or right-click the track:
-**Edit gene models**). A working copy (`<name>.gb_curated.gff3`; older copies `<name>.curated.gff3`) opens as a new track under
-the original, which stays as it is to compare with: forward genes are amber, reverse genes
-blue. The **Gene editor** in the Curate rail shows the selected transcript, its checks,
-evidence, exons and history, and a list of every transcript with its status.
+1. Add a GFF3 or GTF file and choose **View and edit** (or right-click its track ›
+   Edit gene models). A copy, `<name>.gb_curated.gff3`, opens as a new track under the
+   original. All edits go to this copy.
+2. Load the evidence: RNA-seq and long-read BAM files, protein alignments, other gene
+   predictions.
+3. Click a transcript. The Curate tab shows its name, status and any problems, and a
+   list of the genes with problems.
+4. Fix the model:
+   - Alt+drag (⌥+drag) an exon edge. It snaps to read and annotation edges nearby;
+     add Shift for a free drag.
+   - Right-click the transcript for exon, CDS and transcript actions.
+   - Right-click a read or a feature on another track to start a new gene from it,
+     add it as an isoform, or give its ends to the selected exon.
+   - Double-click a suggested fix, a predicted isoform or another track's model on the
+     Curate card to apply it.
+5. Approve the gene (⌥A) and go to the next one (⌥J).
 
-### How to curate a gene
+⌘Z / Ctrl+Z undoes, step by step. Curation › Show history models shows every earlier
+version of a gene, and any of them can be restored. ⌘S / Ctrl+S saves the copy; it is
+also saved when the track or window closes. Genes you did not touch are written back
+unchanged.
 
-1. Load the evidence next to the annotation: RNA-seq BAM, long reads, protein or other
-   gene predictions (GFF3 / BED / PAF).
-2. Click the transcript. The panel lists what looks wrong (splice sites that are not
-   GT-AG / GC-AG / AT-AC, a CDS that is not a whole number of codons, no ATG, no stop, a
-   stop inside), and how well it agrees with the evidence: introns seen in reads, exon
-   edges shared with the other tracks.
-3. Fix the structure. **Suggested fixes** come from the reads: an intron no read shows,
-   moved to where the reads splice, or an isoform for a well supported intron no
-   transcript uses. Double-click one to apply it. Otherwise:
-   - **Alt + drag** (Option on a Mac, or Cmd / Ctrl) an exon edge. It snaps to evidence
-     edges nearby (hold Shift as well for a free drag).
-   - Right-click a read or feature on another track: new gene, add as isoform, or have the
-     selected exon take its 5′ end, 3′ end or both ends.
-   - Right-click the transcript: Exon (add, delete, split, merge), CDS (predict the
-     longest ORF, start / end here, remove), Transcript, Change annotation type, Copy
-     sequence.
-4. Check the protein (Copy sequence > Protein) against a database when in doubt.
-5. Record it: **Information editor** (Alt+E) for name, symbol, description, status,
-   comments, cross-references and GO terms. Then **Approve and next** (Alt+A).
+## Check genes
 
-Undo goes back step by step; the gene's **History** reverts it to any earlier version.
+The Curate tab lists the genes with problems. The checks cover:
 
-| Keys | |
-| --- | --- |
-| Cmd/Ctrl+Z, Alt+Z, Shift+Cmd/Ctrl+Z | Undo, redo |
-| Cmd/Ctrl+S | Save the curated GFF3 |
-| [ ] and { } | Previous / next exon edge, previous / next transcript |
-| Alt+J, Alt+Shift+J, Alt+K | Next gene, previous gene, next gene to look at |
-| Alt+A, Alt+E | Approve and next, Information editor |
-| Alt+G, Alt+N, Alt+C | New gene, new transcript, copy transcript |
-| Alt+R, Del | Rename, delete transcript |
-| Alt+X, Alt+D, Alt+I, Alt+P | Add exon, delete exon, split exon, predict CDS |
+- splice sites other than GT-AG, GC-AG and AT-AC, a CDS that is not a whole number of
+  codons, a missing start or stop codon, a stop codon inside the CDS;
+- introns and exon edges that the reads do not support, and isoforms the reads show
+  but the gene lacks;
+- disagreement with aligned proteins of related species (align them with miniprot and
+  add the GFF as a track);
+- protein domains lost by an edit (Curation › Export › Export proteins…, run
+  InterProScan, then Curation › Show domains from InterProScan…);
+- BUSCO genes that are fragmented, duplicated or missing (Tools › BUSCO…).
 
-The curated file is saved when the window closes or the track is removed. Genes you did
-not touch are written back line for line. Every edit is also added to
-a table in `<name>.gb_curated.gff3_history_db.sqlite`, so unsaved edits come back after a crash and undo reaches
-past a save or a restart. Features EditBrowser writes carry `EditBrowser` in the GFF3 source
-column (files written before the renames say `GenomeBrowser` or `GenomeFlow`; all read the same).
+Help › Gene checks explains each warning.
 
 ## Curate as a team
 
-EditBrowser keeps every version of a curated annotation with **genome_vcs**, a version
-control engine made for gene models (no git, no server, no account; see
-`genome_vcs/SPEC.md`). Its history lives in `<file>_history_db.sqlite` (formerly `<file>.gvcs`, renamed when opened) beside the annotation, and the
-team shares one more copy in a folder everyone reaches (a network drive, Dropbox, even a
-USB stick).
+Team curation needs only a folder that everyone can reach, such as Dropbox, a network
+drive or a shared disk. There is no server and there are no passwords; the team works
+on trust.
 
-- Trust-based: no passwords. Each curator works under a name a manager gives out; a
-  manager is a curator who can also give out names and confirm genes.
-- Curators take blocks of genes themselves (the manager sets the block size, e.g. 300
-  genes). Anyone may change any gene; a change in someone else's block asks for a short
-  note.
-- **Sync** shares your work and gets everyone else's, gene by gene. When two curators
-  changed a gene differently, both versions are kept ("Two versions") until the two of
-  them settle it; a manager has the last word.
-- History models on the track show who changed what, and any version can be restored.
+1. One person opens the annotation for editing, then in the Team tab chooses **Start a
+   team project…**: their name, the block size and the shared folder. This person is
+   the manager and gives out the curators' names.
+2. Each curator chooses **Join a team…**, picks their name and their own local folder.
+   Every member needs their own local folder, also on a shared computer.
+3. Curators take blocks of genes for themselves and edit as usual. Anyone may change
+   any gene.
+4. **Sync** sends your changes and gets everyone else's. Genes and progress move only
+   when you Sync. When two people changed the same part of a gene differently, both
+   versions are kept as two transcripts until one is chosen.
+5. The manager confirms genes, and can restore the whole team to an earlier save
+   point from History.
 
-## Files EditBrowser writes
+Help › Manual › Q&A: team gene curation answers the common questions.
 
-All beside the data, never inside the EditBrowser folder:
+## Sessions
 
-| File | Made by |
+A session keeps the tracks, the place in view and the bookmarks. One is saved
+automatically beside the genome. File › Save Session… saves a named copy
+(`.rvgb`), and the Sessions list in the Browse tab reopens it.
+
+## Help inside the app
+
+- Help › Manual: how to do things, topic by topic.
+- Help › Shortcuts (⌘/ or Ctrl+/): every key and mouse shortcut.
+- Help › Gene checks: what each check means.
+- Help › Colour and symbol scheme: what the colours and marks on tracks mean.
+
+The Display tab › Colours offers a colour-blind safe scheme. Settings (⌘,) has light and dark
+themes.
+
+## Files the app writes
+
+Beside your data, never inside the original files:
+
+| File | When |
 | --- | --- |
-| `<reference>_browser.rvgb` | the browser session (tracks, place, bookmarks) |
-| `<reference>.fai` | indexing the reference |
-| `<name>.sorted.bam`, `.bai` | converting a SAM or CRAM (asked first) |
-| `<bam stem>_rv.bw` | Show coverage on a BAM |
-| `<bam stem>_rv.junctions.bed` | Show coverage on an RNA-seq BAM |
-| `<name>.gb_curated.gff3` (old: `.curated.gff3`) | Edit gene models |
-| `<file>_history_db.sqlite`, `<team>_team_history_db.sqlite` (old: `.gvcs`, `.team.gvcs`) | version history and team curation |
-| `<bam stem>_<chrom>_<start>-<end>_insertions.fa` | Extract insertion sequences |
+| `<genome>.fai` | opening a FASTA |
+| `<genome>_browser.rvgb` | the session of a genome |
+| `<bam>_rv.bw`, `<bam>_rv.junctions.bed` | coverage and splice junctions of a BAM |
+| `<name>.sorted.bam` and its index | converting SAM or CRAM |
+| `<name>.gb_curated.gff3` | the edit copy of an annotation |
+| `<name>.gb_curated.gff3_history_db.sqlite` | the edit history of that copy |
+| `<team>_team_history_db.sqlite` | the team's shared file, in the shared folder |
 
-Parsed annotation caches go to the user cache folder (`~/Library/Caches/EditBrowser` on
-macOS, `~/.cache/editbrowser` on Linux, `%LOCALAPPDATA%\EditBrowser\Cache` on Windows).
+Keep an edit copy and its history file together when you move them.
 
-## Settings and environment variables
-
-Window layout, recent sessions, Display choices and team names are kept in the Qt
-settings of the app (on macOS `~/Library/Preferences/com.tetrimmer.EditBrowser.plist`).
-
-| Variable | Default | Effect |
-| --- | --- | --- |
-| `EDITBROWSER_PLAIN=1` | off | macOS: start in the terminal instead of through the app bundle |
-| `EDITBROWSER_QUIET_QT=0` | 1 | Show Qt's own messages |
-| `EDITBROWSER_READ_WORKERS` | 5 | Threads that decode reads (3 is a good choice on most Macs) |
-| `EDITBROWSER_CACHE_DIR` | user cache folder | Where parsed annotations are cached |
-| `EDITBROWSER_GPU_RECTS=1` | off | Experimental GPU drawing of read rectangles |
-
-The old `GENOMEBROWSER_…` and `GENOMEFLOW_…` names still work.
-
-## Coming from GenomeBrowser or GenomeFlow
-
-EditBrowser was called GenomeBrowser until December 2026, and GenomeFlow before November
-2026. Nothing you made with them needs to be converted:
-
-- **Settings**: the first time EditBrowser starts, it copies your GenomeBrowser settings
-  (or, without those, your GenomeFlow settings: recent sessions, open tabs, Display
-  choices, team name) into its own. The old settings are left in place.
-- **Folders**: `Documents/GenomeBrowser/Online sessions`, `Documents/GenomeBrowser teams`
-  and the GenomeBrowser web cache keep being used until an EditBrowser one exists.
-- **Sessions** (`.rvgb`), curated GFF3 files, journals, `_history_db.sqlite` histories, team folders,
-  coverage bigWigs and junction BED files all open as before.
-- **Environment variables**: `GENOMEBROWSER_…` and `GENOMEFLOW_…` names are still read when
-  the `EDITBROWSER_…` one is not set.
-- **Rust helpers**: the module is now `editbrowser_rs`. `EditBrowser.py` builds it into the
-  `.venv` on the first start after the rename (Rust must be installed). The old modules
-  can be removed with `.venv/bin/pip uninstall genomebrowser genomebrowser_rs genomeflow_rs`.
-- **Code**: the Python package is now `editbrowser` (`from editbrowser.widgets import …`). The
-  launcher is `EditBrowser.py`, the console command `editbrowser`.
-
-## Project layout
+## For developers
 
 ```
-EditBrowser.py            launcher: picks a working Python, builds the Rust helpers, starts the app
-EditBrowser.command       double-click launcher for macOS Finder
-editbrowser/
-  app.py               QApplication, window manager, opening files
-  cli.py               command line (`editbrowser [genome.fa | session.rvgb]`)
-  backends/            files and data, no drawing
-    genome_tracks.py   every track type, BAM reading through editbrowser_rs, sessions
-    gene_models.py     GFF3/GTF gene models, edits, checks, journal
-    gff_features.py    annotation parsing and feature colours
-    bigwig_io.py       bigWig reader and writer
-    rvmap.py           RepeatViewer .rvmap reader
-    te_classes.py      TE classes and colours shared with RepeatViewer
-    samtools_cli.py    SAM/CRAM to sorted BAM
-    parse_cache.py     cache of parsed annotation files
-  widgets/             the window
-    genome_browser_window.py  tabs, split view, menus
-    contig_view.py     the browser view (from RepeatViewer's contig view)
-    genome_tracks_view.py     drawing the tracks
-    genome_navigator.py       the right-hand rail
-    gene_editor.py, gene_review.py, team_ui.py   curation
-  ui/                  theme, platform helpers, GPU drawing
-genome_vcs/            version control for gene models (no Qt; see SPEC.md)
-rust/                  editbrowser_rs: BAM reading, coverage, row packing, painting
-tests/                 pytest suite
+EditBrowser.py        launcher: sets up .venv, builds the Rust helpers, starts the app
+editbrowser/          the app (PySide6): backends/ reads files, widgets/ draws
+genome_vcs/           version history and merging of gene models (see SPEC.md)
+rust/                 editbrowser_rs: BAM reading, coverage, read layout and drawing
+tests/                pytest suite
 ```
 
-## Test
+Run the tests with the project's environment:
 
 ```bash
 .venv/bin/pip install -e ".[dev]"
-.venv/bin/pytest
+QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests
 ```
 
-The GUI tests need a display or Qt's offscreen platform
-(`QT_QPA_PLATFORM=offscreen pytest`); on a headless Linux server Qt also needs the system
-EGL/OpenGL libraries (e.g. `libegl1`).
-
-## Credits
-
-EditBrowser is written by Jiangzhao Qian and [Abdullah EI-nagish](https://github.com/aelnagish). It grew out of the rvmap (Map to Reference) module
-and contig view of [RepeatViewer](https://github.com/qjiangzhao/RepeatViewer).
+Rebuild the Rust helpers after changing `rust/src` with `rust/build.sh`. More in
+[rust/README.md](rust/README.md).

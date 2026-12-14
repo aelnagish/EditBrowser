@@ -64,6 +64,7 @@ MOUSE_WORDS = {
 # (section, when it works, [(what it does, (shortcut, …)), …])
 SHORTCUTS: list[tuple[str, str, list[tuple[str, tuple[str, ...]]]]] = [
     ("Files and window", "Anywhere in the window", [
+        ("New tab", ("Ctrl+T",)),
         ("Open genome…", ("std:Open",)),
         ("Open genome from the web… (FASTA, 2bit, assembly hub, UCSC link)",
          ("Ctrl+Shift+O",)),
@@ -71,23 +72,31 @@ SHORTCUTS: list[tuple[str, str, list[tuple[str, tuple[str, ...]]]]] = [
         ("Open web addresses you copied (not in a text box)", ("std:Paste",)),
         ("Save session as…", ("std:SaveAs",)),
         ("Export image…", ("Ctrl+Shift+E",)),
-        ("Close tab", ("Ctrl+Shift+W",)),
-        ("Close window", ("std:Close",)),
+        ("Close tab (the last tab closes the window)", ("std:Close",)),
+        ("Close window", ("Ctrl+Shift+W",)),
         ("Split into two sides", ("Ctrl+\\",)),
         ("Keyboard shortcuts (this window)", ("Ctrl+/",)),
-        ("Settings (theme and background)", ("Ctrl+,",)),
+        ("Settings (theme, scroll wait, memory)", ("Ctrl+,",)),
     ]),
     ("Side panel", "Anywhere in the window", [
         ("Browse tab", ("Ctrl+1",)),
         ("Bookmarks tab", ("Ctrl+2",)),
-        ("Display tab", ("Ctrl+3",)),
-        ("Find tab", ("Ctrl+4",)),
-        ("Curate tab", ("Ctrl+5",)),
-        ("Team tab", ("Ctrl+6",)),
-        ("Online tab (a genome opened from the web)", ("Ctrl+7",)),
+        ("Curate tab", ("Ctrl+3",)),
+        ("Team tab", ("Ctrl+4",)),
+        ("Find tab", ("Ctrl+5",)),
+        ("Display tab", ("Ctrl+6",)),
+        ("Sessions tab", ("Ctrl+7",)),
+        ("Hide or show the side panel", ("Ctrl+0",)),
         ("Fold the panel to its tabs, or open it (the tab in front, or its key)",
          ("Click",)),
         ("Next or previous tab (over the tabs)", ("Wheel",)),
+    ]),
+    ("Find and go to", "Anywhere in the window", [
+        ("Find a gene, ID or note (the Find tab)", ("Ctrl+F",)),
+        ("Find a sequence of bases", ("Ctrl+Shift+F",)),
+        ("Go to a position, range or gene (the position box)", ("Ctrl+L",)),
+        ("Zoom in", ("std:ZoomIn", "Ctrl+=")),
+        ("Zoom out", ("std:ZoomOut",)),
     ]),
     ("Moving around", "Over the tracks", [
         ("Zoom in and out at the mouse", ("Wheel", "Pinch")),
@@ -1251,7 +1260,7 @@ class GeneChecksWindow(HelpWindow):
              "Two different proteins each cover a separate part of the CDS: the model "
              "may be two genes joined."),
             ("problem", "Protein domain Protein kinase (PF00069) lost or changed",
-             "With domains shown from InterProScan (Curation menu): the protein "
+             "With domains shown from InterProScan (Curate menu): the protein "
              "had this domain when InterProScan read it, and after the edits it is no "
              "longer in the protein, at any place."),
             ("problem", "Signal peptide lost: no longer at the start of the protein",
@@ -1354,7 +1363,7 @@ MANUAL = [
          "Hover a △ row: the isoform shows on the track under the gene. A double "
          "click adds it to the gene as a new transcript."),
         ("4. Or open the window",
-         "Curation › Gene › Predict isoform from reads… (⌥⇧I), or right-click the transcript. "
+         "Curate › Gene › Predict isoform from reads… (⌥⇧I), or right-click the transcript. "
          "Tick the BAMs to read under Reads from; the list is worked out again."),
         ("5. Read the table",
          "Change says how each isoform differs from the closest transcript (Help › "
@@ -1420,10 +1429,10 @@ MANUAL = [
          "the gene as a new isoform (exons = its CDS parts), to compare with yours. "
          "Undo takes either back."),
         ("6. Protein domains",
-         "Curation › Export › Export proteins… writes every transcript's protein. Run "
+         "Curate › Export › Export proteins… writes every transcript's protein. Run "
          "InterProScan on it (interproscan.sh -i proteins.fa -f tsv -appl "
          "Pfam,Phobius; Phobius or SignalP adds signal peptides), then "
-         "Curation › Show domains from InterProScan…: the domains show as a "
+         "Curate › Show domains from InterProScan…: the domains show as a "
          "track over the exons, and while it is open an edit that loses a domain "
          "gets a ✕ \"Protein domain … lost or changed\"."),
         ("7. BUSCO",
@@ -1467,7 +1476,7 @@ MANUAL = [
          "as 'No gene here yet', to add. Protein or transcriptome mode (no genome "
          "positions): you choose the annotation the IDs belong to (a GFF, GTF or BED "
          "track), each listed with how many match; each BUSCO gene goes on the transcript or gene with that ID "
-         "(run BUSCO on Curation › Export › Export proteins…). The window, the ✕ checks and the track then follow BUSCO's own "
+         "(run BUSCO on Curate › Export › Export proteins…). The window, the ✕ checks and the track then follow BUSCO's own "
          "calls, and an edited gene is searched again with the lineage."),
     ]),
     ("Files the gene editor makes", "Beside the annotation you edit", [
@@ -1512,10 +1521,10 @@ MANUAL = [
          "First, the Sync window shows a red warning when more than 20 genes are "
          "deleted, and deleting more than 20 asks first; confirmed genes can only "
          "be deleted by a manager. If it was synced anyway: the member can use "
-         "Curation › Undo last Sync right after it, before editing again. Later, a "
+         "Team › Undo last Sync right after it, before editing again. Later, a "
          "manager opens History, picks the save point before that Sync and "
          "restores the whole team to it. A single gene can be brought back with "
-         "Curation › Show history models: right-click an earlier version, Restore "
+         "Curate › Show history models: right-click an earlier version, Restore "
          "this version."),
         ("Are my edits shared before I approve them?",
          "Yes. Sync shares every change, approved or not, with its status. Nothing "
@@ -1534,7 +1543,7 @@ MANUAL = [
          "warning once per block; your name stays on the change. In a block nobody "
          "has, you are asked whether to take it."),
         ("How do I see who changed a gene?",
-         "Hover the gene for its curator and approval; Curation › History of this "
+         "Hover the gene for its curator and approval; Curate › History of this "
          "gene lists each change in detail (exons, CDS, status), who and when; the Curation report shows every change with "
          "pictures before and after."),
         ("How do I read the lines in History?",
@@ -1600,7 +1609,7 @@ MANUAL = [
          "file you edited alone stays where it was, unchanged from then on."),
         ("Two people on one computer?",
          "Each member needs their own local folder, even on the same computer. Use "
-         "Curation › Team › Switch member…: it asks twice and logs the switch, and it "
+         "Team › Switch member…: it asks twice and logs the switch, and it "
          "asks for that member's own folder the first time (an empty folder that "
          "already exists)."),
     ]),
@@ -1628,7 +1637,7 @@ MANUAL = [
         ("6. Remove",
          "View › Remove synteny ribbons, or go back to one side."),
     ]),
-    ("Show a genome alignment (MAF)", "Tracks › Add track…, a .maf file", [
+    ("Show a genome alignment (MAF)", "Tracks › Add tracks…, a .maf file", [
         ("1. The file",
          "A multiple or pairwise genome alignment in MAF, from UCSC (Multiz), LAST "
          "(lastal, then maf-convert if needed) or Cactus (hal2maf). Plain, gzip or "
@@ -1680,7 +1689,7 @@ MANUAL.append(("Open files from the web", "File › Open genome from the web… 
      "your own SVG or PNG picture); the + card adds a genome, filled in from the "
      "address you typed. Restore the original list goes back to the list the app "
      "came with. "
-     "File › Available online genomes… (or Browse all genomes… beside Common "
+     "File › Browse online genomes… (or Browse all genomes… beside Common "
      "genomes) lists every genome UCSC offers (its own browser genomes and about "
      "55,000 GenArk assemblies) and the new Ensembl's genomes (about 25,000 "
      "assemblies with an Ensembl, RefSeq or community gene set), fetched once and "
@@ -1697,13 +1706,13 @@ MANUAL.append(("Open files from the web", "File › Open genome from the web… 
      "collections VGP, CCGP, HPRC, BRC and Global human references, Legacy (older "
      "NCBI assemblies), Ensembl, Favourites): click ☆ "
      "to keep a genome under Favourites, right-click to make it a Common genomes "
-     "card. Tracks › Available online tracks… lists every track UCSC has for the UCSC or "
+     "card. Tracks › Browse online tracks… lists every track UCSC has for the UCSC or "
      "GenArk genome in front, by group, with the shown ones ticked: tick to show, "
      "untick to hide. A track read from the web says \"Online\" under its name; "
      "right-click it and choose Download to this computer… to keep the whole file "
      "(and its index) in a folder: the track then reads that copy. "
-     "The same list is the Online tab of the side panel (⌘7), "
-     "which shows only while the genome in front was opened from the web: ticking "
+     "The same list is the Online tracks section of the Browse tab (⌘1), "
+     "for a genome opened from the web or linked to one: ticking "
      "a track there shows it at once, unticking hides it. "
      "Add tracks takes several addresses at once: "
      "paste many (one per line, or separated by spaces or commas) or select several "
@@ -1816,14 +1825,33 @@ MANUAL.append(
          "chr:start-end (a tick shows it was copied). Paste it in another program, "
          "or in the position box of another window."),
         ("Export image (⇧⌘E)",
-         "The picture: saves the view as PNG, PDF or SVG, like File › Export Image…."),
+         "The picture: saves the view as PNG, PDF or SVG, like File › Export image…."),
         ("A narrow window", "When the side is narrow the buttons hide from the right; "
          "widen it to bring them back."),
     ]))
 
 
 MANUAL.append(
-    ("Dark mode and background", "Settings (⌘,), in the EditBrowser menu on macOS", [
+    ("Menus and side panel", "Where each command lives", [
+        ("The menu bar", "Every command is in a menu, with its key beside it: File, Edit, "
+         "View, Tracks, Bookmarks, Curate, Team, Tools and Help."),
+        ("The side panel", "Each tab has a menu of the same name: Browse goes with File "
+         "and Tracks, Bookmarks with Bookmarks, Display with View › Display, Find with "
+         "Edit › Find gene… (⌘F), Curate with Curate, Team with Team and Sessions with "
+         "the session commands in File. ⌘1 to ⌘7 open "
+         "the tabs; ⌘0 hides or shows the panel."),
+        ("Right-click", "A right-click shows the commands for what you clicked, with the "
+         "same names as in the menus."),
+        ("Settings", "Settings (⌘,) holds what you set once for every genome: the theme "
+         "and background (the theme is also on the Display tab), the read settings "
+         "(Scroll wait, and Reads up to, Max reads and the sizes for marks on reads, "
+         "which the Display tab shows too) and unloading hidden tabs."),
+    ]))
+
+
+MANUAL.append(
+    ("Dark mode and background", "Settings (⌘,), in the EditBrowser menu on macOS; "
+     "also View › Appearance", [
         ("Theme", "Same as system follows macOS or Windows, also when it changes; "
          "Light and Dark keep one look."),
         ("Background",
@@ -1864,6 +1892,62 @@ class ManualWindow(HelpWindow):
         self.finish()
         self.resize(880, 680)
 
+
+MANUAL.append(
+    ("Sessions and IGV", "File › Save session as…, Open session…, and the Sessions tab", [
+        ("Saved in IGV's format",
+         "A session whose genome is a file on this computer is saved as an IGV "
+         "session (.xml), which IGV opens with File › Open Session… or by drag and "
+         "drop. Older .rvgb sessions still open, and are written in the same IGV "
+         "format when saved. Files in the session's folder are written relative to "
+         "it, so IGV still finds them when the folder is moved."),
+        ("What IGV shows",
+         "The genome, the place in view, and the tracks IGV can read from this "
+         "computer: GFF, GTF, BED, VCF, BAM and CRAM with their index, bigWig, "
+         "bedGraph, bigBed and peak files, with their names, order, colours, heights, "
+         "display mode, data range and shown or hidden. Bookmarks become IGV regions "
+         "of interest."),
+        ("What only EditBrowser shows",
+         "Files from the web, missing files, BAM files without an index, and formats "
+         "IGV cannot read (RepeatMasker .out, MAF, PAF, BLAST tables, methylation "
+         "calls, GenBank) are left out of the IGV part, so IGV opens the session "
+         "without an error. They are kept with bookmark notes, recent places and all "
+         "EditBrowser track settings in a part of the file that IGV skips."),
+        ("Opening IGV sessions",
+         "File › Open session… and the Sessions tab also open sessions IGV saved (.xml). "
+         "EditBrowser shows the genome, the place, the tracks it can read, their "
+         "names, colours, heights, display mode and data range, and IGV's regions of "
+         "interest as bookmarks. An IGV genome name such as hg38, or a GenArk "
+         "accession, opens from UCSC. What EditBrowser cannot show (for example "
+         ".seg or .tdf files) stays in the file for IGV when EditBrowser saves it."),
+        ("UCSC sessions",
+         "File › Open session… also opens a UCSC session saved to a file (UCSC: My Data › "
+         "My Sessions › Save settings to a local file): its genome, place and tracks "
+         "open from the web, as with File › Open genome from the web…."),
+        ("Online sessions",
+         "A session whose genome is a web address is still saved as before (.rvgb); "
+         "IGV cannot open it."),
+    ]))
+
+
+MANUAL.append(
+    ("Pictures of many regions", "File › Batch snapshots…, or Bookmarks › Pictures of "
+     "all bookmarks…", [
+        ("The list", "One region per line: a position (chr1:120,000-135,000, with a name "
+         "after it if you like), a gene name, or lines of a BED file. From BED file, "
+         "Bookmarks and Selected genes (the genes selected in the Curate list) add "
+         "regions to it."),
+        ("What is saved", "For each region the view goes there, waits until the reads "
+         "and other tracks have loaded, and saves it as File › Export image… does: "
+         "PNG, PDF or SVG, every track at full height. Files are numbered in list "
+         "order (001_GeneA.png). The view goes back to where it was at the end."),
+        ("A page of all pictures", "Tick Also make a page to get index.html in the same "
+         "folder: open it in a web browser to flip through the pictures, or send the "
+         "folder to a colleague who has no EditBrowser."),
+        ("Tips", "The pictures have the width of the window and the tracks you show, so "
+         "set those first. Around each region adds room on both sides. Stop ends the "
+         "run; the pictures saved so far stay."),
+    ]))
 
 def show_manual(owner: QWidget) -> ManualWindow:
     """Open the Manual (one at a time)."""

@@ -380,6 +380,23 @@ def _ucsc_settings_file(line: str) -> Path | None:
         return None
 
 
+def is_ucsc_session_file(path) -> bool:
+    """A UCSC session saved to this computer (My Sessions › Save settings to a
+    local file)."""
+    return _ucsc_settings_file(str(path)) is not None
+
+
+def open_ucsc_session_file(parent: QWidget | None, path) -> None:
+    """Open Session… (or a dropped file) on a UCSC session file: its genome, place
+    and tracks, as Open genome from the web does with it."""
+    win = _window_of(parent)
+    line = str(Path(path))
+    current = _current_genome_name(win)
+    run_with_progress(win or parent, _title(GENOME), "Reading the UCSC session",
+                      lambda p, c: resolve([line], current, p, c, GENOME),
+                      lambda plan, err: _after_resolve(win or parent, plan, err))
+
+
 USE_SESSION = "This is a UCSC session: open it with File › Open genome from the web…."
 SKIPPED_NOTE = ("These tracks of the UCSC session could not come over (they are kept "
                 "only in UCSC's own database, or are not data files):")
@@ -488,7 +505,7 @@ class OpenFromWebDialog(Dialog):
             self.picked = None
             self.finder = None
             head = self.heading("Common genomes")
-            # every UCSC and GenArk genome: the Available online genomes window (qian
+            # every UCSC and GenArk genome: the Browse online genomes window (qian
             # 2026-12-09: no search box here)
             # a grey button under the cards (qian 2026-12-11)
             from editbrowser.widgets.dialogs import footer_button
@@ -496,7 +513,7 @@ class OpenFromWebDialog(Dialog):
             browse = footer_button("Browse all genomes…", self, getattr(self, "c", None))
             browse.setAttribute(Qt.WidgetAttribute.WA_LayoutUsesWidgetRect)
             browse.setToolTip("All UCSC, GenArk and VGP genomes, by group, with "
-                              "favourites (File › Available online genomes…)")
+                              "favourites (File › Browse online genomes…)")
             browse.clicked.connect(self._browse_all)
             self.tiles = GenomeTiles(self, address=lambda: self.edit.text())
             # heading row: Common genomes, Edit list right after it (qian 2026-12-11)
@@ -1075,7 +1092,7 @@ def _step(progress, text: str, lo: float, hi: float):
 
 def _card_with_tracks(common, progress, cancel) -> Plan:
     """A Common genomes card of a UCSC or GenArk genome, opened as one picked under
-    Available online genomes (qian 2026-12-09): every track UCSC has for it is
+    Browse online genomes (qian 2026-12-09): every track UCSC has for it is
     offered, the card's own tracks ticked."""
     from editbrowser.backends import genome_catalog as gc
     from editbrowser.widgets.common_genomes import plan_for
@@ -1113,7 +1130,7 @@ def open_found(win, entry) -> None:
 
 
 def available_genomes(parent: QWidget | None) -> None:
-    """File › Available online genomes…: the table of every UCSC and GenArk genome."""
+    """File › Browse online genomes…: the table of every UCSC and GenArk genome."""
     try:
         from editbrowser.widgets.genome_finder import AvailableGenomesDialog
 
@@ -1122,7 +1139,7 @@ def available_genomes(parent: QWidget | None) -> None:
         if d.exec() == Dialog.DialogCode.Accepted and d.picked is not None:
             open_found(win or parent, d.picked)
     except Exception as exc:  # noqa: BLE001 - a Qt slot must not raise
-        QMessageBox.warning(parent, "Available online genomes", f"Something went wrong.\n\n{exc}")
+        QMessageBox.warning(parent, "Browse online genomes", f"Something went wrong.\n\n{exc}")
 
 
 def genome_web_url(win) -> str:
@@ -1155,7 +1172,7 @@ def _shown_urls(panel) -> dict[str, int]:
 
 
 def available_tracks(parent: QWidget | None) -> None:
-    """Tracks › Available online tracks…: every track UCSC has for the genome in front (a
+    """Tracks › Browse online tracks…: every track UCSC has for the genome in front (a
     UCSC or GenArk genome), grouped; ticked ones are shown, unticking hides them."""
     from editbrowser.backends import genome_catalog as gc
 
@@ -1163,20 +1180,20 @@ def available_tracks(parent: QWidget | None) -> None:
     try:
         url = genome_web_url(win) or _linked_url(win)
         if gc.genome_source(url) is None:
-            QMessageBox.information(win or parent, "Available online tracks",
-                                    "Available online tracks lists UCSC's tracks for a UCSC or "
+            QMessageBox.information(win or parent, "Browse online tracks",
+                                    "Browse online tracks lists UCSC's tracks for a UCSC or "
                                     "GenArk genome. Link this genome file to its "
                                     "assembly first: Tracks › Link to an online "
                                     "genome….")
             return
-        got, err = run_and_wait(win or parent, "Available online tracks", "Reading the list of "
+        got, err = run_and_wait(win or parent, "Browse online tracks", "Reading the list of "
                                 "tracks", lambda p, c: gc.tracks_for(
                                     url, cancel=c,
                                     progress=_step(p, "Reading the list of tracks",
                                                    0.05, 0.95)))
         if err or not got:
             if err != "Cancelled.":
-                QMessageBox.warning(win or parent, "Available online tracks",
+                QMessageBox.warning(win or parent, "Browse online tracks",
                                     f"Could not read the list of tracks.\n\n{err}")
             return
         hub, g = got
@@ -1185,7 +1202,7 @@ def available_tracks(parent: QWidget | None) -> None:
         offered = {t.url for t in g.data_tracks()}
         ticked = {u for u in shown if u in offered}
         d = HubTracksDialog(win, hub, g, genome_open=True, mode=TRACKS, ticked=ticked,
-                            title="Available online tracks", action="Show")
+                            title="Browse online tracks", action="Show")
         if d.exec() != Dialog.DialogCode.Accepted:
             return
         want = {t.url: t for t in d.chosen()}
@@ -1196,7 +1213,7 @@ def available_tracks(parent: QWidget | None) -> None:
         if new:
             _add_tracks(win, new)
     except Exception as exc:  # noqa: BLE001 - a Qt slot must not raise
-        QMessageBox.warning(win or parent, "Available online tracks",
+        QMessageBox.warning(win or parent, "Browse online tracks",
                             f"Something went wrong.\n\n{exc}")
 
 
@@ -1558,7 +1575,7 @@ def add_file_menu_action(win, menu, shortcut: bool = True):
     second.setToolTip("Track files, track hubs or UCSC links with hubs, by web address, "
                       "for the genome in front")
     second.setEnabled(bool(_current_genome_name(win)))
-    third = menu.addAction("Available online genomes…", lambda: available_genomes(win))
+    third = menu.addAction("Browse online genomes…", lambda: available_genomes(win))
     third.setToolTip("Every genome of the UCSC Genome Browser and its GenArk "
                      "collection, by group, with favourites")
     if shortcut:
@@ -1568,10 +1585,10 @@ def add_file_menu_action(win, menu, shortcut: bool = True):
 
 
 def add_tracks_menu_action(panel, menu) -> None:
-    """Tracks › Add tracks from the web…, Available online tracks… and Link to an online
+    """Tracks › Add tracks from the web…, Browse online tracks… and Link to an online
     genome…"""
     menu.addAction("Add tracks from the web…", lambda: add_tracks_from_web(panel))
-    act = menu.addAction("Available online tracks…", lambda: available_tracks(panel))
+    act = menu.addAction("Browse online tracks…", lambda: available_tracks(panel))
     act.setToolTip("Every track UCSC has for this genome (a UCSC or GenArk genome, "
                    "or a genome file linked to one), by group: tick to show, untick "
                    "to hide")
@@ -1590,7 +1607,7 @@ def add_tracks_menu_action(panel, menu) -> None:
                             "same species. Its sequence names are paired with the "
                             "assembly's, and the assembly's online tracks (genes, "
                             "repeats, conservation and more) can then be shown on your "
-                            "genome from Available online tracks and the Online tab")
+                            "genome from Browse online tracks and the Online tracks section")
     except Exception:  # noqa: BLE001
         pass
 
@@ -1610,7 +1627,7 @@ def _linked_url(win) -> str:
 
 def link_genome(panel) -> None:
     """Tracks › Link to an online genome… (qian 2026-12-09): pick the assembly this
-    genome file is (Available online genomes); its sequence names are checked
+    genome file is (Browse online genomes); its sequence names are checked
     against the assembly's (chromAlias: chr1 = NC_051336.1 …); then the Online tab
     and Available tracks offer its tracks."""
     from editbrowser.backends import genome_links as gl
@@ -1656,9 +1673,9 @@ def link_genome(panel) -> None:
         ot.sync(panel)
         win = _window_of(panel)
         rail = getattr(panel, "_rail", None)
-        if rail is not None and not rail.page_hidden(ot.PAGE):
-            rail.show_page(ot.PAGE)
         page = getattr(panel, "_online_page", None)
+        if rail is not None and page is not None:
+            rail.show_section(page.section)        # Browse, Online tracks opened
         if page is not None:
             page._show_link()  # noqa: SLF001
         if not groups and win is not None and not res:
@@ -1809,9 +1826,25 @@ def download_genome(panel) -> None:
 
             whole = wf.genome_path(url)
             cached = whole.is_file() and wf._load_meta(whole) is not None  # noqa: SLF001
+            part = wf.mirror_path(url)          # read in pieces: the parts seen so far
+            mirror = wf.mirror_for(part) if part.is_file() else None
             if cached and not name.lower().endswith(".gz"):
                 progress("Copying the genome already downloaded", 0.5)
                 shutil.copyfile(whole, dest)
+            elif mirror is not None and mirror.size:
+                # qian 2026-12-13: what is stored already is not fetched again, only
+                # the parts never looked at; then the file is copied
+                if not mirror.complete:
+                    def fill(done: int, total: int) -> None:
+                        progress(f"Getting the rest: {wg.size_text(done)} of "
+                                 f"{wg.size_text(total)} here", done / max(1, total))
+
+                    mirror.ensure_all(progress=fill, cancel=cancel)
+                progress("Copying the genome", 1.0)
+                mirror.flush()
+                shutil.copyfile(mirror.path, dest)
+                if dest.stat().st_size != mirror.size:
+                    raise wf.WebError("The copy is not complete.")
             else:
                 def on(done: int, total: int) -> None:
                     total = total or size or 0
@@ -1822,12 +1855,23 @@ def download_genome(panel) -> None:
                 wf.download(url, dest, progress=on, cancel=cancel)
             if not name.lower().endswith(".2bit"):
                 for suffix in (".fai", ".gzi"):        # its index, when the server has it
+                    near = part.with_name(part.name + suffix)
+                    if near.is_file() and near.stat().st_size:     # stored already
+                        shutil.copyfile(near, dest.with_name(dest.name + suffix))
+                        continue
                     try:
                         wf.download(url + suffix, dest.with_name(dest.name + suffix),
                                     cancel=cancel)
                     except wf.WebError as exc:
                         if str(exc) == "Cancelled.":
                             raise
+            progress("Getting the chromosome bands", 1.0)
+            try:                    # bands beside it, when the genome has them
+                from editbrowser.backends import cytobands
+
+                cytobands.save_beside(url, dest)
+            except Exception:  # noqa: BLE001, S110 - no bands is fine
+                pass
             return dest
 
         def done(path, error: str) -> None:

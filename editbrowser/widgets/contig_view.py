@@ -4082,8 +4082,29 @@ class ContigOverview(QWidget):
         bp = int((x - self._x0()) / self._scale())
         self.canvas.show_base(min(max(0, bp), m.length - 1))
 
+    def contextMenuEvent(self, event) -> None:  # noqa: N802
+        """Right-click on the overview bar or its label: Download this genome to this
+        computer, for a genome read from the web (qian 2026-12-13)."""
+        try:
+            from editbrowser.widgets import online_tracks as _ot
+            from editbrowser.widgets import web_open as _wo
+
+            panel = self.parent()
+            while panel is not None and not isinstance(getattr(panel, "_session", None),
+                                                       dict):
+                panel = panel.parent()
+            if panel is None or not _ot.web_genome_url(panel):
+                return
+            menu = QMenu(self)
+            menu.addAction("Download this genome to this computer…",
+                           lambda: _wo.download_genome(panel))
+            menu.exec(event.globalPos())
+        except Exception:  # noqa: BLE001 - a Qt handler must not raise
+            pass
+
     def mousePressEvent(self, event) -> None:  # noqa: N802
-        self._jump(event.position().x())
+        if event.button() == Qt.MouseButton.LeftButton:     # right-click: the menu
+            self._jump(event.position().x())
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
         if event.buttons() & Qt.MouseButton.LeftButton:
@@ -4770,16 +4791,14 @@ class ContigViewPanel(QWidget):
         self.layout_panel.set_coverage_scale(cov_scale)
         self.layout_panel.coverageScaleChanged.connect(self._set_coverage_scale)
         self.layout_panel.colorSchemeChanged.connect(self._set_color_scheme)
-        self.genes.attach(self._rail.add_section("Gene editor"))
+        self.genes.attach(self._rail.add_section("Genes"))
         from editbrowser.widgets.sessions_panel import SessionsPanel
 
         sessions_sec = self._rail.add_section("Sessions")
         self._sessions_sec = sessions_sec
         self.sessions_panel = SessionsPanel(sessions_sec.body)
         sessions_sec.content.addWidget(self.sessions_panel)
-        sessions_sec.holder.show()
-        sessions_sec.set_open(_read_bool("rail_sessions", False))
-        sessions_sec.toggled.connect(lambda on: _write("rail_sessions", bool(on)))
+        sessions_sec.holder.show()            # its own tab, under Team (qian 2026-12-14)
         self.sessions_panel.loadRequested.connect(self._sessions_load)
         self.sessions_panel.storeRequested.connect(self._sessions_store)
         self.sessions_panel.openInRequested.connect(self._sessions_open_in)
@@ -5334,7 +5353,7 @@ class ContigViewPanel(QWidget):
         self._path = Path(path)
         self._report_loaded = None
         self._session = None
-        if self._path.suffix.lower() == gt.SESSION_SUFFIX:
+        if gt.is_session_path(self._path):
             self._load_session(self._path)
             return
         try:
@@ -6258,7 +6277,7 @@ class ContigViewPanel(QWidget):
         menu.clear()
         menu.setToolTipsVisible(True)             # hover explanations of the items
         self.canvas.track_menu_bp = None          # sorts from here use the view middle
-        menu.addAction("Add track…", self._add_track_dialog)
+        menu.addAction("Add tracks…", self._add_track_dialog)
         from editbrowser.widgets.web_open import add_tracks_menu_action
 
         add_tracks_menu_action(self, menu)         # by web address (web_open.py)
@@ -6267,8 +6286,13 @@ class ContigViewPanel(QWidget):
             menu.addAction(undo, self._undo_track_removal)
         if self.canvas.tracks:
             menu.addSeparator()
+            from editbrowser.widgets.common import menu_name
+
+            menu.setToolTipsVisible(True)
             for i, t in enumerate(self.canvas.tracks):
-                sub = menu.addMenu(t.name)
+                # long names shortened in the middle, full name on hover (qian 2026-12-14)
+                sub = menu.addMenu(menu_name(menu, t.name))
+                sub.menuAction().setToolTip(t.name)
                 self._fill_track_menu(sub, i)
                 sub.aboutToShow.connect(lambda k=i: self.canvas.set_menu_track(k))
                 sub.aboutToHide.connect(lambda: self.canvas.set_menu_track(None))
@@ -7422,6 +7446,51 @@ class ContigViewPanel(QWidget):
                 act.setCheckable(True)
                 act.setChecked(cur == value)
         signal_extras.fill_overlay_menu(self, menu, i)
+        self._fill_shares_menu(menu, i)
+
+    def _fill_shares_menu(self, menu: QMenu, i: int) -> None:
+        """A BAM's coverage track: colour the bars by the share of reads that differ
+        from the reference, or of 5mC calls that are methylated (qian 2026-12-14).
+        Any other bigWig holds one number per base, so the item is grey there."""
+        from editbrowser.backends import read_shares as rsh
+
+        t = self.canvas.tracks[i]
+        if not isinstance(t, gt.BigWigTrack):
+            return
+        menu.setToolTipsVisible(True)
+        bam = rsh.bam_for_coverage(t.path) if gt.is_bam_coverage_bigwig(t) else None
+        if bam is None:
+            act = menu.addAction("Colour the coverage by")
+            act.setEnabled(False)
+            act.setToolTip("Only for the coverage of a BAM file (Show coverage on a "
+                           "read track), with the BAM beside it: a bigWig alone holds "
+                           "one number per base")
+            return
+        sub = menu.addMenu("Colour the coverage by")
+        sub.setToolTipsVisible(True)
+        cur = str(t.settings.get("shares") or "")
+        m = self.canvas.model
+        sh = rsh.get(bam, m.ref_id, build=False) if m is not None else None
+        for label, value in (("Depth only", ""), ("Mismatches", rsh.MISMATCH),
+                             ("Methylated C (5mC)", rsh.METHYL)):
+            act = sub.addAction(label, lambda v=value: self._set_track_setting(
+                i, "shares", v or None))
+            act.setCheckable(True)
+            act.setChecked(cur == value)
+            if value == rsh.MISMATCH:
+                act.setToolTip("At each base, the share of reads that differ from the "
+                               "genome, coloured by the base they show (bases where "
+                               f"{rsh.MIN_SHARE:.0%} or more of the reads differ). "
+                               "Counted once per sequence and kept beside the BAM")
+            elif value == rsh.METHYL:
+                if sh is not None and not sh.mod_reads:
+                    act.setEnabled(cur == value)
+                    act.setToolTip("These reads have no base modification tags "
+                                   "(MM and ML), so there are no 5mC calls")
+                else:
+                    act.setToolTip("At each C, the share of 5mC calls in the reads "
+                                   "(MM and ML tags) that say methylated (50% or more): "
+                                   "red part methylated, blue part not")
         menu.addAction("Colour…", lambda: self._ask_signal_color(i))
         menu.addSeparator()
 
@@ -7916,12 +7985,13 @@ class ContigViewPanel(QWidget):
                                     "Can't find the genome (FASTA) of this result.")
             return
         target, _f = QFileDialog.getSaveFileName(
-            self, "Save genome browser session", str(gt.session_path_for(ref)),
-            "Genome browser session (*.rvgb)")
+            self, "Save genome browser session",
+            str(gt.session_path_for(ref).with_suffix(gt.IGV_SESSION_SUFFIX)),
+            "IGV session (*.xml);;EditBrowser session (*.rvgb)")
         if not target:
             return
-        if not target.endswith(gt.SESSION_SUFFIX):
-            target += gt.SESSION_SUFFIX
+        if not target.lower().endswith((gt.SESSION_SUFFIX, gt.IGV_SESSION_SUFFIX)):
+            target += gt.IGV_SESSION_SUFFIX if _f.startswith("IGV") else gt.SESSION_SUFFIX
         gt.write_session(Path(target), ref, self.canvas.tracks, self._current_locus())
         self.fileWritten.emit(Path(target))
         self._refresh_sessions_panel(Path(target))
@@ -7969,7 +8039,7 @@ class ContigViewPanel(QWidget):
             start = str(Path(self._path).parent) if self._path else ""
             chosen, _f = QFileDialog.getOpenFileName(
                 self, "Open Session", start,
-                "Genome browser session (*.rvgb);;All files (*)")
+                "Session (*.rvgb *.xml *.txt);;All files (*)")
             if not chosen:
                 return
             path = Path(chosen)
@@ -8076,21 +8146,8 @@ class ContigViewPanel(QWidget):
         frames = _read_text("seq_frames", "off")
         self.canvas.seq_frames = frames if frames in ("off", "forward", "reverse", "all") \
             else "off"
-        # Back / Forward: tooltip says ⌘[ / ⌘] (NativeText of Ctrl+[). On macOS,
-        # QShortcut treats "Ctrl+" as the Control key, so Command must be Meta+[;
-        # also keep Ctrl+[ and the platform Back/Forward (Alt+Left / Alt+Right).
-        import sys
-
-        mac = sys.platform == "darwin"
-        back_keys = (("Meta+[", "Ctrl+[") if mac else ("Ctrl+[",)) + (
-            QKeySequence.StandardKey.Back,)
-        fwd_keys = (("Meta+]", "Ctrl+]") if mac else ("Ctrl+]",)) + (
-            QKeySequence.StandardKey.Forward,)
-        for keys, slot in ((back_keys, self._nav_back), (fwd_keys, self._nav_forward)):
-            for k in keys:
-                sc = QShortcut(QKeySequence(k), self)
-                sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-                sc.activated.connect(lambda s_=slot: s_() if self._nav_mode_on() else None)
+        # Back / Forward keys (⌘[ / ⌘], the platform's Back / Forward): the window's
+        # View › Back / Forward own them (menu_bar.make_actions), for the view in front
 
     def _sequence_menu(self, bp: int, global_pos) -> None:
         """Right-click on the reference: its reverse complement and translation rows,
