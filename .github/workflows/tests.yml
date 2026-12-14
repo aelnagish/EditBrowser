@@ -5,6 +5,7 @@ name: Tests
 
 on:
   push:
+    branches: ["**"]     # not for version tags: Package builds those
   pull_request:
   workflow_dispatch:
     inputs:
@@ -32,9 +33,9 @@ jobs:
       QT_QPA_PLATFORM: offscreen
       PYTHONUTF8: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.11"      # older than 3.12 on purpose: the code must parse there
           cache: pip
