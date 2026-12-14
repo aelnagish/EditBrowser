@@ -497,7 +497,7 @@ def test_bed12_draws_exons_and_cds(tmp_path):
 def test_manual_lists_the_formats():
     from editbrowser.widgets.help_dialogs import MANUAL
 
-    topic = next(t for t in MANUAL if t[0] == "Genome and annotation files")
-    text = " ".join(a + b for a, b in topic[2])
-    for word in (".2bit", "bgzip", "GenBank", "tabix", "bigGenePred", "bigNarrowPeak"):
+    # the simple manual (qian 2026-12-14): formats are answered in the Q&A
+    text = " ".join(a + b for t in MANUAL for a, b in t[2])
+    for word in (".2bit", "bgzip", "GenBank", "tabix", "bigGenePred"):
         assert word in text

@@ -8105,6 +8105,8 @@ class ContigViewPanel(QWidget):
         self._nav_history = History()
         self._nav_applying = False
         self._bookmarks: list = []
+        self._bm_groups: list = []          # bookmark groups, empty ones too
+        self._bm_shown = None               # the group shown: None all, "" no group
         self._recent: list = []
         self._nav_density_key = None
         # the view has to rest a moment before it is a stop for Back
@@ -8126,6 +8128,13 @@ class ContigViewPanel(QWidget):
         r.deleteBookmarkRequested.connect(self._delete_bookmark)
         r.importBookmarksRequested.connect(self._import_bookmarks)
         r.exportBookmarksRequested.connect(self._export_bookmarks)
+        r.deleteBookmarksRequested.connect(self._delete_bookmarks)
+        r.moveBookmarksRequested.connect(self._move_bookmarks)
+        r.bookmarkGroupShown.connect(lambda g: self.show_bookmark_group(g, rail=False))
+        r.newBookmarkGroupRequested.connect(self._new_bookmark_group)
+        r.renameBookmarkGroupRequested.connect(self._rename_bookmark_group)
+        r.deleteBookmarkGroupRequested.connect(self._delete_bookmark_group)
+        r.manageBookmarksRequested.connect(self._manage_bookmarks)
         r.densityTrackChanged.connect(self._set_density_track)
         r.sectionToggled.connect(lambda key, on: _write(f"rail_{key}", bool(on)))
         r.genome.set_open(_read_bool("rail_genome", True))
@@ -8240,10 +8249,27 @@ class ContigViewPanel(QWidget):
         return out
 
     def _nav_load_session(self, session: dict) -> None:
-        from editbrowser.widgets.genome_navigator import Bookmark, History, Place
+        from editbrowser.widgets.genome_navigator import (
+            Bookmark,
+            History,
+            Place,
+            bookmark_group_names,
+        )
 
         self._bookmarks = [b for b in (Bookmark.from_json(d) for d in
                                        session.get("bookmarks", []) or []) if b is not None]
+        groups = session.get("bookmark_groups")
+        self._bm_groups = bookmark_group_names(
+            self._bookmarks, [g for g in groups if isinstance(g, str)]
+            if isinstance(groups, list) else [])
+        shown = session.get("bookmark_shown")
+        self._bm_shown = shown if isinstance(shown, str) and (
+            shown in self._bm_groups or (shown == "" and self._bm_groups)) else None
+        from editbrowser.widgets.genome_navigator import dedupe_bookmarks
+
+        n_before = len(self._bookmarks)
+        self._bookmarks = dedupe_bookmarks(self._bookmarks)     # repeats merged
+        self._bm_merged = n_before - len(self._bookmarks)
         self._recent = [p_ for p_ in (Place.from_json(d) for d in
                                       session.get("recent", []) or []) if p_ is not None]
         self._nav_history = History()
@@ -8254,7 +8280,7 @@ class ContigViewPanel(QWidget):
         self._rail.set_chroms(chroms)
         self._rail.set_density({})
         self._crumbs.set_chroms(chroms)
-        self._rail.set_bookmarks(self._bookmarks)
+        self._rail.set_bookmarks(self._bookmarks, self._bm_groups, self._bm_shown)
         self._rail.set_recent(self._recent)
         self._nav_flags()
 
@@ -8726,7 +8752,7 @@ class ContigViewPanel(QWidget):
         m = self.canvas.model
         flags = [
             (b.start, b.end, b.name or b.locus(), b.color)
-            for b in self._bookmarks if m is not None and b.chrom == m.ref_id]
+            for b in self.shown_bookmarks() if m is not None and b.chrom == m.ref_id]
         # Called on every move of the view: draw again only when the flags changed.
         # A full redraw here undid the sideways pixel shift on every frame.
         if flags == getattr(self.canvas, "bookmark_flags", None):
@@ -8758,13 +8784,30 @@ class ContigViewPanel(QWidget):
         gene = self._gene_at_centre()
         color = BOOKMARK_COLORS[len(self._bookmarks) % len(BOOKMARK_COLORS)]
         bm = Bookmark(name=gene[0] if gene else "", chrom=m.ref_id, start=a, end=b,
-                      color=color)
+                      color=color, group=self._bm_shown or "")   # into the group shown
         if not bm.name:
             bm.name = bm.locus()
-        dlg = BookmarkDialog(bm, self, "Add bookmark")
+        dlg = BookmarkDialog(bm, self, "Add bookmark", groups=list(self._bm_groups))
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
-        self._bookmarks.append(dlg.result_bookmark())
+        new = dlg.result_bookmark()
+        from editbrowser.widgets.genome_navigator import same_bookmark_key
+
+        key = same_bookmark_key(new)
+        there = next((k for k, b in enumerate(self._bookmarks)
+                      if same_bookmark_key(b) == key), None)
+        if there is not None:
+            # the same name and place in the same group: not a second one; the one
+            # there is shown and picked in the list instead
+            self.canvas.set_region_selection(None)
+            if self._bm_shown is not None and (new.group or "") != self._bm_shown:
+                self.show_bookmark_group(new.group or None)
+            self._rail.show_section(self._rail.bm_section)
+            self._rail.select_bookmark(there)
+            return
+        self._bookmarks.append(new)
+        if self._bm_shown is not None and (new.group or "") != self._bm_shown:
+            self._bm_shown = new.group or None      # show where the new one went
         self.canvas.set_region_selection(None)
         self._nav_bookmarks_changed()
 
@@ -8773,7 +8816,8 @@ class ContigViewPanel(QWidget):
 
         if not 0 <= i < len(self._bookmarks):
             return
-        dlg = BookmarkDialog(self._bookmarks[i], self, "Edit bookmark")
+        dlg = BookmarkDialog(self._bookmarks[i], self, "Edit bookmark",
+                             groups=list(self._bm_groups))
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         self._bookmarks[i] = dlg.result_bookmark()
@@ -8784,15 +8828,142 @@ class ContigViewPanel(QWidget):
             del self._bookmarks[i]
             self._nav_bookmarks_changed()
 
-    def _import_bookmarks(self, path: str | None = None) -> None:
+    # bookmark groups
+
+    def shown_bookmarks(self) -> list:
+        """The bookmarks the Bookmarks tab shows: all, or the group picked there."""
+        from editbrowser.widgets.genome_navigator import bookmarks_in_group
+
+        return bookmarks_in_group(self._bookmarks, self._bm_shown)
+
+    def show_bookmark_group(self, group, rail: bool = True) -> None:
+        """Show one group of bookmarks (None: all, "": those without a group): the
+        list, the dots on the overview and the flags over the tracks."""
+        self._bm_shown = group
+        if rail:
+            self._rail.set_bookmarks(self._bookmarks, self._bm_groups, group)
+            self._bm_shown = self._rail.bm_shown
+        self._nav_flags()
+        self._save_nav()
+
+    def _manage_bookmarks(self) -> None:
+        """Bookmarks › Manage bookmarks…: every group in one window."""
+        from editbrowser.widgets.bookmark_manager import manage_bookmarks
+
+        if self._nav_mode_on():
+            manage_bookmarks(self)
+
+    def _ask_group_name(self, title: str, text: str = "") -> str:
+        from editbrowser.widgets import dialogs
+
+        name, ok = dialogs.ask_text(self, title, "Name of the group", text)
+        return " ".join(name.split()) if ok else ""
+
+    def _new_bookmark_group(self, indices: list | None = None) -> None:
+        """A new group; the bookmarks given go into it, else it is shown (empty)."""
+        name = self._ask_group_name("New bookmark group")
+        if not name:
+            return
+        if name not in self._bm_groups:
+            self._bm_groups.append(name)
+        if indices:
+            self._move_bookmarks(list(indices), name)
+            return
+        self._bm_shown = name
+        self._nav_bookmarks_changed()
+
+    def _move_bookmarks(self, indices: list, group: str) -> None:
+        group = " ".join(str(group or "").split())
+        if group and group not in self._bm_groups:
+            self._bm_groups.append(group)
+        for i in indices:
+            if 0 <= i < len(self._bookmarks):
+                self._bookmarks[i].group = group
+        self._nav_bookmarks_changed()
+
+    def _rename_bookmark_group(self, old: str) -> None:
+        if not old or old not in self._bm_groups:
+            return
+        name = self._ask_group_name("Rename bookmark group", old)
+        if not name or name == old:
+            return
+        for b in self._bookmarks:
+            if b.group == old:
+                b.group = name
+        if name in self._bm_groups:          # the name of another group: joined
+            self._bm_groups.remove(old)
+        else:
+            self._bm_groups[self._bm_groups.index(old)] = name
+        if self._bm_shown == old:
+            self._bm_shown = name
+        self._nav_bookmarks_changed()
+
+    def _delete_bookmark_group(self, name: str) -> None:
+        """Delete a group: its bookmarks are kept without a group, or deleted too."""
+        from PySide6.QtWidgets import QMessageBox
+
+        if not name or name not in self._bm_groups:
+            return
+        n = sum(1 for b in self._bookmarks if b.group == name)
+        drop = False
+        if n:
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Question)
+            box.setWindowTitle("Delete bookmark group")
+            word = "bookmark" if n == 1 else "bookmarks"
+            box.setText(f'Delete the group "{name}"?\n\nIts {n:,} {word} can stay '
+                        "(without a group) or be deleted with it.")
+            keep = box.addButton("Keep bookmarks", QMessageBox.ButtonRole.AcceptRole)
+            gone = box.addButton(f"Delete {n:,} {word}", QMessageBox.ButtonRole.DestructiveRole)
+            box.addButton(QMessageBox.StandardButton.Cancel)
+            box.setDefaultButton(keep)
+            box.exec()
+            if box.clickedButton() not in (keep, gone):
+                return
+            drop = box.clickedButton() is gone
+        if drop:
+            self._bookmarks = [b for b in self._bookmarks if b.group != name]
+        else:
+            for b in self._bookmarks:
+                if b.group == name:
+                    b.group = ""
+        self._bm_groups.remove(name)
+        if self._bm_shown == name:
+            self._bm_shown = None
+        self._nav_bookmarks_changed()
+
+    def _delete_bookmarks(self, indices: list) -> None:
+        """Delete the bookmarks picked in the list (asks first when there are several)."""
+        from PySide6.QtWidgets import QMessageBox
+
+        idx = sorted({i for i in indices if 0 <= i < len(self._bookmarks)}, reverse=True)
+        if not idx:
+            return
+        if len(idx) > 1 and QMessageBox.question(
+                self, "Delete bookmarks", f"Delete {len(idx):,} bookmarks?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+        for i in idx:
+            del self._bookmarks[i]
+        self._nav_bookmarks_changed()
+
+    def _import_bookmarks(self, path: str | None = None, group: str | None = None,
+                          ask: bool | None = None) -> None:
         """Bookmarks from a BED file: chrom / start / end, the name, itemRgb as the
         colour and a description column as the note (see ``bookmarks_from_bed``)."""
         import gzip
 
         from PySide6.QtWidgets import QFileDialog, QMessageBox
 
-        from editbrowser.widgets.genome_navigator import bookmarks_from_bed
+        from editbrowser.widgets.genome_navigator import (
+            BookmarkImportDialog,
+            bookmarks_from_bed,
+            group_name_from_path,
+        )
 
+        if ask is None:
+            ask = not path and group is None     # a file picked here: ask for the group
         if not path:
             path, _f = QFileDialog.getOpenFileName(
                 self, "Import bookmarks from BED", "",
@@ -8812,14 +8983,35 @@ class ContigViewPanel(QWidget):
         chroms = dict(self._nav_chroms())
         new, skipped = bookmarks_from_bed(text, chroms or None,
                                           first_color=len(self._bookmarks))
-        have = {(b.chrom, b.start, b.end, b.name) for b in self._bookmarks}
-        added = [b for b in new if (b.chrom, b.start, b.end, b.name) not in have]
+        if group is None:
+            group = group_name_from_path(path)   # each BED file a group of its own
+        if ask and new:
+            dlg = BookmarkImportDialog(self, os.path.basename(path), len(new),
+                                       list(self._bm_groups), len(skipped))
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return
+            group = dlg.group()
+        group = " ".join(str(group or "").split())
+        for b in new:
+            b.group = group
+        from editbrowser.widgets.genome_navigator import dedupe_bookmarks
+
+        new = dedupe_bookmarks(new)             # repeats inside the file: once
+        have = {(b.chrom, b.start, b.end, b.name, b.group) for b in self._bookmarks}
+        added = [b for b in new if (b.chrom, b.start, b.end, b.name, b.group) not in have]
         dup = len(new) - len(added)
         self._bookmarks.extend(added)
         if added:
+            if group and group not in self._bm_groups:
+                self._bm_groups.append(group)
+            if self._bm_shown is not None:
+                self._bm_shown = group          # one group shown: show where they went
             self._rail.show_section(self._rail.bm_section)
             self._nav_bookmarks_changed()
-        msg = f"Added {len(added):,} bookmark{'s' if len(added) != 1 else ''}."
+        if ask and added and not dup and not skipped:
+            return                              # the window said it all: no second one
+        where = f' to the group "{group}"' if group else ""
+        msg = f"Added {len(added):,} bookmark{'s' if len(added) != 1 else ''}{where}."
         if dup:
             msg += f"\n{dup:,} already in the list."
         if skipped:
@@ -8827,26 +9019,60 @@ class ContigViewPanel(QWidget):
             msg += "\n  ".join(skipped[:8]) + ("\n  …" if len(skipped) > 8 else "")
         QMessageBox.information(self, "Import bookmarks", msg)
 
-    def _export_bookmarks(self, path: str | None = None) -> None:
+    _NO_CHOICE = object()
+
+    def _export_bookmarks(self, path: str | None = None, everything: bool = False,
+                          group=_NO_CHOICE, ask: bool | None = None) -> None:
+        """Bookmarks as BED: ``group`` None (all), "" (no group) or a group's name;
+        by default the group shown on the Bookmarks tab (``everything``: all). With
+        no ``path`` and groups there, a window asks which group first."""
+        import re
+
         from PySide6.QtWidgets import QFileDialog, QMessageBox
 
-        from editbrowser.widgets.genome_navigator import bookmarks_to_bed
+        from editbrowser.widgets.genome_navigator import (
+            BookmarkExportDialog,
+            bookmarks_in_group,
+            bookmarks_to_bed,
+        )
 
         if not self._bookmarks:
             return
+        chosen = group is not self._NO_CHOICE
+        if not chosen:
+            group = None if everything else self._bm_shown
+        if ask is None:
+            ask = not path and not chosen and not everything and bool(self._bm_groups)
+        if ask:
+            dlg = BookmarkExportDialog(self, self._bookmarks, list(self._bm_groups),
+                                       group)
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return
+            group = dlg.group()
+        rows = bookmarks_in_group(self._bookmarks, group)
+        if not rows:
+            return
+        group = group or ""
         if not path:
+            stem = re.sub(r'[\\/:*?"<>|]+', "_", group).strip(" .") or "bookmarks"
             path, _f = QFileDialog.getSaveFileName(
-                self, "Export bookmarks as BED", "bookmarks.bed", "BED files (*.bed)")
+                self, "Export bookmarks as BED", f"{stem}.bed", "BED files (*.bed)")
         if not path:
             return
         try:
             with open(path, "w", encoding="utf-8") as fh:
-                fh.write(bookmarks_to_bed(self._bookmarks))
+                fh.write(bookmarks_to_bed(rows, group or "Bookmarks"))
         except OSError as exc:
             QMessageBox.warning(self, "Export bookmarks", f"Could not save the file.\n\n{exc}")
 
     def _nav_bookmarks_changed(self) -> None:
-        self._rail.set_bookmarks(self._bookmarks)
+        from editbrowser.widgets.genome_navigator import dedupe_bookmarks
+
+        # an edit or a move can make two the same (name, place, group): one is kept
+        self._bookmarks = dedupe_bookmarks(self._bookmarks)
+        self._rail.set_bookmarks(self._bookmarks, self._bm_groups, self._bm_shown)
+        self._bm_groups = list(self._rail.bm_groups)
+        self._bm_shown = self._rail.bm_shown
         self._nav_flags()
         self._save_nav()
 
@@ -8856,6 +9082,8 @@ class ContigViewPanel(QWidget):
         try:
             gt.update_session_extras(self._path, {
                 "bookmarks": [b.to_json() for b in self._bookmarks],
+                "bookmark_groups": list(self._bm_groups),
+                "bookmark_shown": self._bm_shown,
                 "recent": [p_.to_json() for p_ in self._recent]})
         except OSError:
             pass

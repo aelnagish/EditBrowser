@@ -161,7 +161,8 @@ def test_coverage_track_offers_and_draws_the_shares(qapp, tmp_path):
     tip = c.track_tooltip(QPointF(x, top + h - 6 - v))
     assert "Mismatches: 40%" in "\n".join(tip if isinstance(tip, list) else [str(tip)])
     # a plain bigWig: the item is there but grey
-    assert c._label_note(t).endswith("mismatches")
+    note = c._label_note(t)
+    assert note.startswith("coverage; autoscale, ") and note.endswith(", mismatches")
 
 
 def test_many_bases_zoomed_out_read_from_bins_with_the_same_result():
@@ -189,3 +190,21 @@ def test_many_bases_zoomed_out_read_from_bins_with_the_same_result():
     for _ in range(20):
         sh.mismatch_columns(0, 5_000_000, n)
     assert (time.perf_counter() - t) / 20 < 0.02
+
+
+def test_a_long_note_wraps_when_the_track_is_tall_enough():
+    from editbrowser.widgets.genome_tracks_view import _wrap_note
+
+    class FM:                                   # 1 px a letter
+        @staticmethod
+        def horizontalAdvance(text):
+            return len(text)
+
+    note = "coverage; autoscale, linear, mismatches"
+    assert _wrap_note(note, lambda j: 100, FM, 3) == [note]
+    assert _wrap_note(note, lambda j: 22, FM, 3) == [
+        "coverage; autoscale,", "linear, mismatches"]
+    assert _wrap_note(note, lambda j: 12, FM, 4) == [
+        "coverage;", "autoscale,", "linear,", "mismatches"]
+    # one line only: everything on it (shortened with … when drawn)
+    assert _wrap_note(note, lambda j: 12, FM, 1) == [note]

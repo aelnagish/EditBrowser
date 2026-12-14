@@ -1,4 +1,5 @@
-"""Help menu windows: "Shortcuts" and "Colour and symbol scheme" (qian 2026-11-20).
+"""Help menu windows: "Shortcuts" and "Colours, symbols and checks" (qian 2026-11-20;
+the gene checks joined the colours 2026-12-14).
 
 Both share one frame: a title with a search box on the right, a list of sections on
 the left (a click scrolls there; scrolling moves the highlight) and rounded cards of
@@ -62,23 +63,36 @@ MOUSE_WORDS = {
 }
 
 # (section, when it works, [(what it does, (shortcut, …)), …])
+# Sections follow the menu bar and the side tabs (qian 2026-12-14: easy to explore):
+# keys first, the most used at the top; mouse actions in their own sections.
 SHORTCUTS: list[tuple[str, str, list[tuple[str, tuple[str, ...]]]]] = [
-    ("Files and window", "Anywhere in the window", [
-        ("New tab", ("Ctrl+T",)),
+    ("File", "Open, save and close", [
         ("Open genome…", ("std:Open",)),
-        ("Open genome from the web… (FASTA, 2bit, assembly hub, UCSC link)",
-         ("Ctrl+Shift+O",)),
-        ("Add tracks from the web… (track files, track hubs)", ("Ctrl+Alt+O",)),
-        ("Open web addresses you copied (not in a text box)", ("std:Paste",)),
+        ("New tab", ("Ctrl+T",)),
+        ("Open genome from the web…", ("Ctrl+Shift+O",)),
+        ("Add tracks from the web…", ("Ctrl+Alt+O",)),
+        ("Open copied web addresses (outside a text box)", ("std:Paste",)),
         ("Save session as…", ("std:SaveAs",)),
         ("Export image…", ("Ctrl+Shift+E",)),
         ("Close tab (the last tab closes the window)", ("std:Close",)),
         ("Close window", ("Ctrl+Shift+W",)),
-        ("Split into two sides", ("Ctrl+\\",)),
-        ("Keyboard shortcuts (this window)", ("Ctrl+/",)),
-        ("Settings (theme, scroll wait, memory)", ("Ctrl+,",)),
     ]),
-    ("Side panel", "Anywhere in the window", [
+    ("Edit and find", "Undo, find and go to", [
+        ("Undo", ("std:Undo", "Alt+Z")),
+        ("Redo", ("std:Redo",)),
+        ("Find a gene, ID or note", ("Ctrl+F",)),
+        ("Find a sequence of bases", ("Ctrl+Shift+F",)),
+        ("Go to a position, range or gene", ("Ctrl+L",)),
+    ]),
+    ("View", "Zoom, back and forward, the window", [
+        ("Zoom in", ("std:ZoomIn", "Ctrl+=")),
+        ("Zoom out", ("std:ZoomOut",)),
+        ("Back to the previous view", ("Ctrl+[", "std:Back")),
+        ("Forward to the next view", ("Ctrl+]", "std:Forward")),
+        ("Split into two sides", ("Ctrl+\\",)),
+    ]),
+    ("Side panel", "Its tabs, top to bottom", [
+        ("Hide or show the side panel", ("Ctrl+0",)),
         ("Browse tab", ("Ctrl+1",)),
         ("Bookmarks tab", ("Ctrl+2",)),
         ("Curate tab", ("Ctrl+3",)),
@@ -86,19 +100,10 @@ SHORTCUTS: list[tuple[str, str, list[tuple[str, tuple[str, ...]]]]] = [
         ("Find tab", ("Ctrl+5",)),
         ("Display tab", ("Ctrl+6",)),
         ("Sessions tab", ("Ctrl+7",)),
-        ("Hide or show the side panel", ("Ctrl+0",)),
-        ("Fold the panel to its tabs, or open it (the tab in front, or its key)",
-         ("Click",)),
+        ("Fold the panel to its tabs, or open it (the tab in front)", ("Click",)),
         ("Next or previous tab (over the tabs)", ("Wheel",)),
     ]),
-    ("Find and go to", "Anywhere in the window", [
-        ("Find a gene, ID or note (the Find tab)", ("Ctrl+F",)),
-        ("Find a sequence of bases", ("Ctrl+Shift+F",)),
-        ("Go to a position, range or gene (the position box)", ("Ctrl+L",)),
-        ("Zoom in", ("std:ZoomIn", "Ctrl+=")),
-        ("Zoom out", ("std:ZoomOut",)),
-    ]),
-    ("Moving around", "Over the tracks", [
+    ("Mouse on the tracks", "Zoom and move with the mouse or trackpad", [
         ("Zoom in and out at the mouse", ("Wheel", "Pinch")),
         ("Zoom with a trackpad or a sideways wheel", ("Shift+Scroll", "Ctrl+Scroll")),
         ("Move along the sequence", ("Alt+Wheel", "Swipe")),
@@ -106,62 +111,63 @@ SHORTCUTS: list[tuple[str, str, list[tuple[str, tuple[str, ...]]]]] = [
         ("Zoom to the bases (on the ruler)", ("Double-click",)),
         ("Back to the previous view, or zoom out (on the ruler)",
          ("Right-click", "Shift+Click")),
-        ("Back to the previous view", ("Ctrl+[", "std:Back")),
-        ("Forward to the next view", ("Ctrl+]", "std:Forward")),
     ]),
     ("Regions and bookmarks", "Over the tracks", [
+        ("Bookmark this view, or the marked region", ("B",)),
         ("Show a position line; drag to mark a region", ("Hold+S+Drag",)),
         ("Zoom to the marked region", ("S", "Return")),
         ("Clear the marked region or selection", ("Esc",)),
-        ("Bookmark this view", ("B",)),
     ]),
-    ("Tracks", "Click a track name first", [
+    ("Tracks", "On the track names", [
+        ("Track menu", ("Right-click",)),
         ("Select a track", ("Click",)),
         ("Add a track to the selection", ("Ctrl+Click",)),
         ("Select a range of tracks", ("Shift+Click",)),
         ("Move the selected tracks", ("Drag",)),
         ("Remove the selected tracks", ("Delete", "Backspace")),
-        ("Track menu", ("Right-click",)),
         ("Fit the name column (on its edge)", ("Double-click",)),
     ]),
-    ("Gene editing: moving", "In a genome with a curated track (Curate)", [
+    # one Curate section (the two gene editing sections joined, qian 2026-12-14),
+    # in the order of the Curate menu: step, mark, exon, CDS, transcript, gene, mouse
+    ("Curate", "With an annotation track being edited", [
         ("Next gene", ("Alt+J",)),
         ("Previous gene", ("Alt+Shift+J",)),
         ("Next transcript", ("}",)),
         ("Previous transcript", ("{",)),
         ("Next exon edge", ("]",)),
         ("Previous exon edge", ("[",)),
-    ]),
-    ("Gene editing: changes", "In a genome with a curated track (Curate)", [
-        ("Undo", ("std:Undo", "Alt+Z")),
-        ("Redo", ("std:Redo",)),
-        ("Save curated annotation", ("std:Save",)),
         ("Approve", ("Alt+A",)),
         ("Problem…", ("Alt+U",)),
-        ("New gene here", ("Alt+G",)),
-        ("New transcript in this gene", ("Alt+N",)),
-        ("Duplicate transcript", ("Alt+C",)),
-        ("Duplicate gene", ("Alt+Shift+C",)),
-        ("Rename transcript…", ("Alt+R",)),
-        ("Delete transcript", ("Del",)),
+        ("Save curated annotation", ("std:Save",)),
         ("Add exon here", ("Alt+X",)),
         ("Delete exon", ("Alt+D",)),
         ("Split exon here", ("Alt+I",)),
         ("Improve intron", ("Alt+Shift+N",)),
         ("Predict CDS (longest ORF)", ("Alt+P",)),
         ("Show ORFs", ("Alt+O",)),
+        ("New transcript in this gene", ("Alt+N",)),
+        ("Duplicate transcript", ("Alt+C",)),
+        ("Rename transcript…", ("Alt+R",)),
+        ("Delete transcript", ("Del",)),
+        ("New gene here", ("Alt+G",)),
+        ("Duplicate gene", ("Alt+Shift+C",)),
         ("Predict isoform from reads…", ("Alt+Shift+I",)),
+    ]),
+    ("Curate with the mouse", "On the editing track and the Curate card", [
         ("Move an exon edge", ("Alt+Drag", "Ctrl+Drag")),
         ("Move an edge freely (no snapping)", ("Alt+Shift+Drag",)),
-        ("Other track's model on the card: put it in place of the transcript",
-         ("Double-click",)),
-        ("Other track's model on the card: add it as an isoform", ("Alt+Double-click",)),
+        ("Another track's model: put it in place of the transcript", ("Double-click",)),
+        ("Another track's model: add it as an isoform", ("Alt+Double-click",)),
     ]),
     ("Lists and pop-ups", "Side panel lists and cards", [
         ("Tick a run of rows the same way", ("Shift+Click",)),
         ("Add a session to the selection", ("Ctrl+Click",)),
         ("Remove the selected sessions from the list", ("Delete", "Backspace")),
-        ("Clear the selection / close a pop-up card", ("Esc",)),
+        ("Clear the selection, or close a pop-up card", ("Esc",)),
+    ]),
+    ("Help and settings", "Anywhere in the window", [
+        ("Keyboard shortcuts (this window)", ("Ctrl+/",)),
+        ("Settings", ("Ctrl+,",)),
     ]),
 ]
 
@@ -577,6 +583,24 @@ class HelpWindow(QDialog):
             self.nav.blockSignals(False)
         return s
 
+    def show_section(self, title: str) -> None:
+        """Bring the section called ``title`` to the top (once the window is laid out)."""
+        from PySide6.QtCore import QTimer
+
+        rows = [i for i, s in enumerate(self.sections) if s.title == title]
+        if not rows:
+            return
+
+        def go(row=rows[0]) -> None:
+            try:
+                self.nav.setCurrentRow(row)
+                self._go_to(row)
+            except RuntimeError:            # closed meanwhile
+                pass
+
+        go()
+        QTimer.singleShot(0, go)
+
     def clear_sections(self) -> None:
         for s in self.sections:
             s.setParent(None)
@@ -690,9 +714,9 @@ class ShortcutsWindow(HelpWindow):
                 rl.addWidget(lab, 1)
                 rl.addWidget(caps, 0, Qt.AlignmentFlag.AlignVCenter)
                 sec.card.add(row)
-        self.footer.setText("Gene editing keys work in the genome view when a curated "
-                            "track is open; menus show the same keys beside each "
-                            "command. Type to search.")
+        self.footer.setText("Pick a section on the left; the menus show the same keys "
+                            "beside each command. Curate keys work while a track is "
+                            "being edited. Type to search.")
         self.finish()
         self.resize(880, 680)
 
@@ -884,8 +908,9 @@ class ColourSchemeWindow(HelpWindow):
 
     def __init__(self, parent: QWidget | None = None, gene_colors: tuple[str, str] | None = None
                  ) -> None:
-        super().__init__("Colour and symbol scheme",
-                         "What each colour and mark in the browser means", parent)
+        super().__init__("Colours, symbols and checks",
+                         "What each colour, mark and gene check in the browser means",
+                         parent)
         self.setObjectName("ColourSchemeWindow")
         from editbrowser.ui import palette
 
@@ -949,13 +974,16 @@ class ColourSchemeWindow(HelpWindow):
         keep = self.search.text()
         self.clear_sections()
         self._build(name)
+        _add_check_sections(self, name)        # the gene checks (qian 2026-12-14)
         self.finish()
         if keep:
             self._filter(keep)
         in_use = dict(palette.SCHEMES).get(palette.current(), palette.current())
         self.footer.setText(
             f"In use: {in_use}. Choose the scheme in Display › Colours; dark mode is in "
-            "Settings (⌘,). Read colours are the same in both schemes and in dark mode.")
+            "Settings (⌘,). Read colours are the same in both schemes and in dark mode. "
+            "Gene checks: ✕ a problem; □ worth a look; △ a predicted isoform (exons and "
+            "introns counted 5′ to 3′ in the closest transcript).")
         self.schemeShown.emit(name)
 
     def _row(self, sec: _Section, swatch: Swatch, name: str, what: str, colors) -> None:
@@ -1159,7 +1187,7 @@ def show_shortcuts(owner: QWidget) -> ShortcutsWindow:
 
 def show_colour_scheme(owner: QWidget, gene_colors: tuple[str, str] | None = None
                        ) -> ColourSchemeWindow:
-    """Open the Colour and symbol scheme window, built again each time so it shows
+    """Open the Colours, symbols and checks window, built again each time so it shows
     the scheme and gene colours in use now."""
     old = getattr(owner, "_colour_window", None)
     pos = None
@@ -1180,687 +1208,344 @@ def show_colour_scheme(owner: QWidget, gene_colors: tuple[str, str] | None = Non
     return w
 
 
-class GeneChecksWindow(HelpWindow):
-    """What every warning line and isoform row of the Curate card means (qian
-    2026-11-24: apart from the colours)."""
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__("Gene checks", "The warnings and predicted isoforms on the "
-                         "Curate card", parent)
-        self.setObjectName("GeneChecksWindow")
-        from editbrowser.ui import palette
-
-        name = palette.current()
-        sec = self.add_section("Intron checks", "Warning lines on the Curate card; "
-                               "introns are numbered 5′ to 3′")
-        checks = [
-            ("problem", "Intron 2: CT-AC",
-             "Splice site not allowed: the intron does not start and end with an "
-             "allowed pair (GT…AG; GC…AG and AT…AC show as alternative)."),
-            ("star", "Intron 2: GC-AG (alternative)",
-             "A rare but real splice site (GC…AG or AT…AC), marked □ in the list and "
-             "with a violet tick on the track. Worth a look, not an error."),
-            ("problem", "Intron 2: no reads",
-             "RNA reads are loaded, but no read splices exactly this intron."),
-            ("problem", "Intron 2: reads splice elsewhere",
-             "A few reads splice exactly here, but a junction overlapping it has more "
-             "than five times as many (this one has under 20% of them)."),
-            ("problem", "Intron 2: reads splice elsewhere at 1,201–1,410 (24 reads, 92%)",
-             "The same, when the reads' intron lies within the two exons around it: "
-             "it says where they splice, with their reads and their share of all "
-             "reads splicing across the intron. A double click moves the intron there."),
-        ]
-        for kind, title, what in checks:
-            ColourSchemeWindow._row(self, sec, Swatch("mark", [], mark=kind, scheme=name),
-                                        title, what, None)
-        sec = self.add_section("CDS checks", "Need the genome sequence")
-        checks = [
-            ("problem", "Start codon: CTG", "The CDS does not start with ATG."),
-            ("problem", "No stop codon (ends ACA)",
-             "The CDS does not end with TAA, TAG or TGA."),
-            ("problem", "Early stop: codon 19", "A stop codon inside the CDS."),
-            ("problem", "CDS not in codons (1,000 bp)",
-             "The CDS length is not a multiple of 3."),
-            ("problem", "CDS off the exons", "The CDS runs outside the exons."),
-            ("problem", "mRNA without a CDS", "An mRNA that has no CDS."),
-            ("problem", "Problem: why",
-             "Marked a problem by hand with ✕ Problem (kept in the GFF3)."),
-        ]
-        for kind, title, what in checks:
-            ColourSchemeWindow._row(self, sec, Swatch("mark", [], mark=kind, scheme=name),
-                                        title, what, None)
-        sec = self.add_section("TE checks", "Need a RepeatMasker .out track, or a track "
-                               "set to Denote as TEs (right-click its name)")
-        checks = [
-            ("problem", "Overlaps TE: 45% of CDS (LTR/Ty3_gypsy)",
-             "TEs cover at least 30% of the CDS (of the exons when there "
-             "is no CDS): the model may be a transposon gene. Named after the TE type "
-             "covering most of it. Simple repeats and low complexity do not count."),
-        ]
-        for kind, title, what in checks:
-            ColourSchemeWindow._row(self, sec, Swatch("mark", [], mark=kind, scheme=name),
-                                        title, what, None)
-        sec = self.add_section("Protein checks", "Need a protein track (miniprot "
-                               "--gff); compared with the best protein on the strand")
-        checks = [
-            ("problem", "Protein P1 starts 20 aa earlier (start missing, or gene split)",
-             "The protein aligns on past the 5′ end of the CDS: the start codon may "
-             "be too late, a first exon missing, or the gene cut in two."),
-            ("problem", "Protein P1 goes on 20 aa further (end missing, or gene split)",
-             "The same at the 3′ end."),
-            ("problem", "CDS starts 33 aa before protein P1 (start too early?)",
-             "The whole protein aligns, from its first amino acid, but the CDS starts "
-             "earlier. Also at the 3′ end: ‘CDS goes on … past the end of protein’."),
-            ("problem", "Protein P1 splices 1,201–1,400; the model does not",
-             "An intron in the protein's alignment that the model lacks."),
-            ("problem", "Intron 1,201–1,400 not in protein P1",
-             "An intron of the model inside the protein's alignment that the protein "
-             "does not have."),
-            ("problem", "Proteins PA and PB match separate parts: maybe two genes",
-             "Two different proteins each cover a separate part of the CDS: the model "
-             "may be two genes joined."),
-            ("problem", "Protein domain Protein kinase (PF00069) lost or changed",
-             "With domains shown from InterProScan (Curate menu): the protein "
-             "had this domain when InterProScan read it, and after the edits it is no "
-             "longer in the protein, at any place."),
-            ("problem", "Signal peptide lost: no longer at the start of the protein",
-             "InterProScan found a signal peptide (SignalP or Phobius) and after the "
-             "edits it no longer starts the protein (more than 4 amino acids in front "
-             "of it, or gone): a secreted protein, such as an effector, may have lost "
-             "its signal."),
-            ("problem", "BUSCO Ornithine aminotransferase (10024at147548) fragmented: "
-             "the protein matches 210 of about 450 aa",
-             "After a BUSCO run (Tools › BUSCO…): this conserved "
-             "single-copy "
-             "gene's protein is much shorter than in related species (BUSCO's own "
-             "rule, shorter than the mean less 2 standard deviations). A start, an end "
-             "or an exon may be missing, or the gene is cut in two."),
-            ("problem", "BUSCO … (…): protein 900 aa, about 450 expected (two genes "
-             "joined?)",
-             "The protein is far longer than this BUSCO gene usually is (twice as "
-             "long, and 6 standard deviations more): it may be two genes joined."),
-            ("problem", "BUSCO … (…): the same protein is also in GeneB",
-             "A single-copy gene found complete in two genes: a duplicated model, or a "
-             "real second copy."),
-            ("problem", "BUSCO … (…) matches the genome here, but not this protein "
-             "(wrong exons or frame?)",
-             "After Find missing genes in the BUSCO window: a missing BUSCO gene "
-             "matches the genome inside this gene, but its protein does not: an exon "
-             "may be missing or wrong, or the frame is off."),
-            ("problem", "BUSCO … (…) lost: the protein no longer matches it",
-             "The protein was a BUSCO gene, and after the edits it no longer reaches "
-             "BUSCO's score (a frame shift, a wrong exon). Edited proteins are searched "
-             "with their BUSCO gene again."),
-        ]
-        for kind, title, what in checks:
-            ColourSchemeWindow._row(self, sec, Swatch("mark", [], mark=kind, scheme=name),
-                                        title, what, None)
-        sec = self.add_section("Predicted isoforms", "Isoform N: what differs (reads of what is new, share)")
-        rows = [
-            ("isoform", "skips exon 3",
-             "Exon 3 is spliced out: the reads join exon 2 to exon 4."),
-            ("isoform", "deletes intron 2",
-             "Intron 2 is not spliced: the reads run through it, so this isoform has "
-             "no intron 2 (exons 2 and 3 are one)."),
-            ("isoform", "other splice site of intron 2",
-             "Intron 2 starts or ends elsewhere, so an exon next to it is longer or "
-             "shorter. Junctions that fit no kind here show as \"N new splice "
-             "junctions\"."),
-            ("isoform", "new exon in intron 2",
-             "An extra exon inside intron 2."),
-            ("isoform", "new intron in exon 3",
-             "A part of exon 3 is spliced out."),
-            ("isoform", "other start or end",
-             "Spliced the same inside, but it starts or ends elsewhere (also another "
-             "first or last exon)."),
-        ]
-        for kind, title, what in rows:
-            ColourSchemeWindow._row(self, sec, Swatch("mark", [], mark=kind, scheme=name),
+def _add_check_sections(self, name: str) -> None:
+    """The gene checks: what every warning line and isoform row of the Curate card
+    means. In the Colours, symbols and checks window, after the colours (qian
+    2026-12-14: one Help window, was Gene checks on its own)."""
+    sec = self.add_section("Intron checks", "Warning lines on the Curate card; "
+                           "introns are numbered 5′ to 3′")
+    checks = [
+        ("problem", "Intron 2: CT-AC",
+         "Splice site not allowed: the intron does not start and end with an "
+         "allowed pair (GT…AG; GC…AG and AT…AC show as alternative)."),
+        ("star", "Intron 2: GC-AG (alternative)",
+         "A rare but real splice site (GC…AG or AT…AC), marked □ in the list and "
+         "with a violet tick on the track. Worth a look, not an error."),
+        ("problem", "Intron 2: no reads",
+         "RNA reads are loaded, but no read splices exactly this intron."),
+        ("problem", "Intron 2: reads splice elsewhere",
+         "A few reads splice exactly here, but a junction overlapping it has more "
+         "than five times as many (this one has under 20% of them)."),
+        ("problem", "Intron 2: reads splice elsewhere at 1,201–1,410 (24 reads, 92%)",
+         "The same, when the reads' intron lies within the two exons around it: "
+         "it says where they splice, with their reads and their share of all "
+         "reads splicing across the intron. A double click moves the intron there."),
+    ]
+    for kind, title, what in checks:
+        ColourSchemeWindow._row(self, sec, Swatch("mark", [], mark=kind, scheme=name),
                                     title, what, None)
-        self.footer.setText("✕ a problem; □ worth a look; △ a predicted isoform "
-                            "(exons and introns counted 5′ to 3′ in the closest "
-                            "transcript; several changes joined by ;).")
-        self.finish()
-        self.resize(880, 680)
+    sec = self.add_section("CDS checks", "Need the genome sequence")
+    checks = [
+        ("problem", "Start codon: CTG", "The CDS does not start with ATG."),
+        ("problem", "No stop codon (ends ACA)",
+         "The CDS does not end with TAA, TAG or TGA."),
+        ("problem", "Early stop: codon 19", "A stop codon inside the CDS."),
+        ("problem", "CDS not in codons (1,000 bp)",
+         "The CDS length is not a multiple of 3."),
+        ("problem", "CDS off the exons", "The CDS runs outside the exons."),
+        ("problem", "mRNA without a CDS", "An mRNA that has no CDS."),
+        ("problem", "Problem: why",
+         "Marked a problem by hand with ✕ Problem (kept in the GFF3)."),
+    ]
+    for kind, title, what in checks:
+        ColourSchemeWindow._row(self, sec, Swatch("mark", [], mark=kind, scheme=name),
+                                    title, what, None)
+    sec = self.add_section("TE checks", "Need a RepeatMasker .out track, or a track "
+                           "set to Denote as TEs (right-click its name)")
+    checks = [
+        ("problem", "Overlaps TE: 45% of CDS (LTR/Ty3_gypsy)",
+         "TEs cover at least 30% of the CDS (of the exons when there "
+         "is no CDS): the model may be a transposon gene. Named after the TE type "
+         "covering most of it. Simple repeats and low complexity do not count."),
+    ]
+    for kind, title, what in checks:
+        ColourSchemeWindow._row(self, sec, Swatch("mark", [], mark=kind, scheme=name),
+                                    title, what, None)
+    sec = self.add_section("Protein checks", "Need a protein track (miniprot "
+                           "--gff); compared with the best protein on the strand")
+    checks = [
+        ("problem", "Protein P1 starts 20 aa earlier (start missing, or gene split)",
+         "The protein aligns on past the 5′ end of the CDS: the start codon may "
+         "be too late, a first exon missing, or the gene cut in two."),
+        ("problem", "Protein P1 goes on 20 aa further (end missing, or gene split)",
+         "The same at the 3′ end."),
+        ("problem", "CDS starts 33 aa before protein P1 (start too early?)",
+         "The whole protein aligns, from its first amino acid, but the CDS starts "
+         "earlier. Also at the 3′ end: ‘CDS goes on … past the end of protein’."),
+        ("problem", "Protein P1 splices 1,201–1,400; the model does not",
+         "An intron in the protein's alignment that the model lacks."),
+        ("problem", "Intron 1,201–1,400 not in protein P1",
+         "An intron of the model inside the protein's alignment that the protein "
+         "does not have."),
+        ("problem", "Proteins PA and PB match separate parts: maybe two genes",
+         "Two different proteins each cover a separate part of the CDS: the model "
+         "may be two genes joined."),
+        ("problem", "Protein domain Protein kinase (PF00069) lost or changed",
+         "With domains shown from InterProScan (Curate menu): the protein "
+         "had this domain when InterProScan read it, and after the edits it is no "
+         "longer in the protein, at any place."),
+        ("problem", "Signal peptide lost: no longer at the start of the protein",
+         "InterProScan found a signal peptide (SignalP or Phobius) and after the "
+         "edits it no longer starts the protein (more than 4 amino acids in front "
+         "of it, or gone): a secreted protein, such as an effector, may have lost "
+         "its signal."),
+        ("problem", "BUSCO Ornithine aminotransferase (10024at147548) fragmented: "
+         "the protein matches 210 of about 450 aa",
+         "After a BUSCO run (Tools › BUSCO…): this conserved "
+         "single-copy "
+         "gene's protein is much shorter than in related species (BUSCO's own "
+         "rule, shorter than the mean less 2 standard deviations). A start, an end "
+         "or an exon may be missing, or the gene is cut in two."),
+        ("problem", "BUSCO … (…): protein 900 aa, about 450 expected (two genes "
+         "joined?)",
+         "The protein is far longer than this BUSCO gene usually is (twice as "
+         "long, and 6 standard deviations more): it may be two genes joined."),
+        ("problem", "BUSCO … (…): the same protein is also in GeneB",
+         "A single-copy gene found complete in two genes: a duplicated model, or a "
+         "real second copy."),
+        ("problem", "BUSCO … (…) matches the genome here, but not this protein "
+         "(wrong exons or frame?)",
+         "After Find missing genes in the BUSCO window: a missing BUSCO gene "
+         "matches the genome inside this gene, but its protein does not: an exon "
+         "may be missing or wrong, or the frame is off."),
+        ("problem", "BUSCO … (…) lost: the protein no longer matches it",
+         "The protein was a BUSCO gene, and after the edits it no longer reaches "
+         "BUSCO's score (a frame shift, a wrong exon). Edited proteins are searched "
+         "with their BUSCO gene again."),
+    ]
+    for kind, title, what in checks:
+        ColourSchemeWindow._row(self, sec, Swatch("mark", [], mark=kind, scheme=name),
+                                    title, what, None)
+    sec = self.add_section("Predicted isoforms", "Isoform N: what differs (reads of what is new, share)")
+    rows = [
+        ("isoform", "skips exon 3",
+         "Exon 3 is spliced out: the reads join exon 2 to exon 4."),
+        ("isoform", "deletes intron 2",
+         "Intron 2 is not spliced: the reads run through it, so this isoform has "
+         "no intron 2 (exons 2 and 3 are one)."),
+        ("isoform", "other splice site of intron 2",
+         "Intron 2 starts or ends elsewhere, so an exon next to it is longer or "
+         "shorter. Junctions that fit no kind here show as \"N new splice "
+         "junctions\"."),
+        ("isoform", "new exon in intron 2",
+         "An extra exon inside intron 2."),
+        ("isoform", "new intron in exon 3",
+         "A part of exon 3 is spliced out."),
+        ("isoform", "other start or end",
+         "Spliced the same inside, but it starts or ends elsewhere (also another "
+         "first or last exon)."),
+    ]
+    for kind, title, what in rows:
+        ColourSchemeWindow._row(self, sec, Swatch("mark", [], mark=kind, scheme=name),
+                                title, what, None)
+
+CHECK_SECTIONS = ("Intron checks", "CDS checks", "TE checks", "Protein checks",
+                  "Predicted isoforms")
 
 
-def show_gene_checks(owner: QWidget) -> GeneChecksWindow:
-    """Open the Gene checks window (one at a time)."""
-    old = getattr(owner, "_checks_window", None)
-    try:
-        if old is not None and old.isVisible():
-            old.raise_()
-            old.activateWindow()
-            return old
-    except RuntimeError:                # already deleted
-        pass
-    w = GeneChecksWindow(owner)
-    owner._checks_window = w
-    w.show()
-    w.raise_()
-    w.activateWindow()
+def show_gene_checks(owner: QWidget, gene_colors: tuple[str, str] | None = None
+                     ) -> "ColourSchemeWindow":
+    """The Colours, symbols and checks window, at its gene checks."""
+    w = show_colour_scheme(owner, gene_colors)
+    w.show_section(CHECK_SECTIONS[0])
     return w
 
 
 # ------------------------------------------------------------------------ manual
 
-# Manual topics: (title, note, [(step title, text), ...]). A new topic is one
-# more entry here; it gets its own place in the list on the left and is searched.
+# Manual topics: (title, note, [(step title, text), ...]). Kept simple (qian
+# 2026-12-14): three how-to topics, then questions and answers. A new topic or
+# question is one more entry here; every entry is searched.
 MANUAL = [
-    ("Predict isoforms from reads", "Curate › a gene with RNA reads loaded", [
-        ("1. Load the reads",
-         "Open the RNA-seq BAM files (Tracks) and go to the gene, close enough that "
-         "the reads show. Right-click a BAM › Show splice junctions helps to see them."),
-        ("2. Select a transcript",
-         "Click a transcript of the gene on the editing track (Curate). Its card "
-         "lists the isoforms the reads carry, as △ rows: \"Isoform 1: new intron in "
-         "exon 2 (14 reads, 40%)\". The numbers are for what is new in it, as the "
-         "junction track shows them: the reads that splice its new intron (its "
-         "weakest, if it has several) and their share of the reads there (spliced "
-         "plus running through); for a kept intron, the reads running through it. "
-         "The whole isoform's reads are on its row under the gene and in the hover."),
-        ("3. Look at one",
-         "Hover a △ row: the isoform shows on the track under the gene. A double "
-         "click adds it to the gene as a new transcript."),
-        ("4. Or open the window",
-         "Curate › Gene › Predict isoform from reads… (⌥⇧I), or right-click the transcript. "
-         "Tick the BAMs to read under Reads from; the list is worked out again."),
-        ("5. Read the table",
-         "Change says how each isoform differs from the closest transcript (Help › "
-         "Gene checks lists the kinds); Reads and Share are the whole isoform's (so "
-         "more than the △ row's when it shares introns with the gene); "
-         "Checks shows its splice-site and CDS warnings."),
-        ("6. Add",
-         "Hover a row to see it on the track. Double-click a row, or tick rows and "
-         "press Add, to add them. The new transcript gets its longest ORF as CDS; "
-         "Show ORFs (⌥O) compares the others. Undo takes it back."),
+    ("Import files", "Open a genome, then add tracks", [
+        ("1. Open a genome",
+         "File › Open genome… (⌘O) and pick a FASTA (.fa, .fasta, .fna, .fa.gz) or "
+         ".2bit file. You can also drop the file on the window. Each genome opens in "
+         "its own tab."),
+        ("2. Add tracks",
+         "Tracks › Add tracks… and pick one or more files: gene models (GFF3, GTF, "
+         "BED), reads (BAM, CRAM), coverage (bigWig, bedGraph), variants (VCF), "
+         "peaks, repeats (RepeatMasker .out) and more. Dropping files on the window "
+         "works too."),
+        ("3. From the web",
+         "File › Open genome from the web… (⇧⌘O) takes a web address, a GenArk "
+         "accession or a UCSC link, or opens a common genome in one click. "
+         "Tracks › Add tracks from the web… (⌥⌘O) takes track addresses. Only the "
+         "parts you look at are downloaded."),
+        ("4. Save your work",
+         "File › Save session as… (⇧⌘S) keeps the genome, tracks, place and "
+         "bookmarks. Open it again from the Sessions tab (⌘7) or File › Open "
+         "session…. IGV can open the same session file."),
     ]),
-    ("How isoforms are predicted", "StringTie's way, from the reads of the ticked tracks", [
-        ("1. Splice graph",
-         "The gene is cut at every splice site; the pieces are joined by the reads "
-         "that run on and by the junctions (a junction needs 3 reads and 3% of the "
-         "depth at its ends)."),
-        ("2. Candidate isoforms",
-         "The path whose weakest part has the most reads is taken, its reads are "
-         "taken off, and so on. Also the best path through every strong junction "
-         "(3 reads and 10% of the reads at its site), and the gene's own "
-         "transcripts."),
-        ("3. Read links",
-         "Two junctions go into one isoform only when the reads that reach both "
-         "(long reads, or junctions close together) show them together."),
-        ("4. Reads shared out",
-         "Each junction's reads and the unspliced depth are shared between the "
-         "isoforms at once. Reads = what an isoform gets; % = its share of all "
-         "the isoforms, the annotated ones included."),
-        ("5. Kept introns",
-         "An intron kept unspliced needs reads all along it: 20% of the reads that "
-         "splice it out, and twice the depth of the gene's quietest intron "
-         "(pre-mRNA). Splicing is preferred when the two are close."),
-        ("6. Left out",
-         "An isoform with nothing of its own (only reads left over) gives its "
-         "reads back to the annotated one; one with a transcript's introns is that "
-         "transcript; one that only moves an intron a little is that intron's fix. "
-         "Under 3 reads or 5% of the strongest: not shown. Ends the reads do not "
-         "reach come from the closest transcript."),
+    ("Curate gene models", "Fix genes on the editing track", [
+        ("1. Start editing",
+         "Curate › Edit gene models and pick the annotation track. Your edits go to "
+         "a copy beside it (<name>.gb_curated.gff3); the original file is never "
+         "changed. Load RNA-seq BAMs and protein alignments too: they are the "
+         "evidence the checks use."),
+        ("2. Find the genes to fix",
+         "The Curate tab (⌘3) lists the genes. Show: With problem lists the ones "
+         "with a failed check. Next gene (⌥J) and Previous gene (⇧⌥J) step through "
+         "them. Help › Colours, symbols and checks explains every mark and warning."),
+        ("3. Edit",
+         "Click a transcript to select it. Drag an exon edge to move it. Use the "
+         "Curate menu or a right-click to add, delete or split exons, set the CDS "
+         "(Predict CDS, ⌥P), add a transcript or a gene, or add an isoform the "
+         "reads suggest (△ rows on the card). Undo (⌘Z) takes any step back."),
+        ("4. Mark it done",
+         "Approve (⌥A) when the gene is right, or Problem… (⌥U) with a note. "
+         "Save curated annotation (⌘S) saves the copy, and Curate › Export writes "
+         "a GFF3 to share."),
     ]),
-    ("Check genes against proteins", "Proteins of related species as evidence", [
-        ("1. Align the proteins",
-         "Outside EditBrowser, align proteins of related species (a close "
-         "relative's proteome, or UniProt Swiss-Prot) with miniprot: "
-         "miniprot -t8 --gff genome.fa proteins.faa > proteins.gff. Keep the ##PAF "
-         "lines it writes: they give each protein's full length."),
-        ("2. Open the result",
-         "Tracks › open proteins.gff. Each alignment is drawn like a gene, named "
-         "after its protein. Any GFF3 whose features carry Target= and a CDS "
-         "(spaln, GenomeThreader) works the same way."),
-        ("3. Read the card",
-         "Click a transcript with a CDS on the editing track. When the best "
-         "protein on its strand disagrees, the card shows ✕ lines (Help › Gene "
-         "checks › Protein checks): the protein starts earlier, goes on further, "
-         "has another intron, or two proteins cover two halves."),
-        ("4. Find the genes to fix",
-         "Curate › Show: With problem lists them with the other checks. The "
-         "problem kind is Protein match. Genes no protein matches get no warning: "
-         "many genes have no known relative."),
-        ("5. Fix it from the protein",
-         "Double-click a ✕ protein line. When the protein lies on the transcript's "
-         "own exons and only the CDS start or end differs, the CDS is taken from the "
-         "protein (its stop codon included). Otherwise the protein's alignment joins "
-         "the gene as a new isoform (exons = its CDS parts), to compare with yours. "
-         "Undo takes either back."),
-        ("6. Protein domains",
-         "Curate › Export › Export proteins… writes every transcript's protein. Run "
-         "InterProScan on it (interproscan.sh -i proteins.fa -f tsv -appl "
-         "Pfam,Phobius; Phobius or SignalP adds signal peptides), then "
-         "Curate › Show domains from InterProScan…: the domains show as a "
-         "track over the exons, and while it is open an edit that loses a domain "
-         "gets a ✕ \"Protein domain … lost or changed\"."),
-        ("7. BUSCO",
-         "Tools › BUSCO… offers two ways, and every result says which it is "
-         "(genome check or gene model check, the lineage, and how it ran). Open a "
-         "BUSCO run: the full_table.tsv of a BUSCO run you made yourself, in genome "
-         "or protein mode (step 9; how to run BUSCO: busco.ezlab.org). Run protein "
-         "mode: each transcript's CDS parts are cut from the genome FASTA, joined "
-         "(reverse complemented on the minus strand) and translated with the "
-         "standard code, and these proteins are searched here with the lineage's "
-         "HMMs, as BUSCO's protein mode does (no BUSCO install; pyhmmer, "
-         "which it offers to install). Both ask which gene track it is for, every "
-         "time; the Result list names each result's track. Only the track being "
-         "edited gets ✕ marks and a BUSCO track. The lineage window lists the "
-         "lineages on this computer (busco_downloads and folders you added), "
-         "downloads one from BUSCO's list (Download a lineage…) and remembers the last "
-         "one. With several results, the Result list at the top switches between "
-         "them. The list shows every BUSCO gene as the models are now: fix a "
-         "fragment, delete a duplicate or add a missing gene and its call changes at "
-         "once. Click a row to go to the gene (a duplicated one: click again for the "
-         "next copy). Fragments, duplicates and proteins much too long get a ✕ on "
-         "the gene."),
-        ("8. Missing BUSCO genes",
-         "In the BUSCO window, Find missing genes searches the whole genome (all six "
-         "frames) with the missing BUSCO genes. Each Missing row then says where: "
-         "'Inside this gene' (Gene column) means the genome has it there but that "
-         "model's exons or frame are wrong, and the gene gets a ✕; 'Just under the "
-         "cutoff' means the model's protein matches the whole BUSCO gene but its "
-         "score misses BUSCO's strict score cutoff by a little (BUSCO itself calls "
-         "it missing too), so the model is fine; 'No gene here "
-         "yet' (a position) means the match shows on a track, to add the gene; "
-         "'Not found in the genome' means it is truly absent or too broken to see. "
-         "Click a row to go there. Right-click a row to save the missing proteins "
-         "for miniprot."),
-        ("9. A BUSCO run of your own",
-         "Run BUSCO yourself (see busco.ezlab.org), on the genome FASTA (genome "
-         "mode) or on the proteins (protein mode). In the BUSCO window, Open a BUSCO "
-         "run… and choose its full_table.tsv (in run_<lineage>/). Genome mode: each "
-         "BUSCO gene is put on "
-         "the gene model at its place, and one the run found where no model is shows "
-         "as 'No gene here yet', to add. Protein or transcriptome mode (no genome "
-         "positions): you choose the annotation the IDs belong to (a GFF, GTF or BED "
-         "track), each listed with how many match; each BUSCO gene goes on the transcript or gene with that ID "
-         "(run BUSCO on Curate › Export › Export proteins…). The window, the ✕ checks and the track then follow BUSCO's own "
-         "calls, and an edited gene is searched again with the lineage."),
+    ("Work as a team", "Several curators on one annotation", [
+        ("1. Start the team",
+         "The manager opens the annotation and chooses Team › Start a team "
+         "project…. It makes a shared file in a shared folder (Dropbox or a network "
+         "drive) and a list of member names."),
+        ("2. Join",
+         "Each member chooses Team › Join a team…, picks the shared file, their "
+         "name and their own local folder. Every member needs their own folder, "
+         "even on the same computer."),
+        ("3. Take a block",
+         "Genes are shared out in blocks. On the Team tab (⌘4), take a block and "
+         "curate its genes as usual. Anyone may edit any gene; outside your block "
+         "you get a warning."),
+        ("4. Sync",
+         "Team › Sync shares your changes and brings in everyone else's. Nothing "
+         "moves between Syncs, so Sync when you start and when you stop. Team › "
+         "Undo last Sync takes the last one back."),
+        ("5. Confirm",
+         "A curator approves a gene (✓). A manager confirms it (✓✓): that is the "
+         "team's result. Team › History and Progress show who did what."),
     ]),
-    ("Files the gene editor makes", "Beside the annotation you edit", [
-        ("The edit copy",
-         "View and edit never changes the annotation you opened. Edits go to a copy "
-         "beside it, <name>.gb_curated.gff3 (copies made before December 2026 are "
-         "called <name>.curated.gff3 and keep working). Opening that copy, or any GFF "
-         "with a history database beside it, opens it for editing straight away."),
-        ("The history database",
-         "<file>_history_db.sqlite, beside the edit copy, keeps every edit (Undo, "
-         "History of a gene, edits not yet saved after a crash) and, in a team, the "
-         "save points and team records. Older copies called it <file>.gvcs; it is "
-         "renamed the first time the file is opened. Keep it next to the edit copy "
-         "and move both together."),
-        ("The team's shared file",
-         "<team>_team_history_db.sqlite, in the shared folder (Dropbox or a network "
-         "drive). A shared file still called <team>.team.gvcs is renamed the first "
-         "time a member opens the team or Syncs with this version; members using an "
-         "older version must update, or they will not find it."),
+    ("Q&A: files and views", "Short answers", [
+        ("Which genome files can I open?",
+         "FASTA (an index is made beside it the first time), FASTA packed with "
+         "bgzip, .2bit and GenBank (.gb, .gbk, .gbff). A FASTA packed with plain "
+         "gzip is copied once as bgzip, so it can be read by position."),
+        ("Can I open very large annotation files?",
+         "Yes. A GFF3, GTF or BED packed with bgzip and indexed with tabix (.tbi or "
+         ".csi beside it) is read one sequence at a time. bigBed and bigGenePred "
+         "files are read the same way."),
+        ("How do I open a genome from UCSC or a track hub?",
+         "File › Open genome from the web… and paste the hub.txt address, a GenArk "
+         "accession (GCA_…) or a UCSC browser link. Tracks › Browse online tracks… "
+         "lists the tracks UCSC has for that genome."),
+        ("Where is the web cache and can I clear it?",
+         "Cache… in Open genome from the web shows its size and sets the limit (20 "
+         "GB at first). Clear removes the pieces; they are fetched again when needed."),
+        ("Can IGV open my session?",
+         "Yes. A session with a genome on this computer is saved as an IGV session. "
+         "IGV sessions (.xml) and UCSC session files open here too."),
+        ("How do I group bookmarks?",
+         "Bookmarks › Manage bookmarks… (or Manage on the Bookmarks tab) lists the "
+         "groups: make, rename and delete them, and drag bookmarks onto a group. On "
+         "the tab, pick bookmarks (Cmd- or Shift-click), right-click › Move to group. Group: All ▾ (or Bookmarks › Show group) shows one group. "
+         "Import from BED and Export to BED ask which group: a new one named after "
+         "the file, a group you have, all groups or no group."),
+        ("How do I save a picture?",
+         "File › Export image… (⇧⌘E) saves the view as PNG, PDF or SVG. Exported "
+         "pictures are always light, even in dark mode."),
+        ("How do I save pictures of many regions?",
+         "File › Batch snapshots…, or Bookmarks › Export bookmarks to pictures…. List "
+         "the regions (positions, gene names or a BED file); each one is saved as a "
+         "picture, and Also make a page adds index.html to flip through them."),
+        ("How do I compare two genomes?",
+         "Align them with minimap2 to a PAF file, open both genomes, View › Split "
+         "into two sides, then View › Synteny ribbons from PAF…."),
+        ("Can I show a whole-genome alignment (MAF)?",
+         "Yes. Add the .maf file as a track. It shows one row per species and is "
+         "indexed the first time."),
+        ("How do I switch to dark mode?",
+         "Display tab › Theme, View › Appearance, or Settings (⌘,). Settings also "
+         "sets the background colour."),
+        ("Where are the read limits?",
+         "Display tab (⌘6) › Reads, and Settings › Reads: Reads up to, Max reads and "
+         "the sizes for marks on reads. Scroll wait is in Settings."),
+        ("Where is a command?",
+         "Every command is in the menu bar with its key. Each side tab has a menu "
+         "of the same name, and Help › Shortcuts (⌘/) lists every key."),
     ]),
-    ("Q&A: team gene curation", "Questions curators and managers ask", [
+    ("Q&A: gene curation", "Short answers", [
+        ("Which files does the gene editor make?",
+         "Beside the annotation: <name>.gb_curated.gff3, your edit copy, and "
+         "<file>_history_db.sqlite, which keeps every edit. Keep the two together. "
+         "A team also has <team>_team_history_db.sqlite in the shared folder."),
+        ("What do the marks and warnings mean?",
+         "Help › Colours, symbols and checks lists every mark (○ approved, ✕ "
+         "problem, □ worth a look, △ isoform from reads) and every check."),
+        ("How are isoforms predicted from reads?",
+         "As StringTie does: the reads' splice junctions build a graph and the "
+         "best-supported paths become isoforms. Kept introns need reads all along "
+         "them, more than unspliced pre-mRNA gives. Curate › Gene › Predict isoform "
+         "from reads… (⌥⇧I) shows them in a table."),
+        ("How do I check genes against proteins?",
+         "Align proteins of a related species with miniprot (--gff) and add the "
+         "result as a track. A gene that disagrees with its best protein gets a ✕ "
+         "line; double-click it to take the CDS or an isoform from the protein."),
+        ("Can I check genes with BUSCO or InterProScan?",
+         "Yes. Tools › BUSCO… runs or opens a BUSCO run and marks fragmented, "
+         "duplicated or missing genes. Curate › Show domains from InterProScan… "
+         "warns when an edit loses a protein domain."),
+        ("How do I undo a change made long ago?",
+         "Curate › History of this gene… lists every change; Restore to original "
+         "puts the gene back as it was in the file."),
+        ("Can I edit genes from GenBank or bigBed files?",
+         "Yes. Their gene models are written to a GFF3 edit copy, and edits go there."),
+    ]),
+    ("Q&A: team work", "Questions curators and managers ask", [
         ("Two members change the same gene at the same time. What happens?",
-         "Each works on their own copy; nothing is lost. At Sync the two are merged "
-         "piece by piece: changes to different exons, the CDS or the notes are both "
-         "kept. Two transcripts with the same introns and CDS whose ends differ by "
-         "up to 30 bp (Team settings) are not a conflict: one is kept and the first "
-         "curator is credited. Only when both changed the same part differently is "
-         "it a Sync conflict."),
+         "Nothing is lost. At Sync, changes to different parts of the gene are both "
+         "kept. Only when both changed the same part differently is it a Sync "
+         "conflict."),
         ("What is a Sync conflict and who solves it?",
-         "Both versions are shown in the gene as separate transcripts, labelled "
-         "\"Sync conflict: Anna's version\". Everyone sees them. Anyone in the team "
-         "can solve it: open the Sync conflict line in the Team panel and press Keep "
-         "mine or Keep Anna's, or simply delete the other transcript on the track. "
-         "Unsure? Ask a manager puts it on the managers' list. Curate › Show: Sync "
-         "conflicts lists them all. The next Sync shares the result."),
+         "Both versions are shown in the gene as separate transcripts (\"Sync "
+         "conflict: Anna's version\"). Anyone can solve it: keep one and delete the "
+         "other, or Ask a manager. Curate › Show: Sync conflicts lists them all."),
         ("The same member works on two computers at once?",
-         "Each computer has its own copy, and they merge at Sync like two members "
-         "(same rules, same conflicts). The app warns when your name was opened on "
-         "another computer in the last 3 hours. Sync on one computer before you "
-         "start on the other."),
+         "Each computer has its own copy, and they merge at Sync like two members. "
+         "Sync on one computer before you start on the other."),
         ("A member deleted many genes and synced. What now?",
-         "First, the Sync window shows a red warning when more than 20 genes are "
-         "deleted, and deleting more than 20 asks first; confirmed genes can only "
-         "be deleted by a manager. If it was synced anyway: the member can use "
-         "Team › Undo last Sync right after it, before editing again. Later, a "
-         "manager opens History, picks the save point before that Sync and "
-         "restores the whole team to it. A single gene can be brought back with "
-         "Curate › Show history models: right-click an earlier version, Restore "
-         "this version."),
+         "Right after it, Team › Undo last Sync takes it back. Later, a manager "
+         "opens Team › History, picks the save point before that Sync and restores "
+         "the whole team to it. Confirmed genes can only be deleted by a manager."),
         ("Are my edits shared before I approve them?",
-         "Yes. Sync shares every change, approved or not, with its status. Nothing "
-         "moves between Syncs: genes and numbers only travel when someone presses "
-         "Sync."),
+         "Yes. Sync shares every change, approved or not, with its status."),
         ("What is the difference between Approve and Confirm?",
-         "A curator approves a gene (✓): it is done for them. A manager confirms it "
-         "(✓✓): it is the team's official result; a manager's Approve confirms at "
-         "once. When someone changes an approved transcript (exons, CDS or "
-         "strand) it needs approving again and shows \"Edited by\"."),
+         "A curator approves a gene (✓); a manager confirms it (✓✓), the team's "
+         "official result. A changed transcript needs approving again."),
         ("Two members take the same block?",
-         "The one who took it first keeps it; the other is told it is taken. "
-         "Taking a block is written to the shared file at once."),
-        ("Can I edit a gene outside my block?",
-         "Yes, anyone may change any gene. In another member's block you get a "
-         "warning once per block; your name stays on the change. In a block nobody "
-         "has, you are asked whether to take it."),
+         "The first one keeps it; the other is told it is taken."),
         ("How do I see who changed a gene?",
-         "Hover the gene for its curator and approval; Curate › History of this "
-         "gene lists each change in detail (exons, CDS, status), who and when; the Curation report shows every change with "
-         "pictures before and after."),
+         "Hover the gene, or Curate › History of this gene…. The Curation report "
+         "shows every change with pictures before and after."),
         ("How do I read the lines in History?",
-         "Newest at the top, so read from the bottom up. Each dot is a save point; "
-         "the line under a dot goes to the save point it was built on. One straight "
-         "line means each step was built on the one before. Your changes not "
-         "synced yet are on top, with hollow dots. Save points already synced are "
-         "folded into the Sync row that shared them (click it to see them)."),
+         "Newest at the top. Each dot is a save point in its member's colour; the "
+         "line under it goes to the save point it was built on. Hollow dots are "
+         "your changes not synced yet."),
         ("What does it mean when a line splits in two?",
-         "Read upwards: two save points were built on the same one. That is two "
-         "members (or two computers) who started from the same copy and worked at "
-         "the same time, each on their own. Example: Jiangzhao syncs, then Anna, "
-         "who has not synced since, makes her own save point from the older copy: "
-         "from the dot they share, one line goes up to each of them."),
+         "Two members (or two computers) started from the same copy and worked at "
+         "the same time."),
         ("And when two lines join again?",
-         "A Sync took both in: the dot where they meet is the Sync that combined "
-         "the two copies (merged gene by gene, conflicts kept as two transcripts). "
-         "In the example, Jiangzhao's next Sync brings in Anna's work, and from "
-         "there on it is one line again."),
-        ("What do the dot colours mean?",
-         "Each dot has the colour of the member who made that save point, the "
-         "same colour as in People and on the Blocks track. A hollow dot is a "
-         "change on your copy not synced yet. The lines themselves are grey."),
-        ("What are the orange dashed line and the grey rows?",
-         "A restore. The dashed line goes from the restore row down to the point "
-         "it went back to; pick the restore row and that point is shown in orange. "
-         "The grey italic rows between them are what the restore took back; "
-         "they are kept and can be restored again. Bold rows are team restore "
-         "points; violet rows with ⬆ are Syncs that brought a member's new work to "
-         "the team."),
+         "A Sync took both in: the dot where they meet is that Sync."),
         ("Restore: my copy or the whole team?",
-         "In History, a save point not synced yet restores only your copy. A synced "
-         "point brings the whole team back, and only a manager can do that, after a "
-         "warning that names what will be taken back. Each restore first makes a "
-         "\"Before restore\" point, and the dashed line in History shows where it "
-         "went."),
-        ("How do I undo a restore?",
-         "A restore never deletes anything. In History pick the row just before the "
-         "restore (the details name it) and Restore again. Whether restore rows "
-         "themselves should be restorable is still being decided."),
-        ("Teammates are in other time zones?",
-         "Times are saved in world time and shown in your own: \"Today 13:36\" is "
-         "13:36 on your clock. Order and merging do not depend on the time zone."),
+         "A save point not synced yet restores only your copy. A synced one brings "
+         "the whole team back; only a manager can do that, after a warning. A "
+         "restore never deletes anything, so it can be undone the same way."),
         ("I work offline, or Dropbox made a \"conflicted copy\"?",
-         "Work offline as usual; Sync when the shared folder is back. Two Syncs "
-         "never run at once (a lock; one left by a crash frees itself after 3 "
-         "minutes). A Dropbox conflicted copy is moved into a folder next to the "
-         "shared file and nothing in it is lost."),
+         "Work as usual and Sync when the shared folder is back. A Dropbox "
+         "conflicted copy is moved into a folder next to the shared file; nothing "
+         "is lost."),
         ("The shared file was moved or deleted?",
          "Sync says Shared file not found. Find it… points to its new place; Make a "
-         "new one from my copy… rebuilds it from your copy, as of your last Sync."),
+         "new one from my copy… rebuilds it from your copy."),
         ("I already curated some genes alone, then start a team. What happens?",
-         "Nothing is lost. Start a team project saves your edits and copies the "
-         "annotation as it is now into your own folder; that copy, with every edit "
-         "and status you made alone, is the team's starting version, and the shared "
-         "file is made from it. You become the manager. If you had approved genes, "
-         "you are asked once whether they count as confirmed (✓✓); if not, they stay "
-         "approved by you. Blocks that hold your earlier work become yours, and a "
-         "block whose genes are all approved is marked finished. Members who join "
-         "get this starting version, so they see your edits and statuses from the "
-         "first moment. History begins at the start of the team: the edits you made "
-         "alone are part of the first save point and are not listed one by one. The "
-         "file you edited alone stays where it was, unchanged from then on."),
+         "Nothing is lost. Your copy, with every edit and status, is the team's "
+         "starting version, and you become the manager."),
         ("Two people on one computer?",
-         "Each member needs their own local folder, even on the same computer. Use "
-         "Team › Switch member…: it asks twice and logs the switch, and it "
-         "asks for that member's own folder the first time (an empty folder that "
-         "already exists)."),
-    ]),
-    ("Compare two genomes (synteny)", "View › Synteny ribbons from PAF…", [
-        ("1. Align the genomes",
-         "Make a whole-genome alignment as PAF, for example "
-         "minimap2 -x asm5 -c --eqx genomeA.fa genomeB.fa > B_on_A.paf "
-         "(-c writes the CIGAR, so genes carry over base by base)."),
-        ("2. Two sides",
-         "Open both genomes and split the window (View › Split into two sides), "
-         "one genome on each side."),
-        ("3. Ribbons",
-         "View › Synteny ribbons from PAF… and pick the file. The sides go one above "
-         "the other with ribbons between them: blue, same orientation; gold, "
-         "inverted. Hover a ribbon for its places; click it to show the block on "
-         "both sides."),
-        ("4. In step",
-         "With Link navigation on, moving one side takes the other to the matching "
-         "place through the alignment. Right-click the ribbons for the "
-         "chromosomes this one aligns to."),
-        ("5. Copy a gene",
-         "Open the gene models of the other genome for editing (right-click its "
-         "gene track › Edit gene models). Then right-click a gene › Copy (gene) to "
-         "(genome): it is added there as a new, not reviewed gene."),
-        ("6. Remove",
-         "View › Remove synteny ribbons, or go back to one side."),
-    ]),
-    ("Show a genome alignment (MAF)", "Tracks › Add tracks…, a .maf file", [
-        ("1. The file",
-         "A multiple or pairwise genome alignment in MAF, from UCSC (Multiz), LAST "
-         "(lastal, then maf-convert if needed) or Cactus (hal2maf). Plain, gzip or "
-         "bgzip. A Mutation Annotation Format file (cancer variants) is not this MAF."),
-        ("2. Open it",
-         "Add it as a track, or drop it on the window. The first time, the file is "
-         "indexed into <file>.mafidx.npz beside it, so every place then loads at "
-         "once. A plain gzip file is first copied as block gzip (<name>.maf.bgz)."),
-        ("3. Reference",
-         "The open genome is the reference: the species whose sequence names match "
-         "the genome's. Names may be species.sequence (bgh.scaffold_6) or the "
-         "sequence alone (scaffold_6, as LAST writes them; each row of a block is "
-         "then its own species). Right-click › Reference species picks another."),
-        ("4. Read the rows",
-         "One row per other species. Zoomed out: a bar where it aligns, darker for "
-         "higher identity; a single line where it has no bases; a double line where "
-         "the bases between do not align; blank where nothing aligns. Wider than "
-         "300 kb, each alignment block is one bar. Zoomed in: bases that differ in "
-         "their colour, then the letters (matching bases grey, or dots: right-click "
-         "› Matching bases as dots), and an orange tick where the species has "
-         "extra bases."),
-        ("5. Hover",
-         "The species' sequence and position, its base and strand, and the block's "
-         "identity and score. On a tick: how many bases are inserted."),
-        ("6. Rows",
-         "Right-click › Show species hides rows. Track height or Show all rows for "
-         "more of them."),
+         "Each member needs their own local folder. Use Team › Switch member…."),
     ]),
 ]
-
-
-# web addresses (widgets/web_open.py, backends/web_files.py, backends/track_hubs.py)
-MANUAL.append(("Open files from the web", "File › Open genome from the web… (⇧⌘O) and "
-               "Add tracks from the web… (⌥⌘O)", [
-    ("1. Paste the address",
-     "Open genome from the web takes one address: a genome file (FASTA, .fa.gz or "
-     ".2bit), an assembly hub (hub.txt), a GenArk accession such as GCA_009914755.4, "
-     "or a UCSC Genome Browser link (hgTracks?db=hg38). Add tracks from the web "
-     "(also in the Tracks menu) takes track files (BAM, bigWig, VCF, GFF, BED, bigBed "
-     "and the rest) and track hubs, one per line, for the genome in front. You can "
-     "also copy links and press ⌘V over the tracks, or drop links from a web browser "
-     "onto the window. Common genomes at the top of Open genome from the web open "
-     "a model organism (human, mouse, rat, zebrafish, fruit fly, worm, yeast) or a "
-     "crop or model plant (Arabidopsis, rice, maize, wheat, soybean, tomato) from "
-     "UCSC in one click, with its genes (and conservation for human and mouse, "
-     "RepeatMasker for the plants). The list is yours: click Edit list (or right-"
-     "click a card) to add, change, remove or reorder genomes, each with its own "
-     "address, tracks, place it opens at, colour and icon (one of the built-in icons or "
-     "your own SVG or PNG picture); the + card adds a genome, filled in from the "
-     "address you typed. Restore the original list goes back to the list the app "
-     "came with. "
-     "File › Browse online genomes… (or Browse all genomes… beside Common "
-     "genomes) lists every genome UCSC offers (its own browser genomes and about "
-     "55,000 GenArk assemblies) and the new Ensembl's genomes (about 25,000 "
-     "assemblies with an Ensembl, RefSeq or community gene set), fetched once and "
-     "read again weekly (Refresh lists reads them now); search by "
-     "name, species, assembly or accession, and open one to tick its tracks. "
-     "An Ensembl genome opens with the gene set of its date, so a saved session "
-     "keeps the genes it was made with; a file that changed online since you last "
-     "opened it is read again and its track says so; one that moved or was removed "
-     "says so in plain words, and a copy you downloaded never changes. "
-     "Tracks UCSC keeps as tables in its database are read through UCSC's data "
-     "service, one sequence at a time; the ones the app cannot read are grey under "
-     "Not supported (hover one for why). It shows them all "
-     "as a table by group (UCSC browser genomes, each GenArk clade, GenArk's "
-     "collections VGP, CCGP, HPRC, BRC and Global human references, Legacy (older "
-     "NCBI assemblies), Ensembl, Favourites): click ☆ "
-     "to keep a genome under Favourites, right-click to make it a Common genomes "
-     "card. Tracks › Browse online tracks… lists every track UCSC has for the UCSC or "
-     "GenArk genome in front, by group, with the shown ones ticked: tick to show, "
-     "untick to hide. A track read from the web says \"Online\" under its name; "
-     "right-click it and choose Download to this computer… to keep the whole file "
-     "(and its index) in a folder: the track then reads that copy. "
-     "The same list is the Online tracks section of the Browse tab (⌘1), "
-     "for a genome opened from the web or linked to one: ticking "
-     "a track there shows it at once, unticking hides it. "
-     "Add tracks takes several addresses at once: "
-     "paste many (one per line, or separated by spaces or commas) or select several "
-     "under Recent with Shift or ⌘-click."),
-    ("2. A genome",
-     "A .2bit, or a FASTA with its .fai on the server (a bgzip .fa.gz also with its "
-     ".gzi), opens at once and is read in pieces, as IGV and JBrowse do: only the "
-     "list of sequences is fetched at first, then the bases of each chromosome you "
-     "go to, in the background (the tracks show straight away, the bases a moment "
-     "later). What was fetched is kept for next time. A FASTA without an index, or "
-     "one packed with plain gzip, is downloaded whole once. Work that reads every "
-     "base (such as a BUSCO search of the genome) asks before it fetches the rest. "
-     "It opens as a new tab, with the tracks on the other lines, and from Recent "
-     "genomes later."),
-    ("3. Tracks",
-     "BAM, bigWig and VCF (.vcf.gz with its .tbi or .csi on the server) are read in "
-     "pieces: only the parts you look at are fetched, plus the places on each side, "
-     "and kept, so a place seen once shows at once, even after a restart. A BAM "
-     "needs its .bai or .csi beside it on the server. bigBed and bigGenePred, and "
-     "GFF / GTF / BED packed with bgzip with their .tbi or .csi on the server, are "
-     "read one sequence at a time when you first go there. Other files are "
-     "downloaded whole (up to 4 GB)."),
-    ("4. Track hubs",
-     "The hub's tracks are listed with their names, grouped as in the hub. Tick the "
-     "ones to show (the hub's own default tracks come ticked). Grey tracks cannot be "
-     "shown yet; hover one for why. With an assembly hub, tick Open the hub's genome "
-     "to open its genome too."),
-    ("5. UCSC links",
-     "A link with db= opens that genome (UCSC's .2bit, read in pieces), its hubs (hubUrl=) "
-     "and its place (position=). A shared UCSC session (a /s/ link, or one with "
-     "hgS_otherUserName=) opens here too: its genome, its place, the hub tracks that "
-     "are on, custom tracks that are data files, and UCSC tracks that UCSC also offers "
-     "as files (genes, MANE, conservation). Tracks kept only in UCSC's own database "
-     "are named in a note. If UCSC does not answer the app, use My Data › My Sessions "
-     "› Save settings to a local file in the UCSC browser and paste that file's path "
-     "instead. Links with hgsid= are private to one browser and cannot be opened."),
-    ("6. Coverage of a web BAM",
-     "Show coverage needs the whole BAM, so it is fetched whole first (up to 4 GB). "
-     "For larger ones, add a coverage bigWig, which hubs often have."),
-    ("7. The web cache",
-     "Cache… in either window shows how much is kept, and sets the limit (20 GB "
-     "at first). Past the limit, the pieces used longest ago are removed and "
-     "fetched again when needed. Clear removes them; genomes downloaded whole go only with Clear all. "
-     "Sessions keep the web address of each file, so they open on another computer. "
-     "Files from UCSC's download server (hgdownload) are read from UCSC's copy on "
-     "Amazon S3, which is much faster; a file that copy lacks comes from UCSC. A "
-     "genome's tracks are got ready side by side while the genome opens."),
-    ("8. Online and local sessions",
-     "A session whose genome is a web address is an online session. Online sessions "
-     "are kept in Documents/EditBrowser/Online sessions, never in the web cache, so "
-     "clearing the cache does not remove them; if the genome is no longer in the "
-     "cache, it is opened from the web again. A session whose genome is a file on "
-     "this computer is local. The Sessions list shows the two groups, Local and "
-     "Online (marked 🌐)."),
-]))
-
-
-MANUAL.append(
-    ("Genome and annotation files", "File › Open genome…, and Add tracks", [
-        ("Genomes",
-         "A FASTA (.fa, .fasta, .fna; a .fai index is made beside it the first time), "
-         "a bgzip-compressed FASTA (.fa.gz with .fai and .gzi, as samtools faidx makes "
-         "them; made the first time if missing) or a UCSC .2bit. All are read by "
-         "position, so only the part on screen is read."),
-        ("A FASTA compressed with gzip",
-         "Plain gzip cannot be read by position. Opening one asks once to make a "
-         "bgzip copy (<name>.bgzip.fa.gz, about as small, read by samtools too) or an "
-         "uncompressed copy (<name>.fa) beside it, and opens the copy. The original "
-         "is not changed; the copy is used again next time."),
-        ("GenBank files",
-         "A .gb, .gbk or .gbff file opened as a genome gives the genome and its "
-         "annotation: the sequences are written once to <file>.fa beside it and the "
-         "GenBank file is added as a track. Added as a track to a genome that is "
-         "already open, it gives the annotation only. Genes, mRNAs and CDS become "
-         "gene models (a CDS with no mRNA gets one); other features (repeats, mobile "
-         "elements) are shown as they are. Sequence names are the VERSION "
-         "(accession.version), else the LOCUS name."),
-        ("Large indexed annotations",
-         "A GFF3, GTF or BED compressed with bgzip and indexed with tabix "
-         "(genes.gff3.gz with genes.gff3.gz.tbi or .csi) is read one sequence at a "
-         "time, when that sequence is first shown, instead of all at once. To make "
-         "one: sort it, bgzip it, then tabix -p gff genes.gff3.gz (tabix -p bed for "
-         "a BED)."),
-        ("bigBed, bigGenePred and bigNarrowPeak",
-         "Add them as tracks (.bb, .bigBed). A bigBed with exons (BED12) and a "
-         "bigGenePred are drawn as gene models, the transcripts of a bigGenePred "
-         "grouped under their gene; they are read one sequence at a time. A "
-         "bigNarrowPeak is drawn like a narrowPeak file (weak peaks lighter, a mark at "
-         "the summit)."),
-        ("Curating GenBank and bigBed genes",
-         "View and edit works on a GenBank file and on a bigGenePred or BED12 "
-         "bigBed as on a GFF: their gene models are written to a GFF3 edit copy, "
-         "<name>.gb_curated.gff3, and edits go there. A BED file with 12 columns is "
-         "now drawn with its exons and CDS too."),
-    ]))
-
-MANUAL.append(
-    ("The top bar", "Above the tracks, right of the position", [
-        ("Zoom", "− and + zoom out and in; the slider goes from the whole sequence "
-         "(left) to single bases (right)."),
-        ("Zoom to the marked region (S)",
-         "The first icon (two brackets): drag on the ruler to mark a region, then "
-         "click it, or press S."),
-        ("Show the whole sequence", "The four corners: fits the sequence in the view."),
-        ("Bookmark this view (B)",
-         "The ribbon: adds a bookmark for the view, or for the region marked on the "
-         "ruler (Bookmarks tab)."),
-        ("Copy position",
-         "The two sheets: puts the view, or the marked region, on the clipboard as "
-         "chr:start-end (a tick shows it was copied). Paste it in another program, "
-         "or in the position box of another window."),
-        ("Export image (⇧⌘E)",
-         "The picture: saves the view as PNG, PDF or SVG, like File › Export image…."),
-        ("A narrow window", "When the side is narrow the buttons hide from the right; "
-         "widen it to bring them back."),
-    ]))
-
-
-MANUAL.append(
-    ("Menus and side panel", "Where each command lives", [
-        ("The menu bar", "Every command is in a menu, with its key beside it: File, Edit, "
-         "View, Tracks, Bookmarks, Curate, Team, Tools and Help."),
-        ("The side panel", "Each tab has a menu of the same name: Browse goes with File "
-         "and Tracks, Bookmarks with Bookmarks, Display with View › Display, Find with "
-         "Edit › Find gene… (⌘F), Curate with Curate, Team with Team and Sessions with "
-         "the session commands in File. ⌘1 to ⌘7 open "
-         "the tabs; ⌘0 hides or shows the panel."),
-        ("Right-click", "A right-click shows the commands for what you clicked, with the "
-         "same names as in the menus."),
-        ("Settings", "Settings (⌘,) holds what you set once for every genome: the theme "
-         "and background (the theme is also on the Display tab), the read settings "
-         "(Scroll wait, and Reads up to, Max reads and the sizes for marks on reads, "
-         "which the Display tab shows too) and unloading hidden tabs."),
-    ]))
-
-
-MANUAL.append(
-    ("Dark mode and background", "Settings (⌘,), in the EditBrowser menu on macOS; "
-     "also View › Appearance", [
-        ("Theme", "Same as system follows macOS or Windows, also when it changes; "
-         "Light and Dark keep one look."),
-        ("Background",
-         "The colour of the side panel, the top bar, the name column and every "
-         "window: White, Warm white, Cool grey or Grey; in dark mode Graphite, "
-         "Charcoal or Near black. Each theme keeps its own."),
-        ("What stays the same", "Read colours and every mark on them are the same in "
-         "dark mode. Exported images stay light."),
-    ]))
 
 
 class ManualWindow(HelpWindow):
@@ -1892,62 +1577,6 @@ class ManualWindow(HelpWindow):
         self.finish()
         self.resize(880, 680)
 
-
-MANUAL.append(
-    ("Sessions and IGV", "File › Save session as…, Open session…, and the Sessions tab", [
-        ("Saved in IGV's format",
-         "A session whose genome is a file on this computer is saved as an IGV "
-         "session (.xml), which IGV opens with File › Open Session… or by drag and "
-         "drop. Older .rvgb sessions still open, and are written in the same IGV "
-         "format when saved. Files in the session's folder are written relative to "
-         "it, so IGV still finds them when the folder is moved."),
-        ("What IGV shows",
-         "The genome, the place in view, and the tracks IGV can read from this "
-         "computer: GFF, GTF, BED, VCF, BAM and CRAM with their index, bigWig, "
-         "bedGraph, bigBed and peak files, with their names, order, colours, heights, "
-         "display mode, data range and shown or hidden. Bookmarks become IGV regions "
-         "of interest."),
-        ("What only EditBrowser shows",
-         "Files from the web, missing files, BAM files without an index, and formats "
-         "IGV cannot read (RepeatMasker .out, MAF, PAF, BLAST tables, methylation "
-         "calls, GenBank) are left out of the IGV part, so IGV opens the session "
-         "without an error. They are kept with bookmark notes, recent places and all "
-         "EditBrowser track settings in a part of the file that IGV skips."),
-        ("Opening IGV sessions",
-         "File › Open session… and the Sessions tab also open sessions IGV saved (.xml). "
-         "EditBrowser shows the genome, the place, the tracks it can read, their "
-         "names, colours, heights, display mode and data range, and IGV's regions of "
-         "interest as bookmarks. An IGV genome name such as hg38, or a GenArk "
-         "accession, opens from UCSC. What EditBrowser cannot show (for example "
-         ".seg or .tdf files) stays in the file for IGV when EditBrowser saves it."),
-        ("UCSC sessions",
-         "File › Open session… also opens a UCSC session saved to a file (UCSC: My Data › "
-         "My Sessions › Save settings to a local file): its genome, place and tracks "
-         "open from the web, as with File › Open genome from the web…."),
-        ("Online sessions",
-         "A session whose genome is a web address is still saved as before (.rvgb); "
-         "IGV cannot open it."),
-    ]))
-
-
-MANUAL.append(
-    ("Pictures of many regions", "File › Batch snapshots…, or Bookmarks › Pictures of "
-     "all bookmarks…", [
-        ("The list", "One region per line: a position (chr1:120,000-135,000, with a name "
-         "after it if you like), a gene name, or lines of a BED file. From BED file, "
-         "Bookmarks and Selected genes (the genes selected in the Curate list) add "
-         "regions to it."),
-        ("What is saved", "For each region the view goes there, waits until the reads "
-         "and other tracks have loaded, and saves it as File › Export image… does: "
-         "PNG, PDF or SVG, every track at full height. Files are numbered in list "
-         "order (001_GeneA.png). The view goes back to where it was at the end."),
-        ("A page of all pictures", "Tick Also make a page to get index.html in the same "
-         "folder: open it in a web browser to flip through the pictures, or send the "
-         "folder to a colleague who has no EditBrowser."),
-        ("Tips", "The pictures have the width of the window and the tracks you show, so "
-         "set those first. Around each region adds room on both sides. Stop ends the "
-         "run; the pictures saved so far stay."),
-    ]))
 
 def show_manual(owner: QWidget) -> ManualWindow:
     """Open the Manual (one at a time)."""

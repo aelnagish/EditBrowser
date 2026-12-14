@@ -85,55 +85,58 @@ def test_help_menu_after_view(qapp, tmp_path):
         # macOS order: File, Edit, View, the app's own menus, Help last (qian 2026-12-13)
         assert titles[-1] == "&Help"
         items = [a.text() for a in win.help_menu.actions()]
-        assert items == ["Manual", "Shortcuts", "Colour and symbol scheme", "Gene checks"]
+        assert items == ["Manual", "Shortcuts", "Colours, symbols and checks"]
         sc = win.show_shortcuts()
         assert sc.isVisible() and len(sc.sections) >= 6
         assert win.show_shortcuts() is sc            # brought forward, not a second one
         sc.search.setText("approve")
         shown = [s.title for s in sc.sections if not s.isHidden()]
-        assert shown == ["Gene editing: changes"]
+        assert shown == ["Curate"]
         sc.search.setText("zzzz-nothing")
         assert not sc.empty.isHidden()
         sc.close()
         cw = win.show_colour_scheme()
         assert cw.isVisible()
-        # the checks are apart from the colours (qian 2026-11-24)
-        assert not {"Intron checks", "CDS checks"} & {s.title for s in cw.sections}
+        # the gene checks follow the colours in the same window (qian 2026-12-14)
+        titles = [s.title for s in cw.sections]
+        assert titles[-5:] == ["Intron checks", "CDS checks", "TE checks",
+                               "Protein checks", "Predicted isoforms"]
+        assert len(titles) > 5
         cw.close()
-        gc = win.show_gene_checks()
-        assert [s.title for s in gc.sections] == ["Intron checks", "CDS checks",
-                                                  "TE checks", "Protein checks",
-                                                  "Predicted isoforms"]
+        gc = win.show_gene_checks()                 # the same window, at the checks
+        assert gc.isVisible()
+        qapp.processEvents()
+        assert gc.sections[gc.nav.currentRow()].title == "Intron checks"
+        # switching the scheme keeps the checks
+        gc.show_scheme("colorblind" if gc.scheme != "colorblind" else "classic")
+        assert [s.title for s in gc.sections][-5:] == titles[-5:]
         gc.search.setText("deletes intron")
         assert [s.title for s in gc.sections if not s.isHidden()] == ["Predicted isoforms"]
         gc.close()
         # Help › Manual: one topic per entry on the left, searched (qian 2026-11-24)
         mw = win.show_manual()
         assert mw.isVisible() and win.show_manual() is mw
-        assert [s.title for s in mw.sections] == ["Predict isoforms from reads",
-                                                  "How isoforms are predicted",
-                                                  "Check genes against proteins",
-                                                  "Files the gene editor makes",
-                                                  "Q&A: team gene curation",
-                                                  "Compare two genomes (synteny)",
-                                                  "Show a genome alignment (MAF)",
-                                                  "Open files from the web",
-                                                  "Genome and annotation files",
-                                                  "The top bar",
-                                                  "Menus and side panel",
-                                                  "Dark mode and background",
-                                                  "Sessions and IGV",
-                                                  "Pictures of many regions"]
+        # simple (qian 2026-12-14): three how-to topics, then questions and answers
+        assert [s.title for s in mw.sections] == ["Import files", "Curate gene models",
+                                                  "Work as a team",
+                                                  "Q&A: files and views",
+                                                  "Q&A: gene curation",
+                                                  "Q&A: team work"]
         mw.search.setText("pre-mRNA")
         assert [s.title for s in mw.sections if not s.isHidden()] == [
-            "How isoforms are predicted"]
-        # the team Q&A (qian 2026-11-26): the questions curators ask, searchable
+            "Q&A: gene curation"]
         mw.search.setText("deleted many genes")
         assert [s.title for s in mw.sections if not s.isHidden()] == [
-            "Q&A: team gene curation"]
+            "Q&A: team work"]
         mw.search.setText("_history_db.sqlite")         # qian 2026-12-05
         assert [s.title for s in mw.sections if not s.isHidden()] == [
-            "Files the gene editor makes"]
+            "Q&A: gene curation"]
+        mw.search.setText("Move to group")
+        assert [s.title for s in mw.sections if not s.isHidden()] == [
+            "Q&A: files and views"]
+        mw.search.setText("Batch snapshots")
+        assert [s.title for s in mw.sections if not s.isHidden()] == [
+            "Q&A: files and views"]
         mw.close()
     finally:
         win.close()
@@ -144,7 +147,7 @@ def test_team_questions_answer_the_two_asked_and_use_no_dot_separator():
     """qian 2026-11-26: two members on one gene, and many genes deleted and synced."""
     from editbrowser.widgets.help_dialogs import MANUAL
 
-    qa = next(steps for title, _n, steps in MANUAL if title.startswith("Q&A"))
+    qa = [qa for title, _n, steps in MANUAL if title.startswith("Q&A") for qa in steps]
     questions = [q for q, _a in qa]
     assert any("same gene at the same time" in q for q in questions)
     assert any("deleted many genes" in q for q in questions)

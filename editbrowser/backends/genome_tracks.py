@@ -5578,7 +5578,8 @@ def open_track(path: Path, *, reference_names: Iterable[str] = (),
     return track
 
 
-SESSION_EXTRAS = ("bookmarks", "recent", "density_track")     # kept when only the tracks are rewritten
+SESSION_EXTRAS = ("bookmarks", "bookmark_groups", "bookmark_shown", "recent",
+                  "density_track")     # kept when only the tracks are rewritten
 
 
 def write_session(path: Path, reference: Path, tracks: list[Track] | list[dict],

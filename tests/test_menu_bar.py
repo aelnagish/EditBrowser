@@ -200,7 +200,7 @@ def test_help_lists_the_new_keys():
     assert {"Ctrl+F", "Ctrl+Shift+F", "Ctrl+L", "Ctrl+0", "Ctrl+T",
             "std:ZoomIn", "std:ZoomOut", "Ctrl+Shift+W", "std:Close"} <= listed
     assert "Ctrl+7" in listed                          # the Sessions tab (2026-12-14)
-    assert any(t == "Menus and side panel" for t, _n, _s in MANUAL)
+    assert any("Where is a command?" == q for _t, _n, st in MANUAL for q, _a in st)
 
 
 def test_macos_edit_menu_tidy_is_harmless_elsewhere(qapp):

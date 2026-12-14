@@ -55,18 +55,45 @@ def test_room_around_and_file_names():
     r = bs.Region("GeneA", "chr1", 1000, 2000)
     assert bs.padded(r, ("pct", 10)) == (900, 2100)
     assert bs.padded(r, ("bp", 5000), length=4000) == (0, 4000)
-    assert bs.padded(bs.Region("", "chr1", 10, 11), ("pct", 10)) == (0, 31)
     assert bs.padded(r, ("bp", 0)) == (1000, 2000)
     stems = bs.file_stems([r, bs.Region("", "chr1", 0, 50), bs.Region("a/b c", "x", 0, 1)])
     assert stems == ["001_GeneA", "002_chr1_1-50", "003_a_b_c"]
+    assert bs.padded(r, ("pct", 10)) == (900, 2100)
 
 
-def test_the_page_lists_every_picture(tmp_path):
+def test_the_page_steps_through_the_pictures(tmp_path):
     shots = [("001_GeneA.png", bs.Region("GeneA", "chr1", 0, 100), ""),
-             ("002_x.pdf", bs.Region("", "chr2", 5, 10), "saved before all reads were in")]
+             ("002_x.pdf", bs.Region("", "chr2", 5, 6), "saved before all reads were in")]
     page = bs.write_index(tmp_path, shots, "Snapshots of g.fa").read_text()
-    assert '<img src="001_GeneA.png"' in page and 'href="002_x.pdf"' in page
-    assert "chr2:6-10" in page and "before all reads" in page and "(2 regions)" in page
+    for part in ('id="prev"', 'id="next"', 'id="count"', 'id="list"', 'id="find"',
+                 'id="all"', "ArrowRight", "ArrowLeft", "of ${SHOTS.length}",
+                 '"file": "002_x.pdf"', '"where": "chr2:6"', "before all reads",
+                 "<title>Snapshots of g.fa</title>"):
+        assert part in page, part
+    assert "\u00b7" not in page and "&middot;" not in page
+
+
+def test_one_position_gets_room_and_its_own_name():
+    one = bs.Region("bgh01384", "scaffold_6", 3876138, 3876139)
+    assert one.locus() == "scaffold_6:3876139"
+    a, b = bs.padded(one, ("pct", 10))
+    assert b - a >= bs.MIN_VIEW and a <= 3876138 < b
+    assert bs.padded(one, ("bp", 0)) == (3876138, 3876139)
+    assert bs.file_stems([bs.Region("", "scaffold_6", 9, 10)]) == ["001_scaffold_6_10"]
+
+
+def test_only_an_empty_folder(tmp_path):
+    assert bs.folder_problem(tmp_path / "new") == ""
+    (tmp_path / "e").mkdir()
+    (tmp_path / "e" / ".DS_Store").write_text("")
+    assert bs.folder_problem(tmp_path / "e") == ""
+    (tmp_path / "e" / "a.png").write_text("x")
+    assert "not empty" in bs.folder_problem(tmp_path / "e")
+    # opening again after a run: a new dated folder beside the last one
+    fresh = bs.fresh_folder(str(tmp_path / "e"))
+    assert fresh.parent == tmp_path and fresh.name.startswith("snapshots_")
+    assert not fresh.exists()
+    assert bs.fresh_folder(str(tmp_path / "new")) == tmp_path / "new"
 
 
 # ------------------------------------------------------------------ the window
@@ -123,7 +150,7 @@ def test_file_and_bookmarks_menus_open_the_window(qapp, win):
     win.panel._bookmarks.append(Bookmark("BM1", "chr1", 2000, 2500))
     win.bookmarks_menu.aboutToShow.emit()
     act = next(a for a in win.bookmarks_menu.actions()
-               if a.text() == "Pictures of all bookmarks…")
+               if a.text() == "Export bookmarks to pictures…")
     assert act.isEnabled()
     act.trigger()
     w = win._batch_snapshots
@@ -160,6 +187,15 @@ def test_start_saves_a_picture_of_each_region(qapp, win, tmp_path, monkeypatch):
                      "index.html"]
     assert all((out / n).stat().st_size > 1000 for n in names if n.endswith(".png"))
     assert "Saved 3 pictures" in w.status.text() and w.show_btn.isVisible()
+    # no red "not empty" note for the folder just filled (qian 2026-12-14): the
+    # next run gets a new folder beside it; Show in folder opens this one
+    assert w.folder_note.isHidden() and w.start_btn.isEnabled()
+    assert w.folder != out and w.folder.parent == out.parent and not w.folder.exists()
+    opened = []
+    import editbrowser.widgets.busco_run as br
+    monkeypatch.setattr(br, "reveal", opened.append)
+    w.reveal()
+    assert opened == [out / "index.html"]
     assert seen and seen[-1] is True
     assert c.visible_span() == pytest.approx(before, abs=2)     # back where it was
     from PySide6.QtGui import QImage
@@ -172,14 +208,13 @@ def test_stop_keeps_what_was_saved(qapp, win, tmp_path):
     out = tmp_path / "shots"
     w = bs.open_batch_snapshots(win)
     w.folder = out
-    w.index_box.setChecked(False)
     w.box.setPlainText("\n".join(f"chr1:{1 + i * 500}-{400 + i * 500}" for i in range(10)))
     w.start()
     assert _wait(qapp, lambda: out.exists() and any(out.iterdir()), 15000)
     w.close_or_stop()
     assert w.run is None and "Stopped." in w.status.text()
     n = len(list(out.iterdir()))
-    assert 1 <= n < 10 and not (out / "index.html").exists()
+    assert 1 <= n < 10 and (out / "index.html").exists()   # the page of those saved
 
 
 def test_reads_are_in_before_the_picture(qapp, win, tmp_path):
@@ -217,3 +252,97 @@ def test_a_closed_tab_ends_the_run(qapp, win, tmp_path):
     run._step = lambda: (_ for _ in ()).throw(RuntimeError("deleted"))
     assert _wait(qapp, lambda: w.run is None, 5000)
     assert "Stopped." in w.status.text()
+
+
+def test_a_folder_with_files_is_refused(qapp, win, tmp_path, monkeypatch):
+    out = tmp_path / "busy"
+    out.mkdir()
+    (out / "old.png").write_text("x")
+    w = bs.open_batch_snapshots(win)
+    w.folder = out
+    w._show_folder()
+    assert not w.folder_note.isHidden() and "not empty" in w.folder_note.text()
+    assert not w.start_btn.isEnabled()
+    w.box.setPlainText("chr1:1001-1600\n")
+    w.start()
+    assert w.run is None and sorted(p.name for p in out.iterdir()) == ["old.png"]
+    monkeypatch.setattr(bs.dialogs, "ask_text", lambda *a, **k: ("run2", True))
+    w.new_folder()
+    assert w.folder == out / "run2" and w.folder.is_dir()
+    assert w.folder_note.isHidden() and w.start_btn.isEnabled()
+
+
+def test_lines_are_added_once(qapp, win):
+    from editbrowser.widgets.genome_navigator import Bookmark
+
+    for _ in range(3):
+        win.panel._bookmarks.append(Bookmark("bgh01384", "chr1", 2000, 2001))
+    w = bs.open_batch_snapshots(win)
+    w.box.clear()
+    w.add_bookmarks()
+    assert w.box.toPlainText() == "chr1:2001  bgh01384"
+    # 3 bookmarks, 1 line: the count line says why (qian 2026-12-14)
+    assert w.count.text() == "1 region (2 bookmarks at the same place left out)"
+    w.box.clear()
+    w.update_count()
+    assert w.count.text() == "No regions yet."
+
+
+def test_bookmarks_by_group(qapp, win):
+    """qian 2026-12-14: pick which group of bookmarks to export."""
+    from editbrowser.widgets.genome_navigator import Bookmark
+
+    p = win.panel
+    p._bookmarks[:] = [Bookmark("a1", "chr1", 100, 200, group="genes"),
+                       Bookmark("a2", "chr1", 300, 400, group="genes"),
+                       Bookmark("v1", "chr1", 500, 501, group="variants"),
+                       Bookmark("loose", "chr1", 700, 800)]
+    w = bs.open_batch_snapshots(win)
+    w.box.clear()
+    w.refresh_sources()
+    assert w.bm_btn.text() == "Bookmarks (4) ▾"
+    menu = w.group_menu(p)
+    texts = [a.text() for a in menu.actions() if a.text()]
+    assert texts[0] == "All groups (4)" and "genes (2)" in texts
+    assert "variants (1)" in texts and "No group (1)" in texts
+    next(a for a in menu.actions() if a.text() == "variants (1)").trigger()
+    assert w.box.toPlainText() == "chr1:501  v1"
+    next(a for a in menu.actions() if a.text() == "No group (1)").trigger()
+    assert w.box.toPlainText().splitlines() == ["chr1:501  v1", "chr1:701-800  loose"]
+    w.box.clear()
+    w.add_bookmarks(None)                      # All groups
+    assert len(w.box.toPlainText().splitlines()) == 4
+
+
+def test_folder_buttons_keep_their_text(qapp, win, tmp_path):
+    """qian 2026-12-14: Change and New folder were cut by a long folder path."""
+    from PySide6.QtWidgets import QPushButton
+
+    w = bs.open_batch_snapshots(win)
+    w.folder = tmp_path / ("a_very_long_folder_name_" * 6) / "snapshots_2026-12-14_1105"
+    w._show_folder()
+    w.resize(w.minimumSizeHint().width(), w.height())
+    for _ in range(5):
+        qapp.processEvents()
+    for b in w.findChildren(QPushButton):
+        if b.isVisible():
+            assert b.width() >= b.sizeHint().width(), b.text()
+    lbl = w.folder_lbl
+    assert lbl.full_text() == bs._short(w.folder) and "…" in lbl.text()
+    assert lbl.toolTip() == str(w.folder)
+
+
+def test_export_bookmarks_fills_the_shown_group_without_a_menu(qapp, win):
+    """qian 2026-12-14: no group menu dropping open by itself."""
+    from editbrowser.widgets.genome_navigator import Bookmark
+
+    p = win.panel
+    p._bookmarks[:] = [Bookmark("a1", "chr1", 100, 200, group="genes"),
+                       Bookmark("v1", "chr1", 500, 501, group="variants")]
+    if hasattr(p, "show_bookmark_group"):
+        p.show_bookmark_group("variants")
+    w = bs.snapshot_bookmarks(win)
+    for _ in range(5):
+        qapp.processEvents()
+    assert w.box.toPlainText() == "chr1:501  v1"
+    assert getattr(w, "_group_menu", None) is None
