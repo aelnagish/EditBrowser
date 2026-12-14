@@ -1,14 +1,24 @@
-# EditBrowser
+<p align="center">
+  <img src="editbrowser/assets/app_icon/editbrowser_256.png" alt="EditBrowser logo" width="128">
+</p>
 
-EditBrowser is a fast desktop genome browser in which you can edit gene models
-directly. It scrolls and zooms smoothly through genomes, annotations and very deep
-short-read and long-read alignments, and lets you correct genes in the same view by
-dragging exon edges and adding, splitting or merging transcripts, with the read and
-protein evidence shown beside them.
+<h1 align="center">EditBrowser</h1>
+
+EditBrowser is a desktop genome browser in which you can edit gene models.
+
+- **Fast.** Scrolls and zooms smoothly, even through BAM files with more than 10,000
+  reads over each base.
+- **Edit where you look.** Drag exon edges, add, split or merge exons and transcripts,
+  right in the browser.
+- **Curate as a team.** Share the work through a shared folder, with no server.
 
 It grew out of rvmap, the Map to Reference module of
 [RepeatViewer](https://github.com/qjiangzhao/RepeatViewer). rvmap was written by
 [Abdullah El-nagish](https://github.com/aelnagish).
+
+[![Editing a gene model over RNA-seq coverage and reads, with the Curate tab listing the genes to check](docs/images/curate_video.png)](https://www.youtube.com/watch?v=lqp_8t5fJO0)
+
+▶ [Watch the video on YouTube](https://www.youtube.com/watch?v=lqp_8t5fJO0) (click the picture or this link).
 
 - [What it does](#what-it-does)
 - [Install](#install)
@@ -22,6 +32,7 @@ It grew out of rvmap, the Map to Reference module of
 - [Help inside the app](#help-inside-the-app)
 - [Files the app writes](#files-the-app-writes)
 - [For developers](#for-developers)
+- [Licence](#licence)
 
 ## What it does
 
@@ -44,7 +55,7 @@ It grew out of rvmap, the Map to Reference module of
   navigation.
 - Images of the view as PNG, PDF or SVG.
 
-**Edit**
+**Gene Edit**
 
 - Edit gene models from any GFF3, GTF, GenBank, bigGenePred or BED12 file. Edits go to
   a copy; the original file is never changed.
@@ -53,7 +64,7 @@ It grew out of rvmap, the Map to Reference module of
 - Suggested fixes from RNA-seq reads, isoforms predicted from the reads, and models
   from other annotation tracks, each applied with a double-click.
 - Checks on every transcript: splice sites, CDS frame, start and stop codons, read
-  support, protein matches (miniprot), protein domains (InterProScan) and BUSCO genes.
+  support, protein matches (miniprot) and BUSCO genes.
 - Undo, redo and a full edit history per gene, kept across restarts and crashes.
 - Team curation through a shared folder (for example Dropbox or a network drive), with
   no server and no accounts.
@@ -63,19 +74,29 @@ the BAM and annotation files with your usual tools, then open them here.
 
 ## Install
 
-EditBrowser runs from its source folder. It has been used mainly on macOS (Apple
-silicon and Intel) and on Linux.
+### Download the app (recommended)
+
+Ready-made packages are on the
+[Releases page](https://github.com/qjiangzhao/genomebrowser/releases). Nothing else
+needs to be installed.
+
+| System | File | How to start |
+| --- | --- | --- |
+| macOS, Apple silicon | `EditBrowser-<version>-macOS-arm64.dmg` | Open the dmg and drag EditBrowser to Applications. The app is not signed, so the first time right-click it and choose Open. |
+| Windows, 64-bit | `EditBrowser-<version>-Windows-x64.zip` | Unzip it and run `EditBrowser.exe` in the `EditBrowser` folder. If Windows warns about an unknown publisher, choose More info, then Run anyway. |
+| Linux, x86_64 | `EditBrowser-<version>-x86_64.AppImage` | `chmod +x EditBrowser-*.AppImage`, then run it. Needs Rocky or RHEL 9, Ubuntu 22.04 or a newer system. Where FUSE is missing, run it with `--appimage-extract-and-run`. |
+
+On an Intel Mac, install from source.
+
+### From source
 
 You need:
 
-- Python 3.10 or newer, available as `python3`.
+- Python 3.10 or newer.
 - Git, to get the code.
 - Rust, to build the compiled helpers the app cannot run without. Install it from
-  [rustup.rs](https://rustup.rs):
-
-  ```bash
-  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-  ```
+  [rustup.rs](https://rustup.rs). On Windows, also install the Visual Studio C++ build
+  tools that the Rust installer asks for.
 
 Then get the code and start the app:
 
@@ -85,36 +106,32 @@ cd EditBrowser
 ./EditBrowser.py
 ```
 
+On Windows, double-click `EditBrowser.bat` instead of running `./EditBrowser.py`.
+
 The first start takes a few minutes. The launcher makes a Python environment in
 `.venv` inside the folder, installs PySide6, numpy and pysam into it, and builds the
 Rust helpers (`editbrowser_rs`) there. Later starts take a second or two. After an
 update that changes the Rust code, the launcher builds the helpers again by itself.
 
-If the Rust build fails, the app stops and says so. Install Rust, then run
+If the Rust build fails, the app stops and says so. Install Rust, then start the app
+again (on macOS and Linux you can also run `rust/build.sh` by hand).
 
-```bash
-rust/build.sh
-```
-
-and start the app again.
-
-Notes:
-
-- On an Apple silicon Mac, start the app with a native (arm64) Python. An Intel
-  Python running under Rosetta is much slower.
-- Windows is not supported yet: the launcher cannot build the Rust helpers there.
+On an Apple silicon Mac, start the app with a native (arm64) Python. An Intel Python
+running under Rosetta is much slower.
 
 ## Start the app
 
-From the EditBrowser folder:
+A downloaded app starts like any other program. From source, in the EditBrowser
+folder:
 
 ```bash
 ./EditBrowser.py                  # reopens the last tabs, or an empty window
 ./EditBrowser.py genome.fa        # a genome FASTA
-./EditBrowser.py genome.rvgb      # a saved session
+./EditBrowser.py session.xml      # a saved session (.xml or .rvgb)
 ```
 
-On macOS you can also double-click `EditBrowser.command` in Finder.
+On macOS you can also double-click `EditBrowser.command` in Finder, and on Windows
+`EditBrowser.bat`.
 
 ## Open a genome and tracks
 
@@ -160,8 +177,8 @@ options. Coverage is built once and kept beside the BAM as a bigWig file.
      Curate card to apply it.
 5. Approve the gene (⌥A) and go to the next one (⌥J).
 
-⌘Z / Ctrl+Z undoes, step by step. Curation › Show history models shows every earlier
-version of a gene, and any of them can be restored. ⌘S / Ctrl+S saves the copy; it is
+⌘Z / Ctrl+Z undoes, step by step. Every edit is kept in a history file beside the copy,
+so undo also works after a restart or a crash. ⌘S / Ctrl+S saves the copy; it is
 also saved when the track or window closes. Genes you did not touch are written back
 unchanged.
 
@@ -175,8 +192,6 @@ The Curate tab lists the genes with problems. The checks cover:
   but the gene lacks;
 - disagreement with aligned proteins of related species (align them with miniprot and
   add the GFF as a track);
-- protein domains lost by an edit (Curation › Export › Export proteins…, run
-  InterProScan, then Curation › Show domains from InterProScan…);
 - BUSCO genes that are fragmented, duplicated or missing (Tools › BUSCO…).
 
 Help › Gene checks explains each warning.
@@ -202,11 +217,22 @@ on trust.
 
 Help › Manual › Q&A: team gene curation answers the common questions.
 
+![The Team tab and the Progress window: genes approved by each member, over time and by block](docs/images/team.png)
+
+![The Team History window: every Sync and restore point, who made it, and the gene changes it carried](docs/images/team_history.png)
+
 ## Sessions
 
 A session keeps the tracks, the place in view and the bookmarks. One is saved
-automatically beside the genome. File › Save Session… saves a named copy
-(`.rvgb`), and the Sessions list in the Browse tab reopens it.
+automatically beside the genome. File › Save Session… saves a named copy, by default
+as `<genome>_session.xml`, and the Sessions list in the Browse tab reopens it.
+
+Sessions work with IGV in both directions. When the genome is a file on your
+computer, the session is written in IGV's session format, so IGV opens it with the
+genome, the tracks it can read, the place in view and the bookmarks (as regions of
+interest). Settings only EditBrowser uses are kept in a part of the file that IGV
+ignores. File › Open Session… also opens sessions saved by IGV. A session whose
+genome comes from the web is kept in EditBrowser's own format.
 
 ## Help inside the app
 
@@ -225,7 +251,8 @@ Beside your data, never inside the original files:
 | File | When |
 | --- | --- |
 | `<genome>.fai` | opening a FASTA |
-| `<genome>_browser.rvgb` | the session of a genome |
+| `<genome>_browser.rvgb` | the automatic session of a genome, in IGV's session format |
+| `<genome>_session.xml` | a session saved with File › Save Session…, opens in IGV too |
 | `<bam>_rv.bw`, `<bam>_rv.junctions.bed` | coverage and splice junctions of a BAM |
 | `<name>.sorted.bam` and its index | converting SAM or CRAM |
 | `<name>.gb_curated.gff3` | the edit copy of an annotation |
@@ -253,3 +280,8 @@ QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests
 
 Rebuild the Rust helpers after changing `rust/src` with `rust/build.sh`. More in
 [rust/README.md](rust/README.md).
+
+## Licence
+
+EditBrowser is free software, released under the GNU General Public License,
+version 3 or any later version. See [LICENSE](LICENSE) for the full text.
