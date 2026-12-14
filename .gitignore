@@ -9,3 +9,12 @@ dist/
 .DS_Store
 .app/
 .tmp_frames/
+
+# packing (packaging/build_mac.sh) and local tools
+*.dmg
+*.AppImage
+rust/target/
+.idea/
+.claude_tmp/
+*.bak
+tmp_*.tgz

@@ -117,3 +117,46 @@ def test_tools_menu_opens_the_plot_of_the_view(qapp, tmp_path):
     assert win._dot_plot is dlg
     dlg.close()
     win.close()
+
+
+def test_box_zoom_then_back_and_forward_and_the_top_bar_button(qapp, tmp_path):
+    """A box zooms the genome view (a marked region gives way so the plot follows);
+    Back (or a right-click) and Forward step through those views (qian 2026-12-14,
+    no Zoom out). The top bar's Dot plot button opens the plot of that view."""
+    from editbrowser.app import WindowManager
+
+    fa = tmp_path / "g.fa"
+    fa.write_text(">chr1\n" + "\n".join(SEQ[i:i + 60] for i in range(0, len(SEQ), 60)) + "\n")
+    m = WindowManager()
+    assert m.open_reference(fa)
+    win = m.windows[0]
+    for _ in range(10):
+        qapp.processEvents()
+        time.sleep(0.01)
+    c = win.panel.canvas
+    c.fit()
+    c.set_region_selection(1000, 2000)
+    btn = win.panel._dot_btn
+    assert btn.accessibleName() == "Dot plot of the view" and btn.text() == ""
+    btn.click()
+    dlg = win._dot_plot
+    assert dlg.region == ("chr1", 1000, 2000) and dlg.canvas.image is not None
+    assert dlg.back_btn.isVisibleTo(dlg) and dlg.fwd_btn.isVisibleTo(dlg)
+    assert not dlg.back_btn.isEnabled() and not dlg.fwd_btn.isEnabled()
+    dlg.canvas.boxed.emit(1200, 1500, 1200, 1500)
+    assert c.region_sel is None and dlg.back_btn.isEnabled()
+    dlg._follow_view()
+    zoomed = dlg.region
+    s, e = c.visible_span()
+    assert s <= 1200 and e >= 1500 and zoomed[1:] == (s, e)
+    dlg.canvas.back.emit()                       # right-click: Back to the selection
+    s2, e2 = c.visible_span()
+    assert s2 <= 1000 and e2 >= 2000 and e2 - s2 > e - s
+    assert not dlg.back_btn.isEnabled() and dlg.fwd_btn.isEnabled()
+    dlg._follow_view()
+    dlg.fwd_btn.click()                          # Forward: the zoomed view again
+    s3, e3 = c.visible_span()
+    assert s3 <= s and e3 >= e and e3 - s3 < e2 - s2
+    assert dlg.back_btn.isEnabled() and not dlg.fwd_btn.isEnabled()
+    dlg.close()
+    win.close()

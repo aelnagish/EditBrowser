@@ -179,7 +179,7 @@ class GeneReview(QObject):
         from editbrowser.backends import protein_evidence as pe   # miniprot GFF too
         rm += tuple(id(x) for x in pe.protein_tracks(getattr(self.editor.canvas,
                                                              "tracks", ())))
-        from editbrowser.backends import protein_domains as pd   # InterProScan
+        from editbrowser.backends import protein_domains as pd   # BUSCO results
         rm += tuple(id(x) for x in getattr(self.editor.canvas, "tracks", ())
                     if pd.is_domain_track(x))
         from editbrowser.backends import other_models as om   # Helixer, AUGUSTUS, …

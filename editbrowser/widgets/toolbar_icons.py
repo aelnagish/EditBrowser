@@ -1,5 +1,5 @@
 """Small line icons for the browser's top bar (Select, Fit, Mark, Copy position,
-Export image), in the style of RepeatViewer's Preview toolbar.
+Export image, Dot plot), in the style of RepeatViewer's Preview toolbar.
 
 The icons are painted, not loaded, in the palette's button text colour, so they
 follow light and dark mode and stay sharp at any screen scale (Retina). The
@@ -22,7 +22,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QPushButton, QSizePolicy
 
-GLYPHS = ("select", "fit", "mark", "copy_pos", "image", "done")
+GLYPHS = ("select", "fit", "mark", "copy_pos", "image", "dotplot", "done")
 
 
 def draw_toolbar_glyph(painter: QPainter, glyph: str, rect: QRectF, color: QColor) -> None:
@@ -108,6 +108,15 @@ def draw_toolbar_glyph(painter: QPainter, glyph: str, rect: QRectF, color: QColo
         hills.lineTo(14, 12)
         painter.drawPath(hills)
         painter.drawEllipse(QPointF(10.8, 5.6), 1.3, 1.3)
+    elif g == "dotplot":
+        # a dot plot: a frame, the main diagonal of dots and a shorter parallel run
+        # above it (a repeat)
+        painter.drawRoundedRect(QRectF(1.5, 1.5, 13, 13), 1.5, 1.5)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(color)
+        for x, y in ((4.3, 4.3), (6.4, 6.4), (8.5, 8.5), (10.6, 10.6), (12.0, 12.0),
+                     (8.5, 4.3), (10.6, 6.4)):
+            painter.drawEllipse(QPointF(x, y), 0.95, 0.95)
     elif g == "done":
         # a tick: shown for a moment after Copy position
         tick = QPainterPath()

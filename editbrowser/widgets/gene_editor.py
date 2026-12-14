@@ -1956,14 +1956,8 @@ class GenePanel(QWidget):
     def fill_menu_entries(self, menu: QMenu) -> None:
         """What the panel adds to the Curation menu itself (qian 2026-11-30: no Checks
         submenu, no Colour key (Help has it) and no TE overlap entry; Export proteins…
-        is in Export, see fill_export_entries): the InterProScan domains."""
-        e = self.editor
-        t = e.track()
-        act = menu.addAction("Show domains from InterProScan…", e.load_domains)
-        act.setEnabled(t is not None)
-        act.setToolTip("Read InterProScan's TSV for the exported proteins: the domains "
-                       "show as a track over the exons, and an edit that loses one gets "
-                       "a ✕")
+        is in Export, see fill_export_entries). InterProScan domains were removed
+        2026-12-14 (qian)."""
         kept = str(QSettings().value(_LOAD_MODE_KEY, "") or "")
         if kept in ("edit", "view"):
             # "Don't ask again" was ticked when an annotation was opened
@@ -1974,12 +1968,12 @@ class GenePanel(QWidget):
                            + " without asking")
 
     def fill_export_entries(self, menu: QMenu) -> None:
-        """Curation › Export: the proteins (for InterProScan or BUSCO)."""
+        """Curation › Export: the proteins (for BUSCO or other protein tools)."""
         t = self.editor.track()
         act = menu.addAction("Export proteins…", self.editor.export_proteins)
         act.setEnabled(t is not None)
         act.setToolTip("Every transcript with a CDS as a protein FASTA, named by "
-                       "transcript ID: the input for InterProScan or BUSCO")
+                       "transcript ID, for example the input for BUSCO")
         # an edited repeat / satellite / TE annotation as plain features (was Tools ›
         # Export curated features…, qian 2026-11-30); only when one is open
         from editbrowser.backends import feature_curation as fc
@@ -5394,10 +5388,7 @@ class GeneEditor(QObject):
         if path is not None and not getattr(self, "_quiet", False):
             QMessageBox.information(
                 self.owner, "Export proteins",
-                f"{n:,} proteins written to {Path(path).name}.\n\nRun InterProScan on "
-                "it (for example interproscan.sh -i proteins.fa -f tsv -appl Pfam,Phobius), "
-                "then "
-                "Curation › Show domains from InterProScan….")
+                f"{n:,} proteins written to {Path(path).name}.")
         return Path(path)
 
     def check_busco(self, path=None, wait: bool = False):
@@ -5411,62 +5402,6 @@ class GeneEditor(QObject):
         from editbrowser.widgets import busco_run
 
         return busco_run.open_window(self)
-
-    def load_domains(self, path=None) -> Path | None:
-        """Curation › Show domains from InterProScan…: match the TSV with
-        the edit track's transcripts and open the domains as a track."""
-        from editbrowser.backends import protein_domains
-
-        t = self.track()
-        if t is None:
-            return None
-        if path is None:
-            name, _f = QFileDialog.getOpenFileName(
-                self.owner, "InterProScan results", str(Path(t.path).parent),
-                "InterProScan TSV (*.tsv *.tsv.gz *.txt);;All files (*)")
-            if not name:
-                return None
-            path = Path(name)
-        path = Path(path)
-        try:
-            table = protein_domains.read_interproscan(path)
-            from editbrowser.widgets.busco_run import fetch_of  # every sequence
-
-            got = protein_domains.load(t.doc, table, self._fetch(), fetch_of(self, t))
-        except (OSError, ValueError) as exc:
-            QMessageBox.warning(self.owner, "Protein domains", f"Could not read it.\n\n{exc}")
-            return None
-        if not got.matched:
-            QMessageBox.information(
-                self.owner, "Protein domains",
-                "No protein in the file matches a transcript here (by ID and sequence)."
-                f"\n\n{got.missing:,} IDs not found; {got.changed:,} changed since. Export "
-                "the proteins with Curation › Export › Export proteins… and run "
-                "InterProScan on that file.")
-            return None
-        name = path.name
-        for ext in (".gz", ".tsv", ".txt"):
-            if name.lower().endswith(ext):
-                name = name[: -len(ext)]
-        out = path.with_name(name + protein_domains.DOMAINS_SUFFIX)
-        try:
-            out.write_text("\n".join(got.lines) + "\n")
-        except OSError as exc:
-            QMessageBox.warning(self.owner, "Protein domains", f"Could not save it.\n\n{exc}")
-            return None
-        canvas = self.canvas
-        for x in list(getattr(canvas, "tracks", ())):   # read again when loaded twice
-            if str(getattr(x, "path", "")) == str(out):
-                x.__dict__.pop("_domain_notes", None)
-        if not any(str(getattr(x, "path", "")) == str(out) for x in canvas.tracks):
-            self.owner._load_tracks([out])
-        self.recheck()
-        if got.changed and not getattr(self, "_quiet", False):
-            QMessageBox.information(
-                self.owner, "Protein domains",
-                f"Domains of {got.matched:,} transcripts shown. {got.changed:,} proteins "
-                "changed since InterProScan read them, so their domains were left out.")
-        return out
 
     def _make_actions(self) -> None:
         def act(key: str, text: str, slot, *keys) -> None:

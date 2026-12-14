@@ -4233,7 +4233,7 @@ class _NavFolder(QObject):
 
     def _items(self) -> list:
         p = self.panel
-        return [getattr(p, n, None) for n in ("_image_btn", "_copy_pos_btn",
+        return [getattr(p, n, None) for n in ("_dot_btn", "_image_btn", "_copy_pos_btn",
                                                "_mark_btn", "_nav_fit_btn", "_select_btn",
                                                "_zoom_slider", "_zoom_in_btn",
                                                "_zoom_out_btn")]
@@ -5070,11 +5070,15 @@ class ContigViewPanel(QWidget):
         image = make_icon_button(host, "image", f"Export image ({export_key})",
                                  "Saves the view as PNG, PDF or SVG", h)
         image.clicked.connect(lambda: self.save_image())
+        dot = make_icon_button(host, "dotplot", "Dot plot of the view",
+                               "The selected region (or the view) against itself", h)
+        dot.clicked.connect(self._open_dot_plot)
         for w in (out_, in_, sl):
             w.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
             lay.addWidget(w)
-        for w in (sel, fit, mark, copy_pos, image):
+        for w in (sel, fit, mark, copy_pos, image, dot):
             lay.addWidget(w)
+        self._dot_btn = dot
         self._copy_pos_btn = copy_pos
         self._copy_pos_tip = copy_pos.toolTip()
         self._image_btn = image
@@ -5106,7 +5110,7 @@ class ContigViewPanel(QWidget):
             return            # unchanged: setting the style sheets again cost ~1 ms a call
         self._nav_ctl_h = h
         for btn in (self._select_btn, self._nav_fit_btn, self._mark_btn,
-                    self._copy_pos_btn, self._image_btn):
+                    self._copy_pos_btn, self._image_btn, self._dot_btn):
             style_icon_button(btn, h)
         for btn in (self._zoom_out_btn, self._zoom_in_btn):
             btn.setFixedSize(h, h)
@@ -5155,6 +5159,17 @@ class ContigViewPanel(QWidget):
             a, b = int(span[0]), min(int(span[1]), m.length)
         a, b = max(0, min(a, b)), max(a, b)
         return f"{m.ref_id}:{a + 1}-{max(a + 1, b)}"
+
+    def _open_dot_plot(self) -> None:
+        """The top bar's Dot plot button: Tools › Dot plot of the view, for this view."""
+        from editbrowser.widgets.analysis_tools import open_dot_plot_for
+
+        try:
+            open_dot_plot_for(self)
+        except Exception:  # noqa: BLE001 - a Qt handler must not raise
+            import traceback
+
+            traceback.print_exc()
 
     def _copy_position(self) -> None:
         """Copy position button: the text on the clipboard, a tick on the button for

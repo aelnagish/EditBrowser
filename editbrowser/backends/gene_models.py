@@ -2161,8 +2161,8 @@ def check_transcript(t: Transcript, fetch, support: dict | None = None, *,
     flagged when they cover ``te_share`` of its CDS (see ``te_overlap``). ``prot``:
     proteins aligned over it (``protein_evidence.protein_hits``; None when no protein
     track is loaded), compared with its CDS (``protein_evidence.check``).
-    ``domains``: transcript ID -> domain note from the open domain tracks
-    (``protein_domains.notes``); a domain its protein no longer has is flagged."""
+    ``domains``: transcript ID -> note from the open BUSCO tracks
+    (``protein_domains.notes``), checked by ``busco.check``."""
     out: list[Issue] = []
     if prot and t.cds:
         from editbrowser.backends import protein_evidence

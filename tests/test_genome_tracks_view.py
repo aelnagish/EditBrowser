@@ -1779,7 +1779,7 @@ def test_top_bar_icon_buttons(qapp, genome, monkeypatch):
     c = panel.canvas
     qapp.processEvents()
     btns = [panel._select_btn, panel._nav_fit_btn, panel._mark_btn,
-            panel._copy_pos_btn, panel._image_btn]
+            panel._copy_pos_btn, panel._image_btn, panel._dot_btn]
     for b in btns:
         assert b.isVisible() and b.text() == ""
         assert b.accessibleName() and b.toolTip().startswith(b.accessibleName())

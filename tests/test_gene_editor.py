@@ -406,9 +406,10 @@ def test_window_has_one_curation_menu(qapp, browser, tmp_path):
     titles = [a.text() for a in win.curation_menu.actions()]
     for want in ("Approve", "Problem…", "Confirm", "Return to the curator…",
                  "Next gene", "Previous gene", "Go to", "Exon", "CDS", "Transcript",
-                 "Gene", "Copy sequence", "Show domains from InterProScan…",
+                 "Gene", "Copy sequence",
                  "Export", "Edit gene models", "Details…", "Restore to original"):
         assert want in titles, (want, titles)
+    assert not [x for x in titles if "InterProScan" in x], titles   # removed 2026-12-14
     # Undo / Redo are in Edit, the team in Team (qian 2026-12-13)
     assert not {"Undo", "Redo", "Join a team…", "Team"} & set(titles), titles
     win.team_menu.aboutToShow.emit()

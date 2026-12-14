@@ -31,6 +31,14 @@ TRACK_COLORS = ("#2e6fb7", "#d1495b", "#3a9a5c", "#c98a1b", "#7d5ba6", "#1b9e9e"
 MAX_TRACKS = 6
 
 
+def natural_key(name: str):
+    """chr1, chr2 ... chr10 (numbers as numbers), not chr1, chr10, chr11 ... chr2."""
+    import re
+
+    return [(0, int(x), "") if x.isdigit() else (1, 0, x.lower())
+            for x in re.split(r"(\d+)", str(name)) if x]
+
+
 def _fmt_len(n: int) -> str:
     if n >= 1_000_000:
         return f"{n / 1e6:.1f} Mb"
@@ -52,6 +60,8 @@ class OverviewCanvas(QWidget):
         self.sequences: list[tuple[str, int]] = []
         self.strips: list[tuple[str, QColor, dict[str, np.ndarray]]] = []   # name, colour, shades
         self.view: tuple[str, int, int] | None = None
+        # name -> chromosome bands (cytobands) when the genome has band data
+        self.bands_of = lambda _name: None
 
     def set_data(self, sequences, strips, view) -> None:
         self.sequences, self.strips, self.view = list(sequences), list(strips), view
@@ -95,15 +105,26 @@ class OverviewCanvas(QWidget):
             size = _fmt_len(length)
             p.drawText(QPointF(self.LABEL_W - 8 - fm.horizontalAdvance(size),
                                bar.top() + fm.ascent() - 1), size)
-            p.setPen(QPen(mid, 1))
-            p.setBrush(pal.color(pal.ColorRole.Base))
-            p.drawRoundedRect(bar, 4, 4)
+            try:
+                bands = self.bands_of(name)
+            except Exception:  # noqa: BLE001 - a plain bar instead
+                bands = None
+            if bands:
+                self._paint_ideogram(p, bar, bands, length, QColor(mid))
+            else:
+                p.setPen(QPen(mid, 1))
+                p.setBrush(pal.color(pal.ColorRole.Base))
+                p.drawRoundedRect(bar, 4, 4)
             if self.view is not None and self.view[0] == name:
                 # a thin red line where the genome view is, never a filled bar
                 # (qian 2026-11-27: a wide view turned the whole sequence pink)
                 mid_bp = (self.view[1] + self.view[2]) / 2
                 x = bar.left() + mid_bp / length * bar.width()
-                p.setPen(QPen(QColor(209, 73, 91), 2))
+                # blue, as the view box on the genome view's bar: red is the
+                # centromere now (qian 2026-12-14)
+                from editbrowser.ui import palette as _pal
+
+                p.setPen(QPen(QColor(_pal.pick("#1f6fd6", "#5ea2ff")), 2))
                 p.drawLine(QPointF(x, bar.top() - 3), QPointF(x, bar.bottom() + 3))
             for k, (_tname, color, values) in enumerate(self.strips):
                 arr = values.get(name)
@@ -118,6 +139,56 @@ class OverviewCanvas(QWidget):
                 p.drawImage(QRectF(bar.left(), bar.bottom() + 1 + k * self.STRIP_H,
                                    bar.width(), self.STRIP_H - 1), img)
         p.end()
+
+    def _paint_ideogram(self, p: QPainter, bar: QRectF, bands, length: int,
+                        outline: QColor) -> None:
+        """The chromosome as the genome view's overview bar draws it (qian
+        2026-12-14): its bands in greys inside the rounded bar, and the centromere
+        as two red triangles where the bar is pinched."""
+        from PySide6.QtGui import QPainterPath, QPolygonF
+
+        from editbrowser.ui import palette as _pal
+        from editbrowser.widgets.contig_view import ContigOverview
+
+        page = self.palette().color(self.palette().ColorRole.Base)    # the card
+        red = QColor(_pal.pick("#c8372d", "#e0574c"))
+        sc = bar.width() / max(1, length)
+        shape = QPainterPath()
+        shape.addRoundedRect(bar, bar.height() / 2, bar.height() / 2)
+        p.save()
+        p.setClipPath(shape)
+        acen = []
+        for s, e, name, stain in bands:
+            a, b = bar.left() + s * sc, bar.left() + e * sc
+            r = QRectF(a, bar.top(), max(0.6, b - a), bar.height())
+            if stain == "acen":
+                acen.append((r, name))
+                continue
+            light, dark = ContigOverview.BAND_INK.get(stain, ContigOverview.BAND_INK["gneg"])
+            ink = QColor(_pal.pick(light, dark))
+            if stain == "stalk":
+                p.fillRect(r, page)
+                p.fillRect(r.adjusted(0, bar.height() * 0.3, 0, -bar.height() * 0.3), ink)
+                continue
+            p.fillRect(r, ink)
+        p.restore()
+        p.setPen(QPen(outline, 1.0))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(shape)
+        if acen:
+            lo = min(r.left() for r, _n in acen)
+            hi = max(r.right() for r, _n in acen)
+            p.fillRect(QRectF(lo, bar.top() - 1.5, hi - lo, bar.height() + 3), page)
+            for r, name in acen:
+                p_arm = str(name).lower().startswith("p")
+                tip_x = r.right() if p_arm else r.left()
+                base_x = r.left() if p_arm else r.right()
+                tri = QPolygonF([QPointF(base_x, bar.top()), QPointF(tip_x, bar.center().y()),
+                                 QPointF(base_x, bar.bottom())])
+                p.setBrush(red)
+                p.setPen(QPen(red.darker(130), 0.8))
+                p.drawPolygon(tri)
+        p.setBrush(Qt.BrushStyle.NoBrush)
 
     def mouseMoveEvent(self, event) -> None:
         at = self.place_at(event.position())
@@ -219,7 +290,27 @@ class OverviewDialog(_base()):
                                    "added or removed)")
         self.button("Close", self.close, default=True)
         self._filling = False
+        self.canvas.bands_of = self._bands_of
+        # a UCSC genome's bands come from the web in the background: draw them then
+        from editbrowser.backends import cytobands
+        from editbrowser.widgets.contig_view import _BandsReady
+
+        self._bands_ready = _BandsReady(self)
+        self._bands_ready.ready.connect(self.canvas.update)
+        cytobands.on_fetched(self._bands_ready.emit_ready)
         self.resize(820, 640)
+
+    def _bands_of(self, name: str):
+        """The bands of sequence ``name`` of the genome in the window, or None."""
+        from editbrowser.backends import cytobands
+
+        panel = getattr(self.parent(), "panel", None)
+        sess = getattr(panel, "_session", None)
+        ref = sess.get("reference") if isinstance(sess, dict) else None
+        if not ref:
+            return None
+        bands, aliases = cytobands.for_reference(ref)
+        return cytobands.bands_of(bands, aliases, name)
 
     def reload(self) -> None:
         """The tracks may have changed: list them again (the ticked ones stay
@@ -277,6 +368,7 @@ class OverviewDialog(_base()):
 
     def refresh(self) -> None:
         seqs = ov.main_sequences(self._chroms(), everything=self.all_seqs.isChecked())
+        seqs.sort(key=lambda c: natural_key(c[0]))     # chr1, chr2 ... chr10 (qian)
         longest = max([length for _n, length in seqs] or [1])
         strips = []
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)

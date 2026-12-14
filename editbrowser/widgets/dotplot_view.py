@@ -62,6 +62,7 @@ class DotPlotCanvas(QWidget):
     clicked = Signal(int, int)
     hovered = Signal(int, int)
     boxed = Signal(int, int, int, int)
+    back = Signal()               # right-click: the view before
     DRAG_MIN = 4                  # pixels moved before a press becomes a box
     MARGIN_L, MARGIN_T, MARGIN_R, MARGIN_B = 78, 12, 14, 30
 
@@ -177,6 +178,9 @@ class DotPlotCanvas(QWidget):
             self.hovered.emit(*at)
 
     def mousePressEvent(self, event) -> None:      # noqa: N802 (Qt name)
+        if event.button() == Qt.MouseButton.RightButton and self.image is not None:
+            self.back.emit()
+            return
         if event.button() == Qt.MouseButton.LeftButton and \
                 self.bp_at(event.position()) is not None:
             self._press = event.position()
@@ -203,8 +207,14 @@ class DotPlotCanvas(QWidget):
 
 _CARD_QSS = ("QFrame#dotplotCard { border: 1px solid palette(midlight); border-radius: 8px;"
              " background: palette(base); }")
-_HINT = ("Drag a box to zoom the genome view to it, or click a dot to go there. Forward "
-         "matches are dark, reverse-complement matches red.")
+_HINT = "Drag a box to zoom in, right-click to go back, click a dot to go there."
+_COLOURS_TIP = ("Forward matches are in the text colour, reverse-complement matches "
+                "in red.")
+MAX_BACK = 50                 # zoom steps remembered for Back
+_ARROW_QSS = ("QToolButton { border: 1px solid palette(midlight); border-radius: 13px;"
+              " min-width: 24px; min-height: 24px; max-width: 24px; max-height: 24px;"
+              " background: palette(base); }"
+              "QToolButton:hover { border-color: #9aa3ad; }")
 REPLOT_MS = 400               # wait after the genome view moves before plotting again
 
 
@@ -233,6 +243,8 @@ class DotPlotDialog(_base()):
         self._timer.timeout.connect(self._follow_view)
         self.region: tuple[str, int, int] | None = None
         self._seq = ""
+        self._back: list[tuple[str, int, int]] = []    # the regions before each box zoom
+        self._fwd: list[tuple[str, int, int]] = []     # the regions Back left
         row = QHBoxLayout()
         row.setSpacing(8)
         row.addWidget(QLabel("Word", self))
@@ -251,8 +263,6 @@ class DotPlotDialog(_base()):
         row.addWidget(self.both)
         row.addStretch(1)
         self.body.addLayout(row)
-        self.hint("Bases that must be alike for a dot. A longer word gives fewer chance "
-                  "dots.")
         self.where = QLabel("", self)
         f = self.where.font()
         f.setBold(True)
@@ -264,14 +274,59 @@ class DotPlotDialog(_base()):
         inner = QVBoxLayout(card)
         inner.setContentsMargins(4, 8, 8, 4)
         self.canvas = DotPlotCanvas(card)
+        card.setToolTip(_COLOURS_TIP)
         inner.addWidget(self.canvas)
         self.body.addWidget(card, 1)
         self.status = self.hint(_HINT)
         self.canvas.hovered.connect(self._on_hover)
         self.canvas.clicked.connect(self._on_click)
         self.canvas.boxed.connect(self._on_box)
+        self.canvas.back.connect(self.go_back)
+        from editbrowser.widgets.genome_navigator import _ArrowButton
+
+        self.back_btn = _ArrowButton(-1, self)
+        self.fwd_btn = _ArrowButton(1, self)
+        for b, tip, slot in ((self.back_btn, "Back\nThe view before the last zoom (or "
+                              "right-click the plot)", self.go_back),
+                             (self.fwd_btn, "Forward\nThe view Back left", self.go_forward)):
+            b.setStyleSheet(_ARROW_QSS)
+            b.setToolTip(tip)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(slot)
+            b.setVisible(zoom is not None)
+        self.foot.insertWidget(0, self.fwd_btn)
+        self.foot.insertWidget(0, self.back_btn)
+        self.foot.insertSpacing(1, 2)
+        self._sync_steps()
         self.button("Close", self.close, default=True)
         self.resize(640, 760)
+
+    def _step(self, src: list, dst: list) -> None:
+        """Go to the last view of ``src`` (on this sequence); the view left goes on
+        ``dst``."""
+        if self._zoom is None or self.region is None:
+            return
+        name = self.region[0]
+        while src:
+            prev = src.pop()
+            if prev[0] == name and prev != self.region:
+                dst.append(self.region)
+                self._sync_steps()
+                self._zoom(prev[1], prev[2])
+                return
+        self._sync_steps()
+
+    def go_back(self) -> None:
+        """The view before the last box zoom."""
+        self._step(self._back, self._fwd)
+
+    def go_forward(self) -> None:
+        """The view Back left."""
+        self._step(self._fwd, self._back)
+
+    def _sync_steps(self) -> None:
+        self.back_btn.setEnabled(bool(self._back))
+        self.fwd_btn.setEnabled(bool(self._fwd))
 
     def view_moved(self) -> None:
         """The genome view moved or its selection changed: plot again soon."""
@@ -338,8 +393,12 @@ class DotPlotDialog(_base()):
 
     def _on_box(self, x0: int, x1: int, _y0: int, _y1: int) -> None:
         """Zoom the genome view to the bases the box spans across (the plot then
-        follows it)."""
+        follows it). Zoom out goes back."""
         if self._zoom is not None and x1 - x0 > 1:
+            if self.region is not None:
+                self._back = (self._back + [self.region])[-MAX_BACK:]
+                self._fwd = []
+            self._sync_steps()
             self._zoom(x0, x1)
         else:
             self._go(x0)

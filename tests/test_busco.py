@@ -169,20 +169,17 @@ def test_the_busco_track_carries_the_notes_beside_domains(tmp_path):
     assert pd.is_domain_track(track)
     items = [it for ix in track._chroms.values() for it in ix.items]
     assert sorted(it.name for it in items) == ["Protein 1at1", "Protein 2at1"]
-    # with an InterProScan track open too, a transcript keeps both notes
+    # an old InterProScan .domains.gff3 adds no notes (removed 2026-12-14)
     t = doc.genes["gA"].transcripts[0]
     dom = tmp_path / ("ips" + pd.DOMAINS_SUFFIX)
-    dom.write_text("##gff-version 3\n##domains\tgA.t1\t"
-                   + pd.encode([pd.Domain("PF1", "Kinase", 4, 10)], t.protein(fetch))
-                   + "\nchr1\tPfam\tprotein_domain\t110\t130\t.\t+\t.\tID=d1;Name=Kinase\n")
+    dom.write_text("##gff-version 3\n##domains\tgA.t1\tPF1|Kinase|4|10\n"
+                   "chr1\tPfam\tprotein_domain\t110\t130\t.\t+\t.\tID=d1;Name=Kinase\n")
     both = pd.notes([track, gt.open_track(dom)])
-    assert busco.has_busco(both["gA.t1"]) and "PF1" in both["gA.t1"]
+    assert busco.has_busco(both["gA.t1"]) and "PF1" not in both["gA.t1"]
     assert pd.check(t, fetch, both) == []
     cut = gm.Transcript(t.id, "+", exons=list(t.exons), cds=[(t.cds[0][0] + 60,
                                                              t.cds[-1][1])])
-    texts = [i.text for i in pd.check(cut, fetch, both)]
-    assert "Protein domain Kinase (PF1) lost or changed" in texts
-    assert len(texts) == 1          # 20 aa shorter is still a complete BUSCO
+    assert pd.check(cut, fetch, both) == []   # 20 aa shorter is still a complete BUSCO
 
 
 def _wait_tracks(qapp, panel, n, timeout=10.0):

@@ -4,9 +4,8 @@ called complete, duplicated, fragmented or missing, and a check that keeps telli
 while the models are edited: a BUSCO protein that is a fragment, too long (two genes
 joined?), found in two genes, or no longer found after an edit.
 
-The results go to ``<annotation>.busco.gff3``: ``##domains`` note lines (the same
-notes as InterProScan domains, see ``protein_domains``; an entry here starts with
-``BUSCO:``) and the matched parts on the genome as a track. Nothing is written into
+The results go to ``<annotation>.busco.gff3``: ``##domains`` note lines (read by
+``protein_domains``; an entry here starts with ``BUSCO:``) and the matched parts on the genome as a track. Nothing is written into
 the gene models."""
 from __future__ import annotations
 

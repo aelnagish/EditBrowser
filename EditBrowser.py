@@ -19,16 +19,42 @@ _PROBE = _LIBS + f", editbrowser_rs; assert editbrowser_rs.API >= {_RUST_API}"
 _RUST_HELP = ("EditBrowser needs its Rust helpers and could not build them. Install Rust "
               "from https://rustup.rs, then run rust/build.sh in "
               f"{ROOT} and start EditBrowser again.")
+if os.name == "nt":
+    _RUST_HELP = ("EditBrowser needs its Rust helpers and could not build them. Install Rust "
+                  "from https://rustup.rs (with the Visual Studio C++ build tools it asks "
+                  "for), then start EditBrowser again.")
 
 
 def _works(command: list[str], probe: str = _PROBE) -> bool:
     return subprocess.run([*command, "-c", probe], capture_output=True).returncode == 0
 
 
+def _build_rust_windows(command: list[str]) -> None:
+    """``rust/build.sh`` without bash: maturin builds the crate through pip."""
+    import shutil
+
+    if not shutil.which("cargo"):
+        cargo_bin = Path.home() / ".cargo" / "bin"
+        if not (cargo_bin / "cargo.exe").exists():
+            raise SystemExit(_RUST_HELP)
+        os.environ["PATH"] = str(cargo_bin) + os.pathsep + os.environ.get("PATH", "")
+    print("Building EditBrowser's Rust helpers (first run or after an update, a few "
+          "minutes)…", flush=True)
+    if subprocess.call([*command, "-m", "pip", "install", "-q", "--upgrade",
+                        "maturin>=1.5,<2"]) \
+            or subprocess.call([*command, "-m", "pip", "install", "--force-reinstall",
+                                "--no-deps", str(ROOT / "rust")]) \
+            or not _works(command):
+        raise SystemExit(_RUST_HELP)
+
+
 def _build_rust(command: list[str]) -> None:
     """Build and install editbrowser_rs into the .venv (once; needs Rust)."""
+    if os.name == "nt":
+        _build_rust_windows(command)
+        return
     build = ROOT / "rust" / "build.sh"
-    if os.name == "nt" or not build.exists():
+    if not build.exists():
         raise SystemExit(_RUST_HELP)
     print("Building EditBrowser's Rust helpers (first run or after an update, a few "
           "minutes)…", flush=True)
@@ -42,7 +68,12 @@ def _venv_command() -> list[str]:
     python = ROOT / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     if not python.exists():
         print("Setting up EditBrowser (first run only, this takes a minute)…", flush=True)
-        subprocess.check_call([sys.executable, "-m", "venv", str(ROOT / ".venv")])
+        try:
+            subprocess.check_call([sys.executable, "-m", "venv", str(ROOT / ".venv")])
+        except subprocess.CalledProcessError:
+            raise SystemExit("Python could not make EditBrowser's environment (.venv). On "
+                             "Debian or Ubuntu, install python3-venv (sudo apt install "
+                             "python3-venv) and start again.") from None
         subprocess.check_call([str(python), "-m", "pip", "install", "-q", "-e", str(ROOT)])
     # an Intel Python on an Apple silicon Mac would start the venv's Python as Intel too
     for command in ([str(python)], ["/usr/bin/arch", "-arm64", str(python)]):
@@ -121,6 +152,11 @@ if __name__ == "__main__":
             raise
         os.environ[_HANDED_OVER] = "1"
         command = _venv_command()
+        if os.name == "nt":
+            # Windows has no real exec: wait for the app, so the window that started it
+            # stays until EditBrowser quits
+            raise SystemExit(subprocess.call([*command, str(Path(__file__).resolve()),
+                                              *sys.argv[1:]]))
         os.execv(command[0], [*command, str(Path(__file__).resolve()), *sys.argv[1:]])
 
     _start_as_mac_app()

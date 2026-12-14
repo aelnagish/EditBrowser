@@ -1,10 +1,7 @@
-"""Figures for a list of regions, and sessions that find their files after a move."""
+"""Region lists, and sessions that find their files after a move."""
 
 import json
 import shutil
-import time
-
-import pytest
 
 from editbrowser.backends import genome_tracks as gt
 from editbrowser.backends import region_list as rl
@@ -53,44 +50,3 @@ def test_session_finds_its_files_after_the_folder_moves(tmp_path):
     (new / "g.rvgb").write_text(json.dumps(data))
     assert gt.read_session(new / "g.rvgb")["reference"] == str(new / "g.fa")
 
-
-def test_a_figure_per_region_and_the_view_goes_back(qapp, tmp_path):
-    pytest.importorskip("PySide6")
-    from editbrowser.app import WindowManager
-    from editbrowser.widgets import analysis_tools as at
-
-    fa = tmp_path / "g.fa"
-    fa.write_text(">chr1\n" + "ACGT" * 2500 + "\n>chr2\n" + "ACGT" * 1000 + "\n")
-    (tmp_path / "a.gff3").write_text("chr1\t.\tgene\t1001\t2000\t.\t+\t.\tID=g;Name=G\n")
-    m = WindowManager()
-    assert m.open_reference(fa)
-    win = m.windows[0]
-    win.panel._load_tracks([tmp_path / "a.gff3"])
-    for _ in range(300):
-        if win.panel.canvas.tracks:
-            break
-        qapp.processEvents()
-        time.sleep(0.01)
-    assert "Figures for a list of regions…" in [a.text() for a in win.tools_menu.actions()]
-    c = win.panel.canvas
-    c.show_range(100, 600)
-    qapp.processEvents()
-    before = c.visible_span()
-    out = tmp_path / "figs"
-    out.mkdir()
-    regions = [("chr1", 1000, 2000, "G"), ("chr2", 0, 500, ""), ("chr9", 0, 10, ""),
-               ("chr1", 1000, 2000, "G")]
-    seen = []
-    written, skipped = at.batch_export(win.panel, regions, out, ".png", settle=0.05,
-                                       margin=0.1, progress=lambda d, t: seen.append((d, t)))
-    assert [p.name for p in written] == ["G_chr1_1001-2000.png", "chr2_1-500.png",
-                                         "G_chr1_1001-2000_2.png"]
-    assert all(p.stat().st_size > 500 for p in written)
-    assert skipped == ["chr9:1-10: no such sequence"] and seen[-1] == (4, 4)
-    assert c.model.ref_id == "chr1" and c.visible_span() == before
-    written, _ = at.batch_export(win.panel, regions[:1], out, ".svg", settle=0.0)
-    assert written[0].suffix == ".svg" and b"<svg" in written[0].read_bytes()[:400]
-    stopped, _ = at.batch_export(win.panel, regions, out, ".png", settle=0.0,
-                                 progress=lambda d, t: False)
-    assert stopped == []
-    win.close()

@@ -4,7 +4,7 @@
 ``TabixAnnotationTrack`` reads one sequence at a time, when it is first shown,
 through the index, instead of parsing the whole file when the track is added. Gene
 models fold exactly as in a GFF track (a gene's parts all lie on one sequence).
-pysam reads the index; without pysam (Windows) the file is read whole as before.
+pysam reads the index; without pysam (Windows) tabix_reader.py reads it.
 """
 
 from __future__ import annotations
@@ -29,14 +29,10 @@ def tabix_index(path: Path) -> Path | None:
 
 
 def can_read_by_region(path: Path) -> bool:
-    """A bgzipped GFF / GTF / BED with its tabix index, and pysam to read it."""
+    """A bgzipped GFF / GTF / BED with its tabix index."""
     if not Path(path).name.lower().endswith(TABIX_TEXT_SUFFIXES):
         return False
-    if tabix_index(path) is None:
-        return False
-    from editbrowser.backends.genome_tracks import pysam_available
-
-    return pysam_available()
+    return tabix_index(path) is not None
 
 
 class TabixAnnotationTrack(_LazyAnnotation):
@@ -44,12 +40,12 @@ class TabixAnnotationTrack(_LazyAnnotation):
 
     def __init__(self, path: Path, name: str | None = None, *, progress=None,
                  cancel=None) -> None:
-        import pysam
+        from editbrowser.backends.tabix_reader import open_tabix
 
         Track.__init__(self, path, name)
         index = tabix_index(self.path)
         try:
-            self._tbx = pysam.TabixFile(str(self.path), index=str(index) if index else None)
+            self._tbx = open_tabix(self.path, index)
             names = list(self._tbx.contigs)
         except (OSError, ValueError) as exc:
             raise TrackError(f"Cannot read {self.path.name}: {exc}") from exc

@@ -1,6 +1,6 @@
 [package]
 name = "editbrowser_rs"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 description = "Compiled hot paths for EditBrowser: BAM tile decoding, coverage scans, row packing, mismatches"
 license = "MIT"

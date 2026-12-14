@@ -58,6 +58,12 @@ def _code_stamp() -> str:
                 parts.append(f"{name}:{st.st_size}:{st.st_mtime_ns}")
             except OSError:
                 parts.append(f"{name}:-")
+        if getattr(sys, "frozen", False):      # a packed app: its build stands for the code
+            try:
+                st = Path(sys.executable).stat()
+                parts.append(f"app:{st.st_size}:{st.st_mtime_ns}")
+            except OSError:
+                pass
         _code_stamp_memo.append("|".join(parts))
     return _code_stamp_memo[0]
 

@@ -95,3 +95,46 @@ def test_window_draws_shades_and_goes_to_a_click(qapp, tmp_path):
     assert c.strips == [] and "Tick a track" in dlg.legend.text()
     dlg.close()
     win.close()
+
+
+def test_window_lists_in_natural_order_and_draws_centromeres(qapp, tmp_path):
+    """qian 2026-12-14: chromosomes with band data look like the overview bar's
+    ideogram (bands, red centromere); chr1, chr2 ... chr10, not chr1, chr10 ..."""
+    pytest.importorskip("PySide6")
+    from PySide6.QtGui import QColor
+
+    from editbrowser.app import WindowManager
+    from editbrowser.widgets import analysis_tools as at
+    from editbrowser.widgets.overview_view import natural_key
+
+    assert sorted(["chr10", "chr2", "chrX", "chr1"], key=natural_key) == \
+        ["chr1", "chr2", "chr10", "chrX"]
+    fa = tmp_path / "g.fa"
+    names = ["chr1", "chr10", "chr11", "chr2", "chr3"]
+    fa.write_text("".join(f">{n}\n" + "ACGT" * 2500 + "\n" for n in names))
+    (tmp_path / "g.cytoBand.txt").write_text(
+        "chr1\t0\t4000\tp11\tgneg\n"
+        "chr1\t4000\t5000\tp10\tacen\n"
+        "chr1\t5000\t6000\tq10\tacen\n"
+        "chr1\t6000\t10000\tq11\tgpos50\n")
+    m = WindowManager()
+    assert m.open_reference(fa)
+    win = m.windows[0]
+    at.open_overview(win)
+    dlg = win._overview
+    qapp.processEvents()
+    c = dlg.canvas
+    assert [n for n, _l in c.sequences] == ["chr1", "chr2", "chr3", "chr10", "chr11"]
+    assert c.bands_of("chr1") and c.bands_of("chr2") is None
+    dlg.resize(900, 500)
+    qapp.processEvents()
+    img = c.grab().toImage()
+    bar = c._bar(0)
+    x = int(bar.left() + bar.width() * 0.45)       # the centromere: red
+    col = img.pixelColor(x, int(bar.center().y()))
+    assert col.red() > 150 and col.green() < 110, col.name()
+    x = int(bar.left() + bar.width() * 0.8)        # a gpos50 band: grey, not red
+    col = img.pixelColor(x, int(bar.center().y()))
+    assert abs(col.red() - col.green()) < 20
+    dlg.close()
+    win.close()

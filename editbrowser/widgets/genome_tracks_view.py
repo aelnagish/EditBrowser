@@ -4844,7 +4844,7 @@ class GenomeTracksMixin:
         from editbrowser.backends import protein_domains as pd
 
         pt = tuple(id(x) for x in pe.protein_tracks(self.tracks))   # miniprot GFF
-        dt = tuple(id(x) for x in self.tracks if pd.is_domain_track(x))   # InterProScan
+        dt = tuple(id(x) for x in self.tracks if pd.is_domain_track(x))   # BUSCO results
         key = (tid, t.revision, id(self.model), frozenset(want), rm + pt + dt,
                getattr(self, "te_share", None),
                None if support is None else

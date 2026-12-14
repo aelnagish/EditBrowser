@@ -28,10 +28,17 @@ _WIN_EXE = _WIN_BUNDLE / "samtools.exe"
 
 
 def windows_samtools() -> Path | None:
-    """Path to the bundled ``samtools.exe`` on Windows, else ``None``."""
+    """The samtools program EditBrowser runs when pysam is not there: the bundled
+    ``samtools.exe`` on Windows, elsewhere a ``samtools`` on PATH; else ``None``."""
     if sys.platform != "win32":
-        return None
+        found = shutil.which("samtools")
+        return Path(found) if found else None
     return _WIN_EXE if _WIN_EXE.is_file() else None
+
+
+def _use_cli() -> bool:
+    """Run the samtools program (Windows, or no pysam) rather than pysam."""
+    return sys.platform == "win32" or not pysam_available()
 
 
 def backend_name() -> str:
@@ -43,6 +50,9 @@ def backend_name() -> str:
 def _run_samtools(args: list[str], *, cwd: Path | None = None) -> None:
     exe = windows_samtools()
     if exe is None:
+        if sys.platform != "win32":
+            raise TrackError("Sorting and indexing alignments needs pysam or samtools. "
+                             "Install one of them (pip install pysam), then try again.")
         raise TrackError("Bundled samtools.exe is missing from the EditBrowser package.")
     env = os.environ.copy()
     # DLLs sit next to the exe
@@ -113,11 +123,9 @@ def convert_to_sorted_bam(path: Path, reference_fasta: Path | None = None) -> Pa
     if path.name.lower().endswith(".cram") and reference_fasta:
         args += ["--reference", str(reference_fasta)]
     try:
-        if sys.platform == "win32":
+        if _use_cli():
             _run_samtools(["sort", *args, str(path)])
         else:
-            if not pysam_available():
-                raise TrackError("pysam is required to convert to BAM on macOS / Linux.")
             _pysam_call("sort", [*args, str(path)])
         if not part.is_file() or part.stat().st_size == 0:
             raise TrackError(f"No BAM was written for {path.name}.")
@@ -133,11 +141,9 @@ def convert_to_bam(path: Path, out: Path | None = None) -> Path:
     if out is None:
         out = path.with_name(_sam_stem(path) + ".bam")
     out = Path(out)
-    if sys.platform == "win32":
+    if _use_cli():
         _run_samtools(["view", "-b", "-o", str(out), str(path)])
     else:
-        if not pysam_available():
-            raise TrackError("pysam is required to convert SAM on macOS / Linux.")
         # pysam.view ignores ``-o`` and returns BAM bytes; write them ourselves
         import pysam
 
@@ -167,11 +173,9 @@ def sort_bam(path: Path, out: Path | None = None) -> Path:
         out = path.with_name(stem + ".sorted.bam")
     out = Path(out)
     threads = ["-@", str(sort_threads())]     # as many cores as convert_to_sorted_bam
-    if sys.platform == "win32":
+    if _use_cli():
         _run_samtools(["sort", *threads, "-o", str(out), str(path)])
     else:
-        if not pysam_available():
-            raise TrackError("pysam is required to sort alignments on macOS / Linux.")
         _pysam_call("sort", [*threads, "-o", str(out), str(path)])
     return out
 
@@ -181,11 +185,9 @@ def index_bam(path: Path) -> Path:
     path = Path(path)
     if path.suffix.lower() not in (".bam", ".cram"):
         raise TrackError(f"{path.name}: index needs a BAM or CRAM file.")
-    if sys.platform == "win32":
+    if _use_cli():
         _run_samtools(["index", "-@", str(sort_threads()), str(path)])
     else:
-        if not pysam_available():
-            raise TrackError("pysam is required to index BAM on macOS / Linux.")
         try:
             import pysam
 

@@ -37,6 +37,8 @@ def test_dialog_describes_the_array_and_goes_to_a_monomer(qapp, tmp_path, monkey
     text = dlg.summary.text()
     assert "Monomer 150 bp" in text and "higher-order repeat of 4 monomers (600 bp)" in text
     assert dlg.where.text().startswith("chr3:5,001-")
+    assert "\u00b7" not in text + dlg.where.text()       # no "·" in UI text (qian)
+    assert dlg.results.isVisibleTo(dlg) and dlg.copy.isVisibleTo(dlg)
     assert dlg.consensus.toPlainText() == r.consensus and len(r.consensus) == 150
     assert not dlg.grab().toImage().isNull()
     # a place on the strip is a monomer; a click selects it in the genome view
@@ -48,7 +50,7 @@ def test_dialog_describes_the_array_and_goes_to_a_monomer(qapp, tmp_path, monkey
     s, e = r.monomers()[10]
     assert went == [(5000 + s, 5000 + e)]
     dlg.strip.hovered.emit(10)
-    assert dlg.status.text().startswith("monomer 11 of") and "% identity" in dlg.status.text()
+    assert dlg.status.text().startswith("Monomer 11 of") and "% identity" in dlg.status.text()
     dlg.copy.click()
     assert QGuiApplication.clipboard().text() == r.consensus
     out = tmp_path / "m.bed"
@@ -70,6 +72,8 @@ def test_dialog_says_why_when_there_is_nothing(qapp):
         dlg.analyse_view()
         assert word in dlg.summary.text() and dlg.result is None
         assert not dlg.copy.isEnabled() and not dlg.save.isEnabled()
+        # nothing found: no empty charts or boxes, only the one line
+        assert not dlg.results.isVisibleTo(dlg) and not dlg.copy.isVisibleTo(dlg)
         dlg.grab()
         dlg.close()
 

@@ -76,6 +76,8 @@ def open_dot_plot(window) -> None:
 
     def zoom(a: int, b: int) -> None:
         canvas = window.panel.canvas
+        if getattr(canvas, "region_sel", None):   # else the plot stays on the selection
+            canvas.set_region_selection(None)
         canvas.show_range(a, b)
         canvas.viewport().update()
 
@@ -91,6 +93,19 @@ def open_dot_plot(window) -> None:
     dlg.show()
     dlg.raise_()
     dlg.plot_view()
+
+
+def open_dot_plot_for(panel) -> None:
+    """The Dot plot button on a view's top bar: the window's side holding that view
+    becomes the one in use, then Tools › Dot plot of the view."""
+    window = panel.window()
+    if not hasattr(window, "panel"):
+        return
+    for pane in getattr(window, "_panes", ()):
+        if pane.isAncestorOf(panel) and hasattr(window, "_set_active"):
+            window._set_active(pane)
+            break
+    open_dot_plot(window)
 
 
 def open_tandem(window) -> None:
@@ -243,123 +258,6 @@ def export_plain_features(window) -> None:
                             f"{n:,} features written to {Path(path).name}.")
 
 
-def batch_export(panel, regions, folder, suffix: str = ".png", *, settle: float = 0.6,
-                 margin: float = 0.0, progress=None) -> tuple[list, list[str]]:
-    """A figure of the genome view for each region: (files written, regions left
-    out and why). ``margin``: this share of the region's length is shown on each
-    side. ``settle``: seconds given to the tracks to load after each move (reads
-    load in the background). ``progress(done, total)`` returns False to stop. The
-    view is put back where it was."""
-    import time
-    from pathlib import Path
-
-    from PySide6.QtWidgets import QApplication
-
-    from editbrowser.backends.region_list import file_stem
-
-    canvas = panel.canvas
-    m = canvas.model
-    # the view as it is: sequence, zoom and scroll position, to put it back exactly
-    home = (str(m.ref_id), float(canvas.ppb), canvas._hpx()) if m is not None else None
-    names = {n: length for n, length in panel._nav_chroms()}
-    written, skipped = [], []
-    used: set[str] = set()
-    for k, (chrom, a, b, name) in enumerate(regions):
-        if progress is not None and progress(k, len(regions)) is False:
-            break
-        if chrom not in names:
-            skipped.append(f"{chrom}:{a + 1}-{b}: no such sequence")
-            continue
-        pad = int((b - a) * max(0.0, margin))
-        lo, hi = max(0, a - pad), min(names[chrom] or b + pad, b + pad)
-        if hi <= lo or not panel._nav_select_chrom(chrom):
-            skipped.append(f"{chrom}:{a + 1}-{b}: outside the sequence")
-            continue
-        panel._show_view()
-        canvas.show_range(lo, hi)
-        until = time.monotonic() + max(0.0, settle)
-        while True:
-            QApplication.processEvents()
-            if time.monotonic() >= until:
-                break
-            time.sleep(0.02)
-        stem = file_stem(chrom, a, b, name)
-        n = 2
-        while stem in used:
-            stem = f"{file_stem(chrom, a, b, name)}_{n}"
-            n += 1
-        used.add(stem)
-        try:
-            written.append(canvas.save_image(Path(folder) / (stem + suffix)))
-        except OSError as exc:
-            skipped.append(f"{chrom}:{a + 1}-{b}: {exc}")
-    if progress is not None:
-        progress(len(regions), len(regions))
-    if home is not None and panel._nav_select_chrom(home[0]):
-        canvas.ppb = home[1]
-        canvas._update_scrollbars()
-        canvas._set_hpx(home[2])
-        canvas.viewport().update()
-    return written, skipped
-
-
-def export_region_figures(window) -> None:
-    """Tools > Figures for a list of regions…: one image file per line of a BED."""
-    from pathlib import Path
-
-    from PySide6.QtCore import Qt
-    from PySide6.QtWidgets import QFileDialog, QInputDialog, QMessageBox, QProgressDialog
-
-    from editbrowser.backends.region_list import read_regions
-
-    panel = window.panel
-    if panel is None or getattr(panel.canvas, "model", None) is None:
-        return
-    start = str(panel._path.parent) if getattr(panel, "_path", None) else ""
-    bed, _ = QFileDialog.getOpenFileName(
-        window, "Regions to draw", start,
-        "Regions (*.bed *.txt *.tsv);;All files (*)")
-    if not bed:
-        return
-    try:
-        regions, problems = read_regions(Path(bed))
-    except OSError as exc:
-        QMessageBox.warning(window, "Figures for regions", f"Could not read {bed}:\n{exc}")
-        return
-    if not regions:
-        QMessageBox.information(window, "Figures for regions",
-                                "No region was found in that file. Use BED lines "
-                                "(sequence, start, end, name) or lines like "
-                                "chr1:1,001-2,000.")
-        return
-    kind, ok = QInputDialog.getItem(window, "Figures for regions", "Save each figure as",
-                                    ["PNG image", "PDF (vector)", "SVG (vector)"], 0, False)
-    if not ok:
-        return
-    suffix = {"PNG": ".png", "PDF": ".pdf", "SVG": ".svg"}[kind.split()[0]]
-    folder = QFileDialog.getExistingDirectory(window, "Folder for the figures",
-                                              str(Path(bed).parent))
-    if not folder:
-        return
-    bar = QProgressDialog("Drawing the regions…", "Stop", 0, len(regions), window)
-    bar.setWindowModality(Qt.WindowModality.WindowModal)
-    bar.setMinimumDuration(0)
-
-    def on_progress(done: int, total: int) -> bool:
-        bar.setValue(done)
-        return not bar.wasCanceled()
-
-    written, skipped = batch_export(panel, regions, folder, suffix, progress=on_progress)
-    bar.close()
-    text = f"{len(written):,} figures written to {Path(folder).name}."
-    left = skipped + problems
-    if left:
-        text += f"\n\n{len(left):,} left out:\n" + "\n".join(left[:12])
-        if len(left) > 12:
-            text += f"\nand {len(left) - 12} more"
-    QMessageBox.information(window, "Figures for regions", text)
-
-
 def add_tool_actions(window, menu) -> None:
     """The region tools, after what the Tools menu already has."""
     menu.addSeparator()
@@ -375,7 +273,4 @@ def add_tool_actions(window, menu) -> None:
     act = menu.addAction("Genome overview…", lambda: open_overview(window))
     act.setToolTip("Every main sequence to scale, shaded by the tracks you choose; "
                    "click a place to go there")
-    act = menu.addAction("Figures for a list of regions…",
-                         lambda: export_region_figures(window))
-    act.setToolTip("Draw the view for every region of a BED file and save each as "
-                   "PNG, PDF or SVG")
+    # pictures of many regions: File › Batch snapshots… (batch_snapshots.py)

@@ -1714,6 +1714,76 @@ def bam_index_path(path: Path) -> Path | None:
     return None
 
 
+def rust_reads_bam(path: Path) -> bool:
+    """An indexed BAM (not CRAM) that the compiled reader reads by region on its own,
+    so pysam is not needed for it (Windows, where pysam does not install)."""
+    path = Path(path)
+    ix = bam_index_path(path)
+    return (_RS is not None and path.suffix.lower() != ".cram" and ix is not None
+            and ix.suffix.lower() in (".bai", ".csi"))
+
+
+def _bam_header_text(path: Path) -> str:
+    """The SAM header text of a BAM (BGZF is gzip, so the standard library reads it)."""
+    import gzip
+    import struct
+
+    try:
+        with gzip.open(path, "rb") as fh:
+            if fh.read(4) != b"BAM\1":
+                return ""
+            (n,) = struct.unpack("<i", fh.read(4))
+            return fh.read(max(0, min(n, 64 << 20))).split(b"\0", 1)[0].decode(
+                "utf-8", "replace")
+    except (OSError, EOFError, struct.error):
+        return ""
+
+
+def _header_read_groups(text: str) -> dict:
+    """{ID: {tag: value}} of the @RG lines of a SAM header."""
+    out: dict = {}
+    for line in text.splitlines():
+        if not line.startswith("@RG\t"):
+            continue
+        tags = dict(f.split(":", 1) for f in line.split("\t")[1:] if ":" in f)
+        rid = tags.pop("ID", None)
+        if rid is not None:
+            out[str(rid)] = tags
+    return out
+
+
+def _bai_mapped_counts(ix: Path) -> dict[int, int]:
+    """Mapped reads per sequence number, from a .bai's metadata bins (as
+    ``samtools idxstats`` reads them); empty for a .csi or a damaged index."""
+    import struct
+
+    out: dict[int, int] = {}
+    if ix.suffix.lower() != ".bai":
+        return out
+    try:
+        data = ix.read_bytes()
+        if data[:4] != b"BAI\1":
+            return out
+        p = 4
+        (n_ref,) = struct.unpack_from("<i", data, p)
+        p += 4
+        for tid in range(n_ref):
+            (n_bin,) = struct.unpack_from("<i", data, p)
+            p += 4
+            for _ in range(n_bin):
+                b, n_chunk = struct.unpack_from("<Ii", data, p)
+                p += 8
+                if b == 37450 and n_chunk == 2:
+                    mapped, _unmapped = struct.unpack_from("<QQ", data, p + 16)
+                    out[tid] = int(mapped)
+                p += 16 * n_chunk
+            (n_intv,) = struct.unpack_from("<i", data, p)
+            p += 4 + 8 * n_intv
+    except (OSError, struct.error):
+        return {}
+    return out
+
+
 #: bin of the coverage bigWig: one value per 50 bp is finer than a screen pixel at
 #: a 100 kb view (well inside ``BAM_READ_WINDOW``) over ~1,500 px
 COVERAGE_BIN = 50
@@ -3021,21 +3091,24 @@ class IndexedBamTrack(Track):
     def __init__(self, path: Path, name: str | None = None, *,
                  reference_fasta: Path | None = None) -> None:
         super().__init__(path, name)
-        import pysam
-
         kw = {}
         if self.path.suffix.lower() == ".cram" and reference_fasta:
             kw["reference_filename"] = str(reference_fasta)
-        try:
-            self._bam = pysam.AlignmentFile(str(self.path), "rc" if self.path.suffix.lower()
-                                            == ".cram" else "rb", threads=self.HTS_THREADS,
-                                            **kw)
-        except (OSError, ValueError) as exc:
-            raise TrackError(f"Cannot open {self.path.name}: {exc}") from exc
-        if not self._bam.has_index():
-            raise TrackError(f"{self.path.name} has no index (.bai / .csi). "
-                             "Sort and index it first (samtools sort, samtools index).")
-        self._lengths = dict(zip(self._bam.references, self._bam.lengths))
+        # without pysam (Windows) a BAM is read by the compiled reader alone
+        self._bam = None
+        if self.path.suffix.lower() == ".cram" or pysam_available():
+            import pysam
+
+            try:
+                self._bam = pysam.AlignmentFile(str(self.path), "rc" if self.path.suffix.lower()
+                                                == ".cram" else "rb", threads=self.HTS_THREADS,
+                                                **kw)
+            except (OSError, ValueError) as exc:
+                raise TrackError(f"Cannot open {self.path.name}: {exc}") from exc
+            if not self._bam.has_index():
+                raise TrackError(f"{self.path.name} has no index (.bai / .csi). "
+                                 "Sort and index it first (samtools sort, samtools index).")
+            self._lengths = dict(zip(self._bam.references, self._bam.lengths))
         # neighbouring tiles are decoded ahead in a worker (own pysam handle), so panning
         # rarely waits for the BAM
         import threading
@@ -3055,7 +3128,9 @@ class IndexedBamTrack(Track):
                 raise TrackError(f"{self.path.name} has no .bai / .csi index. Index it "
                                  "first (samtools index), then add the track again.")
             try:
-                require_rust().BamFile(str(self.path), self._rs_index)
+                rs = require_rust().BamFile(str(self.path), self._rs_index)
+                if self._bam is None:
+                    self._lengths = dict(zip(rs.references, rs.lengths))
             except TrackError:
                 raise
             except Exception as exc:
@@ -3088,8 +3163,13 @@ class IndexedBamTrack(Track):
         self._region_serial = 0
         self._cov_cache, self._junc_cache, self._junc_count = load_bam_caches(self.path)
         try:
-            self.read_groups = {str(g.get("ID")): {k: str(v) for k, v in g.items() if k != "ID"}
-                                for g in self._bam.header.to_dict().get("RG", []) if "ID" in g}
+            if self._bam is None:
+                self.read_groups = _header_read_groups(_bam_header_text(self.path))
+            else:
+                self.read_groups = {str(g.get("ID")): {k: str(v) for k, v in g.items()
+                                                       if k != "ID"}
+                                    for g in self._bam.header.to_dict().get("RG", [])
+                                    if "ID" in g}
         except (AttributeError, ValueError):
             self.read_groups = {}
 
@@ -3103,6 +3183,8 @@ class IndexedBamTrack(Track):
             return []
         mid = self._lengths.get(key, 0) // 2
         out = []
+        if self._bam is None:
+            return self._insert_sample_rs(key, mid)
         with self._lock:
             for start in (mid, 0):
                 for n, a in enumerate(self._bam.fetch(key, start)):
@@ -3116,10 +3198,40 @@ class IndexedBamTrack(Track):
                     break
         return out
 
+    def _insert_sample_rs(self, key: str, mid: int) -> list:
+        """``_insert_sample`` through the compiled reader (no pysam)."""
+        rs = self._rs_bam()
+        length = self._lengths.get(key, 0)
+        out: list = []
+        for start in (mid, 0):
+            seen = 0
+            s = start
+            while s < length and seen <= 200_000 and len(out) < 20000:
+                e = min(length, s + 100_000)
+                recs, starts, ends, flags, mapqs, n, _cut = rs.decode_tile(
+                    key, s, e, 1, 1 << 30, 200_000)
+                seen += int(n)
+                for rec, a, b, f, q in zip(recs, starts.tolist(), ends.tolist(),
+                                           flags.tolist(), mapqs.tolist()):
+                    if f & 0x2 and not f & 0x900:
+                        out.append(_rs_item(rec, a, b, f, q))
+                        if len(out) >= 20000:
+                            return out
+                s = e
+            if len(out) >= 20:
+                break
+        return out
+
     def count(self, ref_id: str) -> int:
         key = self.resolve(ref_id)
         if key is None:
             return 0
+        if self._bam is None:
+            counts = getattr(self, "_bai_counts", None)
+            if counts is None:
+                counts = self._bai_counts = _bai_mapped_counts(Path(self._rs_index))
+            tid = list(self._lengths).index(key)
+            return counts.get(tid, -1)
         try:
             for st in self._bam.get_index_statistics():
                 if st.contig == key:
@@ -4515,20 +4627,25 @@ def build_bam_coverage(path: Path, *, bin_size: int = COVERAGE_BIN,
     coverage_needs_all(path, progress, cancel)     # a web BAM: all of it, first
     profiles: dict[str, np.ndarray] = {}
     junc_store: dict = {}
-    if pysam_available():
+    if pysam_available() or rust_reads_bam(path):
         import multiprocessing as mp
-
-        import pysam
 
         open_kw: dict = {}
         if path.suffix.lower() == ".cram" and reference_fasta:
             open_kw["reference_filename"] = str(reference_fasta)
         mode = "rc" if path.suffix.lower() == ".cram" else "rb"
-        with pysam.AlignmentFile(str(path), mode, threads=1, **open_kw) as bam:
-            refs = list(zip(bam.references, bam.lengths))
-            if not bam.has_index():
-                raise TrackError(f"{path.name} has no index (.bai / .csi). "
-                                 "Sort and index it first (samtools sort, samtools index).")
+        if not pysam_available():               # Windows: the compiled reader
+            rs = require_rust().BamFile(str(path), str(bam_index_path(path)))
+            refs = list(zip(rs.references, rs.lengths))
+            del rs
+        else:
+            import pysam
+
+            with pysam.AlignmentFile(str(path), mode, threads=1, **open_kw) as bam:
+                refs = list(zip(bam.references, bam.lengths))
+                if not bam.has_index():
+                    raise TrackError(f"{path.name} has no index (.bai / .csi). Sort and "
+                                     "index it first (samtools sort, samtools index).")
         total = sum(length for _n, length in refs) or 1
         chunk = shard_bp if shard_bp is not None else _RVC_SHARD_BP
         shards = _rvc_plan_shards(refs, chunk)
@@ -5197,6 +5314,8 @@ class VariantTrack(Track):
             Path(str(self.path) + ext).is_file() for ext in (".tbi", ".csi"))
         if indexed and pysam_available():
             self._open_indexed()
+        elif indexed and not low.endswith(".bcf"):
+            self._open_indexed_text()           # no pysam (Windows): tabix_reader
         elif low.endswith(".bcf"):
             raise TrackError("BCF files need pysam and an index (bcftools index).")
         else:
@@ -5257,6 +5376,53 @@ class VariantTrack(Track):
         self.read_window = VARIANT_WINDOW
         self._names = list(self._vf.header.contigs) or list(self._vf.index.keys())
 
+    def _open_indexed_text(self) -> None:
+        """``_open_indexed`` for a bgzipped VCF without pysam: its lines through the
+        index, parsed as ``_read_all`` parses them."""
+        from .tabix_reader import TabixFile
+
+        try:
+            self._vf = TabixFile(self.path)
+            head = self._vf.header
+        except (OSError, ValueError) as exc:
+            raise TrackError(f"Cannot open {self.path.name}: {exc}") from exc
+        cols = head[-1].split("\t") if head and head[-1].startswith("#CHROM") else []
+        self.samples = cols[9:] if len(cols) > 9 else []
+        self.read_window = VARIANT_WINDOW
+        contigs = [ln.split("ID=", 1)[1].split(",", 1)[0].rstrip(">")
+                   for ln in head if ln.startswith("##contig=<") and "ID=" in ln]
+        self._names = contigs or self._vf.contigs
+
+    def _window_text(self, key: str, lo: int, hi: int):
+        """``_window``'s reads for a ``TabixFile`` (no pysam)."""
+        items: list[TrackItem] = []
+        codes: list[bytes] = []
+        try:
+            lines = self._vf.fetch(key, lo, hi) if key in self._vf.contigs else ()
+            for line in lines:
+                f = line.split("\t")
+                if len(f) < 8:
+                    continue
+                try:
+                    pos = int(f[1])
+                except ValueError:
+                    continue
+                it = _variant_item(f[0], pos, f[2], f[3], f[4], f[5], f[6], f[7])
+                items.append(it)
+                c = b""
+                if len(f) > 9:
+                    fmt = f[8].split(":")
+                    gi = fmt.index("GT") if "GT" in fmt else -1
+                    c = bytes(genotype_code(x.split(":")[gi]) if gi >= 0 else GT_NOCALL
+                              for x in f[9:])
+                codes.append(c)
+                if len(items) >= VARIANT_FETCH_LIMIT:
+                    hi = it.end            # what was read is complete up to here
+                    break
+        except (ValueError, OSError) as exc:
+            raise TrackError(f"Cannot read {self.path.name}: {exc}") from exc
+        return items, codes, hi
+
     def chrom_names(self) -> list[str]:
         return self._names if self._vf is not None else list(self._chroms)
 
@@ -5269,7 +5435,12 @@ class VariantTrack(Track):
         items: list[TrackItem] = []
         codes: list[bytes] = []
         try:
-            for rec in self._vf.fetch(key, lo, hi):
+            from .tabix_reader import TabixFile
+
+            text = isinstance(self._vf, TabixFile)
+            if text:
+                items, codes, hi = self._window_text(key, lo, hi)
+            for rec in (() if text else self._vf.fetch(key, lo, hi)):
                 alts = ",".join(rec.alts or ())
                 info = ";".join(f"{k}={v if not isinstance(v, tuple) else ','.join(map(str, v))}"
                                 for k, v in rec.info.items())
@@ -5434,7 +5605,7 @@ def _open_alignment_track(path: Path, *, kind: str,
     (Windows) uses the in-memory reader.
     """
     path = Path(path)
-    if pysam_available() and bam_index_path(path) is not None:
+    if (pysam_available() and bam_index_path(path) is not None) or rust_reads_bam(path):
         return IndexedBamTrack(path, reference_fasta=reference_fasta)
     if path.suffix.lower() == ".cram":
         raise TrackError(

@@ -1044,8 +1044,8 @@ class ColourSchemeWindow(HelpWindow):
             ("problem", "No read support, splice site not right or too much TE",
              "An intron no read spans, a splice site that is neither GT-AG nor GC-AG / "
              "AT-AC, a CDS / start / stop problem, RepeatMasker TEs covering 30% or "
-             "more of the CDS, or another check that fails (a BUSCO gene, a lost "
-             "protein domain). Becomes a green ○ when approved."),
+             "more of the CDS, or another check that fails (a BUSCO gene). "
+             "Becomes a green ○ when approved."),
             ("star", "Alternative splice site or UTR not right",
              "A GC-AG or AT-AC splice site, or the UTR not right. Becomes a green ○ "
              "when approved."),
@@ -1280,15 +1280,6 @@ def _add_check_sections(self, name: str) -> None:
         ("problem", "Proteins PA and PB match separate parts: maybe two genes",
          "Two different proteins each cover a separate part of the CDS: the model "
          "may be two genes joined."),
-        ("problem", "Protein domain Protein kinase (PF00069) lost or changed",
-         "With domains shown from InterProScan (Curate menu): the protein "
-         "had this domain when InterProScan read it, and after the edits it is no "
-         "longer in the protein, at any place."),
-        ("problem", "Signal peptide lost: no longer at the start of the protein",
-         "InterProScan found a signal peptide (SignalP or Phobius) and after the "
-         "edits it no longer starts the protein (more than 4 amino acids in front "
-         "of it, or gone): a secreted protein, such as an effector, may have lost "
-         "its signal."),
         ("problem", "BUSCO Ornithine aminotransferase (10024at147548) fragmented: "
          "the protein matches 210 of about 450 aa",
          "After a BUSCO run (Tools › BUSCO…): this conserved "
@@ -1483,10 +1474,9 @@ MANUAL = [
          "Align proteins of a related species with miniprot (--gff) and add the "
          "result as a track. A gene that disagrees with its best protein gets a ✕ "
          "line; double-click it to take the CDS or an isoform from the protein."),
-        ("Can I check genes with BUSCO or InterProScan?",
+        ("Can I check genes with BUSCO?",
          "Yes. Tools › BUSCO… runs or opens a BUSCO run and marks fragmented, "
-         "duplicated or missing genes. Curate › Show domains from InterProScan… "
-         "warns when an edit loses a protein domain."),
+         "duplicated or missing genes."),
         ("How do I undo a change made long ago?",
          "Curate › History of this gene… lists every change; Restore to original "
          "puts the gene back as it was in the file."),

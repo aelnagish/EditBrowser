@@ -120,3 +120,39 @@ def _team_windows_never_wait(monkeypatch):
 
     monkeypatch.setattr(team_ui, "ask_join_paths", join_paths)
     yield
+
+
+
+
+# pysam / pyBigWig do not install on Windows. Many tests make their BAM files with
+# pysam; there such a test is skipped. The app itself must never need them: when the
+# missing module was imported by app code (not by the test), the test still fails.
+_OPTIONAL_TEST_MODULES = ("pysam", "pyBigWig")
+
+
+def _missing_in_test_code(excinfo) -> str | None:
+    exc = excinfo.value
+    if not isinstance(exc, ImportError) or (exc.name or "").split(".")[0] not in \
+            _OPTIONAL_TEST_MODULES:
+        return None
+    here = os.path.dirname(os.path.abspath(__file__))
+    app = os.path.join(os.path.dirname(here), "editbrowser")
+    last = None
+    for entry in excinfo.traceback:
+        path = os.path.abspath(str(entry.path))
+        if path.startswith(here) or path.startswith(app):
+            last = path
+    return exc.name if last is not None and last.startswith(here) else None
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    outcome = yield
+    rep = outcome.get_result()
+    if rep.failed and call.excinfo is not None:
+        name = _missing_in_test_code(call.excinfo)
+        if name:
+            rep.outcome = "skipped"
+            rep.longrepr = (str(item.path), item.location[1] or 0,
+                            f"Skipped: the test makes its files with {name}, "
+                            "which is not installed")

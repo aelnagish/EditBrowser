@@ -306,12 +306,10 @@ class MethylationFile:
     # reading ------------------------------------------------------------------
 
     def _open_tabix(self) -> None:
+        from .tabix_reader import open_tabix       # pysam, or the same without it
+
         try:
-            import pysam
-        except ImportError as exc:                       # pragma: no cover
-            raise MethylationError("pysam is needed to read an indexed file.") from exc
-        try:
-            self._tabix = pysam.TabixFile(str(self.path))
+            self._tabix = open_tabix(self.path)
             self._contigs = list(self._tabix.contigs)
         except (OSError, ValueError) as exc:
             raise MethylationError(f"Cannot open {self.path.name} by its index: {exc}") from exc
