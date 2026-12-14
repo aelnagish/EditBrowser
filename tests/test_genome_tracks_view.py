@@ -1056,12 +1056,17 @@ def test_shift_scroll_zooms_around_the_mouse(qapp, genome, tmp_path):
     qapp.processEvents()
     x = c.label_w + 200.0
 
+    import sys
+
     def scroll(angle, phase):
         before = c.bp_at(x)
         scale = c.ppb
+        # Linux / Windows: Shift + a mouse wheel moves along the sequence there (as in
+        # other programs), Ctrl + wheel zooms
+        mod = (Qt.KeyboardModifier.ShiftModifier if sys.platform == "darwin" or
+               phase != Qt.ScrollPhase.NoScrollPhase else Qt.KeyboardModifier.ControlModifier)
         c.wheelEvent(QWheelEvent(QPointF(x, 100), QPointF(x, 100), QPoint(0, 0), angle,
-                                 Qt.MouseButton.NoButton, Qt.KeyboardModifier.ShiftModifier,
-                                 phase, False))
+                                 Qt.MouseButton.NoButton, mod, phase, False))
         qapp.processEvents()
         assert abs(c.bp_at(x) - before) <= 2 / c.ppb          # within 2 pixels
         return c.ppb / scale
@@ -1098,7 +1103,7 @@ def test_zoom_prefers_selection_over_the_mouse(qapp, genome, tmp_path):
     scale = c.ppb
     c.wheelEvent(QWheelEvent(QPointF(mouse_x, 100), QPointF(mouse_x, 100),
                              QPoint(0, 0), QPoint(0, 120),
-                             Qt.MouseButton.NoButton, Qt.KeyboardModifier.ShiftModifier,
+                             Qt.MouseButton.NoButton, Qt.KeyboardModifier.ControlModifier,
                              Qt.ScrollPhase.NoScrollPhase, False))
     qapp.processEvents()
     assert c.ppb / scale > 1.2
@@ -5445,3 +5450,45 @@ def test_a_selected_exons_frame_follows_its_utr_and_cds(qapp, tmp_path):
         next(gen)
     except StopIteration:
         pass
+
+
+def test_wheel_on_linux_and_windows_scrolls_and_ctrl_zooms(qapp, genome, tmp_path,
+                                                           monkeypatch):
+    """Linux / Windows (a remote trackpad arrives as plain wheel steps): the wheel
+    scrolls up and down, Shift + wheel and a sideways wheel move along the sequence,
+    Ctrl + wheel zooms; the zoom slider does not take the arrow keys."""
+    import sys
+
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtGui import QWheelEvent
+    from PySide6.QtWidgets import QSlider
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    c = panel.canvas
+    c.resize(800, 300)
+    qapp.processEvents()
+    c.show_range(2000, 6000)
+    qapp.processEvents()
+    x = c.label_w + 200.0
+
+    def wheel(angle, mod=Qt.KeyboardModifier.NoModifier):
+        c.wheelEvent(QWheelEvent(QPointF(x, 100), QPointF(x, 100), QPoint(0, 0), angle,
+                                 Qt.MouseButton.NoButton, mod,
+                                 Qt.ScrollPhase.NoScrollPhase, False))
+        qapp.processEvents()
+
+    ppb, h = c.ppb, c.horizontalScrollBar().value()
+    wheel(QPoint(0, -120))
+    assert c.ppb == ppb and c.horizontalScrollBar().value() == h     # no zoom, no pan
+    wheel(QPoint(-120, 0))
+    assert c.ppb == ppb and c.horizontalScrollBar().value() > h      # sideways: right
+    h = c.horizontalScrollBar().value()
+    wheel(QPoint(0, 120), Qt.KeyboardModifier.ShiftModifier)
+    assert c.ppb == ppb and c.horizontalScrollBar().value() < h      # Shift: left
+    wheel(QPoint(0, 120), Qt.KeyboardModifier.ControlModifier)
+    assert c.ppb > ppb * 1.2                                         # Ctrl: zoom in
+    for sl in panel.findChildren(QSlider):
+        if sl.objectName() == "annotationZoomSlider":
+            assert sl.focusPolicy() != Qt.FocusPolicy.StrongFocus
+    panel.close()

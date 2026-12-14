@@ -1790,6 +1790,19 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         if trackpad:
             _zoom_log(self, "scroll", event.position().x(), dx=event.pixelDelta().x(),
                       dy=event.pixelDelta().y(), phase=int(event.phase().value))
+        if sys.platform != "darwin" and not trackpad and not mods & (
+                Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier
+                | Qt.KeyboardModifier.AltModifier):
+            # Linux / Windows: a trackpad (also one on a remote screen) arrives as plain
+            # wheel steps, so the wheel scrolls as in other programs there: up and
+            # down; Shift or a sideways wheel along the sequence; Ctrl + wheel zooms
+            if mods & Qt.KeyboardModifier.ShiftModifier or d.x():
+                self._set_hpx(self._hpx() - int(step / 120.0 * max(10, self._data_w() / 10)))
+                event.accept()
+                return
+            if not mods:
+                super().wheelEvent(event)
+                return
         zoom_key = mods & (Qt.KeyboardModifier.ShiftModifier | Qt.KeyboardModifier.ControlModifier
                            | Qt.KeyboardModifier.MetaModifier)
         if zoom_key or (not trackpad and not mods and d.x() == 0):
@@ -5036,6 +5049,10 @@ class ContigViewPanel(QWidget):
         in_.clicked.connect(lambda: self.canvas.zoom(1.5, self.canvas.view_middle_x()))
         sl = NoWheelSlider(Qt.Orientation.Horizontal, host)
         sl.setObjectName("annotationZoomSlider")
+        if sys.platform != "darwin":
+            # as on macOS: a click on the slider does not take the keyboard, so the
+            # arrow keys keep moving the view instead of zooming
+            sl.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         sl.setRange(0, self.ZOOM_STEPS)
         sl.setFixedWidth(ANNOTATION_ZOOM_SLIDER_WIDTH)
         sl.setFixedHeight(ZOOM_SLIDER_HEIGHT)

@@ -104,9 +104,12 @@ SHORTCUTS: list[tuple[str, str, list[tuple[str, tuple[str, ...]]]]] = [
         ("Next or previous tab (over the tabs)", ("Wheel",)),
     ]),
     ("Mouse on the tracks", "Zoom and move with the mouse or trackpad", [
-        ("Zoom in and out at the mouse", ("Wheel", "Pinch")),
-        ("Zoom with a trackpad or a sideways wheel", ("Shift+Scroll", "Ctrl+Scroll")),
-        ("Move along the sequence", ("Alt+Wheel", "Swipe")),
+        *([("Zoom in and out at the mouse", ("Wheel", "Pinch")),
+           ("Zoom with a trackpad or a sideways wheel", ("Shift+Scroll", "Ctrl+Scroll")),
+           ("Move along the sequence", ("Alt+Wheel", "Swipe"))] if MAC else
+          [("Zoom in and out at the mouse", ("Ctrl+Wheel", "Pinch")),
+           ("Scroll the tracks up and down", ("Wheel",)),
+           ("Move along the sequence", ("Shift+Wheel", "Swipe"))]),
         ("Zoom in 2× around a spot", ("Double-click",)),
         ("Zoom to the bases (on the ruler)", ("Double-click",)),
         ("Back to the previous view, or zoom out (on the ruler)",
