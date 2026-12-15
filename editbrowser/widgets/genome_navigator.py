@@ -434,6 +434,35 @@ def _palette_colors(w: QWidget) -> tuple[QColor, QColor, QColor, QColor]:
 # ---------------------------------------------------------------- the rail
 
 
+BOOKMARK_DOTS_KEY = "genome_list/bookmark_dots"   # QSettings: dots on the bars
+BOOKMARK_DOT_R = 2.5                               # dot radius (px); was 3.5
+
+
+def bookmark_dots_shown() -> bool:
+    """Display › Genome list › Show bookmark dots (default on)."""
+    try:
+        from PySide6.QtCore import QSettings
+
+        v = QSettings().value(BOOKMARK_DOTS_KEY, True)
+        return v not in (False, "false", "0", 0)
+    except Exception:
+        return True
+
+
+def set_bookmark_dots_shown(on: bool) -> None:
+    """Remember the choice and draw every open Genome list again."""
+    try:
+        from PySide6.QtCore import QSettings
+        from PySide6.QtWidgets import QApplication
+
+        QSettings().setValue(BOOKMARK_DOTS_KEY, bool(on))
+        for w in QApplication.allWidgets():
+            if isinstance(w, ChromosomeMap):
+                w.update()
+    except Exception:       # called from a Qt slot: never raise
+        pass
+
+
 class ChromosomeMap(QWidget):
     """Every chromosome as a bar (length to scale, feature density as ticks); the one
     in view in bold with a red box where the view is, bookmarks as dots. Click a bar
@@ -495,6 +524,7 @@ class ChromosomeMap(QWidget):
         fm = QFontMetrics(f)
         top = event.rect().top() // self.ROW_H
         last = event.rect().bottom() // self.ROW_H + 1
+        show_dots = bookmark_dots_shown()
         for i in range(max(0, top), min(len(self.chroms), last + 1)):
             chrom, n = self.chroms[i]
             y = i * self.ROW_H
@@ -517,12 +547,12 @@ class ChromosomeMap(QWidget):
                         c.setAlpha(int(60 + 170 * min(1.0, v)))
                         p.fillRect(QRectF(bar.left() + k * step, bar.top() + 1,
                                           max(1.0, step - 0.3), bar.height() - 2), c)
-            for c_, pos, color in self.marks:
+            for c_, pos, color in (self.marks if show_dots else ()):
                 if c_ == chrom and n:
                     x = bar.left() + bar.width() * pos / n
-                    p.setPen(QPen(QColor("#ffffff"), 1))
+                    p.setPen(QPen(QColor(_base), 0.8))
                     p.setBrush(QColor(color))
-                    p.drawEllipse(QPointF(x, bar.top() - 1), 3.5, 3.5)
+                    p.drawEllipse(QPointF(x, bar.top()), BOOKMARK_DOT_R, BOOKMARK_DOT_R)
             if here and self.view is not None and n:
                 a, b = self.view
                 x0 = bar.left() + bar.width() * a / n

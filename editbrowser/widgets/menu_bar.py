@@ -298,6 +298,12 @@ def fill_display_menu(win, menu: QMenu) -> None:
     _check_entry(menu, lp.arrows)
     _combo_menu(menu, "Coverage", lp.coverage_scale)
     _check_entry(menu, lp.hover_info)
+    from editbrowser.widgets import genome_navigator as _gn
+
+    dots = menu.addAction("Show bookmark dots")         # Genome list bars
+    dots.setCheckable(True)
+    dots.setChecked(_gn.bookmark_dots_shown())
+    dots.toggled.connect(_safe(lambda: _gn.set_bookmark_dots_shown(dots.isChecked())))
     menu.addSeparator()
     c = panel.canvas
     rc = menu.addAction("Reverse complement")
