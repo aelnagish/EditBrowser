@@ -20,8 +20,13 @@ from PySide6.QtCore import QObject, QTimer, Signal
 
 from editbrowser.backends import gene_models as gm
 from editbrowser.backends import genome_tracks as gt
+from editbrowser.backends import web_genome as wg
 
 SLICE_MS = 12          # work per timer tick, so the window stays responsive
+# While the view moves (scroll, zoom) the checks wait this long after the last move,
+# so a whole-genome check (226,811 human GENCODE genes take minutes) never takes the
+# window's time from drawing (qian 2026-12-15: browsing slow after Edit gene models).
+QUIET_S = 0.4
 KINDS = (("All problems", ""), ("Splice sites", "splice"), ("Read support", "reads"),
          ("CDS, start, stop", "cds"),
          ("TE overlap", "te"), ("Protein match", "protein"),
@@ -112,6 +117,12 @@ class GeneReview(QObject):
         self._timer.setInterval(0)
         self._timer.timeout.connect(self._tick)
         self._fetchers: dict[str, object] = {}
+        self._moved = 0.0             # when the view last moved (perf_counter)
+        self._watched = None          # the canvas whose moves pause the checks
+        # an online genome: genes checked before their bases were here, by sequence
+        # (checked again as the bases come; never fetched for the checks)
+        self._no_bases: dict[str, set] = {}
+        self._gene_no_bases = False
 
     # ------------------------------------------------------------------ state
 
@@ -192,6 +203,7 @@ class GeneReview(QObject):
             self._key = key
             self.flags, self._checked = {}, {}
             self._fetchers = {}
+            self._no_bases = {}
             self._rev = None
             self.version += 1
             self.with_reads = bool(support)
@@ -225,10 +237,22 @@ class GeneReview(QObject):
         if m is not None and t.seqid_for(m.ref_id) == g.seqid:
             ref = m.reference or ""
             if len(ref) >= m.length > 0:
+                if isinstance(ref, wg.PartRef):
+                    # an online genome: only bases already here; reading others
+                    # would ask the web for them, gene after gene
+                    if not ref.is_known(g.start - 4, g.end + 4):
+                        self._gene_no_bases = True
+                        return None
+                    return lambda s, e: str.__getitem__(ref, slice(max(0, s), max(0, e)))
                 return lambda s, e: ref[max(0, s):max(0, e)]
         fai = getattr(owner, "_fai", {}) or {}
         path = owner._reference_fasta()
         if not fai or path is None:
+            return None
+        if self._web_genome(path):
+            # bases of another sequence of an online genome: read only when it is in
+            # view (each read here waited for the web on the window thread)
+            self._gene_no_bases = True
             return None
         name = self._fetchers.get(g.seqid, ...)
         if name is ...:
@@ -243,6 +267,65 @@ class GeneReview(QObject):
         except OSError:
             return None
         return lambda s, e: win[max(0, s - lo):max(0, e - lo)]
+
+    def _web_genome(self, path) -> bool:
+        key = str(path)
+        got = self._fetchers.get(("web", key))
+        if got is None:
+            try:
+                got = wg.is_web_genome(path)
+            except Exception:  # noqa: BLE001 - read as a local file then
+                got = False
+            self._fetchers[("web", key)] = got
+        return got
+
+    def bases_came(self, spans) -> None:
+        """Bases of the online sequence in view came (``spans``: [(start, end)]):
+        genes there that were checked without them are checked again."""
+        t = self.editor.track()
+        m = getattr(self.editor.canvas, "model", None)
+        if t is None or m is None or not self._no_bases:
+            return
+        seqid = t.seqid_for(m.ref_id)
+        waiting = self._no_bases.get(seqid)
+        ref = m.reference
+        if not waiting or not isinstance(ref, wg.PartRef):
+            return
+        lo = min(a for a, _b in spans)
+        hi = max(b for _a, b in spans)
+        genes = t.doc.genes
+        again = []
+        for gid in list(waiting):
+            g = genes.get(gid)
+            if g is None:
+                waiting.discard(gid)
+                continue
+            if g.end + 4 > lo and g.start - 4 < hi and ref.is_known(g.start - 4, g.end + 4):
+                waiting.discard(gid)
+                self._checked.pop(gid, None)
+                again.append(gid)
+        if again:
+            self._todo.extend(again)
+            self.done = max(0, self.done - len(again))
+            if not self._timer.isActive():
+                self._timer.start()
+
+    def _watch_view(self) -> None:
+        """Note each move of the view, so the checks wait while the user browses."""
+        canvas = getattr(self.editor, "canvas", None)
+        if canvas is None or canvas is self._watched:
+            return
+        sig = getattr(canvas, "viewChanged", None)
+        if sig is None:
+            return
+        try:
+            sig.connect(self._view_moved)
+        except (RuntimeError, TypeError):
+            return
+        self._watched = canvas
+
+    def _view_moved(self) -> None:
+        self._moved = time.perf_counter()
 
     def _support(self, tracks, g, strand: str):
         if not tracks:
@@ -267,7 +350,10 @@ class GeneReview(QObject):
                                                        canvas_protein_hits,
                                                        canvas_te_hits, te_overlap_share)
 
+        self._gene_no_bases = False
         fetch = self._fetch_for(t, g)
+        if self._gene_no_bases:
+            self._no_bases.setdefault(g.seqid, set()).add(g.id)
         out = []
         from editbrowser.backends.te_classes import is_te_track
 
@@ -320,6 +406,15 @@ class GeneReview(QObject):
             self._todo = []
             self._timer.stop()
             return
+        if budget is not None:
+            self._watch_view()
+            wait = self._moved + QUIET_S - time.perf_counter()
+            if wait > 0:
+                # the user is scrolling or zooming: drawing first, checks after
+                self._timer.start(int(wait * 1000) + 1)
+                return
+            if self._timer.interval():
+                self._timer.setInterval(0)
         from editbrowser.widgets.gene_editor import allowed_canonical_sites
 
         want = allowed_canonical_sites()

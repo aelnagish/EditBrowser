@@ -3873,11 +3873,21 @@ class ContigOverview(QWidget):
         ref = sess.get("reference") if isinstance(sess, dict) else None
         if not ref:
             return None
+        # kept a moment: for_reference reads files (and parses the name aliases) and
+        # this runs on every paint of the strip, i.e. every scroll step (2026-12-15)
+        import time as _time
+
+        now = _time.monotonic()
+        memo = getattr(self, "_bands_memo", None)
+        if memo is not None and memo[0] == (str(ref), m.ref_id) and now - memo[1] < 2.0:
+            return memo[2]
         try:
             bands, aliases = cytobands.for_reference(ref)
-            return cytobands.bands_of(bands, aliases, m.ref_id)
+            got = cytobands.bands_of(bands, aliases, m.ref_id)
         except Exception:  # noqa: BLE001 - a plain bar instead
-            return None
+            got = None
+        self._bands_memo = ((str(ref), m.ref_id), now, got)
+        return got
 
     # ideogram look (qian 2026-12-13): stain -> (light page, dark page)
     BAND_INK = {

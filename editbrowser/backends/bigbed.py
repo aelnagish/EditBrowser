@@ -19,6 +19,8 @@ No library is needed.
 
 from __future__ import annotations
 
+import re
+
 import struct
 import threading
 from collections.abc import Mapping
@@ -184,6 +186,7 @@ def genepred_features(rows: list[list[str]], names: list[str], seen: dict) -> li
     i2 = idx.get("name2", 12)
     # UCSC: geneName is the gene's ID (ENSG…), geneName2 / name2 its readable name
     ig = idx.get("genename2")
+    ig1 = idx.get("genename")
     it = idx.get("genetype")
     rows = sorted(rows, key=lambda r: (int(r[1]), int(r[2])))
     genes: list[dict] = []
@@ -191,20 +194,30 @@ def genepred_features(rows: list[list[str]], names: list[str], seen: dict) -> li
     for r in rows:
         tx = r[3] if len(r) > 3 else ""
         gname = (r[i2] if len(r) > i2 and r[i2] not in ("", ".") else "") or tx
+        label = r[ig] if ig is not None and len(r) > ig and r[ig] else gname
+        if gname == tx and ig1 is not None and len(r) > ig1 and r[ig1] not in ("", "."):
+            # GENCODE knownGene: name2 is the transcript again and geneName the gene
+            # (SLC47A1): group by it, so isoforms share a gene and the gene's ID is not
+            # its transcript's (they clashed: every transcript was a gene of its own,
+            # renamed "….t1" in the copy to edit; qian 2026-12-15)
+            gname = r[ig1]
+            if not re.match(r"ENS[A-Z]*G\d", gname) or label == tx:
+                label = gname        # MANE: geneName the ENSG ID, geneName2 the name
         strand = r[5] if len(r) > 5 else "."
         key = (gname, strand)
         s, e = int(r[1]), int(r[2])
         g = open_genes.get(key)
         if g is None or s > g["end"]:
             g = {"name": gname, "strand": strand, "start": s, "end": e, "rows": [],
-                 "label": r[ig] if ig is not None and len(r) > ig and r[ig] else gname}
+                 "label": label, "solo": gname == tx}
             open_genes[key] = g
             genes.append(g)
         g["end"] = max(g["end"], e)
         g["rows"].append(r)
     out = []
     for g in genes:
-        gid = _unique_id(g["name"], seen)
+        # a gene known only by its transcript's name: not the same ID as the transcript
+        gid = _unique_id(g["name"] + ("_gene" if g.get("solo") else ""), seen)
         chrom = g["rows"][0][0]
         attrs = {"ID": gid, "Name": g["label"]}
         if it is not None and len(g["rows"][0]) > it and g["rows"][0][it]:

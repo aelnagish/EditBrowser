@@ -2104,7 +2104,21 @@ def te_hits(tracks, seqid: str | None, start: int, end: int) -> list[tuple]:
     out = []
     for x in rm:
         chroms = getattr(x, "_chroms", None) or {}
-        idx = chroms.get(seqid)
+        if getattr(x, "web", None) is not None and hasattr(chroms, "loaded"):
+            # an online track: only sequences already read (a check never starts
+            # the download of a whole sequence; qian 2026-12-15)
+            read = getattr(chroms, "_got", None)
+            read = chroms.loaded() if read is None else read
+            idx = read.get(seqid)
+            if idx is None:
+                names = x.__dict__.setdefault("_te_names", {})
+                if seqid not in names:
+                    names[seqid] = gt.match_chrom(list(chroms), seqid)
+                idx = read.get(names[seqid]) if names[seqid] else None
+            if idx is None:
+                continue
+        else:
+            idx = chroms.get(seqid)
         if idx is None:            # "chr1" in the GFF, "1" in the .out (asked once)
             names = x.__dict__.setdefault("_te_names", {})
             if seqid not in names:

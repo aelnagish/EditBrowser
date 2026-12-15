@@ -2213,6 +2213,10 @@ def _apply_sequence(pref, name: str, seq, error: str) -> None:
                 fn = getattr(canvas, "_tracks_changed", None)
                 if fn is not None:
                     fn()
+            review = getattr(getattr(panel, "genes", None), "review", None)
+            if review is not None and came:
+                # genes checked before their bases were here: checked again
+                review.bases_came([(i * B, (i + 1) * B) for i in came])
             canvas.viewport().update()
     except Exception:  # noqa: BLE001 - a Qt slot must not raise
         pass

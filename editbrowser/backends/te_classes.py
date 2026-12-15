@@ -205,11 +205,20 @@ def te_kind_counts(t) -> dict[str, int]:
     """Class/family → features, for a TE track's colour key."""
     if getattr(t, "format", "") == "repeatmasker":
         return getattr(t, "kind_counts", None) or {}
-    got = t.__dict__.get("_te_counts")
-    if got is None:
-        got = {}
-        for ix in (getattr(t, "_chroms", None) or {}).values():
-            for k in te_kinds(ix):
-                got[k] = got.get(k, 0) + 1
-        t.__dict__["_te_counts"] = got
+    # Only the sequences already read: a track read one sequence at a time (bigBed,
+    # online) would otherwise read every sequence for its key, on the window thread
+    # and, online, a download thread per sequence (qian 2026-12-15: scrolling an
+    # online RepeatMasker track froze once it was denoted as TEs). The key grows as
+    # sequences are read.
+    chroms = getattr(t, "_chroms", None) or {}
+    read = chroms.loaded() if hasattr(chroms, "loaded") else chroms
+    key = (len(read), sum((getattr(t, "_web_ver", None) or {}).values()))
+    kept = t.__dict__.get("_te_counts")
+    if kept is not None and kept[0] == key:
+        return kept[1]
+    got = {}
+    for ix in list(read.values()):
+        for k in te_kinds(ix):
+            got[k] = got.get(k, 0) + 1
+    t.__dict__["_te_counts"] = (key, got)
     return got
