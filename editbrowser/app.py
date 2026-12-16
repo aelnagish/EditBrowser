@@ -290,3 +290,53 @@ def run_app(file: Path | None = None) -> int:
     manager = WindowManager(app)
     opened = manager.open_path(file) if file is not None else manager.open_last()
     return app.exec() if opened else 0
+
+
+def restart_command(argv: list[str] | None = None, executable: str | None = None,
+                    platform: str | None = None) -> list[str]:
+    """How to start EditBrowser again (Settings > Graphics asks for a restart): the
+    same way it was started, without a file, so it reopens the tabs it had. On macOS
+    started from EditBrowser.py, through its small app bundle (``open -n``) so the new
+    window comes to the front."""
+    import os
+
+    argv = list(sys.argv if argv is None else argv)
+    exe = executable or sys.executable
+    platform = platform or sys.platform
+    if getattr(sys, "frozen", False):
+        return [exe]
+    first = Path(argv[0]) if argv and argv[0] else None
+    if first is None or first.name == "__main__.py" or first.suffix != ".py":
+        return [exe, "-m", "editbrowser"]
+    script = first.resolve()
+    if platform == "darwin" and (os.environ.get("EDITBROWSER_BUNDLED")
+                                 or os.environ.get("GENOMEBROWSER_BUNDLED")):
+        bundle = script.parent / ".app" / "EditBrowser.app"
+        if bundle.exists():
+            return ["/usr/bin/open", "-n", str(bundle)]
+    return [exe, str(script)]
+
+
+def restart_app() -> bool:
+    """Close every window the usual way (tabs, session and layout saved as on a normal
+    quit), start EditBrowser again and quit. False (nothing done) when a window stayed
+    open, e.g. its close was cancelled."""
+    import os
+
+    from PySide6.QtCore import QProcess
+
+    app = QApplication.instance()
+    if app is None:
+        return False
+    for w in list(QApplication.topLevelWidgets()):
+        try:
+            if isinstance(w, QMainWindow) and w.isVisible() and not w.close():
+                return False
+        except RuntimeError:
+            pass
+    cmd = restart_command()
+    ok, _pid = QProcess.startDetached(cmd[0], cmd[1:], os.getcwd())
+    if not ok:
+        return False
+    app.quit()
+    return True

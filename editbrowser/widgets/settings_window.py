@@ -64,7 +64,8 @@ class SettingsWindow(Dialog):
         self._build_reads()
         self._build_gpu()
         self._build_memory()
-        self.button("Close", self.accept, default=True)
+        # every choice applies as it is made; Save closes (qian 2026-12-16)
+        self.button("Save", self.accept, default=True)
         self.sync()
         self.theme.currentIndexChanged.connect(self._theme_picked)
         self.tone.currentIndexChanged.connect(self._tone_picked)
@@ -147,21 +148,70 @@ class SettingsWindow(Dialog):
             self.gpu.blockSignals(False)
             forced = gpu_canvas.env_forced()
             self.gpu.setEnabled(not forced)
-            text = gpu_canvas.status_text()
-            # open views keep their drawing until the next start
-            now = _views_gpu()
-            on = self.gpu.isChecked()
-            no_card = gpu_canvas._FAILED or gpu_canvas._SOFTWARE  # noqa: SLF001
-            if now and not forced and (any(now) if not on else not all(now) and not no_card):
-                text = ("Restart EditBrowser to use this. Until then reads are drawn "
-                        + ("on the GPU." if any(now) else "on the CPU."))
-            elif not self.gpu.isChecked():
-                text = ""
+            # the card in use; nothing while a change waits for the restart (asked
+            # on Save, qian 2026-12-16)
+            text = "" if self.restart_needed() else gpu_canvas.status_text()
             if forced:
                 text = (text + " " if text else "") + "Set by EDITBROWSER_GPU."
-            self.gpu_note.setText(text)
-            self.gpu_note.setVisible(bool(text))
+            if text != self.gpu_note.text() or bool(text) == self.gpu_note.isHidden():
+                self.gpu_note.setText(text)
+                self.gpu_note.setVisible(bool(text))
+                if self.isVisible():
+                    self.fit()          # the window grows or shrinks; rows keep their size
         except Exception:  # noqa: BLE001, S110 - called from slots and timers
+            pass
+
+    def restart_needed(self) -> bool:
+        """The box differs from how the open views draw their reads (they switch at
+        the next start)."""
+        try:
+            from editbrowser.ui import gpu_canvas
+
+            if gpu_canvas.env_forced():
+                return False
+            now = _views_gpu()
+            if not now:
+                return False
+            if not self.gpu.isChecked():
+                return any(now)
+            no_card = gpu_canvas._FAILED or gpu_canvas._SOFTWARE  # noqa: SLF001
+            return not all(now) and not no_card
+        except Exception:  # noqa: BLE001
+            return False
+
+    def done(self, r: int) -> None:  # noqa: D401 - Save, Esc or the close button
+        """A GPU change needs a restart: ask once whether to restart now (Yes: the
+        windows close as on a normal quit and EditBrowser starts again with the same
+        tabs; No: it applies at the next start)."""
+        ask = False
+        try:
+            ask = self.restart_needed() and not getattr(self, "_asked", False)
+            on = self.gpu.isChecked()
+        except Exception:  # noqa: BLE001
+            ask = False
+        super().done(r)
+        if not ask:
+            return
+        self._asked = True
+        try:
+            from PySide6.QtWidgets import QMessageBox
+
+            owner = self.parentWidget()
+            what = "on the GPU" if on else "on the CPU"
+            yes = QMessageBox.question(
+                owner, "Restart EditBrowser",
+                f"Restart EditBrowser now?\n\nReads are drawn {what} after a restart. "
+                "Your open genomes and tabs come back as they are. If you restart "
+                "later, the change applies then.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes)
+            if yes == QMessageBox.StandardButton.Yes:
+                from PySide6.QtCore import QTimer
+
+                from editbrowser.app import restart_app
+
+                QTimer.singleShot(0, restart_app)
+        except Exception:  # noqa: BLE001, S110 - from a slot: must not raise
             pass
 
     def _gpu_toggled(self, on: bool) -> None:

@@ -76,8 +76,8 @@ def test_env_wins_over_the_setting(qapp, monkeypatch):
 def test_settings_graphics_switch_keeps_display_in_step_and_names_the_card(
         qapp, genome, tmp_path, monkeypatch):
     """The switch is saved and used from the next start (switching a wide, deep view
-    live froze the window, qian 2026-12-16): open views keep their drawing and the
-    grey line asks for a restart while they differ from the box."""
+    live froze the window, qian 2026-12-16): open views keep their drawing, the grey
+    line stays empty while a change waits, and Save asks whether to restart now."""
     from PySide6.QtCore import QSettings
 
     from editbrowser.widgets import settings_window as sw
@@ -100,13 +100,16 @@ def test_settings_graphics_switch_keeps_display_in_step_and_names_the_card(
         assert QSettings().value(gc.SETTING) in (False, "false")
         assert not panel.layout_panel.gpu_reads.isChecked()
         assert panel.canvas.viewport() is vp                    # nothing switched live
-        assert "Restart EditBrowser" in w.gpu_note.text() and "on the GPU" in w.gpu_note.text()
+        assert w.restart_needed() and w.gpu_note.isHidden()
+        qapp.processEvents()
+        lay = w.layout()
+        assert w.height() >= lay.totalHeightForWidth(w.width())   # nothing squeezed
         views[:] = [False]                                      # after a restart
         w.sync_gpu()
         assert w.gpu_note.isHidden()                            # off: nothing to say
         panel.layout_panel.gpu_reads.setChecked(True)           # Display > ... back on
         assert w.gpu.isChecked() and gc.wanted()
-        assert "Restart EditBrowser" in w.gpu_note.text() and "on the CPU" in w.gpu_note.text()
+        assert w.restart_needed() and w.gpu_note.isHidden()
         views[:] = [True]
 
         class _Info:
@@ -145,6 +148,60 @@ def test_settings_graphics_switch_keeps_display_in_step_and_names_the_card(
         assert "EDITBROWSER_GPU" in w.gpu_note.text()
     finally:
         w.close()
+
+
+def test_save_asks_to_restart_after_a_gpu_change(qapp, monkeypatch):
+    from PySide6.QtCore import QSettings
+    from PySide6.QtWidgets import QMessageBox
+
+    import editbrowser.app as app_mod
+    from editbrowser.widgets import settings_window as sw
+
+    monkeypatch.delenv("EDITBROWSER_GPU", raising=False)
+    QSettings().remove(gc.SETTING)
+    monkeypatch.setattr(sw, "_views_gpu", lambda: [True])
+    asked, restarted = [], []
+    answer = [QMessageBox.StandardButton.No]
+
+    def question(_parent, title, text, *_a, **_k):
+        asked.append((title, text))
+        return answer[0]
+
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(question))
+    monkeypatch.setattr(app_mod, "restart_app", lambda: restarted.append(1) or True)
+    w = sw.show_settings(None)
+    w.accept()                                 # nothing changed: no question
+    qapp.processEvents()
+    assert asked == []
+    w = sw.show_settings(None)
+    w.gpu.setChecked(False)
+    w.accept()                                 # Save: No keeps it for the next start
+    qapp.processEvents()
+    assert len(asked) == 1 and "Restart EditBrowser now?" in asked[0][1]
+    assert "on the CPU" in asked[0][1] and restarted == []
+    assert QSettings().value(gc.SETTING) in (False, "false")
+    w = sw.show_settings(None)
+    answer[0] = QMessageBox.StandardButton.Yes
+    w.reject()                                 # Esc / close button asks too
+    qapp.processEvents()
+    assert len(asked) == 2 and restarted == [1]
+
+
+def test_restart_command_starts_editbrowser_the_same_way(tmp_path, monkeypatch):
+    import editbrowser.app as app_mod
+
+    script = tmp_path / "EditBrowser.py"
+    script.write_text("")
+    monkeypatch.delenv("EDITBROWSER_BUNDLED", raising=False)
+    monkeypatch.delenv("GENOMEBROWSER_BUNDLED", raising=False)
+    cmd = app_mod.restart_command([str(script), "genome.fa"], "/py", "linux")
+    assert cmd == ["/py", str(script.resolve())]         # no file: reopens its tabs
+    assert app_mod.restart_command(["-m"], "/py", "linux") == ["/py", "-m", "editbrowser"]
+    bundle = tmp_path / ".app" / "EditBrowser.app"
+    bundle.mkdir(parents=True)
+    monkeypatch.setenv("EDITBROWSER_BUNDLED", "1")
+    assert app_mod.restart_command([str(script)], "/py", "darwin") == [
+        "/usr/bin/open", "-n", str(bundle)]
 
 
 def test_right_click_on_the_gpu_window_opens_the_canvas_menu(qapp):
