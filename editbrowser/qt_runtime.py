@@ -18,6 +18,8 @@ _MACOS_STDERR_SKIP = (
     b"IMKInputSession subclass",
     b"error messaging the mach port",
     b"TSMSendMessageToUIServer",
+    # Qt, when a menu or dialog opens over the native GPU read window: harmless
+    b"must be a top level window.",
 )
 
 
