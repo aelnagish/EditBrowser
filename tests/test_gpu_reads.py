@@ -72,6 +72,55 @@ def test_env_wins_over_the_setting(qapp, monkeypatch):
     assert not gc.enabled()            # offscreen: never tried
 
 
+def test_right_click_on_the_gpu_window_opens_the_canvas_menu(qapp):
+    """The native GPU window takes the mouse: a right-click there must still reach
+    the canvas as a context menu (none opened while the GPU drew, 2026-12-16), and
+    only one when Qt sends its own as well."""
+    from PySide6.QtCore import QEvent, QPointF, Qt
+    from PySide6.QtGui import QContextMenuEvent, QMouseEvent
+    from PySide6.QtWidgets import QWidget
+
+    class Host(QWidget):
+        def __init__(self):
+            super().__init__()
+            self.menus, self.presses = [], 0
+
+        def mousePressEvent(self, e):  # noqa: N802
+            self.presses += 1
+            e.accept()                  # the canvas takes every click
+
+        def contextMenuEvent(self, e):  # noqa: N802
+            self.menus.append(e.pos())
+
+    host = Host()
+    win = gc._RhiWindow(host)
+    kind = gc._menu_trigger()
+
+    def click(extra=None):
+        e = QMouseEvent(kind, QPointF(30, 40), QPointF(130, 140),
+                        Qt.MouseButton.RightButton, Qt.MouseButton.RightButton,
+                        Qt.KeyboardModifier.NoModifier)
+        win.event(e)
+        if extra is not None:
+            win.event(extra)
+        for _ in range(5):
+            qapp.processEvents()
+
+    click()
+    assert len(host.menus) == 1 and host.menus[0].x() == 30 and host.menus[0].y() == 40
+    host.menus.clear()
+    from PySide6.QtCore import QPoint
+    click(QContextMenuEvent(QContextMenuEvent.Reason.Mouse, QPoint(30, 40)))
+    assert len(host.menus) == 1                         # Qt's own, not a second one
+    host.menus.clear()
+    left = QMouseEvent(QEvent.Type.MouseButtonPress, QPointF(5, 5), QPointF(5, 5),
+                       Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton,
+                       Qt.KeyboardModifier.NoModifier)
+    win.event(left)
+    qapp.processEvents()
+    assert host.menus == []
+
+
 def test_chunk_instances_hold_every_read_and_mismatch(qapp, genome, tmp_path):
     _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
     c = panel.canvas

@@ -979,11 +979,54 @@ class _RhiWindow(QWindow):
                     self.frame()
                 return True
             if t in self._FORWARD:
+                if t == QEvent.Type.ContextMenu:
+                    self._menu_seen = True
                 QApplication.sendEvent(self.host, e)
+                if t == _menu_trigger() and e.button() == Qt.MouseButton.RightButton:
+                    self._menu_after(e)
                 return True
         except Exception:  # noqa: BLE001
             return False
         return super().event(e)
+
+    def _menu_after(self, e) -> None:
+        """A right-click's context menu. Qt makes one only for a widget's own window
+        (or, for a plain window like this one, only when the click was not taken):
+        the canvas takes it, so its menus never opened while the GPU drew (qian,
+        2026-12-16). Sent once the click is handled, unless Qt sent one itself."""
+        from PySide6.QtGui import QContextMenuEvent
+
+        self._menu_seen = False
+        pos = e.position().toPoint()
+        gpos = e.globalPosition().toPoint()
+        mods = e.modifiers()
+
+        def send():
+            if getattr(self, "_menu_seen", False):
+                return
+            try:
+                ev = QContextMenuEvent(QContextMenuEvent.Reason.Mouse, pos, gpos, mods)
+                QApplication.sendEvent(self.host, ev)
+            except Exception:  # noqa: BLE001, S110 - a Qt handler must not raise
+                pass
+        QTimer.singleShot(0, send)
+
+
+def _menu_trigger():
+    """The mouse event that opens a context menu here: the press, or the release
+    where the platform says so (Windows)."""
+    try:
+        from PySide6.QtGui import QGuiApplication
+
+        trig = QGuiApplication.styleHints().contextMenuTrigger()
+        if trig == Qt.ContextMenuTrigger.Release:
+            return QEvent.Type.MouseButtonRelease
+        return QEvent.Type.MouseButtonPress
+    except (AttributeError, RuntimeError):
+        import sys
+
+        return QEvent.Type.MouseButtonRelease if sys.platform == "win32" \
+            else QEvent.Type.MouseButtonPress
 
 
 class GpuHost(QWidget):
