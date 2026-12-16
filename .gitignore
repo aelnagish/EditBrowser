@@ -18,3 +18,4 @@ rust/target/
 .claude_tmp/
 *.bak
 tmp_*.tgz
+.eb_pack*.tgz
