@@ -310,6 +310,93 @@ class _LazyAnnotation(AnnotationTrack):
         return ChromIndex(_annotation_items_for_display(items))
 
 
+# extra columns that would tie rows together in fold_gene_models: such files take
+# the general way
+_TIED = ("ID", "Parent", "transcript_id")
+
+
+class _Label:
+    """What ``GffFeature.label`` reads, without making a feature."""
+
+    __slots__ = ("attributes", "feature_type")
+
+
+def bed_rows_items(rows, names, seen: dict):
+    """The items ``fold_gene_models(bigbed_features(...))`` gives for plain bigBed
+    rows (each row on its own: one interval, or a transcript with its blocks),
+    worked out without the GffFeature objects in between; three to four times
+    faster for a RepeatMasker track of 130,000 rows. None when a row needs the
+    general way (``seen`` is then as it was)."""
+    from editbrowser.backends.feature_rows import _unique, bed_blocks
+    from editbrowser.backends.genome_tracks import TrackItem, _merge_blocks
+    from editbrowser.backends.gff_features import GffFeature
+
+    before = dict(seen)
+    label = GffFeature.label
+    lab = _Label()
+    out = []
+    for r in rows:
+        extra = _row_extras(r, names, 12) if len(r) > 12 else None
+        if extra and any(k in extra for k in _TIED):
+            seen.clear()
+            seen.update(before)
+            return None
+        cols = r[:12]
+        if len(cols) < 3:
+            continue
+        try:
+            start0, end0 = int(cols[1]), int(cols[2])
+        except ValueError:
+            continue
+        if end0 <= start0:
+            continue
+        name = cols[3].strip() if len(cols) > 3 else ""
+        strand = cols[5].strip() if len(cols) > 5 else "."
+        if strand not in ("+", "-"):
+            strand = "."
+        thick = None
+        if len(cols) > 7:
+            try:
+                ts, te = int(cols[6]), int(cols[7])
+                if te > ts and (ts, te) != (start0, start0):
+                    thick = (max(ts, start0), min(te, end0))
+            except ValueError:
+                thick = None
+        blocks = bed_blocks(cols)
+        attrs = dict(extra) if extra else {}
+        named = bool(name) and name != "."
+        if named:
+            attrs.setdefault("Name", name)
+        if blocks is None:                     # one interval: a "gene" of its own
+            if not named:
+                attrs.setdefault("Name", "")
+            lab.attributes, lab.feature_type = attrs, "gene"
+            text = label(lab)
+            info = dict(attrs)
+            info["_gid"] = attrs.get("ID") or text or f"gene:{start0 + 1}"
+            out.append(TrackItem(start0, end0, strand, text, "gene", info=info))
+            continue
+        if "," in name:                        # a Parent list would split it
+            seen.clear()
+            seen.update(before)
+            return None
+        attrs["ID"] = _unique(name if named else f"{cols[0]}:{start0 + 1}", seen)
+        cds = []
+        if thick is not None and thick[1] > thick[0]:
+            cds = [(max(s, thick[0]), min(e, thick[1])) for s, e in blocks
+                   if min(e, thick[1]) > max(s, thick[0])]
+        kind = "mRNA" if cds else "transcript"
+        lab.attributes, lab.feature_type = attrs, kind
+        item = TrackItem(start0, end0, strand, label(lab), kind, info=dict(attrs))
+        if blocks:
+            item.blocks = _merge_blocks([(s, e, 0) for s, e in blocks])
+        elif cds:
+            item.blocks = [(s, e, 0) for s, e in sorted(cds)]
+        item.thick = sorted(cds)
+        out.append(item)
+    return out
+
+
 class BigBedTrack(_LazyAnnotation):
     format = "annotation"
 
@@ -334,6 +421,18 @@ class BigBedTrack(_LazyAnnotation):
 
     def _features(self, chrom: str) -> list:
         return bigbed_features(self.reader, chrom, self._seen)
+
+    def _index_for(self, chrom: str) -> ChromIndex:
+        if self.reader.kind != "genepred":
+            try:
+                items = bed_rows_items(self.reader.records(chrom),
+                                       self.reader.field_names, self._seen)
+            except (OSError, ValueError, struct.error) as exc:
+                self.warnings.append(f"{chrom}: {exc}")
+                return ChromIndex([])
+            if items is not None:
+                return ChromIndex(_annotation_items_for_display(items))
+        return super()._index_for(chrom)
 
 
 class BigPeakTrack(PeakTrack):

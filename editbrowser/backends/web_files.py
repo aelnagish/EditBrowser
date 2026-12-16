@@ -282,20 +282,52 @@ def genome_path(url: str) -> Path:
     return genomes_dir() / _key(url) / name
 
 
+_RESOLVED: dict = {}
+
+
+def _resolved(path) -> Path:
+    """``Path(path).resolve()``, remembered: the sequence of a FASTA is fetched many
+    times a second (gene checks, drawing) and each resolve stats every folder on the
+    way (about half of a background gene check was spent here, 2026-12-15)."""
+    key = str(path)
+    got = _RESOLVED.get(key)
+    if got is None:
+        got = Path(path).resolve()
+        if len(_RESOLVED) > 4096:
+            _RESOLVED.clear()
+        _RESOLVED[key] = got
+    return got
+
+
 def _under(path: Path, folder: Path) -> bool:
     try:
-        Path(path).resolve().relative_to(folder.resolve())
+        _resolved(path).relative_to(_resolved(folder))
         return True
     except (ValueError, OSError):
         return False
 
 
+_WEB_MEMO: dict = {}
+
+
 def is_web_path(path) -> bool:
-    """True for a file in the web cache (a track mirror or a downloaded genome)."""
+    """True for a file in the web cache (a track mirror or a downloaded genome).
+
+    Remembered per path and cache folder: the background gene check reads the
+    genome's bases gene after gene, and working out the cache folder each time was
+    85% of every read (2026-12-16)."""
     if is_url(path):
         return True
-    p = Path(path)
-    return _under(p, tracks_dir()) or _under(p, genomes_dir())
+    key = (str(path), _root_override, os.environ.get("EDITBROWSER_WEB_CACHE"),
+           os.environ.get("XDG_CACHE_HOME"), os.environ.get("LOCALAPPDATA"))
+    got = _WEB_MEMO.get(key)
+    if got is None:
+        p = Path(path)
+        got = _under(p, tracks_dir()) or _under(p, genomes_dir())
+        if len(_WEB_MEMO) > 4096:
+            _WEB_MEMO.clear()
+        _WEB_MEMO[key] = got
+    return got
 
 
 def meta_path(path: Path) -> Path:

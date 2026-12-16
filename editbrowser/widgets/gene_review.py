@@ -357,9 +357,11 @@ class GeneReview(QObject):
         out = []
         from editbrowser.backends.te_classes import is_te_track
 
-        rm = any(is_te_track(x) for x in getattr(self.editor.canvas, "tracks", ()))
-        share = te_overlap_share()
-        doms = canvas_domains(self.editor.canvas)
+        same = getattr(self, "_per_tick", None)     # read once per tick (_tick)
+        if same is None:
+            same = (any(is_te_track(x) for x in getattr(self.editor.canvas, "tracks", ())),
+                    te_overlap_share(), canvas_domains(self.editor.canvas))
+        rm, share, doms = same
         for tr in g.transcripts:
             sup = self._support(tracks, g, tr.strand) if tracks and tr.introns() else (
                 {} if tracks else None)
@@ -421,6 +423,30 @@ class GeneReview(QObject):
         tracks = self._support_tracks() if self.with_reads else []
         genes = t.doc.genes
         t0 = time.perf_counter()
+        # the same for every gene of this tick: the TE tracks, the TE share setting
+        # and the domain hits (read again per gene: thousands of settings reads)
+        self._per_tick = None
+        try:
+            from editbrowser.backends.te_classes import is_te_track
+            from editbrowser.widgets.gene_editor import canvas_domains, te_overlap_share
+
+            self._per_tick = (
+                any(is_te_track(x) for x in getattr(self.editor.canvas, "tracks", ())),
+                te_overlap_share(), canvas_domains(self.editor.canvas))
+        except Exception:  # noqa: BLE001 - each gene then reads them itself
+            self._per_tick = None
+        try:
+            self._check_todo(t, genes, want, tracks, t0, budget)
+        finally:
+            self._per_tick = None
+        self.version += 1
+        if not self._todo:
+            self._timer.stop()
+            self.done = self.total
+            self.seconds = time.perf_counter() - getattr(self, "_started", t0)
+        self.changed.emit()
+
+    def _check_todo(self, t, genes, want, tracks, t0, budget) -> None:
         while self._todo:
             gid = self._todo.pop()
             g = genes.get(gid)
@@ -435,9 +461,3 @@ class GeneReview(QObject):
             self.done += 1
             if budget is not None and time.perf_counter() - t0 > budget:
                 break
-        self.version += 1
-        if not self._todo:
-            self._timer.stop()
-            self.done = self.total
-            self.seconds = time.perf_counter() - getattr(self, "_started", t0)
-        self.changed.emit()

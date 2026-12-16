@@ -792,6 +792,17 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        # reads drawn on the GPU (the ggv way, qian 2026-12-15): the viewport is a
+        # QRhiWidget; every read stays on the GPU and a zoom or scroll only moves
+        # the camera. The rest is painted with QPainter on an overlay. Off unless
+        # Display > Draw reads on the GPU (or EDITBROWSER_GPU=1); the ordinary
+        # viewport stays when no GPU device can be made.
+        self._gpu_vp = None
+        self._gpu_frame = False
+        from editbrowser.ui import gpu_canvas
+
+        if gpu_canvas.enabled():
+            self._gpu_on()
         self._init_tracks()
         # emitted from a decoding thread, so it arrives queued in this (GUI) thread
         self.tileReady.connect(self._on_tile_ready)
@@ -846,13 +857,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
 
         warmup()          # Metal / D3D / Vulkan rasterizer for dense alignment rectangles
         self.setMouseTracking(True)
-        self.viewport().setMouseTracking(True)
-        self.viewport().grabGesture(Qt.GestureType.PinchGesture)
-        self.viewport().setAttribute(Qt.WidgetAttribute.WA_AcceptTouchEvents, True)
-        # We paint every pixel. Auto-fill erases BAM pixels that sideways scroll just
-        # shifted, so mapping tracks go white until the pan settles.
-        self.viewport().setAutoFillBackground(False)
-        self.viewport().setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+        self._setup_viewport()
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
         self.horizontalScrollBar().valueChanged.connect(self._on_hscroll)
         self.horizontalScrollBar().valueChanged.connect(lambda _v: self.viewChanged.emit())
@@ -861,6 +866,64 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         self.verticalScrollBar().valueChanged.connect(
             lambda _v: self.viewChanged.emit() if self.wrap_active() else None)
         self.setMinimumHeight(220)
+
+    def _setup_viewport(self) -> None:
+        vp = self.viewport()
+        vp.setMouseTracking(True)
+        vp.grabGesture(Qt.GestureType.PinchGesture)
+        vp.setAttribute(Qt.WidgetAttribute.WA_AcceptTouchEvents, True)
+        # We paint every pixel. Auto-fill erases BAM pixels that sideways scroll just
+        # shifted, so mapping tracks go white until the pan settles.
+        vp.setAutoFillBackground(False)
+        vp.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+
+    def gpu_active(self) -> bool:
+        """Whether the reads are drawn on the GPU (see editbrowser/ui/gpu_canvas.py)."""
+        vp = self._gpu_vp
+        return vp is not None and not vp.failed
+
+    def _gpu_on(self) -> None:
+        from editbrowser.ui import gpu_canvas
+
+        gvp = gpu_canvas.GpuHost() if gpu_canvas.native_wanted() else gpu_canvas.GpuViewport()
+        gvp.on_failed = self._gpu_fallback
+        gvp.paint_now = self._gpu_paint
+        self._gpu_vp = gvp
+        self.setViewport(gvp)
+
+    def set_gpu(self, on: bool) -> None:
+        """Switch the reads between the GPU view and the CPU tiles."""
+        from editbrowser.ui import gpu_canvas
+
+        old = self.viewport()
+        # floating widgets on the view (the region chip) move to the new viewport;
+        # Qt deletes the old one with its children
+        kids = [(w, w.isVisible()) for w in old.findChildren(
+            QWidget, options=Qt.FindChildOption.FindDirectChildrenOnly)]
+        for w, _shown in kids:
+            w.setParent(self)
+        if on and self._gpu_vp is None and gpu_canvas.enabled():
+            self._gpu_on()
+            self._setup_viewport()
+        elif not on and self._gpu_vp is not None:
+            self._gpu_vp.chunks.clear()
+            self._gpu_fallback()
+        new = self.viewport()
+        for w, shown in kids:
+            w.setParent(new)
+            w.setVisible(shown)
+        new.update()
+        # tiles made while the other view was in use are not kept
+        self._tiles_epoch = getattr(self, "_tiles_epoch", 0) + 1
+
+    def _gpu_fallback(self) -> None:
+        """No GPU device after all: back to the ordinary viewport and CPU tiles."""
+        if self._gpu_vp is None:
+            return
+        self._gpu_vp = None
+        self.setViewport(QWidget())
+        self._setup_viewport()
+        self.viewport().update()
 
     # ---------------------------------------------------------------- model
 
@@ -1572,6 +1635,8 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
     def zoom(self, factor: float, anchor_x: float | None = None) -> None:
         if self.model is None:
             return
+        if self.gpu_active():
+            self._quiet_side()        # bars, overview and zoom slider follow ~15/s
         self.remember_view()
         asked = anchor_x
         bp, anchor_x = self._zoom_anchor(anchor_x)
@@ -2680,6 +2745,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         dx = old - value
         if dx:
             self._pan_dir = -1 if dx > 0 else 1     # which way new tiles come from
+        gpu = self.gpu_active()
         m = self.model
         rects = getattr(self, "_blit_rects", [])
         w = vp.width()
@@ -2710,24 +2776,168 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
             r = r.intersected(below)
             if r.isEmpty():
                 continue
+            if gpu:
+                # the reads move on the GPU; the overlay over them (labels, holes)
+                # is shifted the same way, and the strip that comes in is drawn
+                if not vp.shift(dx, r):
+                    vp.update()
+                    return
+                strip = QRect(r.x(), r.y(), dx, r.height()) if dx > 0 else \
+                    QRect(r.x() + r.width() + dx, r.y(), -dx, r.height())
+                rest = rest.subtracted(QRegion(r)).united(QRegion(strip))
+                continue
             vp.scroll(dx, 0, r)              # shifts the pixels, asks for the new strip
             rest = rest.subtracted(QRegion(r))
         # redraw ruler / labels / new edge with real tiles (not coverage-LOD)
+        if gpu:
+            later = QRegion()
+            for top, hh, t in getattr(self, "_cov_blit", []):
+                # coverage tracks move too while their depth scale holds: the strip
+                # and the scale boxes are drawn again, the whole track once it stops
+                r = QRect(self.label_w, int(top - v), w - self.label_w, int(hh)).intersected(below)
+                if r.isEmpty() or not self._cov_scale_holds(t):
+                    continue
+                if not vp.shift(dx, r):
+                    vp.update()
+                    return
+                strip = QRect(r.x(), r.y(), dx, r.height()) if dx > 0 else \
+                    QRect(r.x() + r.width() + dx, r.y(), -dx, r.height())
+                box = QRect(r.x(), r.y(), self.COV_LABEL_W + abs(dx), r.height())
+                rest = rest.subtracted(QRegion(r)).united(QRegion(strip)).united(QRegion(box))
+                later = later.united(QRegion(r))
+            if os.environ.get("EDITBROWSER_GPU_KEEP_NAMES") != "0":
+                # the name column does not move sideways: it is left as it is while
+                # scrolling (its blocks took ~0.6 ms a step on the Mac) and drawn
+                # again once the scroll pauses, for notes that follow the view
+                col = QRect(0, below.y(), self.label_w, below.height())
+                rest = rest.subtracted(QRegion(col))
+                later = later.united(QRegion(col))
+            if not later.isEmpty():
+                self._names_after_scroll(later)
+            self._quiet_side()
+            vp.update_part(rest)
+            return
         vp.update(rest)
 
+    SIDE_MS = int(os.environ.get("EDITBROWSER_SIDE_MS", "66") or 0)
+
+    def _quiet_side(self) -> None:
+        """A sideways GPU scroll step: the scroll bar and the overview strip follow
+        the view about 15 times a second instead of on every step. Any widget painted
+        makes Qt copy the whole window to the screen again (about 7 ms a step on the
+        Mac with the GPU window inside it); only the GPU window has to change."""
+        from PySide6.QtCore import QTimer
+
+        if self.SIDE_MS <= 0:
+            return
+        tm = getattr(self, "_side_timer", None)
+        if tm is None:
+            tm = self._side_timer = QTimer(self)
+            tm.setSingleShot(True)
+            tm.timeout.connect(self._side_catch_up)
+            self._side_later = []
+        if tm.isActive():
+            return
+        # both bars: a sideways step makes Qt flash the vertical bar too, and the
+        # bars lie over the GPU window, so each flash repainted the window under it
+        for bar in (self.horizontalScrollBar(), self.verticalScrollBar()):
+            bar.setUpdatesEnabled(False)
+        tm.start(self.SIDE_MS)
+
+    def side_quiet(self) -> bool:
+        tm = getattr(self, "_side_timer", None)
+        return tm is not None and tm.isActive()
+
+    def side_later(self, fn) -> None:
+        """Call fn when the quiet time ends (once)."""
+        if fn not in self._side_later:
+            self._side_later.append(fn)
+
+    def _side_catch_up(self) -> None:
+        try:
+            for bar in (self.horizontalScrollBar(), self.verticalScrollBar()):
+                bar.setUpdatesEnabled(True)       # repaints the bar
+            later, self._side_later = self._side_later, []
+            for fn in later:
+                fn()
+        except Exception:  # noqa: BLE001 - a Qt handler must not raise
+            pass
+
+    def _names_after_scroll(self, col) -> None:
+        """Draw the name column (and moved coverage tracks) again 150 ms after the
+        last sideways step."""
+        from PySide6.QtCore import QTimer
+
+        tm = getattr(self, "_names_timer", None)
+        if tm is None:
+            tm = self._names_timer = QTimer(self)
+            tm.setSingleShot(True)
+            tm.setInterval(150)
+            tm.timeout.connect(self._names_now)
+        self._names_col = col
+        tm.start()
+
+    def _names_now(self) -> None:
+        vp = self._gpu_vp
+        col = getattr(self, "_names_col", None)
+        if vp is None or col is None or vp.failed:
+            return
+        try:
+            vp.update_part(col)
+        except Exception:  # noqa: BLE001 - a Qt handler must not raise
+            pass
+
     def paintEvent(self, event) -> None:  # noqa: N802
+        vp = self._gpu_vp
+        if vp is not None and not vp.failed:
+            from PySide6.QtWidgets import QRhiWidget
+
+            if not isinstance(vp, QRhiWidget):
+                return                    # its own native window draws the frames
+            self._gpu_paint(event)
+            QRhiWidget.paintEvent(vp, event)     # the GPU draws the reads, then the overlay
+            return
+        self._paint_frame(event, None)
+
+    def _paint_frame(self, event, p) -> None:
         # the track layout is asked for several times a frame (about 0.25 ms each
         # with six tracks): worked out once per frame
         self._ty_frame = None
         self._ty_painting = True
         try:
-            self._paint_event(event)
+            self._paint_event(event, p)
         finally:
             self._ty_painting = False
             self._ty_frame = None
 
-    def _paint_event(self, event) -> None:
-        p = QPainter(self.viewport())
+    def _gpu_paint(self, event=None) -> None:
+        """The overlay picture and the list of reads for the GPU (the frame's CPU
+        part); the GPU draws both on its next frame."""
+        from PySide6.QtGui import QPaintEvent
+
+        from editbrowser.widgets import gpu_reads
+
+        vp = self._gpu_vp
+        img = vp.target(vp.devicePixelRatioF())
+        # the overlay keeps its pixels: only what was asked for is painted again
+        # (Qt's own event is for the whole widget)
+        region = vp.take_dirty()
+        self._gpu_region = region          # what this frame paints (name column test)
+        event = QPaintEvent(region)
+        p = vp.begin(img, region)
+        self._gpu_frame = True
+        gpu_reads.begin_frame(self)
+        try:
+            self._paint_frame(event, p)
+        finally:
+            self._gpu_frame = False
+            if p.isActive():
+                p.end()
+        gpu_reads.end_frame(self)
+
+    def _paint_event(self, event, p=None) -> None:
+        if p is None:
+            p = QPainter(self.viewport())
         pal = self.palette()
         bg = pal.color(pal.ColorRole.Base)
         mid = pal.color(pal.ColorRole.Mid)
@@ -2778,6 +2988,9 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
                     dirty = QRegion(page)
                 else:
                     dirty = QRegion(event.region()).intersected(page)
+                # GPU reads are drawn for the whole page, whatever part of the
+                # overlay is painted again (see gpu_reads._job_geometry)
+                self._gpu_struct = QRectF(page) if self._gpu_frame else None
                 p.setClipRegion(dirty)
                 for r in dirty:
                     p.fillRect(r, bg)
@@ -2785,6 +2998,7 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
                 self._paint_page(p, w, h + v, bp0, bp1, 0)
                 self._paint_drag_overlay(p)
                 p.resetTransform()
+                self._gpu_struct = None
                 if pin:
                     self._paint_pinned(p, w, pin, bp0, bp1, bg)
                 self._place_sel_chip()
@@ -3830,7 +4044,7 @@ class ContigOverview(QWidget):
         self.setFixedHeight(self.HEIGHT)
         self.setMouseTracking(True)
         self.setToolTip("Whole reference. Click or drag to move the view.")
-        canvas.viewChanged.connect(self.update)
+        canvas.viewChanged.connect(self._view_moved)
         canvas.regionSelectionChanged.connect(self.update)
         # chromosome bands fetched in the background repaint the bar when they land
         self._bands_ready = _BandsReady(self)
@@ -3838,6 +4052,14 @@ class ContigOverview(QWidget):
         from editbrowser.backends import cytobands
 
         cytobands.on_fetched(self._bands_ready.emit_ready)
+
+
+    def _view_moved(self) -> None:
+        c = self.canvas
+        if c.side_quiet():
+            c.side_later(self.update)        # follows a GPU scroll ~15 times a second
+            return
+        self.update()
 
     def _x0(self) -> float:
         # where the view's data area starts (its label column ends)
@@ -4793,6 +5015,10 @@ class ContigViewPanel(QWidget):
         self.canvas.scroll_reads_pct = max(0, min(100, pct))
         self.layout_panel.set_scroll_reads(self.canvas.scroll_reads_pct)
         self.layout_panel.scrollReadsChanged.connect(self._set_scroll_reads)
+        from editbrowser.ui import gpu_canvas
+
+        self.layout_panel.set_gpu_reads(gpu_canvas.wanted())
+        self.layout_panel.gpuReadsChanged.connect(self._set_gpu_reads)
         from editbrowser.widgets.layout_panel import MAX_READS_K_DEFAULT, READ_WINDOW_KB_DEFAULT
 
         try:
@@ -5151,6 +5377,10 @@ class ContigViewPanel(QWidget):
         return fit, max(fit, MAX_PPB)
 
     def _nav_zoom_sync(self) -> None:
+        c = self.canvas
+        if c.side_quiet():
+            c.side_later(self._nav_zoom_sync)
+            return
         r = self._zoom_range()
         if r is None:
             return
@@ -7236,37 +7466,17 @@ class ContigViewPanel(QWidget):
             dlg._bar.setValue(max(0, min(1000, int(round(frac * 1000)))))  # noqa: SLF001
 
         def finished(ok: list, errors: list) -> None:
-            dlg.close()
-            dlg.deleteLater()
             self._tracks_btn.setText("Tracks ▾")
             self._tracks_btn.setEnabled(True)
-            for t in ok:
-                self.canvas.add_track(t, above_reads=remember)
-                # New BAM/SAM from the UI: coverage is its own track by default.
-                # Session restore already lists coverage entries — do not double-add.
-                if (remember and _is_reads_track(t)
-                        and t.settings.get("show_coverage", True)
-                        and not self._has_coverage_track(t)):
-                    self._insert_coverage_track(t)
-                custom = t.kind in (gt.KIND_SIGNAL, gt.KIND_VARIANT, gt.KIND_JUNCTION,
-                                    gt.KIND_COVERAGE)
-                if self.canvas.model is not None and t.chrom_names() and (
-                        t.resolve(self.canvas.model.ref_id) is None if custom
-                        else not t.count(self.canvas.model.ref_id)):
-                    t.warnings.append(f"Nothing on {self.canvas.model.ref_id} (the file names: "
-                                      + ", ".join(t.chrom_names()[:5]) + ")")
-            # Older sessions: BAMs without a coverage track get one (default on),
-            # unless the user turned coverage off (show_coverage: false).
-            # A grey coverage track of an indexed BAM saved earlier becomes its
-            # coverage bigWig (when built; else it goes: "Show coverage" builds it).
-            if not remember:
-                for t in list(self.canvas.tracks):
-                    if (_is_reads_track(t)
-                            and t.settings.get("show_coverage", True)
-                            and (not self._has_coverage_track(t)
-                                 or (isinstance(t, gt.IndexedBamTrack)
-                                     and self._coverage_bw_track(t) is None))):
-                        self._insert_coverage_track(t)
+            # the tracks go in together: one redraw and one side panel update, not
+            # one per track (each remade the Tracks list and asked every track for
+            # the gene in the middle)
+            self.canvas.blockSignals(True)
+            try:
+                self._add_loaded_tracks(ok, remember)
+            finally:
+                self.canvas.blockSignals(False)
+            if ok or not remember:
                 self.canvas._tracks_changed()
             if remember:
                 self._remember_tracks()
@@ -7274,15 +7484,119 @@ class ContigViewPanel(QWidget):
             # cancel is expected; only show real open failures
             real_errors = [e for e in errors if not e.endswith(": Cancelled.")]
             if real_errors:
+                dlg.close()
+                dlg.deleteLater()
                 from PySide6.QtWidgets import QMessageBox
 
                 QMessageBox.warning(self, "Add tracks", "\n\n".join(real_errors))
+                return
+            self._show_feature_reading(dlg)
 
         loader.tick.connect(on_tick)
         loader.done.connect(finished)
         dlg._cancel_btn.clicked.connect(loader.cancel)  # noqa: SLF001
         loader.finished.connect(loader.deleteLater)
         loader.start()
+
+    def _show_feature_reading(self, dlg) -> None:
+        """After the files open, online feature tracks still read the sequence in
+        view on worker threads (a big RepeatMasker track takes seconds). The same
+        progress window stays up, its bar moving, until they are in, so a start
+        never looks stuck; Close only hides it (the reading goes on)."""
+        from PySide6.QtCore import QTimer
+
+        def reading() -> list:
+            m = self.canvas.model
+            if m is None:
+                return []
+            out = []
+            for t in list(self.canvas.tracks):
+                fn = getattr(t, "reading", None)
+                try:
+                    if callable(fn) and fn(m.ref_id):
+                        out.append(t)
+                except Exception:  # noqa: BLE001 - a track that cannot say is not waited for
+                    pass
+            return out
+
+        def close() -> None:
+            timer = getattr(dlg, "_reading_timer", None)
+            if timer is not None:
+                timer.stop()
+            dlg.close()
+            dlg.deleteLater()
+
+        try:
+            left = reading()
+        except Exception:  # noqa: BLE001 - Qt handlers must not raise
+            left = []
+        if not left:
+            close()
+            return
+        total = [len(left)]
+        dlg._canceled = False  # noqa: SLF001
+        dlg._cancel_btn.setText("Close")  # noqa: SLF001
+        dlg._cancel_btn.setEnabled(True)  # noqa: SLF001
+        dlg._bar.setRange(0, 0)  # noqa: SLF001 - moving: how long a track takes is unknown
+
+        def tick() -> None:
+            try:
+                now = [] if dlg._canceled else reading()  # noqa: SLF001
+                if not now:
+                    close()
+                    return
+                total[0] = max(total[0], len(now))
+                m = self.canvas.model
+                name = now[0].name
+                more = f" and {len(now) - 1} more" if len(now) > 1 else ""
+                dlg._file_lbl.setText(name + more)  # noqa: SLF001
+                dlg._file_lbl.show()  # noqa: SLF001
+                dlg._chrom_lbl.setText(  # noqa: SLF001
+                    f"Reading features on {m.ref_id}" if m is not None
+                    else "Reading features")
+                dlg._pct_lbl.setText(  # noqa: SLF001
+                    f"{total[0] - len(now)} of {total[0]} tracks")
+            except Exception:  # noqa: BLE001 - Qt handlers must not raise
+                close()
+
+        timer = QTimer(dlg)
+        timer.setInterval(150)
+        timer.timeout.connect(tick)
+        dlg._reading_timer = timer  # noqa: SLF001
+        tick()
+        timer.start()
+
+    def _add_loaded_tracks(self, ok: list, remember: bool) -> None:
+        """Opened tracks into the view (and older sessions' coverage tracks)."""
+        for t in ok:
+            self.canvas.add_track(t, above_reads=remember)
+            # New BAM/SAM from the UI: coverage is its own track by default.
+            # Session restore already lists coverage entries — do not double-add.
+            if (remember and _is_reads_track(t)
+                    and t.settings.get("show_coverage", True)
+                    and not self._has_coverage_track(t)):
+                self._insert_coverage_track(t)
+            # an online feature track reads its sequences in the background: the
+            # sequence names say whether it has anything here
+            custom = t.kind in (gt.KIND_SIGNAL, gt.KIND_VARIANT, gt.KIND_JUNCTION,
+                                gt.KIND_COVERAGE) or callable(getattr(t, "reading", None))
+            if self.canvas.model is not None and t.chrom_names() and (
+                    t.resolve(self.canvas.model.ref_id) is None if custom
+                    else not t.count(self.canvas.model.ref_id)):
+                t.warnings.append(f"Nothing on {self.canvas.model.ref_id} (the file names: "
+                                  + ", ".join(t.chrom_names()[:5]) + ")")
+        # Older sessions: BAMs without a coverage track get one (default on),
+        # unless the user turned coverage off (show_coverage: false).
+        # A grey coverage track of an indexed BAM saved earlier becomes its
+        # coverage bigWig (when built; else it goes: "Show coverage" builds it).
+        if not remember:
+            for t in list(self.canvas.tracks):
+                if (_is_reads_track(t)
+                        and t.settings.get("show_coverage", True)
+                        and (not self._has_coverage_track(t)
+                             or (isinstance(t, gt.IndexedBamTrack)
+                                 and self._coverage_bw_track(t) is None))):
+                    self._insert_coverage_track(t)
 
     def _set_track_mode(self, i: int, mode: str) -> None:
         from editbrowser.widgets.genome_tracks_view import MODE_COLLAPSED
@@ -7952,6 +8266,19 @@ class ContigViewPanel(QWidget):
     def _set_scroll_reads(self, pct: int) -> None:
         self.canvas.scroll_reads_pct = max(0, min(100, int(pct)))
         _write("scroll_reads_pct", str(self.canvas.scroll_reads_pct))
+
+    def _set_gpu_reads(self, on: bool) -> None:
+        """Display > Draw reads on the GPU: saved for the next start, and this view
+        switches at once."""
+        try:
+            from PySide6.QtCore import QSettings
+
+            from editbrowser.ui import gpu_canvas
+
+            QSettings().setValue(gpu_canvas.SETTING, bool(on))
+            self.canvas.set_gpu(bool(on))
+        except Exception:       # a Qt slot must never raise
+            pass
 
     def _set_coverage_scale(self, scale: str) -> None:
         """Display > Coverage: apply log/linear to every BAM/CRAM track and every BAM

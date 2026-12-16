@@ -7,6 +7,7 @@ Data come from ``backends/genome_tracks.py``; nothing here reads files.
 
 from __future__ import annotations
 
+import os
 import threading
 from pathlib import Path
 
@@ -904,6 +905,45 @@ def _same_strand(item_strand: str, want: str | None) -> bool:
         return True
     s = item_strand if item_strand in ("+", "-") else ""
     return not s or s == want
+
+
+def _sum_junctions(parts, want: str | None) -> dict:
+    """{(intron start, end): reads} summed over junction rows (start, end, plus,
+    minus, unknown) of several tracks; ``want`` ``+`` / ``-`` counts that strand
+    plus unstranded. Done on arrays: a Python loop over the rows of a wide view
+    took 2+ ms, three times a frame (one per strand) while scrolling."""
+    rows = [np.asarray(r, dtype=np.int64) for r in parts if r is not None and len(r)]
+    if not rows:
+        return {}
+    r = rows[0] if len(rows) == 1 else np.concatenate(rows)
+    if want == "+":
+        n = r[:, 2] + r[:, 4]
+    elif want == "-":
+        n = r[:, 3] + r[:, 4]
+    else:
+        n = r[:, 2] + r[:, 3] + r[:, 4]
+    keep = n != 0
+    if not keep.all():
+        r, n = r[keep], n[keep]
+    if not len(n):
+        return {}
+    s, e = r[:, 0], r[:, 1]
+    if len(rows) > 1 or len(n) > 1:
+        # the same intron from several tracks (or rows) is one key, its reads summed
+        code = s * (1 << 32) + e if (s.min() >= 0 and e.min() >= 0
+                                     and e.max() < (1 << 32)) else None
+        if code is not None:
+            u, inv = np.unique(code, return_inverse=True)
+            if len(u) != len(code):
+                tot = np.bincount(inv.ravel(), weights=n, minlength=len(u)).astype(np.int64)
+                return dict(zip(zip((u >> 32).tolist(), (u & 0xFFFFFFFF).tolist()),
+                                tot.tolist()))
+        else:
+            out: dict = {}
+            for k0, k1, v in zip(s.tolist(), e.tolist(), n.tolist()):
+                out[(k0, k1)] = out.get((k0, k1), 0) + v
+            return out
+    return dict(zip(zip(s.tolist(), e.tolist()), n.tolist()))
 
 
 def _strand_want(strand: str | None) -> str | None:
@@ -1967,6 +2007,7 @@ class GenomeTracksMixin:
         # read tracks whose pixels a sideways scroll may shift (see _on_hscroll)
         if only is None:
             self._blit_rects = []
+            self._cov_blit = []
             # one frame budget shared by every track (game loop: never stall on all tiles)
             self._tile_builds = 0
             self._tiles_deferred = False
@@ -2958,6 +2999,14 @@ class GenomeTracksMixin:
         return region
 
     def _paint_aln_track(self, p, t, top, h, bp0, bp1, w, mid) -> None:
+        if getattr(self, "_gpu_prerender", False):
+            return                # the GPU view keeps no read tiles to fill ahead
+        elif getattr(self, "_gpu_frame", False):
+            from editbrowser.widgets import gpu_reads
+
+            if gpu_reads.active(self, p) and gpu_reads.paint_aln_track(
+                    self, p, t, top, h, bp0, bp1, w, mid):
+                return
         # Past BAM_READ_WINDOW the view must not touch BAM tiles at all: even a
         # 512 px picture tile is often < 100 kb, which made coverage()/layout_version
         # fetch reads for every track on every frame and kept the UI lagging.
@@ -3585,6 +3634,11 @@ class GenomeTracksMixin:
             pal = self.palette()
             self._paint_annotation_track(p, t, top, bp0, bp1, pal.color(pal.ColorRole.Text),
                                          shapes=False)
+        elif (t.kind == gt.KIND_ANNOTATION and getattr(self, "_gpu_frame", False)
+                and drew_tiles and os.environ.get("EDITBROWSER_GPU_SHIFT_GFF") != "0"):
+            # names baked into the tiles: everything here moves with the genome, so a
+            # sideways scroll shifts it on the GPU and draws only the new strip
+            self._blit_rects.append((top, tile_h - self._more_cut(t)))
         if not (t.kind == gt.KIND_ANNOTATION and _is_gene_edit(t)) and drew_tiles and not self._view_busy() and not extra \
                 and not any((*base_key, k) not in cache for k in range(vis_k0, vis_k1 + 1)):
             self._store_zoom_snapshot(t, cache, base_key, top, height, hval, vis_k0, vis_k1)
@@ -3987,6 +4041,9 @@ class GenomeTracksMixin:
         """The read labels to draw over a read track: those of its tiles in view, and
         while some are missing (a zoom stretches the old ones, a scroll waits for new
         ones) those of the nearest scale drawn, as that picture is what is shown."""
+        gpu = getattr(self, "_gpu_labels", None)
+        if gpu is not None and id(t) in gpu:
+            return gpu[id(t)]         # reads on the GPU: the labels of its chunks
         store = getattr(self, "_tile_labels", None)
         bk = getattr(self, "_col_keys", {}).get(id(t))
         cache = getattr(self, "_tile_cache", None)
@@ -4116,6 +4173,7 @@ class GenomeTracksMixin:
             self._capture_zoom_snapshots_from_tiles()
             # pan blit is for same-ppb sideways moves only — drop it for the zoom
             self._blit_rects = []
+            self._cov_blit = []
         self._zoom_live = True
         timer = getattr(self, "_zoom_timer", None)
         if timer is None:
@@ -4421,7 +4479,22 @@ class GenomeTracksMixin:
         self._extra_tiles = self.PREFETCH_TILES
         try:
             # drawn off screen: only the tiles not in the cache yet cost anything
-            vp.render(QPixmap(vp.size()))
+            if getattr(self, "gpu_active", lambda: False)():
+                # the GPU view: paint the page into a throwaway picture (the reads
+                # need no tiles there, see _paint_aln_track)
+                from PySide6.QtGui import QPaintEvent
+
+                pm = QPixmap(vp.size())
+                pp = QPainter(pm)
+                self._gpu_prerender = True
+                try:
+                    self._paint_frame(QPaintEvent(vp.rect()), pp)
+                finally:
+                    self._gpu_prerender = False
+                    if pp.isActive():
+                        pp.end()
+            else:
+                vp.render(QPixmap(vp.size()))
         finally:
             self._extra_tiles = 0
         from editbrowser.ui.gc_tuning import collect_when_still
@@ -4555,9 +4628,49 @@ class GenomeTracksMixin:
         self._cov_raw[id(t)] = raw_peak if raw_peak > 0 else scale_peak
         self._cov_max[id(src)] = scale_peak
         self._cov_raw[id(src)] = raw_peak if raw_peak > 0 else scale_peak
-        self._paint_coverage_bars(p, t, top, a, b, scale_peak, cov_h=h)
+        # the bars run a few pixels past the right edge: the last base ends up to a
+        # pixel short of it, and a sideways GPU scroll moved that empty column inside
+        bpp = 1.0 / max(1e-9, float(self.ppb))
+        b_draw = min(m.length, b + max(1, int(4 * bpp + 1)))
+        self._paint_coverage_bars(p, t, top, a, b_draw, scale_peak, cov_h=h)
         self._paint_coverage_peak_label(p, t, top, raw_peak if raw_peak > 0 else scale_peak,
                                         cov_h=h)
+        if getattr(self, "_gpu_frame", False) and os.environ.get("EDITBROWSER_GPU_SHIFT_COV") != "0":
+            # a sideways GPU scroll may move these pixels while the depth scale holds
+            self._cov_blit = getattr(self, "_cov_blit", [])
+            self._cov_blit.append((top, h, t))
+
+    COV_LABEL_W = 64      # the depth scale's boxes at the left of a coverage track
+
+    def _cov_scale_holds(self, t) -> bool:
+        """Would the coverage track keep its depth scale in the view as it is now
+        (after a sideways scroll)? Same rules as _coverage_peaks, without keeping
+        anything."""
+        try:
+            m = self.model
+            src = t._src() if hasattr(t, "_src") else t
+            prev = getattr(self, "_cov_scale_hold", {}).get(id(src))
+            if m is None or prev is None or prev[0] != m.ref_id:
+                return False
+            # reads came in since the track was last drawn whole: depths in view may
+            # have grown, so it is drawn whole once more (the moved columns kept the
+            # depth of when they were drawn)
+            epoch = getattr(self, "_reads_epoch", 0)
+            drawn = self.__dict__.setdefault("_cov_epoch", {})
+            if drawn.get(id(t)) != epoch:
+                drawn[id(t)] = epoch
+                return False
+            a = max(0, self.bp_at(self.label_w))
+            b = min(m.length, max(a + 1, self.bp_at(self.viewport().width())))
+            complete = getattr(src, "tile_complete", None)
+            if complete is not None and not complete(m.ref_id, a, b):
+                # reads still coming: the depth there still grows, so the moved
+                # columns would keep a part-loaded depth (the whole track is drawn)
+                return False
+            raw = float(src.coverage_peak(m.ref_id, a, b) or 0)
+            return raw <= 0 or self._round_coverage_peak(raw) == prev[4]
+        except Exception:  # noqa: BLE001 - when unsure: draw the track again
+            return False
 
     def _paint_annotation_track(self, p, t, top, bp0, bp1, fg, *, shapes: bool = True,
                                 labels: bool = True) -> None:
@@ -4847,9 +4960,7 @@ class GenomeTracksMixin:
         dt = tuple(id(x) for x in self.tracks if pd.is_domain_track(x))   # BUSCO results
         key = (tid, t.revision, id(self.model), frozenset(want), rm + pt + dt,
                getattr(self, "te_share", None),
-               None if support is None else
-               (getattr(self, "_tiles_epoch", 0), getattr(self, "_reads_epoch", 0),
-                id(support) if support is not None else 0))
+               None if support is None else self._support_token(support))
         got = cache.get(key)
         if got is None:
             from editbrowser.backends import gene_models as gm
@@ -4874,6 +4985,16 @@ class GenomeTracksMixin:
                 kinds.clear()
             kinds[tid] = frozenset(issue_kind(i.text) for i in found)
         return got
+
+    def _support_token(self, support) -> tuple:
+        """What a name check's result depends on in ``support``: its serial when
+        read_introns made it (the same dict across scroll frames), else the epochs
+        and its id as before."""
+        got = getattr(self, "_support_toks", {}).get(id(support))
+        if got is not None and got[0] is support:
+            return ("s", got[1])
+        return (getattr(self, "_tiles_epoch", 0), getattr(self, "_reads_epoch", 0),
+                id(support))
 
     def _reference_bases(self):
         """fetch(start, end) on the loaded sequence, or None without one."""
@@ -4977,26 +5098,26 @@ class GenomeTracksMixin:
                or x.reads_visible(wa, wb) for x in tracks):
             a, b = wa, wb
         want = _strand_want(strand)
-        key = (m.ref_id, a, b, want, getattr(self, "_tiles_epoch", 0),
-               getattr(self, "_reads_epoch", 0), tuple(id(x) for x in tracks))
+        # junction files hold the whole genome: reads arriving while the view scrolls
+        # do not change them, so their counts are kept across those frames (the
+        # epochs in the key made a wide editing view rescan every frame)
+        live = not all(getattr(x, "has_junction_cache", lambda: False)() for x in tracks)
+        key = (m.ref_id, a, b, want,
+               (getattr(self, "_tiles_epoch", 0), getattr(self, "_reads_epoch", 0))
+               if live else None, tuple(id(x) for x in tracks))
         memo = self.__dict__.setdefault("_gene_supports", {})
         got = memo.get(key)
         if got is not None:
             return got
-        out: dict = {}
-        for x in tracks:
-            for row in x.junctions(m.ref_id, a, b):
-                k = (int(row[0]), int(row[1]))
-                plus, minus, unk = int(row[2]), int(row[3]), int(row[4])
-                if want == "+":
-                    n = plus + unk
-                elif want == "-":
-                    n = minus + unk
-                else:
-                    n = plus + minus + unk
-                if n:
-                    out[k] = out.get(k, 0) + n
+        out = _sum_junctions([x.junctions(m.ref_id, a, b) for x in tracks], want)
         self._gene_support = (key, out)
+        # a serial per worked-out dict: the name checks (_gene_flagged) key on it, so
+        # a kept dict keeps their results too; the dict is held so its id stays its
+        toks = self.__dict__.setdefault("_support_toks", {})
+        self._support_serial = getattr(self, "_support_serial", 0) + 1
+        toks[id(out)] = (out, self._support_serial)
+        while len(toks) > 24:
+            toks.pop(next(iter(toks)))
         # a few kept (all strands of a draw): one slot made the three strand scans
         # of each draw push each other out, so every frame scanned all three again
         memo[key] = out
@@ -6916,6 +7037,15 @@ class GenomeTracksMixin:
         return out
 
     def _paint_extra_labels(self, p: QPainter, fg: QColor, mid: QColor) -> None:
+        if getattr(self, "_gpu_frame", False):
+            # a GPU frame painting only parts: nothing to do when the name column is
+            # not among them (a sideways scroll leaves it as it is)
+            from PySide6.QtCore import QRect
+
+            reg = getattr(self, "_gpu_region", None)
+            if reg is not None and not reg.intersects(
+                    QRect(0, 0, int(self.label_w), self.viewport().height())):
+                return
         font = QFont(p.font())
         fm = QFontMetrics(font)
         small = QFont(font)
@@ -6936,7 +7066,9 @@ class GenomeTracksMixin:
         # colour keys took about a sixth of every sideways scroll step. Exports draw
         # directly (vector text in SVG / PDF).
         dev = p.device()
-        cached = dev is self.viewport() and not self._exporting
+        # (the GPU view paints on its overlay image: the same pictures are kept)
+        cached = (dev is self.viewport() or getattr(self, "_gpu_frame", False)) \
+            and not self._exporting
         dpr = dev.devicePixelRatioF() if cached else 1.0
         store = self._label_blocks
         if store is None:

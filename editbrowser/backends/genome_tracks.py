@@ -3555,8 +3555,9 @@ class IndexedBamTrack(Track):
         keep = {(key, t) for t in range(lo, hi)}
         self._want = (key, max(0, start) // T, max(start, end - 1) // T)
         self._cancel_far(key, keep)
-        for t in range(lo, hi):
+        for t in range(self._want[1], self._want[2] + 1):
             self._prefetch(key, t)
+        self._prefetch_ahead(key, range(lo, hi), self._region)
 
     def prewarm_reads(self, ref_id: str, start: int, end: int) -> None:
         """Queue [start, end)'s tiles behind everything else (a zoom heading for the
@@ -3670,8 +3671,7 @@ class IndexedBamTrack(Track):
         deadline = self._deadline if self._nonblocking else None
         r = self._region
         if r is not None and r.key == key and r.covers(want_lo, want_hi, length):
-            for t in (*ahead, r.lo - 1, r.hi):
-                self._prefetch(key, t)
+            self._prefetch_ahead(key, ahead, r)
             return r
         # One thread at a time adds tiles to the rows. While the view draws it never
         # waits for that: if rows are being laid out, it draws what is there.
@@ -3734,12 +3734,11 @@ class IndexedBamTrack(Track):
             got = self._tile(key, first, deadline)
             old = r if r is not None and r.key == key else None
             if got is None:
-                for t in ahead:
-                    self._prefetch(key, t)
+                self._prefetch_ahead(key, ahead, old)
                 return old
             self.truncated = False
             if bg:
-                self._layout_later("new", r, first, self._kept(got[0]), key)
+                self._layout_later("new", r, first, self._kept(got[0]), key, want_hi)
                 return old
             self._region_serial += 1
             r = self._region = _BamRegion(key, self._region_serial, T, self._group_fn,
@@ -3763,7 +3762,7 @@ class IndexedBamTrack(Track):
             items, cut = got
             self.truncated |= cut
             if bg:
-                self._layout_later("right", r, r.hi, self._kept(items), key)
+                self._layout_later("right", r, r.hi, self._kept(items), key, want_hi)
                 added = 1
                 break
             r.add_right(r.hi, self._kept(items))
@@ -3779,15 +3778,52 @@ class IndexedBamTrack(Track):
             items, cut = got
             self.truncated |= cut
             if bg:
-                self._layout_later("left", r, r.lo - 1, self._kept(items), key)
+                self._layout_later("left", r, r.lo - 1, self._kept(items), key, want_lo)
                 break
             r.add_left(r.lo - 1, self._kept(items))
             added += 1
-        for t in (*ahead, r.lo - 1, r.hi):
-            self._prefetch(key, t)
+        self._prefetch_ahead(key, ahead, r)
         if more:
             self._tell_view()                 # draw again: the next tile goes in then
         return r
+
+    def _ahead_cap(self, key: str) -> int:
+        """How many tiles past the rows may be read ahead: as many as the decoded
+        tile cache keeps for this track (its read cap and its share of the memory
+        of every BAM). A 0.8 Mb view scrolled left asked for 100 tiles ahead per
+        track while 16 deep ones fit: tiles were let go before the rows took them
+        and read again, about 5,000 decodes in 6 s for 8 tracks (qian's Mac,
+        2026-12-16); that kept Python busy and the scroll itself slow."""
+        T = self.TILE
+        w = self._want
+        d = None
+        if w is not None and w[0] == key:
+            got = [v for tt in range(w[1] - 2, w[2] + 3)
+                   if (v := self._density.get((key, tt))) is not None]
+            d = max(got) if got else None
+        per_tile = float(BAM_FETCH_LIMIT) if d is None else min(
+            float(BAM_FETCH_LIMIT), max(1.0, d * T))
+        reads = float(self._cache.max_reads or BAM_FETCH_LIMIT * 16)
+        pool = self._cache.pool
+        if pool is not None:
+            share = pool.budget / max(1, len(pool.caches))
+            reads = min(reads, share / float(_LAZY_READ_BYTES + 300))
+        return max(2, min(self._cache.size, int(0.8 * reads / per_tile)))
+
+    def _prefetch_ahead(self, key: str, ahead, r) -> None:
+        """Queue the read-ahead tiles that are not in the rows yet, nearest to the
+        view first, as many as the cache holds (see ``_ahead_cap``)."""
+        held = (r.lo, r.hi) if r is not None and r.key == key else (0, 0)
+        w = self._want
+        lo, hi = (w[1], w[2]) if w is not None and w[0] == key else (0, 0)
+        todo = [t for t in ahead if not (held[0] <= t < held[1])]
+        if r is not None and r.key == key:
+            todo += [t for t in (r.lo - 1, r.hi) if t not in todo]
+        view = [t for t in todo if lo <= t <= hi]          # on screen: always
+        rest = sorted((t for t in todo if not lo <= t <= hi),
+                      key=lambda t: min(abs(t - lo), abs(t - hi)))
+        for t in view + rest[:self._ahead_cap(key)]:
+            self._prefetch(key, t)
 
     def _tell_view(self) -> None:
         cb = self.on_tile_ready
@@ -3855,10 +3891,16 @@ class IndexedBamTrack(Track):
                 return
         self._tell_view()
 
-    def _layout_later(self, side: str, r, t: int, items: list, key: str) -> None:
+    LAYOUT_CHAIN_S = 0.008      # a layout job goes on with the next decoded tiles this long
+
+    def _layout_later(self, side: str, r, t: int, items: list, key: str,
+                      until: int | None = None) -> None:
         """Lay out a decoded tile's rows in the layout worker, one tile at a time and
         against the rows as they are then, so every read lands in the row it got when
-        this was done while drawing. A job for a place the view left is dropped."""
+        this was done while drawing. A job for a place the view left is dropped.
+        ``until`` (bp): the job goes on with the next tiles toward it that are
+        decoded already, for up to ``LAYOUT_CHAIN_S`` (one tile per frame fell behind
+        a fast scroll of a wide view: reads came in late at the edge it moved to)."""
         busy = self._layout_busy
         if busy is not None and not busy.done():
             return                            # one at a time; asked again next frame
@@ -3887,9 +3929,43 @@ class IndexedBamTrack(Track):
                     r.add_left(t, items)
                 else:
                     return
+                if until is not None:
+                    self._layout_more(self._region, side, until, key)
             self._tell_view()
 
         self._layout_busy = self._layout_pool.submit(job)
+
+    def _layout_more(self, r, side: str, until: int, key: str) -> None:
+        """More tiles into the rows ``r`` toward ``until`` (see ``_layout_later``):
+        only tiles decoded already, never past the rows' size cap. Holds the region
+        lock (the caller's)."""
+        import time
+
+        if r is None or r.key != key:
+            return
+        T = self.TILE
+        stop = time.monotonic() + self.LAYOUT_CHAIN_S
+        cap = _BamRegion.max_tiles(T)
+        while time.monotonic() < stop and r.hi - r.lo < cap \
+                and r.mem() <= self.REGION_BYTES:
+            if side == "left":
+                if r.lo <= 0 or r.complete_from() <= until:
+                    return
+                t = r.lo - 1
+            else:
+                if r.hi * T >= until or r.hi * T >= self._lengths.get(key, 0):
+                    return
+                t = r.hi
+            with self._lock:
+                hit = self._cache.get((key, t))
+            if hit is None:
+                return
+            items, cut = hit
+            self.truncated |= cut
+            if side == "left":
+                r.add_left(t, self._kept(items))
+            else:
+                r.add_right(t, self._kept(items))
 
     def fetch(self, ref_id: str, start: int, end: int) -> list[tuple[TrackItem, int]]:
         r = self._region_for(ref_id, start, end)

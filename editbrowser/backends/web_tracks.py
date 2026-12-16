@@ -410,6 +410,60 @@ class _MirrorSource:
         return self.m.read(off, size)
 
 
+_WEB_CHROMS = None
+_READ_SLOTS = threading.BoundedSemaphore(3)   # web annotation sequences read at once
+
+
+def _web_chroms_class():
+    global _WEB_CHROMS
+    if _WEB_CHROMS is not None:
+        return _WEB_CHROMS
+    from .bigbed import LazyChroms
+
+    class _WebChroms(LazyChroms):
+        """The sequences of a web annotation track, read when first shown. The
+        window thread never reads one itself (a whole sequence of a big bigBed is
+        seconds of parsing, and the window could not draw meanwhile, not even its
+        progress bar): it gets an empty sequence while a worker reads it, and the
+        tiles are drawn again when it is in (``layout_version``). Going through all
+        sequences on the window thread sees the ones read so far."""
+
+        def __init__(self, names, load, later, now=None) -> None:
+            super().__init__(names, load)
+            self._later = later
+            self._now = now
+
+        def has(self, key) -> bool:
+            return key in self._got
+
+        def __getitem__(self, key):
+            got = self._got.get(key)
+            if got is not None:
+                return got
+            if key in self._known and wf._on_main_thread():  # noqa: SLF001
+                # a small file already here is read at once (no empty moment)
+                got = self._now(key) if self._now is not None else None
+                if got is not None:
+                    with self._lock:
+                        return self._got.setdefault(key, got)
+                self._later(key)
+                return gt.ChromIndex([])
+            return super().__getitem__(key)
+
+        def items(self):
+            if wf._on_main_thread():  # noqa: SLF001
+                return self.loaded().items()
+            return super().items()
+
+        def values(self):
+            if wf._on_main_thread():  # noqa: SLF001
+                return self.loaded().values()
+            return super().values()
+
+    _WEB_CHROMS = _WebChroms
+    return _WebChroms
+
+
 class _WebLazyMixin:
     """For annotation tracks read one sequence at a time (``_LazyAnnotation``): a
     sequence whose pieces are not here yet is empty on the window thread while a
@@ -420,6 +474,37 @@ class _WebLazyMixin:
         self._web_pending: set = set()
         self._web_ver: dict = {}
         self._web_lock = threading.Lock()
+        self._web_failed: set = set()
+
+    def _setup(self, names) -> None:
+        super()._setup(names)
+        self._chroms = _web_chroms_class()(names, self._index_for, self._web_later,
+                                            self._read_now)
+
+    SMALL_BYTES = 1 << 20      # files up to this size are read on the window thread
+
+    def _read_now(self, chrom: str):
+        """``chrom`` read on the window thread when the file is small and its pieces
+        are here (a fraction of a second at most), else None."""
+        try:
+            if int(getattr(self.web, "size", 0) or 0) > self.SMALL_BYTES \
+                    or not self._local_ready(chrom):
+                return None
+            return self._web_index(chrom)
+        except Exception:  # noqa: BLE001 - not here yet (WebNotReady) or unreadable: a worker reads it
+            return None
+
+    def reading(self, ref_id: str) -> bool:
+        """Is ``ref_id`` still being read (or not asked for yet)? Starts the read."""
+        key = self.resolve(ref_id)
+        if key is None or key not in self._chroms:
+            return False
+        if key in self._web_pending:
+            return True
+        if self._chroms.has(key) or key in self._web_failed:
+            return False
+        self._web_later(key)
+        return True
 
     def _local_ready(self, chrom: str) -> bool:
         """Can ``chrom`` be read without the network? (Default: try and see.)"""
@@ -454,12 +539,17 @@ class _WebLazyMixin:
 
         def job() -> None:
             try:
-                ix = super(_WebLazyMixin, self)._index_for(chrom)
-                with self._chroms._lock:  # noqa: SLF001
-                    self._chroms._got[chrom] = ix  # noqa: SLF001
+                # a few at a time: each read is Python work, and a dozen at once
+                # left the window thread waiting for its turn to draw
+                with _READ_SLOTS:
+                    # through the sequence cache: a tile worker reading the same
+                    # sequence is waited for, not repeated
+                    ix = self._chroms[chrom]
+                    self._te_kinds_ahead(ix)
                 self._web_ver[chrom] = self._web_ver.get(chrom, 0) + 1
             except Exception as exc:  # noqa: BLE001 - shown in the track's notes
                 self.warnings.append(f"{chrom}: {exc}")
+                self._web_failed.add(chrom)
             finally:
                 with self._web_lock:
                     self._web_pending.discard(chrom)
@@ -468,12 +558,25 @@ class _WebLazyMixin:
         # its own thread: the web pool's workers fetch the pieces it waits for
         threading.Thread(target=job, name="web-annotation", daemon=True).start()
 
+    def _te_kinds_ahead(self, ix) -> None:
+        """A track denoted as TEs: the TE class of each feature, worked out here and
+        not by the colour key on the window thread (half a second for 130,000)."""
+        try:
+            from .te_classes import is_te_track, te_kinds
+
+            if is_te_track(self):
+                te_kinds(ix)
+        except Exception:  # noqa: BLE001 - the key works it out itself then
+            pass
+
     def layout_version(self, ref_id: str, start: int, end: int):
         key = self.resolve(ref_id)
         return self._web_ver.get(key, 0)
 
     def tile_complete(self, ref_id: str, start: int, end: int) -> bool:
-        return self.resolve(ref_id) not in self._web_pending
+        # a sequence not read yet is not complete either (and starts reading), so
+        # a picture is not taken before its features are in
+        return not self.reading(ref_id)
 
 
 def open_web_bigbed(m: wf.Mirror, progress=None):
