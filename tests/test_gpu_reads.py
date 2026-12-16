@@ -75,6 +75,9 @@ def test_env_wins_over_the_setting(qapp, monkeypatch):
 
 def test_settings_graphics_switch_keeps_display_in_step_and_names_the_card(
         qapp, genome, tmp_path, monkeypatch):
+    """The switch is saved and used from the next start (switching a wide, deep view
+    live froze the window, qian 2026-12-16): open views keep their drawing and the
+    grey line asks for a restart while they differ from the box."""
     from PySide6.QtCore import QSettings
 
     from editbrowser.widgets import settings_window as sw
@@ -82,19 +85,29 @@ def test_settings_graphics_switch_keeps_display_in_step_and_names_the_card(
     monkeypatch.delenv("EDITBROWSER_GPU", raising=False)
     monkeypatch.setattr(gc, "_DEVICE", None)
     monkeypatch.setattr(gc, "_FAILED", False)
+    monkeypatch.setattr(gc, "_SOFTWARE", None)
     QSettings().remove(gc.SETTING)
     _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    views = [True]                                   # this view draws on the GPU
+    monkeypatch.setattr(sw, "_views_gpu", lambda: list(views))
     w = sw.show_settings(None)
     try:
         assert w.gpu.isChecked() and w.gpu.isEnabled()          # on by default
         assert panel.layout_panel.gpu_reads.isChecked()
         assert "named here" in w.gpu_note.text()
+        vp = panel.canvas.viewport()
         w.gpu.setChecked(False)
         assert QSettings().value(gc.SETTING) in (False, "false")
         assert not panel.layout_panel.gpu_reads.isChecked()
-        assert w.gpu_note.isHidden()                          # nothing in use
-        panel.layout_panel.gpu_reads.setChecked(True)          # Display > ... back on
+        assert panel.canvas.viewport() is vp                    # nothing switched live
+        assert "Restart EditBrowser" in w.gpu_note.text() and "on the GPU" in w.gpu_note.text()
+        views[:] = [False]                                      # after a restart
+        w.sync_gpu()
+        assert w.gpu_note.isHidden()                            # off: nothing to say
+        panel.layout_panel.gpu_reads.setChecked(True)           # Display > ... back on
         assert w.gpu.isChecked() and gc.wanted()
+        assert "Restart EditBrowser" in w.gpu_note.text() and "on the CPU" in w.gpu_note.text()
+        views[:] = [True]
 
         class _Info:
             deviceName = b"Test GPU"
@@ -110,6 +123,7 @@ def test_settings_graphics_switch_keeps_display_in_step_and_names_the_card(
         w.sync_gpu()
         assert w.gpu_note.text() == "In use: Test GPU (Metal)."
         assert not w.gpu_note.isHidden()
+
         class _Soft(_Rhi):
             def driverInfo(self):
                 class _I:
@@ -117,13 +131,14 @@ def test_settings_graphics_switch_keeps_display_in_step_and_names_the_card(
                 return _I()
 
         assert not gc._note_device(_Soft())  # noqa: SLF001 - software: CPU view
+        views[:] = [False]                   # the view fell back to the CPU
         w.sync_gpu()
         assert "software renderer was found (llvmpipe)" in w.gpu_note.text()
         monkeypatch.setattr(gc, "_SOFTWARE", None)
         gc._note_failed()  # noqa: SLF001
         gc._DEVICE = None  # noqa: SLF001
         w.sync_gpu()
-        assert "CPU" in w.gpu_note.text()
+        assert "CPU" in w.gpu_note.text() and "Restart" not in w.gpu_note.text()
         monkeypatch.setenv("EDITBROWSER_GPU", "0")
         w.sync_gpu()
         assert not w.gpu.isEnabled() and not w.gpu.isChecked()

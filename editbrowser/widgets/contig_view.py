@@ -8280,8 +8280,8 @@ class ContigViewPanel(QWidget):
         _write("scroll_reads_pct", str(self.canvas.scroll_reads_pct))
 
     def _set_gpu_reads(self, on: bool) -> None:
-        """Display > Draw reads on the GPU (and Settings > Graphics): saved for the
-        next start, and every open view switches at once."""
+        """Display > Draw reads on the GPU (and Settings > Graphics): saved; used
+        from the next start (or by views opened after it)."""
         try:
             apply_gpu_reads(bool(on))
         except Exception:       # a Qt slot must never raise
@@ -9485,9 +9485,11 @@ class ContigViewPanel(QWidget):
 
 def apply_gpu_reads(on: bool) -> None:
     """GPU acceleration on or off (Settings > Graphics, Display > Draw reads on the
-    GPU, kept in step): saved, every open view switches, and the Display boxes and
-    an open Settings window show it."""
-    from PySide6.QtCore import QSettings, QTimer
+    GPU, kept in step): saved for the next start, and the Display boxes and an open
+    Settings window show it. Open views keep their drawing: switching a wide, deep
+    view live froze the window on qian's Mac (2026-12-16), and qian prefers a
+    restart with a note."""
+    from PySide6.QtCore import QSettings
 
     from editbrowser.ui import gpu_canvas
 
@@ -9498,8 +9500,6 @@ def apply_gpu_reads(on: bool) -> None:
                 lp = getattr(w, "layout_panel", None)
                 if lp is not None:
                     lp.set_gpu_reads(bool(on))
-                if (w.canvas._gpu_vp is not None) != bool(on):  # noqa: SLF001
-                    w.canvas.set_gpu(bool(on))
         except RuntimeError:          # a view closed but not yet deleted
             pass
 
@@ -9509,8 +9509,7 @@ def apply_gpu_reads(on: bool) -> None:
 
             for win in list(sw._OPEN):  # noqa: SLF001
                 win.sync_gpu()
-        except Exception:  # noqa: BLE001, S110 - from a timer: must not raise
+        except Exception:  # noqa: BLE001, S110 - called from slots: must not raise
             pass
 
     _settings()
-    QTimer.singleShot(600, _settings)     # the device is named at the first frame

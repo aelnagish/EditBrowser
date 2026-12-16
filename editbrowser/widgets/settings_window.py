@@ -148,6 +148,15 @@ class SettingsWindow(Dialog):
             forced = gpu_canvas.env_forced()
             self.gpu.setEnabled(not forced)
             text = gpu_canvas.status_text()
+            # open views keep their drawing until the next start
+            now = _views_gpu()
+            on = self.gpu.isChecked()
+            no_card = gpu_canvas._FAILED or gpu_canvas._SOFTWARE  # noqa: SLF001
+            if now and not forced and (any(now) if not on else not all(now) and not no_card):
+                text = ("Restart EditBrowser to use this. Until then reads are drawn "
+                        + ("on the GPU." if any(now) else "on the CPU."))
+            elif not self.gpu.isChecked():
+                text = ""
             if forced:
                 text = (text + " " if text else "") + "Set by EDITBROWSER_GPU."
             self.gpu_note.setText(text)
@@ -331,6 +340,20 @@ class SettingsWindow(Dialog):
         for fr in self.findChildren(QFrame):
             if fr.height() == 1 and "background" in fr.styleSheet():
                 fr.setStyleSheet(f"background: {line};")
+
+
+def _views_gpu() -> list:
+    """For each open view: whether its reads are drawn on the GPU now."""
+    from editbrowser.widgets import contig_view as cv
+
+    out = []
+    for w in QApplication.allWidgets():
+        try:
+            if isinstance(w, cv.ContigViewPanel):
+                out.append(w.canvas.gpu_active())
+        except RuntimeError:
+            pass
+    return out
 
 
 def _unload_on() -> bool:
