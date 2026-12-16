@@ -43,7 +43,7 @@ def test_switch_is_saved_and_offscreen_keeps_the_cpu_view(qapp, genome, tmp_path
     assert not gc.wanted()
 
 
-def test_on_by_default_on_macos_until_switched_off(qapp, monkeypatch):
+def test_on_by_default_everywhere_until_switched_off(qapp, monkeypatch):
     from PySide6.QtCore import QSettings
 
     monkeypatch.delenv("EDITBROWSER_GPU", raising=False)
@@ -54,8 +54,9 @@ def test_on_by_default_on_macos_until_switched_off(qapp, monkeypatch):
     QSettings().setValue(gc.SETTING, False)
     assert not gc.wanted()
     QSettings().remove(gc.SETTING)
-    monkeypatch.setattr(sys, "platform", "linux")
-    assert not gc.wanted()
+    for system in ("linux", "win32"):          # on for all (qian 2026-12-16)
+        monkeypatch.setattr(sys, "platform", system)
+        assert gc.wanted() and not gc.native_wanted()
     monkeypatch.setenv("EDITBROWSER_GPU_NATIVE", "0")
     monkeypatch.setattr(sys, "platform", "darwin")
     assert not gc.native_wanted()
@@ -70,6 +71,65 @@ def test_env_wins_over_the_setting(qapp, monkeypatch):
     monkeypatch.setenv("EDITBROWSER_GPU", "1")
     assert gc.wanted()
     assert not gc.enabled()            # offscreen: never tried
+
+
+def test_settings_graphics_switch_keeps_display_in_step_and_names_the_card(
+        qapp, genome, tmp_path, monkeypatch):
+    from PySide6.QtCore import QSettings
+
+    from editbrowser.widgets import settings_window as sw
+
+    monkeypatch.delenv("EDITBROWSER_GPU", raising=False)
+    monkeypatch.setattr(gc, "_DEVICE", None)
+    monkeypatch.setattr(gc, "_FAILED", False)
+    QSettings().remove(gc.SETTING)
+    _session, panel = _open_bam(qapp, genome, _snp_bam(tmp_path))
+    w = sw.show_settings(None)
+    try:
+        assert w.gpu.isChecked() and w.gpu.isEnabled()          # on by default
+        assert panel.layout_panel.gpu_reads.isChecked()
+        assert "named here" in w.gpu_note.text()
+        w.gpu.setChecked(False)
+        assert QSettings().value(gc.SETTING) in (False, "false")
+        assert not panel.layout_panel.gpu_reads.isChecked()
+        assert w.gpu_note.isHidden()                          # nothing in use
+        panel.layout_panel.gpu_reads.setChecked(True)          # Display > ... back on
+        assert w.gpu.isChecked() and gc.wanted()
+
+        class _Info:
+            deviceName = b"Test GPU"
+
+        class _Rhi:
+            def driverInfo(self):
+                return _Info()
+
+            def backendName(self):
+                return "Metal"
+
+        gc._note_device(_Rhi())  # noqa: SLF001
+        w.sync_gpu()
+        assert w.gpu_note.text() == "In use: Test GPU (Metal)."
+        assert not w.gpu_note.isHidden()
+        class _Soft(_Rhi):
+            def driverInfo(self):
+                class _I:
+                    deviceName = b"llvmpipe (LLVM 20.1.2, 256 bits)"
+                return _I()
+
+        assert not gc._note_device(_Soft())  # noqa: SLF001 - software: CPU view
+        w.sync_gpu()
+        assert "software renderer was found (llvmpipe)" in w.gpu_note.text()
+        monkeypatch.setattr(gc, "_SOFTWARE", None)
+        gc._note_failed()  # noqa: SLF001
+        gc._DEVICE = None  # noqa: SLF001
+        w.sync_gpu()
+        assert "CPU" in w.gpu_note.text()
+        monkeypatch.setenv("EDITBROWSER_GPU", "0")
+        w.sync_gpu()
+        assert not w.gpu.isEnabled() and not w.gpu.isChecked()
+        assert "EDITBROWSER_GPU" in w.gpu_note.text()
+    finally:
+        w.close()
 
 
 def test_right_click_on_the_gpu_window_opens_the_canvas_menu(qapp):
@@ -191,6 +251,7 @@ def test_gpu_picture_matches_the_cpu_picture(genome, tmp_path):
         png = tmp_path / f"p{flag}.png"
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         env = dict(os.environ, EDITBROWSER_GPU=flag, QT_QPA_PLATFORM="xcb",
+                   EDITBROWSER_GPU_SOFTWARE="1",
                    PYTHONPATH=os.pathsep.join(
                        [root] + [p for p in [os.environ.get("PYTHONPATH")] if p]))
         r = subprocess.run([sys.executable, str(script), str(png), flag], env=env,

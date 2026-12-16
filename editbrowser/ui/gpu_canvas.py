@@ -81,11 +81,73 @@ SETTING = "display/gpu_reads"      # Display > Draw reads on the GPU
 
 
 def default_on() -> bool:
-    """On by default on macOS (Metal, measured on qian's Mac; qian 2026-12-15);
-    elsewhere it stays a choice in Display until it is measured there."""
-    import sys
+    """On by default on every system (qian 2026-12-16; measured on macOS / Metal
+    only). Where no graphics device can be made the view falls back to the CPU."""
+    return True
 
-    return sys.platform == "darwin"
+
+# The graphics card in use, for Settings > Graphics (set when a GPU view gets its
+# device), and whether a GPU view could not be made on this computer (_FAILED, or
+# _SOFTWARE: only a software renderer such as Mesa llvmpipe, slower than the CPU view).
+_DEVICE: str | None = None
+_FAILED = False
+_SOFTWARE: str | None = None
+
+
+def _note_device(rhi) -> bool:
+    """Remember the device name and API of ``rhi`` (e.g. "Apple M2 Pro (Metal)").
+    False when it is a software renderer: the GPU view then gives way to the CPU
+    view (EDITBROWSER_GPU_SOFTWARE=1 keeps it, for tests)."""
+    global _DEVICE, _FAILED, _SOFTWARE
+    try:
+        info = rhi.driverInfo()
+        name = info.deviceName
+        name = bytes(name).decode("utf-8", "replace") if not isinstance(name, str) else name
+        name = name.strip() or "Graphics card"
+        if " (" in name:                  # OpenGL renderer strings carry versions
+            name = name.split(" (", 1)[0]
+        api = str(rhi.backendName() or "").strip()
+        label = f"{name} ({api})" if api else name
+        try:
+            from PySide6.QtGui import QRhiDriverInfo
+
+            cpu = info.deviceType == QRhiDriverInfo.DeviceType.CpuDevice
+        except Exception:  # noqa: BLE001
+            cpu = False
+        cpu = cpu or any(
+            k in name.lower() for k in ("llvmpipe", "softpipe", "swiftshader",
+                                        "basic render"))
+        if cpu and os.environ.get("EDITBROWSER_GPU_SOFTWARE") != "1":
+            _SOFTWARE, _DEVICE = name, None
+            return False
+        _DEVICE, _FAILED, _SOFTWARE = label, False, None
+    except Exception:  # noqa: BLE001
+        pass
+    return True
+
+
+def _note_failed() -> None:
+    global _FAILED
+    _FAILED = True
+
+
+def env_forced() -> bool:
+    """EDITBROWSER_GPU is set, so it wins over the saved choice."""
+    return bool(os.environ.get("EDITBROWSER_GPU", "").strip())
+
+
+def status_text() -> str:
+    """One grey line for Settings: the graphics card the reads are drawn with."""
+    if not wanted():
+        return ""
+    if _DEVICE:
+        return f"In use: {_DEVICE}."
+    if _SOFTWARE:
+        return (f"Only a software renderer was found ({_SOFTWARE}), so reads are "
+                "drawn on the CPU.")
+    if _FAILED:
+        return "No usable graphics card was found, so reads are drawn on the CPU."
+    return "The graphics card is named here once reads are shown."
 
 
 def wanted() -> bool:
@@ -430,6 +492,9 @@ class GpuViewport(QRhiWidget):
         if rhi is None:
             self._fail()
             return
+        if not _note_device(rhi):
+            self._fail()
+            return
         try:
             self._sampler = rhi.newSampler(QRhiSampler.Filter.Nearest,
                                            QRhiSampler.Filter.Nearest,
@@ -446,6 +511,7 @@ class GpuViewport(QRhiWidget):
 
     def _fail(self) -> None:
         self._built = False
+        _note_failed()
         if not self.failed:
             self.failed = True
             cb = self.on_failed
@@ -862,6 +928,8 @@ class _RhiWindow(QWindow):
     def _init(self) -> bool:
         if self._r is not None:
             return True
+        if getattr(self, "_dead", False):
+            return False
         try:
             if self._impl == QRhi.Implementation.Metal:
                 params = QRhiInitParams()
@@ -874,6 +942,10 @@ class _RhiWindow(QWindow):
                 params.window = self
             r = QRhi.create(self._impl, params)
             if r is None:
+                self._fail()
+                return False
+            if not _note_device(r):
+                self._dead = True           # a software renderer: the CPU view instead
                 self._fail()
                 return False
             self._r = r
@@ -1077,6 +1149,7 @@ class GpuHost(QWidget):
         pass                                # the window draws it all
 
     def _fail(self) -> None:
+        _note_failed()
         if not self.failed:
             self.failed = True
             if self.on_failed is not None:

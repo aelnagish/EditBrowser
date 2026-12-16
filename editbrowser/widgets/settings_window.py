@@ -1,7 +1,10 @@
 """Settings (EditBrowser > Settings… on macOS, Tools > Settings… elsewhere; Ctrl/Cmd+,):
 what is set once for every genome (qian 2026-12-11, 2026-12-13): Appearance as
 RepeatViewer's Settings > Appearance, Reads (Scroll wait, and Reads up to, Max reads and
-the mark sizes, which the Display tab shows too, kept in step, qian 2026-12-14) and Memory (unloading hidden tabs, from View).
+the mark sizes, which the Display tab shows too, kept in step, qian 2026-12-14), Graphics
+(GPU acceleration, on by default, with the graphics card in use in grey; Display >
+Draw reads on the GPU kept in step, qian 2026-12-16) and Memory (unloading hidden tabs,
+from View).
 
 Theme: Same as system / Light / Dark. Background: the colour of the side panel, top
 bar, name column and every window, from the tones of the theme in effect (light tones
@@ -59,6 +62,7 @@ class SettingsWindow(Dialog):
             grid.addWidget(w, r, 1)
         self.hint("Exported images stay light.")
         self._build_reads()
+        self._build_gpu()
         self._build_memory()
         self.button("Close", self.accept, default=True)
         self.sync()
@@ -118,6 +122,46 @@ class SettingsWindow(Dialog):
         self._read_values()
         for key, spin in self.reads.items():
             spin.valueChanged.connect(lambda _v, k=key: self._read_changed(k))
+
+    def _build_gpu(self) -> None:
+        from editbrowser.ui import gpu_canvas
+
+        self.heading("Graphics")
+        self.gpu = QCheckBox("Use GPU acceleration", self)
+        self.gpu.setToolTip("Reads are kept on the graphics card, so zooming and scrolling "
+                            "only move the picture instead of drawing the reads again. "
+                            "The usual drawing is used when the graphics card cannot be. "
+                            "Saved images are drawn the usual way.")
+        self.body.addWidget(self.gpu)
+        self.gpu_note = self.hint(gpu_canvas.status_text())
+        self.sync_gpu()
+        self.gpu.toggled.connect(self._gpu_toggled)
+
+    def sync_gpu(self) -> None:
+        """The saved choice and the graphics card in use (grey line under it)."""
+        try:
+            from editbrowser.ui import gpu_canvas
+
+            self.gpu.blockSignals(True)
+            self.gpu.setChecked(gpu_canvas.wanted())
+            self.gpu.blockSignals(False)
+            forced = gpu_canvas.env_forced()
+            self.gpu.setEnabled(not forced)
+            text = gpu_canvas.status_text()
+            if forced:
+                text = (text + " " if text else "") + "Set by EDITBROWSER_GPU."
+            self.gpu_note.setText(text)
+            self.gpu_note.setVisible(bool(text))
+        except Exception:  # noqa: BLE001, S110 - called from slots and timers
+            pass
+
+    def _gpu_toggled(self, on: bool) -> None:
+        try:
+            from editbrowser.widgets import contig_view as cv
+
+            cv.apply_gpu_reads(bool(on))
+        except Exception:  # noqa: BLE001 - a Qt slot must not raise
+            pass
 
     def _build_memory(self) -> None:
         self.heading("Memory")
@@ -248,6 +292,8 @@ class SettingsWindow(Dialog):
         self.theme.setCurrentIndex(max(0, self.theme.findData(tm.load_theme_mode())))
         self.theme.blockSignals(False)
         self._fill_tones()
+        if hasattr(self, "gpu"):
+            self.sync_gpu()
         if hasattr(self, "reads"):
             self._read_values()
             self.unload.blockSignals(True)

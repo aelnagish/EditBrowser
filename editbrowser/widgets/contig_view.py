@@ -921,8 +921,20 @@ class ContigCanvas(GenomeTracksMixin, QAbstractScrollArea):
         if self._gpu_vp is None:
             return
         self._gpu_vp = None
+        # the floating widgets on the view (name column fold button, region chip)
+        # move to the new viewport: Qt deletes the old one with its children
+        old = self.viewport()
+        kids = [(w, w.isVisible()) for w in old.findChildren(
+            QWidget, options=Qt.FindChildOption.FindDirectChildrenOnly)
+            if w is not getattr(old, "box", None)]
+        for w, _shown in kids:
+            w.setParent(self)
         self.setViewport(QWidget())
         self._setup_viewport()
+        new = self.viewport()
+        for w, shown in kids:
+            w.setParent(new)
+            w.setVisible(shown)
         self.viewport().update()
 
     # ---------------------------------------------------------------- model
@@ -8268,15 +8280,10 @@ class ContigViewPanel(QWidget):
         _write("scroll_reads_pct", str(self.canvas.scroll_reads_pct))
 
     def _set_gpu_reads(self, on: bool) -> None:
-        """Display > Draw reads on the GPU: saved for the next start, and this view
-        switches at once."""
+        """Display > Draw reads on the GPU (and Settings > Graphics): saved for the
+        next start, and every open view switches at once."""
         try:
-            from PySide6.QtCore import QSettings
-
-            from editbrowser.ui import gpu_canvas
-
-            QSettings().setValue(gpu_canvas.SETTING, bool(on))
-            self.canvas.set_gpu(bool(on))
+            apply_gpu_reads(bool(on))
         except Exception:       # a Qt slot must never raise
             pass
 
@@ -9474,3 +9481,36 @@ class ContigViewPanel(QWidget):
         self._prev_diff.setVisible(not browser)
         self._next_diff.setVisible(not browser)
         self._diff_label.setVisible(not browser)
+
+
+def apply_gpu_reads(on: bool) -> None:
+    """GPU acceleration on or off (Settings > Graphics, Display > Draw reads on the
+    GPU, kept in step): saved, every open view switches, and the Display boxes and
+    an open Settings window show it."""
+    from PySide6.QtCore import QSettings, QTimer
+
+    from editbrowser.ui import gpu_canvas
+
+    QSettings().setValue(gpu_canvas.SETTING, bool(on))
+    for w in QApplication.allWidgets():
+        try:
+            if isinstance(w, ContigViewPanel):
+                lp = getattr(w, "layout_panel", None)
+                if lp is not None:
+                    lp.set_gpu_reads(bool(on))
+                if (w.canvas._gpu_vp is not None) != bool(on):  # noqa: SLF001
+                    w.canvas.set_gpu(bool(on))
+        except RuntimeError:          # a view closed but not yet deleted
+            pass
+
+    def _settings() -> None:
+        try:
+            from editbrowser.widgets import settings_window as sw
+
+            for win in list(sw._OPEN):  # noqa: SLF001
+                win.sync_gpu()
+        except Exception:  # noqa: BLE001, S110 - from a timer: must not raise
+            pass
+
+    _settings()
+    QTimer.singleShot(600, _settings)     # the device is named at the first frame
